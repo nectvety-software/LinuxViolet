@@ -115,6 +115,12 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
         set_err(err, errlen, "section sizes exceed payload");
         goto bad;
     }
+    /* The loader maps code + rodata + data + bss in one go, so a hostile header
+     * could ask for gigabytes of address space before a single check runs. */
+    if ((uint64_t)code_size + rodata_size + data_size + bss_size > QEN_MAX_MODULE) {
+        set_err(err, errlen, "loadable sections exceed module budget");
+        goto bad;
+    }
     if (payload_hash != fnv1a32(blob + QEN_HEADER_SIZE, module_size - QEN_HEADER_SIZE)) {
         set_err(err, errlen, "payload hash mismatch");
         goto bad;

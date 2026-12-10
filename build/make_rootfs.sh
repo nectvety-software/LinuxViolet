@@ -129,7 +129,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
     -o "$RF/usr/bin/nova-launcher" \
     /mnt/d/os-system/LinuxViolet/tools/launcher/launcher.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c -lm
 install -m 0755 /root/build/gptnames-aarch64 "$RF/usr/bin/gptnames"
 
 # QEAF native ABI v6 runtime + .qeapp/.vqea installer
@@ -153,13 +153,28 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/bt/hal/bt_diag.c \
     /mnt/d/os-system/LinuxViolet/tools/bt/hal/qeaf_bt_hal.c
 
-# web browser app (Qeafbrowser engine port + nova-ui front-end)
+# web browser app (Qeafbrowser engine port + nova-ui front-end + QuickJS)
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -I/mnt/d/os-system/LinuxViolet/tools/browser/vendor \
     -o "$RF/usr/bin/nova-browser" \
     /mnt/d/os-system/LinuxViolet/tools/browser/main.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/wml.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c
+    /mnt/d/os-system/LinuxViolet/tools/browser/js.c \
+    /mnt/d/os-system/LinuxViolet/tools/browser/vendor/quickjs.c \
+    /mnt/d/os-system/LinuxViolet/tools/browser/vendor/dtoa.c \
+    /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libregexp.c \
+    /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libunicode.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c -lm
+
+# USB camera app (UVC): preview, JPEG photos, MJPEG/YUY2 AVI recording
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -I/mnt/d/os-system/LinuxViolet/tools/camera \
+    -o "$RF/usr/bin/nova-camera" \
+    /mnt/d/os-system/LinuxViolet/tools/camera/main.c \
+    /mnt/d/os-system/LinuxViolet/tools/camera/cam.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c -lm
 
 # Wi-Fi userland: QRTR stack, WLFW BDF/cal client, wpa_supplicant + iw
 for b in qrtr-ns rmtfs tqftpserv pd-mapper wlfwprobe; do
@@ -181,7 +196,8 @@ chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join"
 
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-launcher usr/bin/gptnames usr/bin/qeaf-run usr/bin/qeaf-install \
-         usr/bin/mtp-responder usr/bin/nova-browser usr/bin/btattach usr/bin/bt_diag \
+         usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-camera \
+         usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
          usr/bin/dbus-daemon usr/bin/dbus-uuidgen \
          usr/bin/bluealsad usr/bin/mpg123 usr/bin/aplay usr/bin/tinymix \

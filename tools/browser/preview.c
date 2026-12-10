@@ -1,6 +1,8 @@
 /* Host preview for nova-browser: mocks nova-ui on an in-memory canvas and
  * snapshots the start page / a list view / a rendered page to PPM.
- *   gcc -O1 -I../ui-kit preview.c -o preview && ./preview
+ *   gcc -O1 -D_GNU_SOURCE -I../ui-kit -Ivendor -I. preview.c js.c wml.c \
+ *       vendor/quickjs.c vendor/dtoa.c vendor/libregexp.c vendor/libunicode.c \
+ *       -lm -o preview && ./preview
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +78,11 @@ void nv_text_right(int xr, int y, int s, uint32_t rgb, const char *str)
 void nv_backlight(int level) { (void)level; }
 int nv_poll(int *x, int *y) { (void)x; (void)y; return 0; }
 int nv_gesture_kind(void) { return 0; }
+int nv_gesture_strip_height(void) { return 170; }
+int nv_back_strip_width(void) { return 90; }
+int nv_status_strip_height(void) { return 150; }
+void nv_capture_region(int x, int y, int w, int h)
+{ (void)x; (void)y; (void)w; (void)h; }
 int nv_wait(int ms) { (void)ms; return 0; }
 int nv_ui_init(void) { return 0; }
 void nv_ui_release(void) {}
@@ -108,19 +115,25 @@ int main(int argc, char **argv)
 	margin = dp(16);
 	sbh = dp(24);
 
-	/* optional: render a real HTML file through the app's sanitize+parse */
+	/* optional: render a real HTML file through the JS DOM (or fallback parse) */
 	if (argc > 1) {
 		FILE *f = fopen(argv[1], "rb");
-		static char html[1048576], clean[1048576];
+		static char html[1048576];
 		int n = f ? (int)fread(html, 1, sizeof(html) - 1, f) : 0;
 		if (f)
 			fclose(f);
 		html[n] = 0;
-		int cn = sanitize_html(html, clean, sizeof(clean));
-		parse_page(clean, (size_t)cn);
+		if (js_page_load(html, n, "https://preview.test/page.html")) {
+			render_js_dom();
+		} else {
+			static char clean[1048576];
+			int cn = sanitize_html(html, clean, sizeof(clean));
+			parse_page(clean, (size_t)cn);
+		}
 		view = V_PAGE;
 		draw();
 		dump("page.ppm");
+		js_page_close();
 		return 0;
 	}
 
@@ -137,10 +150,30 @@ int main(int argc, char **argv)
 		snprintf(bmarks[i].url, sizeof(bmarks[i].url), "%s", bm[i][1]);
 		bmarks[i].col = bmark_cols[i % 12];
 	}
-	nhist = 3;
-	snprintf(hist[0], sizeof(hist[0]), "https://vnexpress.net/");
-	snprintf(hist[1], sizeof(hist[1]), "https://wikipedia.org/");
-	snprintf(hist[2], sizeof(hist[2]), "https://www.google.com/");
+	nvisits = 3;
+	static const char *vis[][2] = {
+		{ "https://vnexpress.net/", "VnExpress - Tin nhanh Viet Nam" },
+		{ "https://wikipedia.org/", "Wikipedia" },
+		{ "https://www.google.com/", "Google" },
+	};
+	for (int i = 0; i < 3; i++) {
+		snprintf(visits[i].url, sizeof(visits[0].url), "%s", vis[i][0]);
+		snprintf(visits[i].title, sizeof(visits[0].title), "%s", vis[i][1]);
+		visits[i].when = 1765000000 + i * 3700;
+	}
+	ntabs = 3;
+	cur_tab = 0;
+	snprintf(tabs[0].url, sizeof(tabs[0].url), "https://vnexpress.net/");
+	snprintf(tabs[0].title, sizeof(tabs[0].title), "VnExpress");
+	snprintf(tabs[1].url, sizeof(tabs[1].url), "https://wikipedia.org/");
+	snprintf(tabs[1].title, sizeof(tabs[1].title), "Wikipedia");
+	snprintf(tabs[2].url, sizeof(tabs[2].url), "about:newtab");
+	snprintf(tabs[2].title, sizeof(tabs[2].title), "New tab");
+	snprintf(cur_url, sizeof(cur_url), "%s", tabs[0].url);
+	snprintf(tabs[0].back[0], sizeof(tabs[0].back[0]), "https://google.com/");
+	tabs[0].nb = 1;
+	tabs[0].nf = 1;
+	snprintf(tabs[0].fwd[0], sizeof(tabs[0].fwd[0]), "https://shopee.vn/");
 
 	view = V_HOME;
 	draw(); dump("home.ppm");
@@ -148,6 +181,78 @@ int main(int argc, char **argv)
 	list_kind = 0;
 	view = V_LIST;
 	draw(); dump("list.ppm");
+	list_kind = 1;
+	draw(); dump("history.ppm");
+	list_kind = 2;
+	draw(); dump("tabs.ppm");
+
+	/* a small article through the real parser */
+	static const char *sample =
+		"<html><title>Nova Browser</title><body>"
+		"<h1>Nova Browser 2.0</h1>"
+		"<p>Trang nay duoc ve theo tung pixel: cuon bang cach keo ngon tay, "
+		"co thanh dia chi kieu Chrome, tab, bookmark, lich su va cache.</p>"
+		"<h2>Tabs</h2><p>Moi tab co lich su tien/lui rieng. Cham vao so tab "
+		"tren thanh cong cu de mo danh sach tab.</p>"
+		"<h2>Cache</h2><p>Trang duoc luu trong /opt/state/nova-cache va mo lai "
+		"tu cache khi con moi hoac khi mat mang.</p>"
+		"<h2>Bookmarks</h2><p>Menu co Bookmark this page; danh sach bookmark "
+		"cho phep xoa tung muc.</p>"
+		"<p><a href=\"https://vnexpress.net/\">VnExpress</a> - "
+		"<a href=\"https://wikipedia.org/\">Wikipedia</a></p>"
+		"<h2>Networking</h2>"
+		"<p>DNS looks up the host, TCP connects, TLS negotiates and HTTP "
+		"fetches the document. The networking stack keeps a small disk cache "
+		"keyed by URL so revisits are instant.</p>"
+		"<h2>Rendering</h2>"
+		"<p>HTML is parsed to a DOM, inline scripts run, the DOM is serialized "
+		"and laid out as wrapped lines with per-style heights. Drawing works "
+		"on the DRM framebuffer; a page flip presents each frame.</p>"
+		"<h2>Scrolling</h2>"
+		"<p>Finger drags stream as touch deltas and move the content pixel by "
+		"pixel; releasing with speed starts a fling. The right edge shows a "
+		"scroll indicator while the page is taller than the viewport.</p>"
+		"<h2>History</h2>"
+		"<p>Every tab keeps its own back and forward stack; visited pages are "
+		"also stored in /opt/state/nova-history for the History screen.</p>"
+		"<h2>Storage and sandbox</h2>"
+		"<p>Bookmarks persist in /opt/state/nova-bookmarks, the cache in "
+		"/opt/state/nova-cache. Each tab navigates independently, so a slow "
+		"page never blocks switching to another one.</p>"
+		"<h2>VPN</h2>"
+		"<p>When a proxy is configured, wget receives http_proxy and "
+		"https_proxy for both HTTP and HTTPS requests.</p>"
+		"<h2>Search</h2>"
+		"<p>Typing words instead of an address sends the query to "
+		"DuckDuckGo HTML, which renders without scripts.</p>"
+		"<h3>Bookmarks</h3>"
+		"<p>The star in the menu toggles the current page; the list view has "
+		"a delete control on every row.</p>"
+		"<h3>Cache</h3>"
+		"<p>A cached document younger than ten minutes is reused directly. "
+		"Reload forces the network; offline loads fall back to the copy.</p>"
+		"<h3>Tabs</h3>"
+		"<p>Up to eight tabs; the switcher lists titles and addresses, and "
+		"closing the active tab moves to its neighbour.</p>"
+		"<h3>Touch</h3>"
+		"<p>A still touch inside the content is a tap; moving it drags the "
+		"page; leaving the bottom strip keeps system gestures working.</p>"
+		"</body></html>";
+	parse_page(sample, strlen(sample));
+	snprintf(cur_url, sizeof(cur_url), "https://nova.test/");
+	view = V_PAGE;
+	scroll = 0;
+	draw(); dump("page.ppm");
+	printf("page_h=%d lines=%d viewport=%d\n", page_h, doc.nlines,
+	       page_view_h());
+
+	scroll = page_h / 2;
+	scroll_clamp();
+	draw(); dump("page-scrolled.ppm");
+
+	menu_open = 1;
+	scroll = 0;
+	draw(); dump("menu.ppm");
 
 	return 0;
 }

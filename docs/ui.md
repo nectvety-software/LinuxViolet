@@ -105,6 +105,12 @@ Mở bằng cách chạm search bar ở dashboard; gõ để lọc lưới Apps 
 toast vì chưa có dịch vụ tương ứng. Hiện bàn phím thuộc shell (launcher) —
 app khách chưa có kênh IME riêng.
 
+**IME hệ thống**: mọi app (hệ thống hoặc app cài) có thể xin nhập văn bản qua
+Unix socket `/run/nova-ime.sock` (`ime_start()`, `ime_poll()`,
+`ime_finish()`): client gửi `TEXT\n`, launcher mở bàn phím, người dùng gõ rồi
+Enter → trả `OK <chuỗi>\n`; huỷ/Back → `CANCEL\n`. Launcher dùng trực tiếp
+`kb_mode` 0–4 cho các màn của mình.
+
 | Màn hình | Nội dung chính | Tương tác |
 |---|---|---|
 | `FILES` | Trình quản lý tệp: đường dẫn hiện tại, danh sách mục (icon thư mục/tệp, tên, DIR hoặc dung lượng), nút Up / Root / Apps / **SD** / **Drives** trong bottom nav. **SD** phát hiện thẻ nhớ ngoài (`/dev/mmcblk1`) và mở `/mnt/sdcard`; nếu thẻ đã cắm nhưng chưa mount thì launcher tự mount (exFAT/VFAT) qua task nền "Mounting SD card" | Chạm thư mục để mở, chạm `..` để lên, chạm tệp để xem; tệp `.qeapp/.vqea/.vqea-run` mở hộp Install/Run; vuốt dọc để cuộn; chạm SD khi không có thẻ báo "No SD card", rút thẻ khi đang duyệt SD tự quay về `/` |
@@ -245,8 +251,15 @@ toggle đường kính 156 px trên lưới 4 cột.
   vẽ lại khi giá trị đổi nên kéo không bị nháy.
 - Card media: dùng chung `draw_media()` với widget ở Home; 3 nút
   prev/toggle/next gửi lệnh tới `/opt/state/media.ctl`.
-- 8 nút tròn: Torch, Lock, Music, Power, Files, Recent, Settings, Media
-  (play/pause).
+- 8 nút tròn: Torch, Lock, Music, Power, Files, Recent, Settings, **Media**
+  (play/pause; icon đổi theo trạng thái phát).
+- **Chụp màn hình**: vuốt **3 ngón** bất kỳ hướng (tâm dịch ≥ 200 px) hoặc
+  tổ hợp **VOLUMEDOWN + POWER**. Nếu Control Center đang mở, panel được ẩn
+  trước rồi mới chụp. Ảnh PNG 24-bit ghi đúng khung đang hiển thị (buffer
+  front `mem2` sau flip) vào `/opt/state/DCIM/Screenshots/` với tên
+  `Screenshot_YYYYmmdd_HHMMSS.png`, rồi toast tên file. Chỉ chụp được UI
+  launcher; khi app (browser/camera) đang giữ màn hình thì không (app sở hữu
+  DRM master và framebuffer riêng).
 - Card Battery ở dưới (chạm mở mục Battery trong Settings), rồi dòng
   trạng thái USB link + IP và WLAN.
 - Toast (`qmsg`) hiện phía trên home indicator 4 giây.
@@ -319,9 +332,14 @@ thường không bị hiểu nhầm thành điều hướng. Ngưỡng tính the
 - `SCROLL_*` = cuộn nội dung: Files cuộn 3 dòng mỗi lần, VIEW cuộn
   10 dòng, space Apps cuộn 3 hàng.
 - Ở các màn hình khác, `PAGE_*` quy về `BACK`.
+- **3 ngón vuốt** (bất kỳ hướng, tâm dịch ≥ 200 px) = chụp màn hình; chạm
+  bằng ≥ 2 ngón không bao giờ kích hoạt nút/tap bên dưới.
 
 Phím cứng (`handle_key()`): VOLUMEUP/VOLUMEDOWN chỉnh độ sáng ±341 và vẽ
-lại Control Center nếu đang mở; POWER bật/tắt màn khoá.
+lại Control Center nếu đang mở; POWER bật/tắt màn khoá. Tổ hợp
+**VOLUMEDOWN + POWER** trong 900 ms chụp màn hình (lưu ý POWER được hoãn
+350 ms trước khi khoá để phím thứ hai kịp hoàn tất tổ hợp). Mọi cách chụp
+đều ẩn Control Center trước nếu panel đang mở.
 
 ## 6. USB debugging
 
@@ -331,8 +349,12 @@ Kênh điều khiển từ PC qua chính cáp USB (SSH trên RNDIS), dùng bởi
 - Launcher đọc lệnh từ `/opt/state/debug/cmd` (mỗi lần một dòng) và ghi khung
   hình đang hiển thị ra `/opt/state/debug/frame.ppm` khi thấy
   `/opt/state/debug/want_frame`.
+- `nova-browser` cũng đọc cùng kênh này khi đang mở: `tap`, `url <url>`,
+  `swipe up|down|left|right|back`, `reload`, `key 116`; khung hình ghi ra
+  `frame.ppm` kèm trạng thái view/list_off/scroll trong `state.txt`.
 - Lệnh: `tap X Y`, `swipe up|down|left|right|home|recents|back|notif`,
-  `text <chuỗi>`, `key <mã>`, `space <0..2>`, `launch <chỉ số>`.
+  `text <chuỗi>`, `key <mã>`, `space <0..2>`, `launch <chỉ số>`,
+  `screenshot` (chụp PNG; ẩn Control Center trước nếu đang mở).
 - PC: `python tools/debug.py screen out/screen.png` chụp màn hình;
   `tap / swipe / text / key / space / launch` bơm input tương ứng.
 - Khung hình lấy từ buffer đang hiển thị (double buffer: `mem2` sau flip);
@@ -395,22 +417,67 @@ của hệ), lịch sử trang giữ trong RAM. App được build cùng rootfs 
 `/usr/bin/nova-browser`; shortcut Browser của launcher chạy app này, trình
 duyệt tích hợp chỉ còn là fallback.
 
-- **Trang chủ** theo ảnh tham chiếu: search pill, chips (Explore/News/Saved/
-  Tabs), lời chào theo giờ, pill ngày, ô nhập kiểu AI viền gradient, lưới
-  shortcut 4×2 (bookmark + "More +"), card Nova Assistant (Home/Saved/Exit),
-  Recent tabs (lịch sử), thẻ Suggested (VnExpress) và bottom nav 5 mục
-  (Home / Saved / + nhập URL / Tabs có badge / Menu).
-- Bookmark lưu ở `/opt/state/nova-bookmarks` (mặc định YouTube, Facebook,
-  VnExpress, Shopee, Wikipedia, Google, Canva); Menu có Clear recent / Exit.
-- Khi mở trang: thanh title (mũi tên back kiểu Material, URL, X) + nội dung
-  render; chạm thanh URL để sửa bằng bàn phím trong app.
+- **Trang chủ**: search pill, chips (Explore/News/Saved/Tabs), lời chào theo
+  giờ, pill ngày, ô nhập kiểu AI viền gradient, lưới shortcut 4×2 (bookmark +
+  "More +"), card Nova Assistant (Home/Saved/Exit), Recent pages, thẻ
+  Suggested (VnExpress) và bottom nav 5 mục (Home / Saved / + tab mới /
+  Tabs có badge / Menu).
+- **Thanh công cụ kiểu Chrome** khi mở trang: back, forward (mờ khi hết
+  stack), pill địa chỉ có ổ khóa (xanh = HTTPS) và nút reload, số tab, menu
+  ⋮. Chạm pill để sửa URL bằng bàn phím trong app; nhập chuỗi không phải URL
+  (có dấu cách, không có dấu chấm) sẽ tìm trên DuckDuckGo HTML.
+- **Tab**: tối đa 8 tab, mỗi tab giữ stack back/forward riêng và vị trí
+  cuộn; danh sách tab (nút số tab hoặc Menu / bottom nav) cho chuyển, đóng
+  tab, "+ New". Trạng thái tab nằm trong RAM (mất khi thoát app).
+- **Bookmark** lưu ở `/opt/state/nova-bookmarks` (tối đa 32, mặc định
+  YouTube, Facebook, VnExpress, Shopee, Wikipedia, Google, Canva). Menu có
+  "Bookmark this page"/"Remove bookmark"; danh sách Saved cho xoá từng dòng.
+- **Lịch sử** lưu bền ở `/opt/state/nova-history` (80 mục gần nhất, kèm
+  tiêu đề và thời gian). Màn History có nút Clear; danh sách cuộn được.
+- **Cache đĩa** ở `/opt/state/nova-cache` (`<hash>` + `<hash>.meta`). Trang
+  mới hơn 10 phút được dùng lại; reload luôn ra mạng; khi mất mạng có thể
+  dùng bản cũ (toast "Offline: cached copy"); Menu có "Clear cache".
+- **VPN**: hook proxy HTTP CONNECT. Đặt `host:port` trong
+  `/opt/state/nova-vpn.conf`, bật/tắt bằng dòng "VPN" trong Menu (trạng thái
+  lưu ở `/opt/state/nova-vpn.on`); khi bật, `wget` nhận `http_proxy` và
+  `https_proxy`. Đây không phải tunnel WireGuard/OpenVPN — cần proxy bên
+  ngoài; khi chưa cấu hình Menu hiện "VPN: not configured".
+- **Cuộn**: kéo ngón tay trong vùng nội dung để cuộn theo từng pixel, thả
+  nhanh có quán tính; thanh cuộn mảnh bên phải. Vuốt dọc/ngang vẫn cuộn
+  trang và danh sách (Saved/History/Tabs) khi cử chỉ không rơi vào vùng
+  kéo. Vùng kéo chừa dải Back trái/phải và dải Home đáy cho cử chỉ hệ
+  thống.
 - Trang được wrap theo `SCR_W = 984` px; scale chữ theo style của engine
-  (`style_scale()` dùng chung cho layout và vẽ).
-- Chạm dòng có link để mở; vuốt dọc/ngang để cuộn.
+  (`style_scale()` dùng chung cho layout và vẽ); chạm dòng có link để mở.
+- **Debug USB** (giống launcher): ghi lệnh vào `/opt/state/debug/cmd`
+  (`tap X Y`, `url <url>`, `swipe up|down|left|right|back`, `reload`,
+  `key 116`), tạo `/opt/state/debug/want_frame` để nhận
+  `/opt/state/debug/frame.ppm`.
+- **JavaScript** (QuickJS-ng v0.18, MIT, vendor ở `tools/browser/vendor/`):
+  trang được parse thành DOM nhỏ, script inline chạy trên DOM rồi serialize
+  lại thành HTML cho renderer dòng (`tools/browser/js.c`). Hỗ trợ DOM cơ bản
+  (`querySelector`, `createElement`/`appendChild`, `textContent`/`innerHTML`,
+  attributes, `classList`, `style`), event (`click`, `load`,
+  `DOMContentLoaded`, `addEventListener`), `setTimeout`/`setInterval`,
+  `alert` (toast 4 giây), `document.title` và `location.href` (kèm resolve URL
+  tương đối). Không có fetch/XHR/canvas; `<script src>` bị bỏ qua; lỗi script
+  ghi vào `/tmp/nova-browser-js.log`. Giới hạn 24 MB heap và 2 giây mỗi lần
+  chạy script/timer.
 - Test engine trên host: `tools/browser/test_wml.c` in các dòng đã parse;
+  `tools/browser/test_js.c` kiểm tra DOM/event/timer/navigation;
   `tools/browser/preview.c` render giao diện ra PPM.
 
-## 9. Ghi chú triển khai
+## 9. Ứng dụng camera (nova-camera)
+
+`tools/camera/` là app camera cho **webcam USB UVC** (`/dev/video*`): preview
+trực tiếp, chụp JPEG, quay AVI (MJPEG/YUY2), lưu vào `/opt/state/DCIM`; được
+cài tại `/usr/bin/nova-camera` và chạy từ shortcut **Camera** trong dock.
+Thanh trên hiện độ phân giải/định dạng/fps và đồng hồ REC; nút chuyển camera
+chỉ hiện khi có từ hai thiết bị trở lên. Camera trong máy (IMX586) không hỗ
+trợ vì cần CamX HAL Android. Chi tiết V4L2, AVI, giới hạn và test:
+[camera.md](camera.md).
+
+## 10. Ghi chú triển khai
 - Mọi glyph là ô 8×16 phóng to theo hệ số nguyên; font ASCII. Văn bản UTF-8
   được giải mã theo codepoint và chuyển thành ASCII qua bảng sinh tự động
   `tools/ui-kit/nova-xlit.h` (`gen_xlit.py`): chữ Latin/tiếng Việt có dấu →
@@ -435,7 +502,7 @@ duyệt tích hợp chỉ còn là fallback.
   `draw_current()`, nhánh trong `handle_tap()`/`handle_gesture()` và (nếu
   cần) trạng thái trong `handle_back()`; thêm ảnh vào `preview.c`.
 
-## 9. Sleep và tiết kiệm điện
+## 11. Sleep và tiết kiệm điện
 
 Hai cơ chế tách biệt:
 

@@ -419,6 +419,23 @@ static int in_n;
 static int tcur_x, tcur_y, tactive;
 static int cur_slot;
 
+/* per-slot state for multi-finger recognition */
+#define MAX_SLOTS 10
+static int slot_x[MAX_SLOTS], slot_y[MAX_SLOTS], slot_on[MAX_SLOTS];
+static int multi_touch;   /* >1 finger seen: suppress taps */
+static int three_track;   /* 3-finger swipe being measured */
+static int three_fired;
+static int three_sx, three_sy;
+
+static int active_fingers(void)
+{
+	int n = 0;
+	for (int i = 0; i < MAX_SLOTS; i++)
+		if (slot_on[i])
+			n++;
+	return n;
+}
+
 /* gesture state: start point captured on the first SYN of a touch, classified
  * on release so taps and drags never fire a navigation gesture by accident */
 static int g_down;
@@ -531,11 +548,23 @@ int nv_gesture_kind(void)
 
 static int finish_touch(void)
 {
-	if (g_capture) {       /* slider drag: report the drop, not a tap */
+	if (multi_touch) {     /* multi-finger contact never presses anything */
+		multi_touch = 0;
+		three_track = 0;
+		three_fired = 0;
+		g_down = 0;
+		g_long = 0;
+		g_capture = 0;
+		tactive = 0;
+		return 0;
+	}
+	if (g_capture) {       /* scroll/slider: drags stream, still tap if still */
+		int dx = tcur_x - g_sx, dy = tcur_y - g_sy;
+		int moved = dx * dx + dy * dy >= NV_DRAG_SLOP * NV_DRAG_SLOP;
 		g_capture = 0;
 		g_down = 0;
 		tactive = 0;
-		return NV_EV_DROP;
+		return moved ? NV_EV_DROP : NV_EV_TAP;
 	}
 	if (g_long) {          /* end of a drag: report the drop, not a tap */
 		g_long = 0;
@@ -560,19 +589,28 @@ int nv_poll(int *cx, int *cy)
 		struct input_event ev;
 		while (read(in_fd[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
 			if (ev.type == EV_ABS) {
-				if (ev.code == ABS_MT_SLOT) cur_slot = ev.value;
-				else if (ev.code == ABS_MT_TRACKING_ID) {
+				if (ev.code == ABS_MT_SLOT) {
+					cur_slot = ev.value;
+					if (cur_slot < 0 || cur_slot >= MAX_SLOTS)
+						cur_slot = 0;
+				} else if (ev.code == ABS_MT_TRACKING_ID) {
 					if (ev.value == -1) {
+						slot_on[cur_slot] = 0;
 						if (tactive) {
 							*cx = tcur_x; *cy = tcur_y;
 							got = finish_touch();
 						}
-					} else tactive = 1;
+					} else {
+						slot_on[cur_slot] = 1;
+						tactive = 1;
+					}
 				} else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
 					tcur_x = ev.value;
+					slot_x[cur_slot] = ev.value;
 					if (ev.code == ABS_X) tactive = 1;
 				} else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
 					tcur_y = ev.value;
+					slot_y[cur_slot] = ev.value;
 					/* remember when the bottom-edge upward swipe
 					 * becomes a home gesture; a later hold turns it
 					 * into recents */
@@ -583,13 +621,20 @@ int nv_poll(int *cx, int *cy)
 					}
 				}
 			} else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-				if (tactive && !g_down)
+				if (tactive && !g_down && active_fingers() < 2 &&
+				    !multi_touch)
 					gesture_begin();
 			} else if (ev.type == EV_KEY) {
 				if (ev.code == BTN_TOUCH) {
-					if (ev.value == 0 && tactive) {
-						*cx = tcur_x; *cy = tcur_y;
-						got = finish_touch();
+					if (ev.value == 0) {
+						/* all fingers up: drop slot state even if
+						 * a tracking-id release was missed */
+						for (int i = 0; i < MAX_SLOTS; i++)
+							slot_on[i] = 0;
+						if (tactive) {
+							*cx = tcur_x; *cy = tcur_y;
+							got = finish_touch();
+						}
 					} else if (ev.value == 1) tactive = 1;
 				} else if (ev.value == 1) {
 					*cx = ev.code; got = 2;
@@ -597,6 +642,47 @@ int nv_poll(int *cx, int *cy)
 			}
 		}
 	}
+	/* Three fingers swiping are a screenshot gesture (any direction, so it
+	 * works whatever way the user flicks).  Any multi-finger contact also
+	 * suppresses taps: a second fingertip landing mid-press must not
+	 * activate the control under the first one. */
+	int nf = active_fingers();
+	if (nf == 0) {
+		multi_touch = 0;
+		three_track = 0;
+		three_fired = 0;
+	} else if (nf >= 2) {
+		multi_touch = 1;
+	}
+	if (!got && nf >= 3) {
+		int sx = 0, sy = 0;
+		for (int i = 0; i < MAX_SLOTS; i++)
+			if (slot_on[i]) {
+				sx += slot_x[i];
+				sy += slot_y[i];
+			}
+		int mx = sx / nf, my = sy / nf;
+		if (!three_track) {
+			three_track = 1;
+			three_fired = 0;
+			three_sx = mx;
+			three_sy = my;
+			g_down = 0;      /* not a tap or a navigation swipe */
+			g_long = 0;
+			g_capture = 0;
+		} else if (!three_fired) {
+			int dx = mx - three_sx, dy = my - three_sy;
+			if (dx < 0) dx = -dx;
+			if (dy < 0) dy = -dy;
+			if (dx >= 200 || dy >= 200) {
+				three_fired = 1;
+				*cx = mx;
+				*cy = my;
+				return NV_EV_SCREENSHOT;
+			}
+		}
+	}
+
 	/* a held finger becomes a drag; evaluated even without new events */
 	if (!got && g_down && g_capture) {
 		/* slider: stream every move, no long-press needed */

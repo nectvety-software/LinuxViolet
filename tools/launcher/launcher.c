@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <sys/types.h>
@@ -21,6 +22,9 @@
 #include <arpa/inet.h>
 #include "nova-ui.h"
 #include "icons/nova_icons.h"
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "vendor/stb_image_write.h"
 
 #define CONF_FILE   "/etc/nova-ui.conf"
 #define APPS_DIR    "/opt/apps"
@@ -59,6 +63,8 @@ static void ai_send(void);
 static void browser_load(const char *path);
 static void launch_anim(uint32_t col, const char *icon);
 static void debug_frame(void);
+static void screenshot_request(void);
+static void screenshot_take(void);
 static int tap_x, tap_y;           /* last tap, used as the launch origin */
 
 enum { SCR_HOME, SCR_BUSY, SCR_CONFIRM, SCR_RESULT, SCR_LOCK, SCR_QUICK, SCR_RECENTS, SCR_FILES, SCR_VIEW, SCR_SETTING, SCR_PROMPT, SCR_APPINFO, SCR_SETTINGS, SCR_WIFI, SCR_BROWSER, SCR_MUSIC, SCR_PLAYER, SCR_DRIVES, SCR_ASSIST };
@@ -157,6 +163,13 @@ static void toast(const char *msg)
 {
 	snprintf(qmsg, sizeof(qmsg), "%s", msg);
 	qmsg_until = time(NULL) + 4;
+}
+
+static int64_t wall_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static int net_iface_up(const char *name)
@@ -609,8 +622,8 @@ static void run_program(const char *path, const char *arg, const char *dir)
 	nv_backlight(brightness);
 	if (!strcmp(nx, "recents"))
 		screen = SCR_RECENTS;
-	else if (!strcmp(nx, "home"))
-		screen = SCR_HOME;
+	else
+		screen = SCR_HOME;   /* an app always lands back on the launcher */
 	need_redraw = 1;
 }
 
@@ -1173,7 +1186,7 @@ static void icon_battery(int xr, int y, int cap, int charging)
 			  "bolt", 1, NV_BG);
 }
 
-static void trunc(char *dst, size_t dlen, const char *src, int maxpx, int s)
+static void trunc_txt(char *dst, size_t dlen, const char *src, int maxpx, int s)
 {
 	int maxc = maxpx / (8 * s);
 	if (maxc < 1) maxc = 1;
@@ -1365,9 +1378,9 @@ static void draw_media(int x, int y, int w, int h)
 
 	int tw = x + w - dp(8) - m.title_x;
 	char t[64];
-	trunc(t, sizeof(t), md.title[0] ? md.title : "No media", tw, 3);
+	trunc_txt(t, sizeof(t), md.title[0] ? md.title : "No media", tw, 3);
 	nv_text(m.title_x, m.title_y, 3, NV_TEXT, t);
-	trunc(t, sizeof(t), md.artist[0] ? md.artist : "Open a media app", tw, 2);
+	trunc_txt(t, sizeof(t), md.artist[0] ? md.artist : "Open a media app", tw, 2);
 	nv_text(m.title_x, m.artist_y, 2, NV_DIM, t);
 
 	int bx = x + dp(8);
@@ -1414,6 +1427,7 @@ static const struct {
 } dock_builtin[] = {
 	{ "phone",    "Phone",    "phone",    NV_GREEN },
 	{ "messages", "Messages", "messages", NV_BLUE },
+	{ "camera",   "Camera",   "camera",   NV_PINK },
 	{ "browser",  "Browser",  "browser",  NV_CYAN },
 	{ "settings", "Settings", "settings", NV_PURPLE },
 	{ "files",    "Files",    "files",    NV_ORANGE },
@@ -1553,6 +1567,11 @@ static void builtin_action(const char *id)
 			run_program("/usr/bin/nova-browser", NULL, NULL);
 		else
 			browser_open();   /* fallback: the built-in viewer */
+	} else if (!strcmp(id, "camera")) {
+		if (access("/usr/bin/nova-camera", X_OK) == 0)
+			run_program("/usr/bin/nova-camera", NULL, NULL);
+		else
+			toast("Camera app missing");
 	}
 	need_redraw = 1;
 }
@@ -1692,7 +1711,7 @@ static void dock_draw(const struct home_geo *g)
 		}
 		app_icon(ix, iy, ic, it.col, it.icon);
 		char lb[32];
-		trunc(lb, sizeof(lb), it.label, slotw - dp(4), 2);
+		trunc_txt(lb, sizeof(lb), it.label, slotw - dp(4), 2);
 		nv_text(x + (slotw - nv_textw(2, lb)) / 2, iy + ic + dp(3), 2,
 			NV_DIM, lb);
 	}
@@ -1824,7 +1843,9 @@ static char kb_text[64];
 static int kb_len;
 static int kb_shift;
 static int kb_page;      /* 0 letters, 1 numbers */
-static int kb_mode;      /* 0 apps filter, 1 Wi-Fi password */
+static int kb_mode;      /* 0 apps filter, 1 Wi-Fi, 2 URL, 3 clock, 4 AI, 5 IME */
+static int ime_fd = -1;   /* system IME socket (/run/nova-ime.sock) */
+static int ime_client = -1;
 
 static void wifi_commit(void);
 
@@ -2007,13 +2028,78 @@ static void kb_insert(const char *s)
 	kb_text[kb_len] = 0;
 }
 
+static void ime_finish(int ok);
+
 static void kb_close(void)
 {
+	ime_finish(0);
 	kb_open = 0;
 	kb_mode = 0;
 	kb_text[0] = 0;
 	kb_len = 0;
 	kb_shift = 0;
+}
+
+/* ---------- system IME ----------
+ * Any app (system or installed) can request text input over a unix socket:
+ *   connect /run/nova-ime.sock, send "TEXT\n", then read
+ *   "OK <text>\n" or "CANCEL\n". The launcher shows its keyboard meanwhile.
+ */
+static void ime_finish(int ok)
+{
+	if (ime_client < 0)
+		return;
+	char out[96];
+	int n;
+	if (ok)
+		n = snprintf(out, sizeof(out), "OK %s\n", kb_text);
+	else
+		n = snprintf(out, sizeof(out), "CANCEL\n");
+	(void)!write(ime_client, out, n);
+	close(ime_client);
+	ime_client = -1;
+}
+
+static void ime_start(void)
+{
+	struct sockaddr_un sa;
+	ime_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (ime_fd < 0)
+		return;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "/run/nova-ime.sock");
+	unlink(sa.sun_path);
+	if (bind(ime_fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+	    listen(ime_fd, 4) < 0) {
+		close(ime_fd);
+		ime_fd = -1;
+		return;
+	}
+	chmod("/run/nova-ime.sock", 0666);
+	fcntl(ime_fd, F_SETFL, fcntl(ime_fd, F_GETFL, 0) | O_NONBLOCK);
+}
+
+static void ime_poll(void)
+{
+	if (ime_fd < 0 || ime_client >= 0)
+		return;
+	int c = accept(ime_fd, NULL, NULL);
+	if (c < 0)
+		return;
+	char line[96] = "";
+	int n = (int)read(c, line, sizeof(line) - 1);
+	if (n <= 0 || strncmp(line, "TEXT", 4)) {
+		(void)!write(c, "ERR\n", 4);
+		close(c);
+		return;
+	}
+	ime_client = c;
+	kb_mode = 5;
+	kb_text[0] = 0;
+	kb_len = 0;
+	kb_open = 1;
+	need_redraw = 1;
 }
 
 static void kb_tap(int x, int y)
@@ -2101,6 +2187,10 @@ static void kb_tap(int x, int y)
 					snprintf(ai_input, sizeof(ai_input), "%s", kb_text);
 					kb_close();
 					ai_send();
+				} else if (kb_mode == 5) {
+					/* system IME: hand the text to the requesting app */
+					ime_finish(1);
+					kb_close();
 				} else
 					kb_close();
 				break;
@@ -2343,7 +2433,7 @@ static void draw_wifi(void)
 	icon_wifi(x + dp(18), g.card_y + dp(22), wifi_avail ? scol : NV_BORDER);
 	nv_text(x + dp(42), g.card_y + dp(6), 3, scol, state);
 	char tr[96];
-	trunc(tr, sizeof(tr), sub, w - dp(100), 2);
+	trunc_txt(tr, sizeof(tr), sub, w - dp(100), 2);
 	nv_text(x + dp(42), g.card_y + dp(32), 2, NV_DIM, tr);
 	if (wifi_link) {
 		int bars = wifi_sig >= -50 ? 4 : wifi_sig >= -60 ? 3 :
@@ -2364,7 +2454,7 @@ static void draw_wifi(void)
 		icon_center(x + dp(2), ry, g.rh, g.rh, "wifi",
 			    cur ? NV_ACCENT : NV_DIM);
 		char nm[64];
-		trunc(nm, sizeof(nm), n->ssid, w - dp(96), 3);
+		trunc_txt(nm, sizeof(nm), n->ssid, w - dp(96), 3);
 		nv_text(x + dp(36), ry + dp(4), 3, cur ? NV_ACCENT : NV_TEXT, nm);
 		char info[96];
 		snprintf(info, sizeof(info), "%s   %s   %d dBm",
@@ -2389,7 +2479,7 @@ static void draw_wifi(void)
 		nv_text(margin + dp(8), py + dp(8), 2, NV_DIM, "JOIN NETWORK");
 		char nm[64] = "";
 		if (wnet_sel >= 0 && wnet_sel < nwnets)
-			trunc(nm, sizeof(nm), wnets[wnet_sel].ssid,
+			trunc_txt(nm, sizeof(nm), wnets[wnet_sel].ssid,
 			      W() - 2 * margin - dp(24), 3);
 		nv_text(margin + dp(8), py + dp(24), 3, NV_TEXT, nm);
 		int fy = py + dp(60);
@@ -2605,7 +2695,7 @@ static void draw_space_dash(const struct home_geo *g)
 	if (wifi_link && wifi_ssid[0])
 		snprintf(net + nn, sizeof(net) - nn, "   Wi-Fi %s", wifi_ssid);
 	char tr[96];
-	trunc(tr, sizeof(tr), net, W() - 2 * margin, 2);
+	trunc_txt(tr, sizeof(tr), net, W() - 2 * margin, 2);
 	nv_text(margin, g->net_y, 2, up || wifi_link ? NV_SKY : NV_DIM, tr);
 
 	draw_media(g->feat_x, g->feat_y, g->feat_w, g->feat_h);
@@ -2692,7 +2782,7 @@ static void draw_space_apps(const struct home_geo *g)
 		else
 			snprintf(line, sizeof(line), "Search apps");
 		char tr[80];
-		trunc(tr, sizeof(tr), line, W() - 2 * margin - dp(48), 3);
+		trunc_txt(tr, sizeof(tr), line, W() - 2 * margin - dp(48), 3);
 		nv_text(margin + dp(24), fy + (fh - 48) / 2, 3,
 			kb_text[0] ? NV_TEXT : NV_DIM, tr);
 	}
@@ -2710,7 +2800,7 @@ static void draw_space_apps(const struct home_geo *g)
 			int ic = dp(40);
 			app_icon(x + (g->tile_w - ic) / 2, y, ic, it.col, it.icon);
 			char nm[64];
-			trunc(nm, sizeof(nm), it.label, g->tile_w, 2);
+			trunc_txt(nm, sizeof(nm), it.label, g->tile_w, 2);
 			nv_text(x + (g->tile_w - nv_textw(2, nm)) / 2, y + ic + dp(4),
 				2, NV_TEXT, nm);
 		}
@@ -2811,7 +2901,7 @@ static void draw_busy(int tick)
 		line[len] = 0;
 		if (ln >= skip && ln < skip + lines) {
 			char tr[200];
-			trunc(tr, sizeof(tr), line, w - dp(16), 2);
+			trunc_txt(tr, sizeof(tr), line, w - dp(16), 2);
 			nv_text(x + dp(8), y + dp(8) + (ln - skip) * lh, 2, NV_DIM, tr);
 		}
 		ln++;
@@ -2882,7 +2972,7 @@ static void draw_result(void)
 	nv_text_center(g.ok_y, 5, result_ok ? NV_ACCENT : NV_DANGER,
 		       result_ok ? "DONE" : "FAILED");
 	char msg[64];
-	trunc(msg, sizeof(msg), result_msg, W() - 2 * margin, 3);
+	trunc_txt(msg, sizeof(msg), result_msg, W() - 2 * margin, 3);
 	nv_text_center(g.msg_y, 3, NV_TEXT, msg);
 	panel(g.btn_x, g.btn_y, g.btn_w, g.btn_h, NV_PANEL2, NV_ACCENT);
 	nv_text(g.btn_x + (g.btn_w - nv_textw(3, "OK")) / 2,
@@ -3191,7 +3281,7 @@ static void draw_recents(void)
 		static const uint32_t colors[] = { NV_ACCENT, NV_BLUE, NV_WARN, 0xba68c8, NV_DANGER, 0x4db6ac };
 		app_icon(ix, iy, ic, colors[ai % 6], app_icon_name(apps[ai].name));
 		char nm[64];
-		trunc(nm, sizeof(nm), apps[ai].name, g.cw - dp(8), 2);
+		trunc_txt(nm, sizeof(nm), apps[ai].name, g.cw - dp(8), 2);
 		nv_text(x + (g.cw - nv_textw(2, nm)) / 2, y + g.ch - dp(48), 2, NV_TEXT, nm);
 		nv_text(x + (g.cw - nv_textw(2, "OPEN")) / 2, y + g.ch - dp(24), 2, NV_ACCENT, "OPEN");
 		drawn++;
@@ -3448,7 +3538,7 @@ static void draw_files(void)
 	app_bar("FILES", cnt);
 
 	char path[192];
-	trunc(path, sizeof(path), files_path, W() - 2 * margin, 2);
+	trunc_txt(path, sizeof(path), files_path, W() - 2 * margin, 2);
 	nv_text(margin, body_y() + dp(4), 2, NV_SKY, path);
 
 	struct files_geo g;
@@ -3465,7 +3555,7 @@ static void draw_files(void)
 		app_icon(x + dp(6), y + dp(6), dp(36), e->dir ? NV_ORANGE : NV_BLUE,
 			 e->dir ? "files" : "notes");
 		char nm[64];
-		trunc(nm, sizeof(nm), e->name, w - dp(120), 3);
+		trunc_txt(nm, sizeof(nm), e->name, w - dp(120), 3);
 		nv_text(x + dp(48), y + (g.rh - 48) / 2, 3, NV_TEXT, nm);
 		char meta[32];
 		if (e->dir)
@@ -3586,14 +3676,14 @@ static void draw_drives(void)
 		app_icon(margin + dp(6), y + (rh - ic) / 2, ic,
 			 d->mnt[0] ? NV_GREEN : NV_BLUE, "files");
 		char nm[32];
-		trunc(nm, sizeof(nm), d->name, W() - 2 * margin - dp(120), 3);
+		trunc_txt(nm, sizeof(nm), d->name, W() - 2 * margin - dp(120), 3);
 		nv_text(margin + dp(44), y + dp(4), 3, NV_TEXT, nm);
 		char sub[96];
 		snprintf(sub, sizeof(sub), "%s  %llu MB", d->dev, d->blocks / 1024);
 		nv_text(margin + dp(44), y + dp(26), 2, NV_DIM, sub);
 		if (d->mnt[0]) {
 			char m[48];
-			trunc(m, sizeof(m), d->mnt, dp(80), 2);
+			trunc_txt(m, sizeof(m), d->mnt, dp(80), 2);
 			nv_text_right(W() - margin - dp(8), y + (rh - 32) / 2, 2,
 				      NV_ACCENT, m);
 		} else {
@@ -3642,7 +3732,7 @@ static void draw_view(void)
 	status_bar();
 	const char *base = strrchr(view_path, '/');
 	char nm[40];
-	trunc(nm, sizeof(nm), base ? base + 1 : view_path, W() - 2 * margin, 3);
+	trunc_txt(nm, sizeof(nm), base ? base + 1 : view_path, W() - 2 * margin, 3);
 	app_bar("VIEW", nm);
 
 	int x = margin, y0 = body_y() + dp(8), lh = dp(12);
@@ -3664,7 +3754,7 @@ static void draw_view(void)
 			line[len] = 0;
 			if (len && line[len - 1] == '\r') line[len - 1] = 0;
 			char tr[128];
-			trunc(tr, sizeof(tr), line, W() - 2 * margin, 2);
+			trunc_txt(tr, sizeof(tr), line, W() - 2 * margin, 2);
 			nv_text(x, y0 + shown * lh, 2, NV_TEXT, tr);
 			shown++;
 		}
@@ -3972,7 +4062,7 @@ static void draw_music(void)
 		if (sel)
 			nv_frame(margin, ry, W() - 2 * margin, rh - 4, 2, NV_MAGENTA);
 		char nm[48];
-		trunc(nm, sizeof(nm), tracks[i].title, W() - 2 * margin - dp(30), 3);
+		trunc_txt(nm, sizeof(nm), tracks[i].title, W() - 2 * margin - dp(30), 3);
 		nv_text(margin + dp(8), ry + dp(4), 3, NV_TEXT, nm);
 		char sub[96];
 		const char *slash = strrchr(tracks[i].path, '/');
@@ -3982,7 +4072,7 @@ static void draw_music(void)
 				 tracks[i].dur % 60, dl, tracks[i].path);
 		else
 			snprintf(sub, sizeof(sub), "%.*s", dl, tracks[i].path);
-		trunc(sub, sizeof(sub), sub, W() - 2 * margin - dp(16), 2);
+		trunc_txt(sub, sizeof(sub), sub, W() - 2 * margin - dp(16), 2);
 		nv_text(margin + dp(8), ry + dp(22), 2, NV_DIM, sub);
 		if (sel && music_playing)
 			nv_text_right(W() - margin - dp(8), ry + dp(4), 2, NV_MAGENTA,
@@ -4036,10 +4126,10 @@ static void draw_player(void)
 
 	if (track_sel >= 0 && track_sel < ntracks) {
 		char t[64];
-		trunc(t, sizeof(t), tracks[track_sel].title, W() - 2 * margin, 7);
+		trunc_txt(t, sizeof(t), tracks[track_sel].title, W() - 2 * margin, 7);
 		nv_text_center(g.title_y, 7, NV_TEXT, t);
 		char a[64];
-		trunc(a, sizeof(a), tracks[track_sel].artist, W() - 2 * margin, 3);
+		trunc_txt(a, sizeof(a), tracks[track_sel].artist, W() - 2 * margin, 3);
 		nv_text_center(g.artist_y, 3, NV_DIM, a);
 	}
 	int dur = track_sel >= 0 && track_sel < ntracks ? tracks[track_sel].dur : 0;
@@ -4162,10 +4252,10 @@ static void draw_prompt(void)
 	nv_fill(x - dp(2), y - dp(2), w + dp(4), h + dp(4), NV_BG);
 	panel(x, y, w, h, NV_PANEL, NV_ACCENT);
 	char nm[96];
-	trunc(nm, sizeof(nm), sheet_title, w - dp(16), 4);
+	trunc_txt(nm, sizeof(nm), sheet_title, w - dp(16), 4);
 	nv_text(x + dp(8), y + dp(12), 4, NV_TEXT, nm);
 	char sub[96];
-	trunc(sub, sizeof(sub), sheet_sub, w - dp(16), 2);
+	trunc_txt(sub, sizeof(sub), sheet_sub, w - dp(16), 2);
 	nv_text(x + dp(8), y + dp(48), 2, NV_DIM, sub);
 	for (int i = 0; i < sheet_rows(); i++) {
 		int rx = x + dp(8), rw = w - dp(16);
@@ -4558,7 +4648,7 @@ static void draw_appinfo(void)
 	app_icon(margin, y, dp(48), app_colors[info_app % 10],
 		 app_icon_name(apps[info_app].name));
 	char nm[64];
-	trunc(nm, sizeof(nm), apps[info_app].name, W() - 2 * margin - dp(60), 5);
+	trunc_txt(nm, sizeof(nm), apps[info_app].name, W() - 2 * margin - dp(60), 5);
 	nv_text(margin + dp(60), y, 5, NV_TEXT, nm);
 	nv_text(margin + dp(60), y + dp(36), 2, NV_DIM, apps[info_app].id);
 	y += dp(64);
@@ -4869,7 +4959,7 @@ static void draw_browser(void)
 	const char *sl = strstr(url_text, "://");
 	snprintf(host, sizeof(host), "%s", sl ? sl + 3 : url_text);
 	char th[64];
-	trunc(th, sizeof(th), host, W() - 2 * margin, 3);
+	trunc_txt(th, sizeof(th), host, W() - 2 * margin, 3);
 	app_bar("BROWSER", th);
 	app_back();
 
@@ -4884,7 +4974,7 @@ static void draw_browser(void)
 	snprintf(u, sizeof(u), "%s%s", kb_open ? kb_text : url_text,
 		 kb_open ? "_" : "");
 	char ut[160];
-	trunc(ut, sizeof(ut), u, W() - 2 * margin - dp(16), 2);
+	trunc_txt(ut, sizeof(ut), u, W() - 2 * margin - dp(16), 2);
 	nv_text(margin + dp(8), g.url_y + (g.url_h - 32) / 2, 2, NV_TEXT, ut);
 
 	/* page */
@@ -4895,7 +4985,7 @@ static void draw_browser(void)
 		if (!page_lines[page_off + i][0])
 			continue;
 		char l[256];
-		trunc(l, sizeof(l), page_lines[page_off + i], W() - 2 * margin - dp(8), 2);
+		trunc_txt(l, sizeof(l), page_lines[page_off + i], W() - 2 * margin - dp(8), 2);
 		nv_text(margin + dp(4), g.content_y + dp(2) + i * lh, 2, page_fg, l);
 	}
 	if (page_n == 0)
@@ -5220,7 +5310,7 @@ static void draw_assist(void)
 		char line[AI_TEXT + 8];
 		snprintf(line, sizeof(line), "%s%s", pfx, ai_msgs[i].text);
 		char l1[AI_TEXT + 8];
-		trunc(l1, sizeof(l1), line, W() - 2 * margin, 2);
+		trunc_txt(l1, sizeof(l1), line, W() - 2 * margin, 2);
 		nv_text(margin, y, 2, col, l1);
 		y += dp(20);
 	}
@@ -5230,7 +5320,7 @@ static void draw_assist(void)
 	if (ai_action_kind) {
 		panel(margin, g.action_y, W() - 2 * margin, g.action_h, NV_PANEL, NV_WARN);
 		char a[64];
-		trunc(a, sizeof(a), ai_action, W() - 2 * margin - dp(140), 2);
+		trunc_txt(a, sizeof(a), ai_action, W() - 2 * margin - dp(140), 2);
 		nv_text(margin + dp(8), g.action_y + (g.action_h - 32) / 2, 2, NV_WARN, a);
 		int bw = dp(44);
 		rrect(W() - margin - 2 * bw - dp(12), g.action_y + dp(3), bw, g.action_h - dp(6), dp(6), NV_ACCENT);
@@ -5246,7 +5336,7 @@ static void draw_assist(void)
 	snprintf(in, sizeof(in), "%s%s", kb_open && kb_mode == 4 ? kb_text : ai_input,
 		 kb_open && kb_mode == 4 ? "_" : "");
 	char it[160];
-	trunc(it, sizeof(it), in[0] ? in : "Message the assistant...", W() - 2 * margin - dp(80), 2);
+	trunc_txt(it, sizeof(it), in[0] ? in : "Message the assistant...", W() - 2 * margin - dp(80), 2);
 	nv_text(margin + dp(10), g.input_y + (g.input_h - 32) / 2, 2,
 		in[0] ? NV_TEXT : NV_DIM, it);
 	nv_text_right(W() - margin - dp(10), g.input_y + (g.input_h - 32) / 2, 2, NV_ACCENT, "SEND");
@@ -6207,6 +6297,25 @@ static void handle_gesture(int kind)
 		handle_back();
 }
 
+/* Volume Down and Power pressed together take a screenshot; the power
+ * action waits briefly so the second key can complete the chord. */
+static int64_t power_wait_until;
+static int64_t vol_down_ms;
+
+static void power_toggle(void)
+{
+	if (screen == SCR_LOCK) {
+		screen = SCR_HOME;
+	} else if (screen == SCR_HOME) {
+		screen = SCR_LOCK;
+	} else if (screen == SCR_BUSY) {
+		return;
+	} else {
+		screen = SCR_HOME;
+	}
+	need_redraw = 1;
+}
+
 static void handle_key(int code)
 {
 	if (code == 115) { /* volume up */
@@ -6214,19 +6323,102 @@ static void handle_key(int code)
 		if (screen == SCR_QUICK) need_redraw = 1;
 	} else if (code == 114) { /* volume down */
 		set_brightness(brightness - 341);
+		vol_down_ms = wall_ms();
+		if (power_wait_until) {
+			power_wait_until = 0;
+			screenshot_request();
+		}
 		if (screen == SCR_QUICK) need_redraw = 1;
 	} else if (code == 116) { /* power */
-		if (screen == SCR_LOCK) {
-			screen = SCR_HOME;
-		} else if (screen == SCR_HOME) {
-			screen = SCR_LOCK;
-		} else if (screen == SCR_BUSY) {
-			return;
+		if (vol_down_ms && wall_ms() - vol_down_ms <= 900) {
+			vol_down_ms = 0;
+			power_wait_until = 0;
+			screenshot_request();
 		} else {
-			screen = SCR_HOME;
+			power_wait_until = wall_ms() + 350;
 		}
-		need_redraw = 1;
 	}
+}
+
+/* ---------- screenshot ---------- */
+
+static int pending_shot;
+
+/* Ask for a capture. The Control Center hides first so the PNG shows the
+ * screen underneath; the capture itself runs after the next frame is
+ * presented (see main loop), while the panel is already gone. */
+static void screenshot_request(void)
+{
+	if (screen_off)
+		return;
+	if (screen == SCR_QUICK)
+		screen = SCR_HOME;
+	need_redraw = 1;   /* present a fresh frame before reading it back */
+	pending_shot = 1;
+}
+
+/* Save the frame currently on screen as a PNG. Only the launcher can do
+ * this: apps own the display while they run, so capture is limited to the
+ * launcher screens (Home, Control Center, Settings, ...). */
+static void screenshot_take(void)
+{
+	const struct nv_fb *f = nv_fb();
+	const uint8_t *src = f->dbl ? f->mem2 : f->mem;  /* presented buffer */
+	if (!src || f->w <= 0 || f->h <= 0) {
+		toast("Screenshot failed");
+		return;
+	}
+	unsigned char *rgb = malloc((size_t)f->w * (size_t)f->h * 3);
+	if (!rgb) {
+		toast("Screenshot failed");
+		return;
+	}
+	for (int y = 0; y < f->h; y++) {
+		unsigned char *o = rgb + (size_t)y * (size_t)f->w * 3;
+		if (f->bpp == 16) {
+			const uint16_t *p = (const uint16_t *)(src + (size_t)y * f->stride);
+			for (int x = 0; x < f->w; x++) {
+				uint16_t c = p[x];
+				o[x * 3] = (unsigned char)(((c >> 11) & 31) * 255 / 31);
+				o[x * 3 + 1] = (unsigned char)(((c >> 5) & 63) * 255 / 63);
+				o[x * 3 + 2] = (unsigned char)((c & 31) * 255 / 31);
+			}
+		} else {
+			const uint32_t *p = (const uint32_t *)(src + (size_t)y * f->stride);
+			for (int x = 0; x < f->w; x++) {
+				uint32_t c = p[x];
+				o[x * 3] = (unsigned char)(c >> 16);
+				o[x * 3 + 1] = (unsigned char)(c >> 8);
+				o[x * 3 + 2] = (unsigned char)c;
+			}
+		}
+	}
+
+	mkdir("/opt/state", 0755);
+	mkdir("/opt/state/DCIM", 0755);
+	mkdir("/opt/state/DCIM/Screenshots", 0755);
+	char path[192], ts[32];
+	time_t now = time(NULL);
+	struct tm tm;
+	localtime_r(&now, &tm);
+	strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm);
+	snprintf(path, sizeof(path),
+		 "/opt/state/DCIM/Screenshots/Screenshot_%s.png", ts);
+	for (int n = 1; n < 100 && access(path, F_OK) == 0; n++)
+		snprintf(path, sizeof(path),
+			 "/opt/state/DCIM/Screenshots/Screenshot_%s_%d.png", ts, n);
+
+	stbi_write_png_compression_level = 3;   /* ~1 s for 1080x2340 on violet */
+	int ok = stbi_write_png(path, f->w, f->h, 3, rgb, f->w * 3);
+	free(rgb);
+	need_redraw = 1;
+	if (!ok) {
+		toast("Screenshot failed");
+		return;
+	}
+	char msg[128];
+	snprintf(msg, sizeof(msg), "Saved %s", strrchr(path, '/') + 1);
+	toast(msg);
 }
 
 /* ---------- USB debugging ----------
@@ -6289,6 +6481,8 @@ static void debug_poll(void)
 		}
 	} else if (!strncmp(line, "launch ", 7)) {
 		launch_app(atoi(line + 7));
+	} else if (!strcmp(line, "screenshot")) {
+		screenshot_request();
 	}
 }
 
@@ -6344,6 +6538,7 @@ int main(void)
 		return 1;
 	}
 	layout_init();
+	ime_start();
 	brightness = state_get(BRIGHT_FILE, 3200);
 	if (brightness < 256) brightness = 256;
 	volume = state_get(STATE_DIR "/volume", 50);
@@ -6390,12 +6585,15 @@ int main(void)
 		if (ev) {
 			last_input = now;
 			if (screen_off) {
-				/* any input wakes the screen; the event is consumed */
+				/* wake the screen; a tap still goes through so the
+				 * first touch on a control works, other events are
+				 * consumed by the wake-up */
 				screen_off = 0;
 				deep_done = 0;
 				nv_backlight(brightness);
 				need_redraw = 1;
-				ev = 0;
+				if (ev != 1)
+					ev = 0;
 			}
 		}
 		if (ev == 1)
@@ -6410,8 +6608,16 @@ int main(void)
 			handle_drag(x, y);
 		else if (ev == NV_EV_DROP)
 			handle_drop(x, y);
+		else if (ev == NV_EV_SCREENSHOT)
+			screenshot_request();
+
+		if (power_wait_until && wall_ms() >= power_wait_until) {
+			power_wait_until = 0;
+			power_toggle();
+		}
 
 		debug_poll();
+		ime_poll();
 		media_poll();
 		music_pos_now();
 
@@ -6456,6 +6662,11 @@ int main(void)
 			last_draw = now;
 			last_min = tm.tm_min;
 			batlog_append(now);
+			/* capture only after the hidden-panel frame is presented */
+			if (pending_shot) {
+				pending_shot = 0;
+				screenshot_take();
+			}
 			/* keep the clock across reboots: the RTC reads 1970 */
 			if (tm.tm_year + 1900 >= 2024) {
 				char ts[32];
@@ -6469,7 +6680,7 @@ int main(void)
 				}
 			}
 		}
-		nv_wait(spin ? 120 : 200);
+		nv_wait(power_wait_until ? 30 : spin ? 120 : 200);
 	}
 	return 0;
 }

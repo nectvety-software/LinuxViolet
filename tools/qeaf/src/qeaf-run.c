@@ -202,6 +202,257 @@ static int find_file(const char *dir, const char *suffix, char *out, size_t out_
     return found;
 }
 
+/* ---------- .vqea verification ---------- */
+
+/* SHA-256 of a file, hex encoded. The bundle manifest names the payload hash,
+ * and the device must not run a payload that does not match it. */
+typedef struct {
+    uint32_t h[8];
+    uint64_t bits;
+    uint8_t buf[64];
+    size_t used;
+} sha256_t;
+
+static const uint32_t SHA256_K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+    0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+    0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+    0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+    0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+    0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+static uint32_t rotr32(uint32_t v, int n) { return (v >> n) | (v << (32 - n)); }
+
+static void sha256_block(sha256_t *ctx, const uint8_t *p)
+{
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = ctx->h[0], b = ctx->h[1], c = ctx->h[2], d = ctx->h[3];
+    uint32_t e = ctx->h[4], f = ctx->h[5], g = ctx->h[6], h = ctx->h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + s1 + ch + SHA256_K[i] + w[i];
+        uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->h[0] += a; ctx->h[1] += b; ctx->h[2] += c; ctx->h[3] += d;
+    ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
+}
+
+static void sha256_init(sha256_t *ctx)
+{
+    static const uint32_t init[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    memcpy(ctx->h, init, sizeof(ctx->h));
+    ctx->bits = 0;
+    ctx->used = 0;
+}
+
+static void sha256_update(sha256_t *ctx, const uint8_t *data, size_t len)
+{
+    ctx->bits += (uint64_t)len * 8u;
+    while (len > 0) {
+        size_t take = sizeof(ctx->buf) - ctx->used;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->used, data, take);
+        ctx->used += take;
+        data += take;
+        len -= take;
+        if (ctx->used == sizeof(ctx->buf)) {
+            sha256_block(ctx, ctx->buf);
+            ctx->used = 0;
+        }
+    }
+}
+
+static void sha256_final(sha256_t *ctx, uint8_t out[32])
+{
+    uint64_t bits = ctx->bits;
+    uint8_t pad = 0x80;
+    sha256_update(ctx, &pad, 1);
+    uint8_t zero = 0;
+    while (ctx->used != 56) sha256_update(ctx, &zero, 1);
+    uint8_t tail[8];
+    for (int i = 0; i < 8; i++) tail[i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha256_update(ctx, tail, sizeof(tail));
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (uint8_t)(ctx->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)ctx->h[i];
+    }
+}
+
+static int sha256_file_hex(const char *path, char out[65])
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return -1;
+    sha256_t ctx;
+    sha256_init(&ctx);
+    uint8_t buf[8192];
+    size_t got;
+    while ((got = fread(buf, 1, sizeof(buf), f)) > 0) sha256_update(&ctx, buf, got);
+    int failed = ferror(f);
+    fclose(f);
+    if (failed) return -1;
+    uint8_t digest[32];
+    sha256_final(&ctx, digest);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+    out[64] = 0;
+    return 0;
+}
+
+/* The SDK writes manifest.vqea.json with a fixed shape, so a field search is
+ * enough here; the device never has to parse arbitrary JSON. */
+static const char *json_value(const char *json, const char *key)
+{
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char *p = strstr(json, needle);
+    if (p == NULL) return NULL;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static int is_hex64(const char *s)
+{
+    size_t n = strlen(s);
+    if (n != 64) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+static int same_hex64(const char *a, const char *b)
+{
+    for (size_t i = 0; i < 64; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'F') x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'F') y = (char)(y - 'A' + 'a');
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+/* Checks the parts of a .vqea the device can check on its own: format, the
+ * payload the manifest names, its size and SHA-256, and that a signature
+ * shipped. The HMAC key stays in the SDK, so the signature itself is checked
+ * by `vqea.py validate`, not here. */
+static int verify_vqea(const char *unpack, const char *payload,
+                       char *err, size_t errlen)
+{
+    char path[400];
+    snprintf(path, sizeof(path), "%s/manifest.vqea.json", unpack);
+    char *json = read_whole_text(path, NULL);
+    if (json == NULL) {
+        snprintf(err, errlen, "no manifest.vqea.json");
+        return -1;
+    }
+    int rc = -1;
+    const char *format = json_value(json, "format");
+    if (format == NULL || strncmp(format, "\"vqea\"", 6) != 0) {
+        snprintf(err, errlen, "manifest format is not vqea");
+        goto done;
+    }
+    const char *version = json_value(json, "format_version");
+    if (version == NULL || strtol(version, NULL, 10) != 1) {
+        snprintf(err, errlen, "unsupported format_version");
+        goto done;
+    }
+    char entry[400];
+    if (json_string(json, "entry", entry, sizeof(entry)) != 0) {
+        snprintf(err, errlen, "manifest has no entry");
+        goto done;
+    }
+    if (strlen(payload) <= strlen(unpack) + 1 ||
+        strcmp(payload + strlen(unpack) + 1, entry) != 0) {
+        snprintf(err, errlen, "payload does not match manifest entry");
+        goto done;
+    }
+    const char *size_field = json_value(json, "size");
+    const char *sha_field = json_value(json, "sha256");
+    if (size_field == NULL || sha_field == NULL) {
+        snprintf(err, errlen, "manifest has no package size/hash");
+        goto done;
+    }
+    struct stat st;
+    if (stat(payload, &st) != 0 || !S_ISREG(st.st_mode)) {
+        snprintf(err, errlen, "payload is missing");
+        goto done;
+    }
+    if ((unsigned long long)st.st_size != strtoull(size_field, NULL, 10)) {
+        snprintf(err, errlen, "payload size does not match manifest");
+        goto done;
+    }
+    char want_sha[80];
+    if (json_string(json, "sha256", want_sha, sizeof(want_sha)) != 0 ||
+        !is_hex64(want_sha)) {
+        snprintf(err, errlen, "manifest package sha256 is malformed");
+        goto done;
+    }
+    char got_sha[65];
+    if (sha256_file_hex(payload, got_sha) != 0) {
+        snprintf(err, errlen, "cannot hash payload");
+        goto done;
+    }
+    if (!same_hex64(want_sha, got_sha)) {
+        snprintf(err, errlen, "payload sha256 does not match manifest");
+        goto done;
+    }
+    char sig_path[400];
+    snprintf(sig_path, sizeof(sig_path), "%s/SIGNATURE", unpack);
+    char *sig = read_whole_text(sig_path, NULL);
+    if (sig != NULL) {
+        size_t n = strlen(sig);
+        while (n > 0 && (sig[n - 1] == '\n' || sig[n - 1] == '\r' ||
+                         sig[n - 1] == ' '))
+            sig[--n] = 0;
+    }
+    if (sig == NULL || !is_hex64(sig)) {
+        free(sig);
+        snprintf(err, errlen, "bundle has no valid SIGNATURE");
+        goto done;
+    }
+    free(sig);
+    rc = 0;
+
+done:
+    free(json);
+    return rc;
+}
+
 /* Unpacks a .qeapp or .vqea container into /tmp and returns the app dir. */
 static int extract_package(const char *path, char *dir, size_t dir_len)
 {
@@ -226,6 +477,11 @@ static int extract_package(const char *path, char *dir, size_t dir_len)
     if (found != 0)
         found = find_file(unpack, ".qeapp", inner, sizeof(inner));
     if (found != 0) return -1;
+    char verr[160];
+    if (verify_vqea(unpack, inner, verr, sizeof(verr)) != 0) {
+        fprintf(stderr, "qeaf-run: .vqea rejected: %s\n", verr);
+        return -1;
+    }
 
     char appdir[300];
     snprintf(appdir, sizeof(appdir), "%s/app", base);
@@ -244,6 +500,7 @@ static int extract_package(const char *path, char *dir, size_t dir_len)
 static int g_fd[MAX_DEV];
 static int g_ndev;
 static int g_tx, g_ty;
+static int g_tx0, g_ty0;     /* touch down position, for system gestures */
 static int g_touch_active;
 static int g_sent_down;
 
@@ -337,13 +594,33 @@ static void handle_events(struct input_ctx *ctx, int fd)
             }
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
             if (g_touch_active && !g_sent_down) {
+                g_tx0 = g_tx;
+                g_ty0 = g_ty;
                 emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
                            to_canvas_y(g_ty), 1u);
                 g_sent_down = 1;
             } else if (!g_touch_active && g_sent_down) {
+                /* Report the release first: a gesture must never leave the app
+                 * holding a finger that is already gone. */
                 emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
                            to_canvas_y(g_ty), 0u);
                 g_sent_down = 0;
+                /* system gestures: bottom swipe-up = home, edge swipe = back */
+                int dx = g_tx - g_tx0, dy = g_ty - g_ty0;
+                int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+                if (g_ty0 >= 2340 - 170 && dy <= -260 && ady > 2 * adx) {
+                    /* Home belongs to the launcher: tell the app, then leave. */
+                    emit_event(ctx, QEAF_INPUT_KEY, KEY_HOME, 0, 0, 1u);
+                    emit_event(ctx, QEAF_INPUT_KEY, KEY_HOME, 0, 0, 0u);
+                    fprintf(stderr, "qeaf-run: home gesture, exiting\n");
+                    g_exit = 1;
+                } else if ((g_tx0 < 90 && dx >= 220 && adx > 2 * ady) ||
+                           (g_tx0 > 1080 - 90 && dx <= -220 && adx > 2 * ady)) {
+                    /* Back stays inside the app: it decides what to do. */
+                    emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 1u);
+                    emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 0u);
+                    fprintf(stderr, "qeaf-run: back gesture\n");
+                }
             }
         }
     }

@@ -28,24 +28,15 @@ python3 ppm2png.py test/host.ppm test/host.png
 
 # package extraction paths: .qeapp, .vqea container and self-extracting bundle
 python3 - <<'EOF'
-import shutil, sys, zipfile
 from pathlib import Path
+import sys
 sys.path.insert(0, ".")
 sys.argv = ["x"]
-from make_test_packages import zip_tree, write_json, CONTAINER
+from make_test_packages import zip_tree, build_vqea
 test = Path("test")
 zip_tree(test / "app-host", test / "hello-host.qeapp")
-stage = test / "container-host"
-if stage.exists():
-    shutil.rmtree(stage)
-(stage / "payload").mkdir(parents=True)
-manifest = CONTAINER.copy()
-manifest["entry"] = "payload/hello-host.qeapp"
-manifest["package"] = {"path": "payload/hello-host.qeapp"}
-write_json(stage / "manifest.vqea.json", manifest)
-shutil.copy2(test / "hello-host.qeapp", stage / "payload" / "hello-host.qeapp")
-(stage / "SIGNATURE").write_text("0" * 64 + "\n")
-zip_tree(stage, test / "hello-host.vqea")
+# Signed with the SDK writer, so `vqea.py validate` accepts it too.
+build_vqea(test / "hello-host.qeapp", test / "hello-host.vqea")
 EOF
 python3 qeaf-bundle.py --runtime qeaf-run-host --app test/app-host -o test/hello-host.vqea-run
 

@@ -7,6 +7,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 |---|---|
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |
 | [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy |
+| [camera.md](camera.md) | Ứng dụng camera UVC (`nova-camera`): V4L2 trên `/dev/video*`, preview, chụp JPEG, quay AVI MJPG/YUY2, lưu `/opt/state/DCIM`, build/test và giới hạn |
 | [ui-prompt.md](ui-prompt.md) | Prompt spec ngắn gọn cho việc chỉnh UI launcher bằng AI: lưới bắt buộc, quy tắc code, quy trình kiểm chứng |
 | [qeaf.md](qeaf.md) | Runtime QEAF: định dạng `.qeapp` / `.vqea` / `.vqea-run`, module `.qen`, ABI v6, lifecycle, quyền, installer, công cụ build |
 | [bluetooth.md](bluetooth.md) | Kiến trúc WCN3990 (Wi-Fi + BT), HSUART/regulator/Device Tree, khác biệt mainline vs downstream CAF, BlueZ userspace, trạng thái bring-up thực tế và hướng port |
@@ -24,6 +25,8 @@ Mã nguồn chính:
 - `rootfs-overlay-recovery/` — overlay recovery (UI cảm ứng, `flash-image`, `flash-novalinux`, `restore-lineage`).
 - `tools/launcher/` — launcher trực tiếp DRM/KMS.
 - `tools/ui-kit/` — framebuffer + evdev + nhận diện cử chỉ (`nova-ui.c/h`).
+- `tools/browser/` — trình duyệt `nova-browser` (WML/HTML + QuickJS).
+- `tools/camera/` — camera UVC `nova-camera` (V4L2 + chụp/quay).
 - `tools/qeaf/` — runtime QEAF (`qeaf-run`), loader `.qen`, công cụ đóng gói.
 - `out/` — ảnh boot/recovery và repo ứng dụng tĩnh (`out/apps`).
 

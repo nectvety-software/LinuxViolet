@@ -43,13 +43,15 @@ void nv_backlight(int level);
 /* 1 = tap(x,y), 2 = key(code in x), 3 = gesture (see nv_gesture_kind).
  * Holding a finger still starts a drag: 4 = long press(x,y), then
  * 5 = drag move(x,y) while it moves, and 6 = drop(x,y) on release.
- * A drag never fires a tap or a navigation gesture. */
-#define NV_EV_TAP     1
-#define NV_EV_KEY     2
-#define NV_EV_GESTURE 3
-#define NV_EV_LONG    4
-#define NV_EV_DRAG    5
-#define NV_EV_DROP    6
+ * 7 = three-finger swipe (screenshot; x/y = centroid).  A drag never
+ * fires a tap or a navigation gesture; neither does multi-finger contact. */
+#define NV_EV_TAP         1
+#define NV_EV_KEY         2
+#define NV_EV_GESTURE     3
+#define NV_EV_LONG        4
+#define NV_EV_DRAG        5
+#define NV_EV_DROP        6
+#define NV_EV_SCREENSHOT  7
 #define NV_LONG_MS    500  /* hold time before a drag starts */
 #define NV_DRAG_SLOP  60   /* px of movement that cancels the long press */
 int nv_poll(int *x, int *y);
@@ -62,8 +64,9 @@ int nv_back_strip_width(void);      /* left/right Back strip */
 int nv_status_strip_height(void);   /* top shade pull-down strip */
 
 /* Touches that start inside this region stream as drag events (NV_EV_DRAG)
- * instead of taps or navigation gestures, ending with NV_EV_DROP - used by
- * sliders. w <= 0 clears the region. */
+ * instead of navigation gestures, ending with NV_EV_DROP on release; a
+ * release without movement is still reported as a tap. Used by sliders and
+ * for finger-follow page scrolling. w <= 0 clears the region. */
 void nv_capture_region(int x, int y, int w, int h);
 
 /* Gesture navigation. nv_poll returns 3 when a swipe crossed a threshold; the

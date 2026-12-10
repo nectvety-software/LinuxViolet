@@ -7,6 +7,8 @@ Produces under tools/qeaf/test/:
     hello.vqea-run  self-extracting single file (qeaf-run + tar.gz payload)
 """
 
+import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -18,7 +20,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TEST = HERE / "test"
 APP = TEST / "app"
-TEMPLATE = Path("/mnt/d/desktop-webapps/VQEAFEngine/template_qeapp_native")
+ENGINE = Path(os.environ.get("VQEAFENGINE",
+                            "/mnt/d/desktop-webapps/VQEAFEngine"))
+TEMPLATE = ENGINE / "template_qeapp_native"
+# The container is signed by the real SDK signer/writer (vqea.sign_entries).
+# A hand-written
+# SIGNATURE (the old 64 zeroes) is rejected by `vqea.py validate`.
+VQEA_CLI = ENGINE / "sdk" / "cli" / "vqea.py"
 
 MANIFEST = {
     "format": "qeapp",
@@ -59,6 +67,46 @@ def write_json(path, data):
                     encoding="utf-8")
 
 
+def load_vqea():
+    """Load the SDK's .vqea writer so this script signs like the product does."""
+    if not VQEA_CLI.is_file():
+        raise SystemExit("VQEAF SDK not found at %s (set VQEAFENGINE)" % VQEA_CLI)
+    spec = importlib.util.spec_from_file_location("qeaf_vqea", VQEA_CLI)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def build_vqea(package, output):
+    """Wrap `package` in a .vqea with the SDK's real HMAC, then validate it.
+
+    The manifest carries the payload size and SHA-256, and SIGNATURE is
+    `vqea.sign_entries` over the same entry bytes that are written -- exactly what
+    `vqea.py validate` checks.
+    """
+    vqea = load_vqea()
+    payload_name = "payload/" + package.name
+    payload = package.read_bytes()
+    manifest = dict(CONTAINER)
+    manifest.update({
+        "entry": payload_name,
+        "package": {
+            "path": payload_name,
+            "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        },
+    })
+    entries = {
+        "manifest.vqea.json": (json.dumps(manifest, indent=2, sort_keys=True)
+                               + chr(10)).encode("utf-8"),
+        payload_name: payload,
+    }
+    entries["SIGNATURE"] = vqea.sign_entries(entries).encode("ascii")
+    vqea.write_bundle(entries, Path(output))
+    vqea.validate_bundle(Path(output))
+    return Path(output)
+
+
 def zip_tree(root, output, stored=()):
     with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as zf:
         for path in sorted(Path(root).rglob("*")):
@@ -85,14 +133,7 @@ def main():
 
     zip_tree(APP, TEST / "hello.qeapp")
 
-    stage = TEST / "container"
-    if stage.exists():
-        shutil.rmtree(stage)
-    (stage / "payload").mkdir(parents=True)
-    write_json(stage / "manifest.vqea.json", CONTAINER)
-    shutil.copy2(TEST / "hello.qeapp", stage / "payload" / "hello.qeapp")
-    (stage / "SIGNATURE").write_text("0" * 64 + "\n", encoding="ascii")
-    zip_tree(stage, TEST / "hello.vqea")
+    build_vqea(TEST / "hello.qeapp", TEST / "hello.vqea")
 
     runtime = HERE / "qeaf-run"
     if not runtime.is_file():

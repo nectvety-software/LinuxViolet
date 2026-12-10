@@ -39,6 +39,19 @@ Environment: `QEAF_SNAPSHOT=/tmp/frame.ppm` dumps the first canvas frame;
 `QEAF_HEADLESS=1` skips DRM/fbdev (works over SSH while the launcher owns the
 display master).
 
+Before a `.vqea` runs, `qeaf-run` checks `manifest.vqea.json`: `format` must be
+`vqea`, `format_version` must be 1, the payload path must equal `entry`, and the
+payload size and SHA-256 must match `package`. A missing or malformed
+`SIGNATURE` entry also stops the run. The device reports the reason, for example
+`qeaf-run: .vqea rejected: payload sha256 does not match manifest`. The HMAC
+key stays in the SDK, so the signature value itself is checked by
+`vqea.py validate`.
+
+System gestures: swipe up from the bottom edge (`y >= 2170`) sends `KEY_HOME`
+and then exits, so the launcher shows Home. A horizontal swipe in from the left
+or right edge sends `KEY_BACK` and keeps the app running. Both gestures send the
+touch release first, so the app never stays in a pressed state.
+
 ## Store flow
 
 The launcher downloads `<store>/index.txt` (`id|name|file|sha|size`), fetches

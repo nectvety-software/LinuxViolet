@@ -39,7 +39,9 @@ LVGL, không libm, không thư viện đồ hoạ, font bitmap 8×16 ASCII.
   trong một lần kéo.
 - Bàn phím ảo (khi thêm/sửa): dark palette, toolbar icon tròn, phím chữ có
   ký hiệu phụ; dùng `kb_geo()` chung cho vẽ và hit-test; Back đóng bàn phím
-  trước; glyph lấy từ bộ icon VPEPixel.
+  trước; glyph lấy từ bộ icon VPEPixel. Bàn phím là **IME mặc định của OS**:
+  app khác xin nhập qua `/run/nova-ime.sock` (`TEXT` → `OK <chuỗi>` /
+  `CANCEL`).
 - Icon ứng dụng vẽ bằng glyph vector trong `app_glyph()` (mượt ở mọi cỡ);
   icon chrome nhỏ lấy từ `icons/nova_icons.h` qua `icon_blit()`/`icon_center()`.
   Glyph pixel mới phải vẽ trong VPEPixel (`tools/make_nova_icons.py`) rồi

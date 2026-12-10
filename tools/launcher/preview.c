@@ -250,6 +250,16 @@ int main(int argc, char **argv)
 	screen = SCR_MUSIC; draw_current(0); dump("music.ppm");
 	screen = SCR_DRIVES; draw_current(0); dump("drives.ppm");
 	screen = SCR_ASSIST; draw_current(0); dump("assist.ppm");
+	/* tap the input pill: the keyboard must appear */
+	{
+		struct assist_geo ag;
+		assist_geo(&ag);
+		handle_tap(W() / 2, ag.input_y + ag.input_h / 2);
+		printf("after tap: kb_open=%d kb_mode=%d\\n", kb_open, kb_mode);
+		draw_current(0);
+		dump("assist_kb.ppm");
+		kb_close();
+	}
 	screen = SCR_PLAYER; draw_current(0); dump("player.ppm");
 
 	/* wi-fi chooser: connected network, scan list and password sheet */

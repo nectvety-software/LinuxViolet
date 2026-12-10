@@ -17,7 +17,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 INCLUDE = HERE / "include"
-ENGINE = Path("/mnt/d/desktop-webapps/VQEAFEngine/tmp/font-sdk-probe/compiler")
+# The SDK compiler is a first-party tree of the engine repo. This used to point
+# at a temporary probe directory (`tmp/font-sdk-probe`) that no longer exists.
+ENGINE = Path("/mnt/d/desktop-webapps/VQEAFEngine/sdk/compiler")
 CC_ARM64 = os.environ.get("CC_ARM64", "aarch64-linux-gnu-gcc-12")
 CC_X86_64 = os.environ.get("CC_X86_64", "gcc")
 
