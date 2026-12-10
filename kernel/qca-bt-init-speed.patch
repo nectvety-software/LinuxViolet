@@ -1,0 +1,20 @@
+BT UART speed on violet is whatever the chip kept from the previous
+session (the reset GPIO is not wired in the device tree), so the kernel
+must not force a speed: `btattach` detects the working speed (115200 or
+3000000) and sets it on the tty before attaching the line discipline.
+
+Apply in the kernel tree (drivers/bluetooth/hci_qca.c), then rebuild:
+
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -1009,7 +1009,7 @@ static struct hci_uart_proto qca_proto = {
+ 	.id		= HCI_UART_QCA,
+ 	.name		= "QCA",
+ 	.manufacturer	= 29,
+-	.init_speed	= 115200,
++	.init_speed	= 0,	/* keep the speed btattach detected */
+ 	.oper_speed	= 3000000,
+
+Verified with `btattach probe /dev/ttyHS0`: HCI_Reset is answered at
+115200 (04 0e 04 01 03 0c 00) and the QCA version command 0xfc00 also
+answers there (vendor event 0xff + command complete).

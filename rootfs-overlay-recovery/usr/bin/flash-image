@@ -1,0 +1,73 @@
+#!/bin/sh
+# flash-image <partition-name> <url|file> [sha256] [-y]
+# Writes an image to a GPT partition and verifies it by reading back.
+export PATH=/usr/local/bin:/sbin:/usr/sbin:/bin:/usr/bin
+
+YES=0
+ARGS=""
+for a in "$@"; do
+    if [ "$a" = "-y" ]; then YES=1; else ARGS="$ARGS $a"; fi
+done
+# shellcheck disable=SC2086
+set -- $ARGS
+PART="$1"; SRC="$2"; WANT="$3"
+
+usage() {
+    echo "usage: flash-image <partition> <url|file> [sha256] [-y]" >&2
+    echo "       list-parts" >&2
+    exit 1
+}
+[ -n "$PART" ] && [ -n "$SRC" ] || usage
+
+PN=$(/usr/bin/gptnames 2>/dev/null | sed -n "s/^$PART \([0-9][0-9]*\) .*/\1/p" | head -1)
+if [ -z "$PN" ]; then
+    echo "flash-image: partition '$PART' not found; known partitions:" >&2
+    /usr/bin/gptnames >&2
+    exit 1
+fi
+
+DEV=/dev/mmcblk0p$PN
+SECT=$(cat "/sys/class/block/mmcblk0p$PN/size" 2>/dev/null)
+if [ -z "$SECT" ]; then
+    echo "flash-image: cannot read size of $DEV" >&2
+    exit 1
+fi
+LIMIT=$((SECT * 512))
+echo "flash-image: $PART = $DEV ($((LIMIT / 1048576)) MiB)"
+
+case "$SRC" in
+    http://*|https://*) wget -q -O /tmp/img "$SRC" || { echo "download failed" >&2; exit 1; } ;;
+    *) cp "$SRC" /tmp/img || { echo "copy failed" >&2; exit 1; } ;;
+esac
+
+BYTES=$(wc -c < /tmp/img)
+if [ "$BYTES" -gt "$LIMIT" ]; then
+    echo "flash-image: image is $BYTES bytes, partition holds $LIMIT" >&2
+    exit 1
+fi
+if [ -n "$WANT" ]; then
+    echo "$WANT  /tmp/img" | sha256sum -c - || { echo "sha256 mismatch" >&2; exit 1; }
+fi
+
+if [ "$YES" != 1 ]; then
+    printf "Write %s bytes from %s to %s ? [yes/no] " "$BYTES" "$SRC" "$DEV"
+    read -r ans
+    [ "$ans" = "yes" ] || { echo "aborted"; exit 1; }
+fi
+
+dd if=/tmp/img of="$DEV" bs=1048576 conv=fsync 2>/dev/null || { echo "dd failed" >&2; exit 1; }
+sync
+
+# verify: read back the written length and compare sha256
+BLOCKS=$(( (BYTES + 1048575) / 1048576 ))
+dd if="$DEV" of=/tmp/rb bs=1048576 count="$BLOCKS" 2>/dev/null || { echo "readback failed" >&2; exit 1; }
+head -c "$BYTES" /tmp/rb > /tmp/rb2
+A=$(sha256sum /tmp/img | cut -d' ' -f1)
+B=$(sha256sum /tmp/rb2 | cut -d' ' -f1)
+if [ "$A" = "$B" ]; then
+    echo "VERIFIED: $PART ($DEV) written and read back byte for byte"
+    echo "sha256 $A"
+else
+    echo "VERIFY FAILED: $A != $B" >&2
+    exit 1
+fi

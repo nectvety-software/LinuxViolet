@@ -1,0 +1,28 @@
+/* WCN3990 Bluetooth on the QUP UART (qcom,qup_uart@0xa8c000) - violet.
+ *
+ * Mainline-style serdev child. The downstream CAF 4.14 driver in this repo
+ * (hci_qca + btqca over the tty line discipline) does not bind this node;
+ * see docs/bluetooth.md. Regulator labels come from the stock DTB
+ * __symbols__ table:
+ *   L1C  = pm6150l_l1     L2C  = pm6150l_l2
+ *   L10C = pm6150l_l10    BOB  = pm6150l_bob
+ * All four rails are already enabled by the bootloader on violet.
+ */
+
+&qupv3_se7_4uart {            /* TODO: confirm which qupv3 instance maps to 0xa8c000 */
+	status = "okay";
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&qupv3_se7_4uart_active>;
+	pinctrl-1 = <&qupv3_se7_4uart_sleep>;
+
+	bluetooth: bt_wcn3990 {
+		compatible = "qcom,wcn3990-bt";
+		/* 1.8 V IO, XTAL, RF/PA and CH0 rails */
+		vddio-supply = <&L10C>;
+		vddxo-supply = <&L1C>;
+		vddrf-supply = <&L2C>;
+		vddch0-supply = <&BOB>;
+		max-speed = <3200000>;
+		/* qcom,bt-reset-gpio = <&tlmm N 0>;  TODO: not in the stock DTB */
+	};
+};

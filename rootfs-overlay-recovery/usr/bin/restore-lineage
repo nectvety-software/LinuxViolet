@@ -1,0 +1,5 @@
+#!/bin/sh
+# Download boot-lineage.img (stock LineageOS boot from the OTA) and flash it to 'boot'.
+# Usage: restore-lineage [-y]
+URL=http://192.168.42.2:8000/boot-lineage.img
+exec /usr/bin/flash-image boot "$URL" "$@"

@@ -1,0 +1,15 @@
+{
+  "advanced": {
+    "features": []
+  },
+  "entry": "payload/hello.qeapp",
+  "fonts": [],
+  "format": "vqea",
+  "format_version": 1,
+  "id": "org.novalinux.hello",
+  "name": "Hello QEAF",
+  "package": {
+    "path": "payload/hello.qeapp"
+  },
+  "version": "1.0.0"
+}

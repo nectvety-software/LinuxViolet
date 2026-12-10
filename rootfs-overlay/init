@@ -1,0 +1,200 @@
+#!/bin/sh
+# NovaLinux init (PID 1) - Alpine minirootfs in initramfs, violet (sm6150)
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/ptmx
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mkdir -p /run/lock
+/bin/busybox hostname violet-linux 2>/dev/null
+echo "nameserver 1.1.1.1" > /etc/resolv.conf
+
+# USB gadget: RNDIS (network) + ACM (serial console)
+mount -t configfs none /sys/kernel/config 2>/dev/null
+G=/sys/kernel/config/usb_gadget/g1
+if [ ! -d "$G" ]; then
+    mkdir -p "$G"
+    cd "$G" || exit 1
+    echo 0x1d6b > idVendor
+    echo 0x0104 > idProduct
+    echo 0x0100 > bcdDevice
+    echo 0x0200 > bcdUSB
+    mkdir -p strings/0x409
+    echo "NovaLinux-violet" > strings/0x409/serialnumber
+    echo "NovaLinux" > strings/0x409/manufacturer
+    echo "NovaLinux (Alpine) phone" > strings/0x409/product
+    mkdir -p configs/c.1/strings/0x409
+    echo "NovaLinux" > configs/c.1/strings/0x409/configuration
+    mkdir -p functions/rndis.usb0
+    ln -s functions/rndis.usb0 configs/c.1/ 2>/dev/null
+    mkdir -p functions/acm.usb0
+    ln -s functions/acm.usb0 configs/c.1/ 2>/dev/null
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+    [ -n "$UDC" ] && echo "$UDC" > UDC
+    cd /
+fi
+
+# network over USB: interface may appear as usb0 or rndis0
+sleep 3
+NETIF=$(ls /sys/class/net | grep -E '^(usb|rndis)' | head -1)
+echo "NovaLinux: netif=$NETIF" > /dev/console
+if [ -n "$NETIF" ]; then
+    ip link set "$NETIF" up 2>/dev/null
+    ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
+    sed "s/^interface .*/interface $NETIF/" /etc/udhcpd.conf > /run/udhcpd.conf
+    /bin/busybox-extras udhcpd /run/udhcpd.conf 2>/dev/null &
+fi
+
+# serial console on ACM (usb CDC-ACM -> COM port on Windows)
+if [ -c /dev/ttyGS0 ]; then
+    /bin/busybox getty -L 115200 ttyGS0 vt100 >/dev/null 2>&1 &
+fi
+
+# ssh: the daemon can fail to bind very early; keep retrying in background
+mkdir -p /etc/dropbear
+start_ssh() {
+    netstat -ltn 2>/dev/null | grep -q ':22 ' || \
+        /usr/sbin/dropbear -R -p 22 -E >>/tmp/dropbear.log 2>&1
+}
+start_ssh
+( while true; do sleep 20; start_ssh; done ) &
+
+# app store on userdata (ext4 labelled nova-store, prepared once by hand)
+UPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^userdata \([0-9][0-9]*\) .*/\1/p' | head -1)
+if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
+    mkdir -p /opt
+    if mount -t ext4 -o rw "/dev/mmcblk0p$UPN" /opt 2>/dev/null; then
+        mkdir -p /opt/apps
+        # the RTC reads 1970; restore the last known wall clock so TLS works
+        [ -f /opt/state/time ] && date -u -s "$(cat /opt/state/time)" 2>/dev/null
+        # timezone for every process (POSIX TZ string; default GMT+7)
+        export TZ="$(cat /opt/state/tz 2>/dev/null || echo ICT-7)"
+    fi
+fi
+
+# External microSD: mmcblk1, mounted rw at /mnt/sdcard. Cards can be inserted
+# at any time, so a watcher keeps mounting them after boot; the Files app also
+# triggers a mount on demand. Kernel has exFAT + VFAT built in.
+mkdir -p /mnt/sdcard
+mount_sd() {
+    if [ ! -e /dev/mmcblk1 ]; then
+        grep -q ' /mnt/sdcard ' /proc/mounts && umount -l /mnt/sdcard 2>/dev/null
+        return 1
+    fi
+    grep -q ' /mnt/sdcard ' /proc/mounts && return 0
+    for p in /dev/mmcblk1p* /dev/mmcblk1; do
+        [ -b "$p" ] || continue
+        for t in exfat vfat; do
+            if mount -t "$t" -o rw,umask=000 "$p" /mnt/sdcard 2>/dev/null; then
+                echo "sdcard: $p mounted as $t" > /dev/console
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+( while true; do mount_sd; sleep 10; done ) >/tmp/sdcard.log 2>&1 &
+
+# modem + wlan firmware live in the FAT "modem" partition. The QRTR stack and
+# the WLFW BDF/cal handshake are started from wifi-up.sh below.
+MPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^modem \([0-9][0-9]*\) .*/\1/p' | head -1)
+if [ -n "$MPN" ] && [ -b "/dev/mmcblk0p$MPN" ]; then
+    mkdir -p /modem
+    if mount -t vfat -o ro "/dev/mmcblk0p$MPN" /modem 2>/dev/null; then
+        for f in /modem/image/modem.*; do ln -sf "$f" /lib/firmware/ 2>/dev/null; done
+        # Bluetooth firmware (WCN3990): hci_qca looks in /lib/firmware/qca
+        mkdir -p /lib/firmware/qca
+        for f in /modem/image/crbt* /modem/image/crnv* /modem/image/*bt*.tlv \
+                 /modem/image/*bt*.bin /modem/image/qca/*; do
+            [ -e "$f" ] || continue
+            ln -sf "$f" /lib/firmware/qca/ 2>/dev/null
+            ln -sf "$f" /lib/firmware/ 2>/dev/null
+        done
+    fi
+fi
+
+# Wi-Fi: QRTR stack + modem PIL boot + WLFW BDF/cal + wpa_supplicant
+( sleep 2; /usr/bin/wifi-up.sh ) &
+
+# Bluetooth firmware lives on the dedicated 'bluetooth' partition (FAT16
+# with 8.3 names: CRBTFW21TLV, CRNV21BIN). hci_qca reads /lib/firmware/qca.
+BPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^bluetooth \([0-9][0-9]*\) .*/\1/p' | head -1)
+if [ -n "$BPN" ] && [ -b "/dev/mmcblk0p$BPN" ]; then
+    mkdir -p /btfw /lib/firmware/qca
+    if mount -t vfat -o ro "/dev/mmcblk0p$BPN" /btfw 2>/dev/null; then
+        for f in /btfw/image/crbtfw*.tlv /btfw/image/crnv*.bin; do
+            [ -f "$f" ] || continue
+            ln -sf "$f" "/lib/firmware/qca/$(basename "$f")"
+        done
+    fi
+fi
+
+# touch can wedge when the geni i2c controllers runtime-suspend
+for i in 0 1 2 3; do
+    echo on > "/sys/bus/i2c/devices/i2c-$i/power/control" 2>/dev/null
+done
+
+# BlueZ needs a system bus; keep pairing state on userdata across boots
+mkdir -p /run/dbus
+[ -s /etc/machine-id ] || /usr/bin/dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null
+if [ -x /usr/bin/dbus-daemon ]; then
+    /usr/bin/dbus-daemon --system --fork >/tmp/dbus.log 2>&1
+    echo "dbus rc=$?" >>/tmp/dbus.log
+fi
+if grep -q ' /opt ' /proc/mounts 2>/dev/null; then
+    mkdir -p /opt/bluetooth
+    if [ ! -L /var/lib/bluetooth ]; then
+        [ -d /var/lib/bluetooth ] && cp -a /var/lib/bluetooth/. /opt/bluetooth/ 2>/dev/null
+        rm -rf /var/lib/bluetooth
+        ln -s /opt/bluetooth /var/lib/bluetooth
+    fi
+fi
+
+# Bluetooth: attach the HCI line discipline on the BT UART, then unblock
+# the radio (rfkill entries appear once the HCI device exists)
+if [ -x /usr/bin/btattach ] && [ -c /dev/ttyHS0 ]; then
+    ( while true; do /usr/bin/btattach /dev/ttyHS0; sleep 5; done ) &
+    sleep 2
+fi
+for r in /sys/class/rfkill/rfkill*; do
+    [ "$(cat "$r/type" 2>/dev/null)" = "bluetooth" ] && echo 0 > "$r/soft" 2>/dev/null
+done
+if [ -x /usr/lib/bluetooth/bluetoothd ]; then
+    /usr/lib/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+    echo "bluetoothd started" > /dev/console
+fi
+
+# BlueALSA: A2DP source for music over BT. Audio goes from ALSA clients
+# (mpg123, aplay, ...) straight to the headset, so it does not depend on
+# the ADSP sound card. HFP profiles stay off until SCO/telephony exist.
+if [ -x /usr/bin/bluealsad ]; then
+    ( while true; do /usr/bin/bluealsad -p a2dp-source; sleep 5; done ) \
+        >/tmp/bluealsa.log 2>&1 &
+fi
+
+# Audio bring-up diagnostics: card/mixer state on userdata, for debugging
+# the ADSP/WCD937x path without a serial console.
+(
+    sleep 3
+    /usr/bin/audio-probe >/tmp/audio-boot.log 2>&1
+    if grep -q ' /opt ' /proc/mounts 2>/dev/null; then
+        mkdir -p /opt/state
+        cp /tmp/audio-boot.log /opt/state/audio-boot.log 2>/dev/null
+    fi
+) &
+
+# touch launcher (direct DRM/KMS); restart it if it ever dies
+[ -e /sys/class/backlight/panel0-backlight/brightness ] && \
+    echo 3200 > /sys/class/backlight/panel0-backlight/brightness
+( while true; do /usr/bin/nova-launcher >/tmp/launcher.log 2>&1; sleep 3; done ) &
+
+echo "NovaLinux booted: ssh root@192.168.42.1 (password: novalinux)" > /dev/console
+
+# keep PID 1 alive
+while true; do
+    sleep 3600
+done

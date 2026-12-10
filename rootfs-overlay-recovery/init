@@ -1,0 +1,86 @@
+#!/bin/sh
+# NovaLinux Recovery init (PID 1) - Alpine minirootfs, violet (sm6150)
+export PATH=/usr/local/bin:/sbin:/usr/sbin:/bin:/usr/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/ptmx
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mkdir -p /run/lock
+/bin/busybox hostname violet-recovery 2>/dev/null
+echo "nameserver 1.1.1.1" > /etc/resolv.conf
+
+# USB gadget: RNDIS (network) + ACM (serial console)
+mount -t configfs none /sys/kernel/config 2>/dev/null
+G=/sys/kernel/config/usb_gadget/g1
+if [ ! -d "$G" ]; then
+    mkdir -p "$G"
+    cd "$G" || exit 1
+    echo 0x1d6b > idVendor
+    echo 0x0104 > idProduct
+    echo 0x0100 > bcdDevice
+    echo 0x0200 > bcdUSB
+    mkdir -p strings/0x409
+    echo "NovaLinux-recovery-violet" > strings/0x409/serialnumber
+    echo "NovaLinux" > strings/0x409/manufacturer
+    echo "NovaLinux Recovery (Alpine) phone" > strings/0x409/product
+    mkdir -p configs/c.1/strings/0x409
+    echo "NovaLinux Recovery" > configs/c.1/strings/0x409/configuration
+    mkdir -p functions/rndis.usb0
+    ln -s functions/rndis.usb0 configs/c.1/ 2>/dev/null
+    mkdir -p functions/acm.usb0
+    ln -s functions/acm.usb0 configs/c.1/ 2>/dev/null
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+    [ -n "$UDC" ] && echo "$UDC" > UDC
+    cd /
+fi
+
+# network over USB: interface may appear as usb0 or rndis0
+sleep 3
+NETIF=$(ls /sys/class/net | grep -E '^(usb|rndis)' | head -1)
+echo "NovaLinux Recovery: netif=$NETIF" > /dev/console
+if [ -n "$NETIF" ]; then
+    ip link set "$NETIF" up 2>/dev/null
+    ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
+    sed "s/^interface .*/interface $NETIF/" /etc/udhcpd.conf > /run/udhcpd.conf
+    /bin/busybox-extras udhcpd /run/udhcpd.conf 2>/dev/null &
+fi
+
+# serial console on ACM (usb CDC-ACM -> COM port on Windows)
+if [ -c /dev/ttyGS0 ]; then
+    /bin/busybox getty -L 115200 ttyGS0 vt100 >/dev/null 2>&1 &
+fi
+
+# ssh: the daemon can fail to bind very early; keep retrying in background
+mkdir -p /etc/dropbear
+start_ssh() {
+    netstat -ltn 2>/dev/null | grep -q ':22 ' || \
+        /usr/sbin/dropbear -R -p 22 -E >>/tmp/dropbear.log 2>&1
+}
+start_ssh
+( while true; do sleep 20; start_ssh; done ) &
+
+# touch UI: prefers /dev/fb0, falls back to direct DRM/KMS on /dev/dri/card0
+/usr/bin/recovery-ui > /tmp/ui.out 2>&1 &
+
+# show partition table on the console for convenience
+sleep 1
+{
+    echo
+    echo "================ NovaLinux Recovery ================"
+    echo " ssh root@192.168.42.1  (password: novalinux)"
+    echo " list-parts                         show GPT partitions"
+    echo " flash-image <part> <url|file> [sha256] [-y]"
+    echo " flash-novalinux [sha256] [-y]      install NovaLinux boot"
+    echo " restore-lineage [-y]               restore LineageOS boot"
+    echo " reboot"
+    echo "===================================================="
+} > /dev/console
+
+# keep PID 1 alive
+while true; do
+    sleep 3600
+done

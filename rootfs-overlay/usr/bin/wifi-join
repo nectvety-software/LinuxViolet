@@ -1,0 +1,99 @@
+#!/bin/sh
+# wifi-join <ssid> <password|-> : join a network through wpa_cli, run DHCP
+# and persist the credential. Prints WIFI-OK <ip> or WIFI-FAIL <reason>.
+export PATH=/usr/local/bin:/sbin:/usr/bin:/bin
+
+IF=wlan0
+W="/sbin/wpa_cli -i $IF"
+SSID=$1
+PSK=$2
+
+[ -n "$SSID" ] || { echo "WIFI-FAIL no-ssid"; exit 1; }
+case "$SSID" in
+	*\"*|*\\*) echo "WIFI-FAIL bad-ssid"; exit 1 ;;
+esac
+
+ip4() {
+	ip -4 addr show "$IF" 2>/dev/null |
+		sed -n 's/^[[:space:]]*inet \([0-9.]*\).*/\1/p' | head -1
+}
+
+ST=$($W status 2>/dev/null) || { echo "WIFI-FAIL supplicant"; exit 1; }
+CSTATE=$(echo "$ST" | sed -n 's/^wpa_state=//p')
+CSSID=$(echo "$ST" | sed -n 's/^ssid=//p')
+
+# Reconnect fast path: already associated to this network. Reselecting it
+# would force another full scan and four-way handshake.
+if [ "$CSTATE" = COMPLETED ] && [ "$CSSID" = "$SSID" ]; then
+	IP=$(ip4)
+	if [ -z "$IP" ]; then
+		/sbin/udhcpc -i "$IF" -n -q -t 12 -T 1 >/dev/null 2>&1
+		IP=$(ip4)
+	fi
+	echo "WIFI-OK ${IP:-no-ip}"
+	exit 0
+fi
+
+LIST=$($W list_networks 2>/dev/null) || { echo "WIFI-FAIL supplicant"; exit 1; }
+ID=""
+NEW=0
+for id in $(echo "$LIST" | awk -F'\t' 'NR > 1 { print $1 }'); do
+	s=$($W get_network "$id" ssid 2>/dev/null | sed 's/^"//; s/"$//')
+	if [ "$s" = "$SSID" ]; then ID=$id; break; fi
+done
+if [ -z "$ID" ]; then
+	ID=$($W add_network 2>/dev/null | tail -1)
+	case "$ID" in
+		''|*[!0-9]*) echo "WIFI-FAIL add-network"; exit 1 ;;
+	esac
+	NEW=1
+fi
+$W set_network "$ID" ssid "\"$SSID\"" >/dev/null 2>&1 || {
+	echo "WIFI-FAIL ssid"; exit 1; }
+
+# Only rewrite credentials for a new network or when the caller supplied a
+# password; a saved network already carries its key in the config.
+if [ "$NEW" = 1 ] || { [ "$PSK" != "-" ] && [ -n "$PSK" ]; }; then
+	if [ "$PSK" = "-" ] || [ -z "$PSK" ]; then
+		$W set_network "$ID" key_mgmt NONE >/dev/null 2>&1
+	else
+		# feed wpa_passphrase the plaintext and give wpa_cli only the hex PSK
+		HEX=$(/sbin/wpa_passphrase "$SSID" "$PSK" 2>/dev/null |
+			sed -n 's/^[[:space:]]*psk=\([0-9a-fA-F]*\)$/\1/p' | head -1)
+		[ -n "$HEX" ] || { echo "WIFI-FAIL psk"; exit 1; }
+		$W set_network "$ID" key_mgmt WPA-PSK >/dev/null 2>&1
+		$W set_network "$ID" psk "$HEX" >/dev/null 2>&1 || {
+			echo "WIFI-FAIL psk"; exit 1; }
+	fi
+fi
+
+# Already-selected network: reassociate without a full channel scan.
+CURID=$(echo "$ST" | sed -n 's/^id=//p')
+if [ "$NEW" = 0 ] && [ "$CURID" = "$ID" ]; then
+	$W reassociate >/dev/null 2>&1
+else
+	$W select_network "$ID" >/dev/null 2>&1 || { echo "WIFI-FAIL select"; exit 1; }
+fi
+S=""
+i=0
+while [ $i -lt 100 ]; do
+	S=$($W status 2>/dev/null | sed -n 's/^wpa_state=//p')
+	[ "$S" = COMPLETED ] && break
+	usleep 200000 2>/dev/null || sleep 1
+	i=$((i+1))
+done
+if [ "$S" != COMPLETED ]; then
+	[ "$NEW" = 1 ] && $W remove_network "$ID" >/dev/null 2>&1
+	$W save_config >/dev/null 2>&1
+	echo "WIFI-FAIL state=${S:-none}"
+	exit 1
+fi
+
+# keep the current lease when reconnecting to the same network
+if ! ip -4 addr show "$IF" 2>/dev/null | grep -q 'inet '; then
+	/sbin/udhcpc -i "$IF" -n -q -t 12 -T 1 >/dev/null 2>&1
+fi
+$W save_config >/dev/null 2>&1
+IP=$(ip -4 addr show "$IF" 2>/dev/null |
+	sed -n 's/^[[:space:]]*inet \([0-9.]*\).*/\1/p' | head -1)
+echo "WIFI-OK ${IP:-no-ip}"

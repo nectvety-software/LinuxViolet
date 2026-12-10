@@ -1,0 +1,7 @@
+# Qualcomm WCN3990 Bluetooth (violet): unblock the radio and check firmware
+# whenever the HCI device appears. The HCI device is created by btattach
+# (kernel/qca-bt-init-speed.patch + tools/bt/btattach.c).
+ACTION!="add|change", GOTO="qca_bt_end"
+SUBSYSTEM!="bluetooth", GOTO="qca_bt_end"
+KERNEL=="hci0", RUN+="/usr/lib/udev/qca-bt-setup.sh"
+LABEL="qca_bt_end"

@@ -1,0 +1,7 @@
+#!/bin/sh
+# List GPT partitions of the internal eMMC.
+echo "name           partno   sizeKiB   sizeMiB    device"
+/usr/bin/gptnames | while read -r name part size; do
+    printf "%-15s %-7s %-9s %-10s /dev/mmcblk0p%s\n" \
+        "$name" "$part" "$size" "$((size / 1024))" "$part"
+done

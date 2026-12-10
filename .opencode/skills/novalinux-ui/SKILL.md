@@ -1,0 +1,94 @@
+---
+name: NovaLinux UI
+description: Work on the NovaLinux phone UI (launcher, Control Center, on-screen keyboard, browser app): layout grid, gesture contract, host preview, aarch64 build and flashing over recovery.
+---
+
+# NovaLinux UI skill
+
+Reusable workflow for changing the user interface of NovaLinux, the Linux
+phone OS for the Redmi Note 7 Pro (violet, 1080x2340) in this repo.
+
+Read `docs/ui.md` for the full specification and `docs/ui-prompt.md` for the
+short constraint list before editing.
+
+## Repo map
+
+| Path | Content |
+|---|---|
+| `tools/launcher/launcher.c` | launcher: Home (2 spaces), Control Center, keyboard, Settings, Files, Store, Recents, action sheets |
+| `tools/ui-kit/nova-ui.{c,h}` | DRM/KMS framebuffer, evdev input, gesture classifier, drag/drop, capture regions |
+| `tools/launcher/preview.c` + `preview.sh` + `ascii.py` | host preview: renders every screen to PPM/PNG without a device |
+| `tools/browser/` | `nova-browser` app: Qeafbrowser engine port (`wml.c`) + nova-ui front-end |
+| `tools/mtp/` | MTP responder for USB file transfer (FunctionFS) |
+| `tools/ssh-exec.py` | run/put/get over SSH to the phone (needs `D:\Program\Python\python.exe`) |
+| `docs/ui.md` | UI specification (screens, geometry, gestures, sleep, build) |
+
+## Layout contract
+
+- `1 dp = W()/360` px; every size goes through `dp(n)`.
+- 4-column content grid, `margin = gutter = 16 dp`; apps space is a 5-column
+  icon grid. Interactive controls stay out of the gesture strips
+  (`nv_gesture_strip_height()`, `nv_back_strip_width()`,
+  `nv_status_strip_height()`).
+- Each screen declares its geometry in one `*_geo()` function shared by
+  drawing and hit-testing.
+- OS status bar is shown by default on every app.
+
+## Gesture contract
+
+| Gesture | Result |
+|---|---|
+| edge swipe left/right | Back |
+| bottom swipe up | Home |
+| bottom swipe up and hold (>=350 ms) | Recents |
+| top swipe down | Control Center (pull-down shade) |
+| horizontal swipe | page / space change |
+| vertical swipe | scroll content (small step) |
+| long press then move | drag and drop (`NV_EV_LONG` -> `NV_EV_DRAG` -> `NV_EV_DROP`) |
+| touch inside `nv_capture_region()` | slider drag stream (brightness, volume) |
+
+## Change workflow
+
+1. Read the relevant screen code and its `*_geo()` function; never duplicate
+   coordinates in the tap handler.
+1. Edit `launcher.c` (or `nova-ui.c` for the input/gesture layer, or the
+   browser app under `tools/browser/`).
+1. Regenerate icons only if the icon set changed:
+   - `python tools\make_nova_icons.py` in `D:\desktop-webapps\VPEPixel`
+   - `python tools\launcher\gen_icons.py` here
+1. Verify:
+   - `bash tools/launcher/preview.sh` then inspect `tools/launcher/preview-out/*.png`
+     (or `python3 tools/launcher/ascii.py file.ppm` in WSL for a text view);
+   - `bash tools/build-ui.sh` for a clean aarch64 build.
+1. Update `docs/ui.md` when geometry, screens or behaviour change.
+
+## Deploying to the phone (only when the user asks)
+
+All commands run from the repo root; `python` means
+`D:\Program\Python\python.exe` on this PC, and WSL for build steps.
+
+1. Build the image (WSL): `bash build/make_rootfs.sh` then
+   `bash build/build_boot.sh`; copy `/root/build/out/boot-novalinux.img` to
+   `out/` (keep the previous file as `boot-novalinux.prev.img`) and record
+   its SHA-256.
+1. Enter recovery: back up the first 2 KB of `misc` (`/dev/mmcblk0p50`),
+   write a 2048-byte block starting with `boot-recovery`, then
+   `reboot -f` (plain `reboot` is ignored on this device).
+1. Serve `out/` over HTTP on port 8000 and run
+   `flash-novalinux <sha256> -y` on the phone; it writes the `boot`
+   partition and verifies the read-back.
+1. Restore the `misc` backup (zeros), reboot, then verify that
+   `/usr/bin/nova-launcher` matches the freshly built binary's hash.
+
+Safety: only ever write the `boot` (or `recovery`) partition with explicit
+user confirmation; never touch `userdata`. If USB control is lost, ask the
+user to reboot the phone (hold power ~10 s) or boot recovery with the key
+combo; recovery re-creates the USB gadget from scratch.
+
+## Utilities
+
+- `tools/debug.py` - USB debugging: `screen`, `tap`, `swipe`, `text`, `key`,
+  `space`, `launch` through `/opt/state/debug/`.
+- `tools/timesync.py` - set the phone clock (the RTC reads 1970, which breaks
+  HTTPS certificate checks).
+- `tools/serial_*.ps1` - serial console helpers (COM5).

@@ -1,0 +1,14 @@
+# build artifacts and flashed images
+out/
+build/*.log
+*.o
+*.exe
+*.pyc
+__pycache__/
+
+# host previews
+tools/launcher/preview-out/
+tools/launcher/*.ppm
+tools/launcher/preview
+tools/browser/*.ppm
+tools/browser/preview

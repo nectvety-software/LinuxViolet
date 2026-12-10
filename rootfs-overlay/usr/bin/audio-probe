@@ -1,0 +1,31 @@
+#!/bin/sh
+# Dump the Qualcomm audio stack state: sound card, firmware, DSP logs and
+# mixer controls. Run at boot and anytime from a shell.
+export PATH=/usr/local/bin:/sbin:/usr/bin:/bin
+
+echo "== /proc/asound/cards =="
+cat /proc/asound/cards 2>/dev/null || echo "no /proc/asound"
+echo "== /proc/asound/pcm =="
+cat /proc/asound/pcm 2>/dev/null || true
+echo "== /dev/snd =="
+ls /dev/snd 2>/dev/null || echo "no /dev/snd"
+echo "== soundwire =="
+ls /sys/bus/soundwire/devices 2>/dev/null || echo "none"
+echo "== soundwire master driver =="
+for d in /sys/bus/soundwire/devices/*; do
+	[ -d "$d" ] || continue
+	printf '%s: ' "$(basename "$d")"
+	cat "$d/status" 2>/dev/null || echo "?"
+done
+echo "== adsp firmware =="
+ls -l /lib/firmware/adsp.mdt /lib/firmware/adsp.b00 2>/dev/null || \
+	echo "adsp firmware missing"
+echo "== dmesg =="
+dmesg 2>/dev/null | grep -iE 'adsp|asoc|bolero|wcd|wsa|swr|slim|q6|avs|apr|sound' |
+	tail -100
+echo "== mixer =="
+if command -v tinymix >/dev/null 2>&1; then
+	tinymix 2>/dev/null || echo "tinymix: no card"
+else
+	echo "tinymix not installed"
+fi

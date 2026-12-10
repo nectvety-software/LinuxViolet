@@ -1,0 +1,44 @@
+#!/bin/sh
+# Bluetooth audio helper over BlueALSA.
+#
+#   bt-audio list            list PCMs exposed by bluealsad
+#   bt-audio play <MAC> <f>  stream an audio file to the headset (A2DP SBC)
+#   bt-audio tone <MAC> [Hz] play a sine tone to check the A2DP link
+#
+# The PCM name selects the device; A2DP is the default profile of the
+# "bluealsa" PCM shipped with the bluez-alsa package.
+export PATH=/usr/local/bin:/sbin:/usr/bin:/bin
+
+usage() {
+	echo "usage: bt-audio list | play <MAC> <file> | tone <MAC> [Hz]" >&2
+	exit 1
+}
+
+CMD=$1
+MAC=$2
+
+if [ "$CMD" != list ]; then
+	[ -n "$MAC" ] || usage
+	case "$MAC" in
+		*[!0-9A-Fa-f:]*) echo "bad MAC: $MAC" >&2; exit 1 ;;
+	esac
+fi
+
+PCM="bluealsa:DEV=$MAC,PROFILE=a2dp"
+
+case "$CMD" in
+list)
+	exec /usr/bin/bluealsa-aplay --list-pcms
+	;;
+play)
+	[ $# -eq 3 ] || usage
+	[ -f "$3" ] || { echo "no such file: $3" >&2; exit 1; }
+	exec /usr/bin/mpg123 -q -o alsa -a "$PCM" -- "$3"
+	;;
+tone)
+	exec /usr/bin/speaker-test -D "$PCM" -t sine -f "${3:-440}" -l 1
+	;;
+*)
+	usage
+	;;
+esac

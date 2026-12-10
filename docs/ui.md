@@ -1,0 +1,457 @@
+# NovaLinux UI — lưới bố cục, status bar, Control Center và cử chỉ
+
+Launcher là chương trình trực tiếp DRM/KMS (`tools/launcher/launcher.c`), dùng
+bộ kit `tools/ui-kit/nova-ui.c` cho framebuffer, vẽ chữ 8×16, evdev và nhận
+diện cử chỉ. Toạ độ UI là pixel thật của màn hình **1080×2340** (không scale
+lớp UI); double buffer + page flip có chờ vblank sau mỗi lần flip nên không nháy.
+
+## 1. Hệ lưới bố cục
+
+Bố cục lấy theo spec lưới mobile tham khảo (4 cột, margin/gutter 16 px,
+status bar 24 px, app bar và bottom nav 56 px):
+
+- **1 dp = `W() / 360` px** → 3 px trên màn 1080. Mọi kích thước đi qua
+  `dp(n)` (hàm) thay vì hằng số px.
+- Lưới **4 cột** cho nội dung, kiểu stretch: `margin = gutter = 16 dp` (48 px),
+  `col_w = (W - 2·margin - 3·gutter) / 4 = 210 px` (70 dp).
+  - `col_x(i)` = x của cột `i` (0..3): 48, 306, 564, 822.
+  - `col_span(n)` = bề rộng khi chiếm `n` cột liền nhau (vd. 2 cột = 468 px).
+  - Lưới icon ở **space Apps** dùng **5 cột** riêng (`tile_w = (W - 2·margin -
+    4·gutter) / 5 = 158 px`), cuộn dọc theo hàng.
+- Dải cử chỉ hệ thống (đơn nguồn sự thật trong ui-kit, dùng chung với bộ nhận
+  diện): `nv_gesture_strip_height()` = 170 px (đáy, Home/Recents),
+  `nv_back_strip_width()` = 90 px (mép trái/phải, Back),
+  `nv_status_strip_height()` = 150 px (đỉnh, Control Center). Dock và các
+  điều khiển tương tác được đặt **trên** dải đáy.
+- Các dải dọc:
+
+| Dải | Hằng | Giá trị 1080×2340 |
+|---|---|---|
+| Status bar | `sb_h` | 24 dp = 72 px |
+| App bar | `appbar_h` | 56 dp = 168 px |
+| Bottom navigation | `nav_h` | 56 dp = 168 px |
+| Home indicator | `ind_h` | 24 dp = 72 px (cử chỉ, không phải 3 nút) |
+
+- Dẫn xuất: `nav_y() = H - ind_h - nav_h` (2100), `body_y() = sb_h + appbar_h`
+  (240), `body_bottom() = nav_y - 16 dp` (2052); dock ở Home có
+  `dock_y = H - nv_gesture_strip_height() - nav_h` (2002).
+- `layout_init()` chạy sau `nv_ui_init()` (và sau khi launcher giành lại DRM
+  master khi app thoát); mọi hàm vẽ/hit-test đọc các biến này lúc chạy.
+- Prefab cũ (`SB_H = 96`, `MARGIN = 36`) đã bị bỏ; không quay lại toạ độ px cứng.
+
+## 2. Status bar
+
+Vẽ bởi `status_bar()` trong `launcher.c`, cao `sb_h` = 24 dp, nền trong suốt
+(hiện trên nền của từng màn hình). Kiểu Android: đồng hồ bên trái, cụm
+icon bên phải.
+
+| Vị trí | Nội dung |
+|---|---|
+| Trái | Đồng hồ `HH:MM`, cỡ glyph 3 (48 px), tại `x = margin` |
+| Phải → trái | Pin: viền 80×42 + đầu pin, phần trăm nằm ngay bên trái viền (cỡ 2) |
+| | Wi-Fi: fan 3 vạch + chấm, rộng 64 px, tâm dọc `sb_h/2` |
+| | Sóng: 4 vạch cao 14/24/34/44 px, căn phải, tâm dọc `sb_h/2` |
+
+- Pin đổi màu: `NV_ACCENT` khi đang sạc/đầy, `NV_DANGER` khi ≤ 15%, `NV_GREEN`
+  khi đầy (100%/Full), còn lại `NV_TEXT`. Khi đang sạc, tia sét được vẽ chồng
+  bên trong icon pin. Không có pin (`capacity` âm) hiển thị `--`.
+- Nhãn pin dùng chung `battery_label()`: `"78% Charging"`, `"14% Low"`,
+  `"100% Full"` (hiện ở card System, màn khoá, Control Center); mức thấp kèm
+  icon cảnh báo.
+- Wi-Fi vẽ `NV_ACCENT` khi đã vào mạng và có địa chỉ, `NV_TEXT` khi interface
+  bật nhưng chưa kết nối, `NV_BORDER` khi tắt hoặc không có phần cứng.
+- Số vạch sóng phản ánh USB link: `0` khi interface down, `2` khi có link
+  nhưng chưa có IP, `4` khi đã có địa chỉ.
+- Không đưa Bluetooth/chuông lên status bar. Màn khoá (`LOCK`) ẩn status bar;
+  **kéo từ đỉnh xuống lần đầu** sẽ hiện status bar tạm thời (3 giây, chính
+  sách PXA "reveal-first"), lần kéo tiếp theo mới mở Control Center.
+
+## 3. Các màn hình
+
+`enum` màn hình: `SCR_HOME, SCR_BUSY, SCR_CONFIRM, SCR_RESULT,
+SCR_LOCK, SCR_QUICK, SCR_RECENTS, SCR_FILES, SCR_VIEW, SCR_SETTING, SCR_PROMPT,
+SCR_APPINFO`.
+
+`SCR_HOME` là một pager **2 space** vuốt ngang (`space` = 0/1), mỗi space có
+chấm chỉ báo riêng phía trên dock:
+
+| Màn hình | Nội dung chính | Tương tác |
+|---|---|---|
+| `HOME` — space 0 (dashboard) | Wallpaper gradient; đồng hồ lớn (cỡ 11) + ngày + dòng USB link; widget **Now Playing**; search bar; card **System** (gauge CPU/RAM/Storage + pin), card **Today** (lịch) và card **Battery** | Chạm status bar mở Control Center, chạm search bar mở bàn phím lọc app, nút media prev/toggle/next |
+| `HOME` — space 1 (apps) | Lưới icon 5 cột cuộn dọc: shortcut hệ thống (Phone, Messages, Browser, Settings, Files, Music, Recent) rồi app đã cài; dock ở đáy; khi bàn phím mở có ô lọc phía trên | Chạm để chạy; vuốt dọc để cuộn; **giữ 500 ms** icon để kéo vào dock |
+| `SETTINGS` | Danh sách cài đặt chung: About device, Software update, Storage, Language, Date & time, Sleep & display, Wi-Fi, Bluetooth, Mobile network, Hotspot, Battery | Chạm một mục để mở chi tiết (`SETTING`) |
+| `SETTING` | Chi tiết một mục với dữ liệu thật (kernel/hostname/uptime, dung lượng, IP, pin, ...) | Mũi tên **Back trên title bar** (56 px, kiểu Material `arrow_back`); không còn nút Back ở đáy |
+| `WIFI` | Bộ chọn mạng: thẻ trạng thái (SSID, IP, cường độ), danh sách AP quét được (Open/Secured, băng tần, dBm) và sheet nhập mật khẩu dùng bàn phím ảo | Chạm AP để nối; Enter nối, Hide huỷ; nút Scan; Back bằng mũi tên trên title bar |
+
+Chuyển space: vuốt ngang (PAGE) hoặc chạm nửa trái/phải của hàng chấm. Settings
+là **màn hình riêng** (shortcut Settings trong dock/lưới), không nằm trên pager.
+
+**Bàn phím ảo mặc định** (`draw_keyboard()`, `kb_geo()`, `kb_tap()`): thiết kế
+"premium QWERTY" theo ảnh tham chiếu — cao **264 dp (~792 px, khoảng 34%
+màn hình)**, nền `#12141C`, phím `#181B26` (`KB_MOD #101320`) bo góc có vệt
+sáng nhẹ ở cạnh trên, chữ trắng nét đậm; điểm nhấn **cyan `#00E5FF`** (Shift
+bật, trang `?123`) và **teal `#00BFA5`** phát sáng cho phím **Enter**. Toolbar
+7 icon tiện ích: search, GIF, sticker, emoji, settings, clipboard, mic. Bốn
+hàng phím: QWERTY, hàng `ASDF` thụt lề, hàng `Shift + ZXCVBNM + Backspace`,
+hàng cuối `?123 / emoji / "," / space (icon mic) / "." / Enter`. Phím chữ in
+**ký hiệu phụ ở trên** (`1…0` trên `Q…P`, `- / : ; ( ) $ & "` trên `A…L`,
+`@ . # ~ ? ! +` trên `Z…M`). Hàng phím rộng 20 đơn vị nửa phím; phím thường
+2, shift/backspace 3, space 8, enter 3. Trang số (`?123`) có chữ số, ký hiệu
+và nút `ABC`. Bàn phím dùng chung hình học `kb_geo()` cho cả vẽ lẫn hit-test.
+
+Mở bằng cách chạm search bar ở dashboard; gõ để lọc lưới Apps ngay khi nhập
+(`space_match()`). `Enter`/`Hide` đóng và xoá lọc; nút Back (cử chỉ mép hoặc
+`handle_back()`) đóng bàn phím trước khi back màn hình. `Mic/Paste/Emoji` báo
+toast vì chưa có dịch vụ tương ứng. Hiện bàn phím thuộc shell (launcher) —
+app khách chưa có kênh IME riêng.
+
+| Màn hình | Nội dung chính | Tương tác |
+|---|---|---|
+| `FILES` | Trình quản lý tệp: đường dẫn hiện tại, danh sách mục (icon thư mục/tệp, tên, DIR hoặc dung lượng), nút Up / Root / Apps / **SD** / **Drives** trong bottom nav. **SD** phát hiện thẻ nhớ ngoài (`/dev/mmcblk1`) và mở `/mnt/sdcard`; nếu thẻ đã cắm nhưng chưa mount thì launcher tự mount (exFAT/VFAT) qua task nền "Mounting SD card" | Chạm thư mục để mở, chạm `..` để lên, chạm tệp để xem; tệp `.qeapp/.vqea/.vqea-run` mở hộp Install/Run; vuốt dọc để cuộn; chạm SD khi không có thẻ báo "No SD card", rút thẻ khi đang duyệt SD tự quay về `/` |
+| `DRIVES` | Danh sách phân vùng `mmcblk0p*`: tên GPT (qua `gptnames`), `/dev/...`, dung lượng MB, mount point hoặc "not mounted"; cuộn được | Chạm ổ đã mount để duyệt trong FILES; ổ chưa mount được mount **read-only** vào `/mnt/<tên>` rồi mở; nút Files để quay lại |
+| `VIEW` | Xem nội dung tệp text (tối đa 4 KB đầu), tệp nhị phân chỉ báo dung lượng; nút Back | Vuốt dọc để cuộn, chạm Back để về FILES |
+| `PROMPT` | Action sheet dùng chung: gói QEAF (tên tệp, loại gói, **Install / Run / Cancel**), menu app (**App info / Dock / Uninstall / Shortcuts / Cancel**) với submenu **Shortcuts** (**Open app / Clear recent / Back**) và xác nhận gỡ cài đặt | Install chạy `qeaf-install` ở nền rồi quét lại app; Run chuyển màn hình cho `qeaf-run` (hoặc chạy trực tiếp `.vqea-run`); Dock ghim/bỏ ghim app khỏi dock; Clear recent xoá app khỏi danh sách recent; Uninstall xoá `/opt/apps/<id>` sau khi xác nhận |
+| `APPINFO` | Thông tin app: icon, tên, App ID, Execute, Icon key, đường dẫn cài đặt | Mũi tên Back trên title bar |
+| `BROWSER` | Trình duyệt tích hợp (fallback): thanh địa chỉ (sửa bằng bàn phím ảo), trang `about:nova` (trạng thái Wi-Fi/USB), nội dung render HTML thành text kèm màu CSS cơ bản; nút Go/Home. Shortcut **Browser** ưu tiên chạy app `nova-browser` (`tools/browser/`) khi có trong rootfs | Chạm thanh địa chỉ để gõ URL, Go để tải (`wget`), vuốt dọc để cuộn trang, Back về Home |
+| `BUSY` | App bar tiêu đề tác vụ, spinner, log nền (tải index / cài app) | Không nhận cử chỉ (trừ Back) |
+| `CONFIRM` | Modal Reboot / Power off / Cancel trên nền Home | Chạm lựa chọn |
+| `RESULT` | Kết quả DONE/FAILED + thông điệp (cắt theo bề rộng) + nút OK | Chạm OK để về Home và quét lại app |
+| `LOCK` | Đồng hồ lớn (cỡ 16), ngày, pin, gợi ý "tap to unlock", home indicator | Chạm bất kỳ để mở khoá; phím POWER cũng mở khoá |
+| `QUICK` | Control Center kiểu iOS (mục 4) | Chạm tile/circle, chạm nền trống để đóng |
+| `RECENTS` | Tối đa 6 app gần nhất, thẻ 2 cột (icon + tên + OPEN) | Chạm thẻ để mở lại app; giữ thẻ rồi hất lên để tắt hẳn |
+| `MUSIC` | Thư viện nhạc **quét đệ quy toàn thiết bị** (wav/mp3/ogg/flac; bỏ proc/sys/dev/run/tmp/modem/btfw…), sắp theo đường dẫn, danh sách cuộn được; card Now Playing dùng chung `draw_media()` (art, tên, nghệ sĩ, tiến trình, prev/play/next), mỗi track hiện thời lượng + thư mục; nút Play/Pause và Rescan | Chạm track để phát và mở trình phát, chạm nút media, Rescan quét lại, vuốt dọc để cuộn danh sách |
+| `PLAYER` | Trình phát media toàn màn hình: bìa lớn, tên bài/nghệ sĩ, thanh tiến trình + thời gian, 3 nút tròn prev/play-pause/next; ghi chú "no audio output" khi chưa có soundcard | Chạm nút điều khiển; Back (title bar) về danh sách Music |
+
+Hình học chính (1080×2340):
+
+- **HOME** (`home_geo()`): space 0 — đồng hồ `y = 120` (cỡ 11), ngày
+  `y = 312`, dòng USB link `y = 384`, widget media 468×312 góc phải, search
+  bar `y = 480` cao 108, card System/Today `y = 636` cao 390, card Battery
+  `y = 1074` cao 288. Space 1 — lưới icon bắt đầu `y = 120`, ô 158×252 cách
+  48 px, cuộn theo hàng. Space 2 — tiêu đề Settings `y = 96`, danh sách
+  `y = 192`, mỗi mục cao 156 px cách 12 px. Dock `y = 2002` cao 168 (trên dải
+  cử chỉ đáy 170 px), chấm space `y = 1942`, home indicator ở đáy.
+- **BUSY**: spinner tại `y = 264`; khung log từ `y = 384` tới `body_bottom`,
+  mỗi dòng 36 px; "Please wait..." trong vùng bottom nav.
+- **CONFIRM** (`confirm_geo()`): hộp 936×588 căn giữa; 3 hàng cao 120 px,
+  cách 18 px.
+- **RESULT** (`result_geo()`): `DONE/FAILED` tại `y = 889`, thông điệp
+  `y = 1129`, nút OK 480×144 tại `y = 1684`.
+- **LOCK**: đồng hồ tại `27% H`, ngày +96 dp, pin +136 dp, vạch accent
+  `52% H`, gợi ý `55% H`, tên hệ thống `60% H`.
+- **RECENTS** (`recents_geo()`): bắt đầu `y = 288`, thẻ 468×540, cách 48 px,
+  3 hàng × 2 cột = 6 thẻ.
+- **WIFI** (`wifi_geo()`): thẻ trạng thái tại `y = body_y() + 8` cao 64 dp;
+  danh sách AP bắt đầu thêm 10 dp, mỗi dòng 48 dp cách 6 dp; sheet mật khẩu
+  nằm ngay trên bàn phím ảo (cao 136 dp).
+
+**Dock và kéo thả** (`dock_ids`, `handle_long/drag/drop`): dock có 4 slot, mỗi
+slot là một app id (`/opt/apps/<id>`) hoặc shortcut hệ thống (`phone`,
+`messages`, `browser`, `quick` = Control Center, `files`, `store`, `recents`).
+Mặc định: Phone / Messages / Browser / Settings. Giữ icon 500 ms rồi kéo:
+
+- kéo icon app từ space Apps hoặc từ dock (settings shortcuts) thả vào slot dock → gán vào slot;
+- kéo icon dock sang slot khác → hoán đổi;
+- kéo icon dock ra ngoài dock → xoá slot (hiện ô viền rỗng).
+
+Cấu hình lưu ở `/opt/state/dock` (4 dòng). Lock và Power chỉ còn trong
+Control Center (tile LOCK/POWER), không nằm ở dock.
+
+Giữ 500 ms **không di chuyển** rồi nhả = mở menu icon (**App info / Dock /
+Uninstall / Shortcuts**); nếu đã di chuyển thì là kéo-thả dock như trên
+(`drag_moved`).
+
+Khi mở một app thật, launcher chạy hoạt ảnh phóng icon từ điểm chạm lên toàn
+màn hình (`launch_anim()`, 7 khung) trước khi nhường màn hình cho app, thay
+cho cú nháy đen tức thời.
+
+**Now Playing widget** (card góc phải trên Home, `draw_media()`): nguồn
+dữ liệu là file media session do app Music (hoặc app media khác) ghi vào
+`/opt/state/media`
+(`TITLE=`, `ARTIST=`, `POS=`, `DUR=`, `STATE=play|pause`) và đọc lệnh từ
+`/opt/state/media.ctl` (mỗi dòng `prev`, `toggle` hoặc `next`). Widget hiện
+bìa giả (icon nhạc), tên bài/nghệ sĩ, thanh tiến trình và 3 nút điều khiển;
+không có file trạng thái thì hiện "No media".
+
+Recent apps được ghi khi app được chạy: `recent_push()` đưa id lên đầu, khử
+trùng, giới hạn `MAX_RECENT = 6`. Thẻ được ánh xạ lại qua `app_index()` để bỏ
+qua app đã bị xoá.
+
+Home indicator: pill 108×4 dp căn giữa trong vùng `ind_h` ở đáy mọi màn hình
+(`home_indicator()`), vẽ bằng `disc()` ở hai đầu cho tròn.
+
+### Màn hình Wi-Fi (`WIFI`)
+
+Mở từ tile `W` trong Control Center hoặc mục **Wi-Fi** ở space Settings.
+Màn hình tự chạy quét (`wpa_cli scan`, khoảng 4 giây trong `BUSY`) rồi liệt kê
+AP:
+
+- Thẻ trên cùng: `Connected` + SSID + IP (màu `NV_ACCENT`), `No IP address`
+  (đang liên kết, chờ DHCP) hoặc `Not connected`; vạch sóng bên phải.
+- Mỗi dòng AP: SSID, `Open`/`Secured`, băng tần và dBm; AP đang kết nối có
+  viền `NV_ACCENT`. Danh sách xếp theo cường độ giảm dần, vuốt dọc để cuộn.
+- Chạm AP mở: nối ngay. AP có bảo mật: sheet `JOIN NETWORK` hiện phía trên bàn
+  phím ảo, mật khẩu hiển thị dạng `*`; `Enter` nối, `Hide`/Back huỷ. Mật khẩu
+  WPA phải dài 8–63 ký tự.
+- Kết nối và DHCP chạy nền qua `/usr/bin/wifi-join` (`BUSY`), kết quả hiện
+  toast (`Connected to ...` / `Could not join ...`) rồi quay lại danh sách.
+- Credential được `save_config` ghi vào `/opt/wifi/wpa_supplicant.conf` (nếu
+  userdata mount được), nên lần boot sau `wifi-up.sh` tự nối lại và chạy
+  `udhcpc`.
+
+Cơ chế firmware/QRTR/WLFW và luồng `wifi-join` được mô tả đầy đủ trong
+[wifi.md](wifi.md).
+
+## 4. Control Center (kiểu iOS)
+
+Mở bằng cử chỉ vuốt từ mép trên xuống hoặc chạm status bar ở Home. Nền tối
+toàn màn hình dưới status bar (`0x05070a`), các module nổi bên trên theo lưới.
+
+Bố cục (`quick_geo()`, đơn vị dp, 1080×2340):
+
+```
+y0 = sb_h + 16          header: "CONTROL CENTER"  ...  pin %
+┌────────── 2 cột (156) ──────────┐ ┌── 1 cột ──┐ ┌── 1 cột ──┐
+│  Cụm kết nối 2×2 (156×156)     │ │ ☀ sáng    │ │ ♪ âm lượng│
+│  ⚑ W                            │ │ ▓▓▓▓▓     │ │ ▓▓▓       │
+│  B ☾                            │ │ 94%       │ │ 50%       │
+└─────────────────────────────────┘ └───────────┘ └───────────┘
+┌──────────────────────────── Now Playing ────────────────────────────┐
+│  ♪  Tên bài / nghệ sĩ                    thanh tiến trình            │
+│  ⏮  ⏯  ⏭                                          1:42 / 4:05        │
+└─────────────────────────────────────────────────────────────────────┘
+     ◉        ◉        ◉        ◉        (Torch / Lock / Music / Power)
+     ◉        ◉        ◉        ◉        (Files / Recent / Settings / Media)
+┌──────────────────────────── card Battery ───────────────────────────┐
+USB UP 192.168.42.129   WLAN …
+```
+
+Thông số (tại 1080×2340): lề `margin`, khoảng cách module `gutter`
+(48 px), hình tròn kết nối đường kính 144 px (`CC_D`), padding/gap
+66/48 px cho cụm; 2 pill dọc mỗi cái rộng 1 cột, cao 156 dp; nút tròn
+toggle đường kính 156 px trên lưới 4 cột.
+
+- Header: "CONTROL CENTER" bên trái, nhãn pin (`battery_label()`) bên phải.
+- Cụm kết nối: máy bay, Wi-Fi, Bluetooth, không làm phiền. Bật: viền và icon
+  màu accent, nền tối cùng tông. Không khả dụng (Wi-Fi/BT): viền mờ, chạm
+  vào hiện toast giải thích.
+- Hai pill dọc dùng chung một *capture region* (`nv_capture_region()`): chạm
+  và **kéo lên/xuống trong pill** phát `NV_EV_DRAG` liên tục thay vì tap/gesture:
+  - cột sáng: fill trắng, ánh xạ 256–4095, ghi ngay ra backlight;
+  - cột âm lượng: lưu mức vào `/opt/state/volume` và gửi `volume <n>` vào
+    `/opt/state/media.ctl` cho app media (chưa có driver âm thanh trong hệ).
+  Nhả tay (`NV_EV_DROP`) áp giá trị cuối và mới ghi state; thanh mục tiêu
+  được khoá suốt một lần kéo nên rung tay qua rãnh không đổi thanh, và chỉ
+  vẽ lại khi giá trị đổi nên kéo không bị nháy.
+- Card media: dùng chung `draw_media()` với widget ở Home; 3 nút
+  prev/toggle/next gửi lệnh tới `/opt/state/media.ctl`.
+- 8 nút tròn: Torch, Lock, Music, Power, Files, Recent, Settings, Media
+  (play/pause).
+- Card Battery ở dưới (chạm mở mục Battery trong Settings), rồi dòng
+  trạng thái USB link + IP và WLAN.
+- Toast (`qmsg`) hiện phía trên home indicator 4 giây.
+- **Chỉ dải cử chỉ đáy (home indicator) đóng panel** bằng cử chỉ HOME; vuốt
+  lên/xuống trong panel không còn đóng. Chạm vùng trống vẫn đóng.
+- Panel vẽ nền tối trực tiếp (không redraw wallpaper phía sau) để thao tác
+  vuốt mượt, không nháy.
+
+## 5. Cử chỉ điều hướng
+
+Tóm tắt hành vi:
+
+| Thao tác | Kết quả |
+|---|---|
+| Vuốt cạnh trái → phải | Back |
+| Vuốt cạnh phải → trái | Back |
+| Vuốt dưới → lên | Home |
+| Vuốt dưới → lên rồi giữ 350 ms | Recent Apps |
+| Vuốt trên → xuống | Notification Center / Control Center — *Pull-down / Swipe-down from top edge* |
+| Vuốt ngang trái/phải | Chuyển trang |
+| Vuốt dọc giữa màn hình | Cuộn nội dung (bước nhỏ) |
+
+Ngoài cử chỉ điều hướng, ui-kit còn báo chuỗi **kéo-thả** khi giữ nguyên một
+chỗ 500 ms: `NV_EV_LONG` → `NV_EV_DRAG` (mỗi lần di chuyển) → `NV_EV_DROP`
+(nhả tay). Chuỗi này không bao giờ kèm theo tap hay gesture điều hướng.
+
+Thuật ngữ chuẩn cho cụm mép dưới (WindowInsets / UIKit / Wayland):
+
+- **Bottom Edge Swipe-up** — vuốt bắt đầu từ vùng thanh điều hướng/gesture pill
+  sát mép dưới, tách với thao tác cuộn nội dung bên trong app.
+- **Swipe Up to Go Home** — gạt dứt khoát từ đáy: app ẩn xuống nền và về
+  Launcher (`NV_GESTURE_HOME`).
+- **Swipe Up and Hold** — kéo lên tới giữa màn hình rồi giữ: mở trình đa nhiệm
+  (`NV_GESTURE_RECENTS`).
+- **Swipe Away / Flick Up to Dismiss** — trong màn đa nhiệm, giữ một thẻ rồi
+  hất lên: xoá khỏi recents và `pkill` tiến trình app (tắt hẳn).
+
+App thoát bằng swipe-up ghi `/opt/state/after_app` (`home`/`recents`) để
+launcher biết quay về đâu.
+
+Nhận diện nằm trong `nv_poll()` / `gesture_classify()` của
+`tools/ui-kit/nova-ui.c`. Điểm bắt đầu được chốt ở `SYN_REPORT` đầu tiên
+của lần chạm; **phân loại chỉ xảy ra khi nhả tay**, nên chạm và kéo thông
+thường không bị hiểu nhầm thành điều hướng. Ngưỡng tính theo pixel trên
+1080×2340:
+
+| Cử chỉ | Điều kiện | Kết quả |
+|---|---|---|
+| Vuốt cạnh trái → phải | bắt đầu `x < 90`, `dx ≥ 220`, `|dx| > 2|dy|` | `BACK` |
+| Vuốt cạnh phải → trái | bắt đầu `x > W-90`, `dx ≤ -220`, `|dx| > 2|dy|` | `BACK` |
+| Vuốt dưới → lên | bắt đầu `y ≥ H-170`, `dy ≤ -260`, `|dy| > 2|dx|` | `HOME` |
+| Vuốt dưới → lên rồi **giữ ≥ 350 ms** | như trên; mốc thời gian ghi khi vượt 260 px lên, nhả tay sau mốc ≥ 350 ms | `RECENTS` |
+| Vuốt trên → xuống | bắt đầu `y < 150`, `dy ≥ 240`, `|dy| > 2|dx|` | `NOTIF` (mở Control Center) |
+| Vuốt ngang giữa màn hình | `|dx| ≥ 220`, `|dx| > 2|dy|`, không bắt đầu ở vùng mép | `PAGE_NEXT` (trái) / `PAGE_PREV` (phải) |
+| Vuốt dọc giữa màn hình | `|dy| ≥ 220`, `|dy| > 2|dx|`, bắt đầu trong vùng giữa | `SCROLL_UP` / `SCROLL_DOWN` |
+
+`nv_poll()` trả về `3` khi có cử chỉ; launcher đọc loại bằng
+`nv_gesture_kind()` và xử lý ở `handle_gesture()`:
+
+- `BACK`: đang ở Quick/Recents/Confirm/Result → về Home; ở Home hoặc
+  Lock thì không làm gì; ở Busy thì bỏ qua.
+- `HOME`: về Home từ mọi màn hình (kể cả Lock).
+- `RECENTS`: mở màn Recent Apps.
+- `NOTIF`: làm mới trạng thái toggle rồi mở Control Center.
+- `PAGE_NEXT/PREV` ở Home: chuyển space (dashboard ↔ apps ↔ settings).
+- `SCROLL_*` ở space Apps: cuộn lưới icon 3 hàng mỗi lần.
+- `PAGE_*` = chuyển trang: ở Files cuộn đúng một trang
+  (`store_geo().maxrows`, `files_geo().maxrows` dòng), ở VIEW cuộn 40 dòng;
+  có kẹp biên.
+- `SCROLL_*` = cuộn nội dung: Files cuộn 3 dòng mỗi lần, VIEW cuộn
+  10 dòng, space Apps cuộn 3 hàng.
+- Ở các màn hình khác, `PAGE_*` quy về `BACK`.
+
+Phím cứng (`handle_key()`): VOLUMEUP/VOLUMEDOWN chỉnh độ sáng ±341 và vẽ
+lại Control Center nếu đang mở; POWER bật/tắt màn khoá.
+
+## 6. USB debugging
+
+Kênh điều khiển từ PC qua chính cáp USB (SSH trên RNDIS), dùng bởi
+`tools/debug.py`:
+
+- Launcher đọc lệnh từ `/opt/state/debug/cmd` (mỗi lần một dòng) và ghi khung
+  hình đang hiển thị ra `/opt/state/debug/frame.ppm` khi thấy
+  `/opt/state/debug/want_frame`.
+- Lệnh: `tap X Y`, `swipe up|down|left|right|home|recents|back|notif`,
+  `text <chuỗi>`, `key <mã>`, `space <0..2>`, `launch <chỉ số>`.
+- PC: `python tools/debug.py screen out/screen.png` chụp màn hình;
+  `tap / swipe / text / key / space / launch` bơm input tương ứng.
+- Khung hình lấy từ buffer đang hiển thị (double buffer: `mem2` sau flip);
+  PPM được đổi sang PNG bằng `tools/qeaf/ppm2png.py`.
+
+## 7. Build, preview và triển khai
+
+Build nhanh hai chương trình UI ra `out/ui/`:
+
+```sh
+bash tools/build-ui.sh
+```
+
+Hoặc launcher được build và nhúng vào initramfs bởi `build/make_rootfs.sh`:
+
+```sh
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I tools/ui-kit -o $RF/usr/bin/nova-launcher \
+    tools/launcher/launcher.c tools/ui-kit/nova-ui.c
+```
+
+**Preview trên host** (không cần điện thoại, không cần DRM): `preview.c` giả
+lập nova-ui trên canvas 1080×2340 trong bộ nhớ và render mọi màn hình ra PPM.
+
+```sh
+bash tools/launcher/preview.sh      # -> tools/launcher/preview-out/*.png
+python3 tools/launcher/ascii.py tools/launcher/preview-out/home.ppm 96
+```
+
+`ascii.py` in bản đồ sáng thô của ảnh PPM ra terminal để soát bố cục khi không
+xem được ảnh.
+
+Sau khi sửa UI: chạy `bash build/make_rootfs.sh` rồi `bash build/build_boot.sh`
+để có ảnh boot mới; ghi sha256 để flash qua recovery.
+
+Test nhanh không cần flash (điện thoại đang ở recovery hoặc hệ thống):
+
+```sh
+export MSYS2_ARG_CONV_EXCL='*'
+python tools/ssh-exec.py run "pkill -x nova-launcher; rm -f /tmp/nova-launcher"
+python tools/ssh-exec.py put out/ui/nova-launcher /tmp/nova-launcher
+python tools/ssh-exec.py run "chmod +x /tmp/nova-launcher; \
+  setsid /tmp/nova-launcher >/tmp/launcher.log 2>&1 < /dev/null & sleep 2; \
+  pgrep -x nova-launcher; cat /tmp/launcher.log"
+```
+
+Lưu ý:
+
+- `pkill` + `rm` trước khi upload vì binary đang chạy gây "text file busy".
+- Nếu đang ở recovery, `pkill recovery-ui` trước để nhả DRM master.
+- Log `drm: conn=... crtc=... mode=1080x2340...` + `flip: ok` là dấu hiệu
+  display hoạt động.
+
+## 8. Ứng dụng trình duyệt (nova-browser)
+
+`tools/browser/` port engine WML/HTML của Qeafbrowser v1.7 (`wml.c`, giữ
+nguyên logic parse/wrap) lên nền Linux native: front-end dùng nova-ui
+(1080×2340, cảm ứng), tải trang bằng busybox `wget` (HTTP/HTTPS theo CA store
+của hệ), lịch sử trang giữ trong RAM. App được build cùng rootfs và cài tại
+`/usr/bin/nova-browser`; shortcut Browser của launcher chạy app này, trình
+duyệt tích hợp chỉ còn là fallback.
+
+- **Trang chủ** theo ảnh tham chiếu: search pill, chips (Explore/News/Saved/
+  Tabs), lời chào theo giờ, pill ngày, ô nhập kiểu AI viền gradient, lưới
+  shortcut 4×2 (bookmark + "More +"), card Nova Assistant (Home/Saved/Exit),
+  Recent tabs (lịch sử), thẻ Suggested (VnExpress) và bottom nav 5 mục
+  (Home / Saved / + nhập URL / Tabs có badge / Menu).
+- Bookmark lưu ở `/opt/state/nova-bookmarks` (mặc định YouTube, Facebook,
+  VnExpress, Shopee, Wikipedia, Google, Canva); Menu có Clear recent / Exit.
+- Khi mở trang: thanh title (mũi tên back kiểu Material, URL, X) + nội dung
+  render; chạm thanh URL để sửa bằng bàn phím trong app.
+- Trang được wrap theo `SCR_W = 984` px; scale chữ theo style của engine
+  (`style_scale()` dùng chung cho layout và vẽ).
+- Chạm dòng có link để mở; vuốt dọc/ngang để cuộn.
+- Test engine trên host: `tools/browser/test_wml.c` in các dòng đã parse;
+  `tools/browser/preview.c` render giao diện ra PPM.
+
+## 9. Ghi chú triển khai
+- Mọi glyph là ô 8×16 phóng to theo hệ số nguyên; font ASCII. Văn bản UTF-8
+  được giải mã theo codepoint và chuyển thành ASCII qua bảng sinh tự động
+  `tools/ui-kit/nova-xlit.h` (`gen_xlit.py`): chữ Latin/tiếng Việt có dấu →
+  không dấu ("Hình ảnh" → "Hinh anh"); ký tự không ánh xạ được in thành `?`.
+  Câu chữ dài được cắt bằng `trunc()` theo bề rộng pixel trước khi vẽ.
+- Vẽ hình tròn bằng thuật toán Bresenham (`disc()`), không cần thư viện đồ
+  hoạ hay `libm`.
+- Màu dùng chung bảng `nova-ui.h`
+  (`NV_BG/PANEL/PANEL2/BORDER/TEXT/DIM/ACCENT/DANGER/WARN/BLUE`).
+- Icon ứng dụng vẽ bằng **glyph vector** trong `app_glyph()` (nét mượt ở mọi
+  kích thước); icon chrome nhỏ (search/mic/scan, phím bàn phím, media…) là
+  pixel-art 24×24 RGB565 vẽ trong **VPEPixel**
+  (`D:/desktop-webapps/VPEPixel/tools/make_nova_icons.py`), lưu `.vpe` vào
+  `Documents\VPE Pixel\tile` và nhúng vào launcher qua
+  `tools/launcher/gen_icons.py` → `tools/launcher/icons/nova_icons.h`.
+  Header đã sinh sẵn nên build không cần VPEPixel; khi đổi icon phải chạy lại
+  cả hai script. Mask được tô màu lúc vẽ (`icon_blit()`), key trong suốt là
+  `0xFFFF`.
+- Hình học mỗi màn hình nằm trong một hàm `*_geo()` và **dùng chung cho cả
+  vẽ lẫn hit-test** (`handle_tap()`), không lặp lại toạ độ.
+- Khi thêm màn hình mới: thêm giá trị vào `enum`, một `case` trong
+  `draw_current()`, nhánh trong `handle_tap()`/`handle_gesture()` và (nếu
+  cần) trạng thái trong `handle_back()`; thêm ảnh vào `preview.c`.
+
+## 9. Sleep và tiết kiệm điện
+
+Hai cơ chế tách biệt:
+
+- **Tiết kiệm điện (hệ điều hành/phần cứng)**:
+  - *Screen Sleep*: sau `screen_timeout` giây không có input (mặc định 60 s,
+    đổi trong Settings → Sleep & display: 30 s / 60 s / 2 min / 5 min /
+    never), launcher tắt đèn nền (`nv_backlight(0)`); mọi input đánh thức và
+    chính sự kiện đánh thức đó bị tiêu thụ.
+  - *Deep Sleep*: nếu bật, sau 5 phút màn hình tắt launcher ghi `mem` vào
+    `/sys/power/state` (kernel hỗ trợ `freeze mem`, `s2idle`/`deep`). Đây là
+    tuỳ chọn **thử nghiệm** vì wake-up source chưa được kiểm chứng đầy đủ.
+- **Bedtime Mode (hỗ trợ giấc ngủ cho người dùng)**: bật ở Settings → Sleep &
+  display (hoặc lưu ở `/opt/state/bedtime`). Khi bật: độ sáng bị hạ về 800/4095
+  (lưu mức cũ ở `/opt/state/bright_saved`), bật DND, và màn khoá hiện
+  "Good night - tap to wake" / "Bedtime mode" màu tím. Tắt sẽ khôi phục độ sáng.
+
+Wi-Fi mặc định bật: `refresh_toggles()` chạy trong mỗi `sys_refresh()` nên khi
+`wlan0` xuất hiện muộn (firmware load lúc boot), UI tự cập nhật thay vì báo
+"hardware not available" mãi.

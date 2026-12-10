@@ -1,0 +1,36 @@
+# Tài liệu NovaLinux (violet)
+
+Bộ tài liệu cho bản Linux chạy trực tiếp trên Redmi Note 7 Pro ("violet",
+Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
+
+| Tài liệu | Nội dung |
+|---|---|
+| [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |
+| [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy |
+| [ui-prompt.md](ui-prompt.md) | Prompt spec ngắn gọn cho việc chỉnh UI launcher bằng AI: lưới bắt buộc, quy tắc code, quy trình kiểm chứng |
+| [qeaf.md](qeaf.md) | Runtime QEAF: định dạng `.qeapp` / `.vqea` / `.vqea-run`, module `.qen`, ABI v6, lifecycle, quyền, installer, công cụ build |
+| [bluetooth.md](bluetooth.md) | Kiến trúc WCN3990 (Wi-Fi + BT), HSUART/regulator/Device Tree, khác biệt mainline vs downstream CAF, BlueZ userspace, trạng thái bring-up thực tế và hướng port |
+| [telephony.md](telephony.md) | SIM/telephony trên SM6150: UIM trong modem baseband, QRTR/QMI, trạng thái đo được trên NovaLinux và hướng hoàn thiện |
+| [audio.md](audio.md) | Âm thanh: ADSP/Bolero/WCD937x/TAS2563, BlueALSA A2DP (nhạc qua Bluetooth), soundcard nội bộ, chẩn đoán và giới hạn ACDB |
+| [http-server.md](http-server.md) | HTTP server `tools/serve.py` phục vụ `out/` (ảnh boot/recovery, store) qua RNDIS: cách chạy, kiểm tra, lỗi thường gặp, prompt mẫu |
+| [http-server-prompt.md](http-server-prompt.md) | Prompt spec ngắn gọn để AI/agent bật và kiểm chứng HTTP server: ràng buộc, tích hợp, định nghĩa hoàn thành |
+| [wifi.md](wifi.md) | Wi-Fi: kiến trúc QRTR/WLFW, chuỗi `wifi-up.sh`, BDF/cal, `icnss`/`qcacld`, `wpa_supplicant`/`wifi-join`, UI launcher, build và xử lý sự cố |
+| [wifi-prompt.md](wifi-prompt.md) | Prompt spec tự chứa để AI/agent duy trì/sửa tính năng Wi-Fi: ràng buộc an toàn, hợp đồng script, checklist kiểm chứng, mẫu báo cáo |
+
+Mã nguồn chính:
+
+- `build/` — script build kernel, initramfs, recovery, boot image.
+- `rootfs-overlay/` — overlay của hệ thống thường (init PID 1, `qeaf-install`).
+- `rootfs-overlay-recovery/` — overlay recovery (UI cảm ứng, `flash-image`, `flash-novalinux`, `restore-lineage`).
+- `tools/launcher/` — launcher trực tiếp DRM/KMS.
+- `tools/ui-kit/` — framebuffer + evdev + nhận diện cử chỉ (`nova-ui.c/h`).
+- `tools/qeaf/` — runtime QEAF (`qeaf-run`), loader `.qen`, công cụ đóng gói.
+- `out/` — ảnh boot/recovery và repo ứng dụng tĩnh (`out/apps`).
+
+Quy ước an toàn khi thao tác trên máy thật:
+
+- Chỉ ghi phân vùng `boot` hoặc `recovery` khi có xác nhận rõ ràng của người dùng.
+- Không ghi `userdata` (chứa store `/opt/apps`) trừ khi được yêu cầu riêng.
+- Mọi lần flash phải kèm SHA-256 và đọc lại để xác minh; bằng chứng thành công
+  phải là kết quả đo thật (VERIFIED, sha đọc lại, mắt người dùng), không phải giả định.
+- Không eject ổ đĩa Windows `F:` (volume chứa dump OTA).

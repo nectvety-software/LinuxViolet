@@ -1,0 +1,5 @@
+#!/bin/sh
+# Download boot-novalinux.img from the PC HTTP server and flash it to 'boot'.
+# Usage: flash-novalinux [sha256] [-y]
+URL=http://192.168.42.2:8000/boot-novalinux.img
+exec /usr/bin/flash-image boot "$URL" "$@"

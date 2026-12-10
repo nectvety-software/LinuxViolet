@@ -1,0 +1,18 @@
+{
+  "format": "qeapp",
+  "format_version": 2,
+  "abi_version": 6,
+  "runtime": "native",
+  "id": "org.novalinux.hello",
+  "name": "Hello QEAF",
+  "version": "1.0.0",
+  "entry": "native/x86_64/app.qen",
+  "icon": "assets/icon.rgba",
+  "architecture": [
+    "x86_64"
+  ],
+  "permissions": [
+    "ui.display",
+    "input.receive"
+  ]
+}

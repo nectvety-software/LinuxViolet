@@ -1,0 +1,84 @@
+# Prompt spec UI launcher
+
+Prompt ngắn để giao việc chỉnh giao diện launcher cho AI/agent. Chi tiết đầy
+đủ nằm trong [ui.md](ui.md); file này chỉ giữ các ràng buộc bắt buộc.
+
+---
+
+Bạn đang sửa giao diện launcher của NovaLinux (repo `LinuxViolet`), chạy trực
+tiếp DRM/KMS trên Redmi Note 7 Pro, màn **1080×2340**. Code là C thuần:
+`tools/launcher/launcher.c` + bộ kit `tools/ui-kit/nova-ui.{c,h}`. Không
+LVGL, không libm, không thư viện đồ hoạ, font bitmap 8×16 ASCII.
+
+## Lưới bố cục (bắt buộc dùng)
+
+- `1 dp = W()/360` px (3 px tại 1080); mọi kích thước đi qua `dp(n)`.
+- Lưới nội dung **4 cột**: `margin = gutter = 16 dp`; `col_w = 210 px`;
+  `col_x(i)`, `col_span(n)`. Space Apps dùng lưới icon **5 cột** cuộn dọc.
+- Điều khiển tương tác phải nằm ngoài dải cử chỉ hệ thống, lấy hình học từ
+  `nv_gesture_strip_height()`, `nv_back_strip_width()`,
+  `nv_status_strip_height()` (không hardcode lại).
+- Dải dọc: status bar `24 dp`, app bar `56 dp`, bottom nav `56 dp`,
+  home indicator `24 dp`; `nav_y()`, `body_y()`, `body_bottom()`.
+- Status bar của OS hiện **mặc định** trên mọi app; chỉ ẩn khi có chế độ ẩn
+  rõ ràng (màn khoá ẩn và dùng chính sách "pull-down hiện trước").
+
+## Quy tắc code
+
+- Không hardcode toạ độ px cho thành phần mới; khai báo trong hàm `*_geo()`
+  của màn hình và **dùng chung cho cả vẽ lẫn hit-test**.
+- Tôn trọng vùng cử chỉ của `nova-ui.c`: mép trái/phải (Back), đáy
+  (Home/Recents), đỉnh (Control Center), vuốt ngang = chuyển trang, vuốt dọc
+  = cuộn nội dung (bước nhỏ, khác bước chuyển trang).
+- Kéo-thả dùng chuỗi `NV_EV_LONG` → `NV_EV_DRAG` → `NV_EV_DROP` của
+  `nv_poll()` (không tự đọc evdev); trạng thái bền vững ghi vào
+  `/opt/state/` (vd. dock ở `/opt/state/dock`).
+- Slider (độ sáng, âm lượng trong Control Center) đăng ký vùng bằng
+  `nv_capture_region()` để nhận luồng `NV_EV_DRAG`/`NV_EV_DROP` liên tục
+  thay vì tap/gesture; chỉ ghi state khi nhả tay và khoá thanh mục tiêu
+  trong một lần kéo.
+- Bàn phím ảo (khi thêm/sửa): dark palette, toolbar icon tròn, phím chữ có
+  ký hiệu phụ; dùng `kb_geo()` chung cho vẽ và hit-test; Back đóng bàn phím
+  trước; glyph lấy từ bộ icon VPEPixel.
+- Icon ứng dụng vẽ bằng glyph vector trong `app_glyph()` (mượt ở mọi cỡ);
+  icon chrome nhỏ lấy từ `icons/nova_icons.h` qua `icon_blit()`/`icon_center()`.
+  Glyph pixel mới phải vẽ trong VPEPixel (`tools/make_nova_icons.py`) rồi
+  chạy lại `tools/launcher/gen_icons.py`.
+- Chữ dài phải cắt bằng `trunc()` theo bề rộng pixel; ký tự ngoài ASCII in
+  thành `?` (đừng thêm font mới nếu chưa được yêu cầu).
+- Giữ bảng màu `NV_*` trong `nova-ui.h`; trạng thái bật dùng `NV_ACCENT`.
+- Không đổi hành vi hệ thống (store, cài app, state file, gesture) trừ khi
+  được yêu cầu.
+
+## Các màn hình
+
+`HOME` là pager **2 space** (dashboard / apps, vuốt ngang, 2 chấm chỉ báo):
+dashboard gồm đồng hồ lớn, widget Now Playing, search bar, card System +
+Today + Battery; apps là lưới icon 5 cột cuộn dọc + dock. `SETTINGS` (danh
+sách cài đặt, mở từ shortcut) và `SETTING` (chi tiết từng mục: about, update,
+storage, language, datetime, sleep, wifi, bluetooth, mobile, hotspot,
+battery), `WIFI` (quét/nối mạng), `FILES`/`VIEW` (quản lý và xem tệp),
+`PROMPT` (action sheet: cài/chạy gói `.qeapp`/`.vqea`/`.vqea-run`, menu app
+có submenu Shortcuts, xác nhận gỡ), `APPINFO`, `BROWSER` (fallback viewer;
+shortcut Browser chạy app `nova-browser` trong `tools/browser/` với trang chủ
+kiểu browser launcher: search pill, chips, lời chào, ô AI gradient, lưới
+shortcut 4×2, card trợ lý, recent tabs, thẻ tin đề xuất và bottom nav 5 mục), `STORE`,
+`BUSY`, `CONFIRM`, `RESULT`, `LOCK`, `QUICK` (Control Center: 2 thanh dọc
+sáng/âm lượng, card media, 8 nút tròn, card pin), `RECENTS`.
+
+Trạng thái ngủ: `screen_timeout`/`deepsleep`/`bedtime` ở `/opt/state/`
+(xem ui.md §9). Đồng hồ hệ thống khôi phục từ `/opt/state/time` lúc boot.
+
+## Kiểm chứng bắt buộc
+
+1. Preview trên host: `bash tools/launcher/preview.sh` → xem
+   `tools/launcher/preview-out/*.png` (hoặc `ascii.py file.ppm`).
+2. Build cho máy: `bash tools/build-ui.sh` (aarch64, phải không lỗi).
+3. Chỉ flash khi người dùng xác nhận; nêu rõ thay đổi trước khi ghi phân vùng.
+
+## Định nghĩa hoàn thành
+
+- Bố cục đúng lưới, không tràn/đè giữa các vùng và không che vùng cử chỉ.
+- Hit-test khớp hình vẽ cho mọi thành phần chạm được.
+- Preview đủ màn hình bị ảnh hưởng + build aarch64 sạch.
+- Cập nhật `docs/ui.md` nếu thay đổi thông số bố cục.

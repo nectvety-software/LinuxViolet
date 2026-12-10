@@ -1,0 +1,58 @@
+#!/bin/sh
+# qeaf-install: install a QEAF package (.qeapp or .vqea) into /opt/apps/<id>.
+# Runs on the device with busybox unzip; the launcher calls it for store apps
+# that are not plain .tgz bundles.
+set -e
+
+pkg="$1"
+[ -n "$pkg" ] || { echo "qeaf-install: usage: qeaf-install <package>"; exit 1; }
+[ -f "$pkg" ] || { echo "qeaf-install: no such package"; exit 1; }
+
+tmp="/tmp/qeaf-inst.$$"
+rm -rf "$tmp"
+mkdir -p "$tmp/unpack"
+unzip -q -o "$pkg" -d "$tmp/unpack"
+
+if [ -f "$tmp/unpack/manifest.json" ]; then
+    app="$tmp/unpack"
+else
+    inner=$(ls "$tmp/unpack"/payload/*.qeapp 2>/dev/null | head -1)
+    [ -n "$inner" ] || inner=$(ls "$tmp/unpack"/*.qeapp 2>/dev/null | head -1)
+    [ -n "$inner" ] || { echo "qeaf-install: no .qeapp payload"; rm -rf "$tmp"; exit 1; }
+    mkdir -p "$tmp/app"
+    unzip -q -o "$inner" -d "$tmp/app"
+    app="$tmp/app"
+fi
+
+man="$app/manifest.json"
+[ -f "$man" ] || { echo "qeaf-install: package has no manifest.json"; rm -rf "$tmp"; exit 1; }
+
+id=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
+name=$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
+entry=$(sed -n 's/.*"entry"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
+[ -n "$id" ] || { echo "qeaf-install: manifest has no id"; rm -rf "$tmp"; exit 1; }
+[ -n "$entry" ] || entry="native/arm64/app.qen"
+[ -f "$app/$entry" ] || entry="native/arm64/app.qen"
+[ -f "$app/$entry" ] || { echo "qeaf-install: no arm64 module"; rm -rf "$tmp"; exit 1; }
+
+case "$id" in
+    */*|*..*|.*) echo "qeaf-install: unsafe app id"; rm -rf "$tmp"; exit 1 ;;
+esac
+
+dest="/opt/apps/$id"
+rm -rf "$dest"
+mkdir -p "$dest"
+cp -a "$app"/. "$dest"/
+
+# fonts/ and advanced/ live in the .vqea container, not in the payload
+if [ -d "$tmp/unpack/fonts" ]; then cp -a "$tmp/unpack/fonts" "$dest"/; fi
+if [ -d "$tmp/unpack/advanced" ]; then cp -a "$tmp/unpack/advanced" "$dest"/; fi
+
+printf '#!/bin/sh\nexec /usr/bin/qeaf-run "$(cd "$(dirname "$0")" && pwd)"\n' > "$dest/run.sh"
+chmod +x "$dest/run.sh"
+
+[ -n "$name" ] || name="$id"
+printf 'NAME=%s\nEXEC=run.sh\nICON=%s\n' "$name" "$(printf %s "$name" | cut -c1)" > "$dest/app.conf"
+
+rm -rf "$tmp"
+echo "INSTALL-OK $id"

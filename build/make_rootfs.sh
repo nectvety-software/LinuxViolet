@@ -1,0 +1,204 @@
+#!/bin/bash
+# Build Alpine-based NovaLinux initramfs for violet.
+set -euo pipefail
+DL=/root/build/dl
+RF=/root/build/rootfs
+OVL=/mnt/d/os-system/LinuxViolet/rootfs-overlay
+OUT=/root/build/initramfs.cpio.gz
+BASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64
+mkdir -p "$DL"
+
+cd "$DL"
+APK=$(curl -s "$BASE/" | grep -oE 'dropbear-[0-9][^"<]*\.apk' \
+    | grep -vE 'convert|dbclient|doc|nftrules' | sort -u | head -1)
+[ -n "$APK" ] || { echo "dropbear apk not found"; exit 1; }
+PKGS=("$APK" zlib-1.4-r0.apk utmps-libs-0.1.3.4-r1.apk skalibs-libs-2.16.0.0-r0.apk busybox-extras-1.38.0-r9.apk)
+for f in "${PKGS[@]}"; do
+    [ -f "$f" ] || curl -sfLO "$BASE/$f"
+done
+echo "packages: ${PKGS[*]}"
+
+rm -rf "$RF"
+mkdir -p "$RF"
+tar -xzf alpine-minirootfs-3.25.0-aarch64.tar.gz -C "$RF"
+for a in "${PKGS[@]}"; do
+    tar -xzf "$a" -C "$RF" 2>/dev/null || true
+done
+rm -f "$RF"/.PKGINFO "$RF"/.SIGN.* "$RF"/.post-install "$RF"/.pre-deinstall
+
+# Bluetooth userland: BlueZ over the system D-Bus (bluetoothd, bluetoothctl,
+# btmgmt). The HID input, A2DP and HFP profiles are built into bluetoothd.
+BLZ=/root/build/bluez-pkgs
+mkdir -p "$BLZ"
+BLZPKGS=(bluez-5.88-r0.apk bluez-btmgmt-5.88-r0.apk dbus-1.16.6-r0.apk
+         dbus-libs-1.16.6-r0.apk libexpat-2.11.0-r0.apk glib-2.90.2-r0.apk
+         libffi-3.8.3-r0.apk libintl-1.0-r0.apk pcre2-10.49-r0.apk
+         json-c-0.19-r1.apk eudev-libs-3.2.15-r0.apk readline-8.3.3-r1.apk
+         libncursesw-6.6_p20261114-r0.apk
+         ncurses-terminfo-base-6.6_p20261114-r0.apk)
+for f in "${BLZPKGS[@]}"; do
+    [ -f "$BLZ/$f" ] || curl -sfL -o "$BLZ/$f" "$BASE/$f"
+done
+for f in "${BLZPKGS[@]}"; do
+    tar -xzf "$BLZ/$f" -C "$RF" 2>/dev/null || true
+done
+rm -f "$RF"/.PKGINFO "$RF"/.SIGN.* "$RF"/.pre-install "$RF"/.post-install "$RF"/.pre-deinstall
+
+# Audio userland: ALSA (aplay/amixer), tinyalsa (tinymix/tinyplay/mixer for
+# the CAF controls), mpg123 and BlueALSA (A2DP source) with codec libraries.
+# BT music does not need the ADSP soundcard: BlueALSA encodes and pushes PCM
+# straight to the headset.
+AUD=/root/build/audio-pkgs
+CBASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/community/aarch64
+mkdir -p "$AUD/main" "$AUD/community"
+AUDIO_MAIN=(alsa-lib-1.2.16.1-r0.apk alsa-ucm-conf-1.2.16.1-r1.apk
+            alsa-utils-1.2.16-r0.apk bluez-libs-5.88-r0.apk
+            dialog-1.3.20260721-r0.apk fftw-single-libs-3.3.11-r0.apk
+            libblkid-2.42.4-r3.apk libbsd-0.12.2-r0.apk libeconf-0.8.8-r0.apk
+            libformw-6.6_p20261114-r0.apk libjpeg-turbo-3.1.3-r0.apk
+            libmd-1.3.0-r0.apk libmenuw-6.6_p20261114-r0.apk
+            libmount-2.42.4-r3.apk libpanelw-6.6_p20261114-r0.apk
+            libsharpyuv-1.6.0-r0.apk libwebp-1.6.0-r0.apk
+            mpg123-1.33.7-r0.apk mpg123-libs-1.33.7-r0.apk
+            opus-1.6.1-r0.apk spandsp-0.0.6-r5.apk tiff-4.7.2-r0.apk
+            zlib-1.4-r0.apk zstd-libs-1.6.0-r1.apk)
+AUDIO_COMMUNITY=(bluez-alsa-5.0.0-r0.apk bluez-alsa-utils-5.0.0-r0.apk
+                 fdk-aac-2.0.2-r4.apk libfreeaptx-0.2.2-r0.apk
+                 liblc3-1.0.4-r0.apk libldac-2.0.2.3-r1.apk sbc-2.1-r0.apk
+                 tinyalsa-2.0.0-r4.apk)
+for f in "${AUDIO_MAIN[@]}"; do
+    [ -f "$AUD/main/$f" ] || curl -sfL -o "$AUD/main/$f" "$BASE/$f"
+done
+for f in "${AUDIO_COMMUNITY[@]}"; do
+    [ -f "$AUD/community/$f" ] || curl -sfL -o "$AUD/community/$f" "$CBASE/$f"
+done
+for f in "${AUDIO_MAIN[@]}"; do tar -xzf "$AUD/main/$f" -C "$RF" 2>/dev/null || true; done
+for f in "${AUDIO_COMMUNITY[@]}"; do tar -xzf "$AUD/community/$f" -C "$RF" 2>/dev/null || true; done
+rm -f "$RF"/.PKGINFO "$RF"/.SIGN.* "$RF"/.pre-install "$RF"/.post-install \
+    "$RF"/.pre-deinstall "$RF"/.post-upgrade "$RF"/.pre-upgrade
+
+echo "== dropbear NEEDED =="
+aarch64-linux-gnu-readelf -d "$RF/usr/sbin/dropbear" | grep NEEDED || true
+echo "== busybox applets =="
+( set +o pipefail
+  for a in getty ip ifconfig login; do
+      tr '\0' '\n' < "$RF/bin/busybox" | grep -qx "$a" && echo "yes: $a" || echo "no:  $a"
+  done
+  tr '\0' '\n' < "$RF/bin/busybox-extras" | grep -qx udhcpd && echo "yes: extras udhcpd" || echo "no:  extras udhcpd"
+)
+ls -la "$RF/usr/lib/libskarnet.so.2.16" "$RF/usr/lib/libutmps.so.0.1"
+
+cp -a "$OVL"/. "$RF"/
+sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" "$RF/etc/motd" "$RF/etc/nova-ui.conf" \
+    "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join" \
+    "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio" \
+    "$RF/etc/wpa_supplicant.conf" 2>/dev/null || true
+chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio"
+
+# dbus-daemon drops to the messagebus user; BlueZ policy uses group bluetooth
+grep -q '^messagebus:' "$RF/etc/group" || echo 'messagebus:x:100:' >> "$RF/etc/group"
+grep -q '^bluetooth:' "$RF/etc/group" || echo 'bluetooth:x:101:' >> "$RF/etc/group"
+grep -q '^messagebus:' "$RF/etc/passwd" || \
+    echo 'messagebus:x:100:100:messagebus:/dev/null:/sbin/nologin' >> "$RF/etc/passwd"
+[ -s "$RF/etc/machine-id" ] || openssl rand -hex 16 > "$RF/etc/machine-id"
+
+# WLAN firmware + config from the stock dump; icnss/qcacld are built into the kernel
+FWSRC=/mnt/d/os-system/Homo-OS/out/stock-firmware
+if [ -d "$FWSRC/vendor/firmware_mnt/image" ]; then
+    mkdir -p "$RF/lib/firmware" "$RF/etc/wifi" "$RF/vendor/etc/wifi"
+    cp -a "$FWSRC/vendor/firmware_mnt/image/wlanmdsp.mbn" "$RF/lib/firmware/"
+    cp -a "$FWSRC"/vendor/firmware_mnt/image/bdwlan.* "$RF/lib/firmware/"
+    cp -a "$FWSRC/etc/wifi/WCNSS_qcom_cfg.ini" "$RF/etc/wifi/"
+    cp -a "$FWSRC/etc/wifi/WCNSS_qcom_cfg.ini" "$RF/vendor/etc/wifi/"
+    # qcacld looks for wlan/qca_cld/WCNSS_qcom_cfg.ini under firmware_class.path
+    mkdir -p "$RF/lib/firmware/wlan/qca_cld"
+    cp -a "$FWSRC/etc/wifi/WCNSS_qcom_cfg.ini" "$RF/lib/firmware/wlan/qca_cld/"
+    sed -i 's/\r$//' "$RF/etc/wifi/WCNSS_qcom_cfg.ini" "$RF/vendor/etc/wifi/WCNSS_qcom_cfg.ini" \
+        "$RF/lib/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini"
+    # firmware_class.path is /vendor/firmware, point it at the files above
+    ln -sfn ../lib/firmware "$RF/vendor/firmware"
+    # ADSP (lpass) firmware; the kernel boots it only when /dev/subsys_adsp is
+    # opened by a client, so this just makes the image self-contained
+    cp -a "$FWSRC"/vendor/firmware_mnt/image/adsp.* "$RF/lib/firmware/"
+else
+    echo "warning: stock firmware dump not found, WLAN will not start"
+fi
+
+# graphical launcher (direct DRM/KMS) + GPT helper for the userdata store
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -o "$RF/usr/bin/nova-launcher" \
+    /mnt/d/os-system/LinuxViolet/tools/launcher/launcher.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c
+install -m 0755 /root/build/gptnames-aarch64 "$RF/usr/bin/gptnames"
+
+# QEAF native ABI v6 runtime + .qeapp/.vqea installer
+bash /mnt/d/os-system/LinuxViolet/tools/qeaf/build.sh "$RF/usr/bin/qeaf-run"
+install -m 0755 /mnt/d/os-system/LinuxViolet/rootfs-overlay/usr/bin/qeaf-install \
+    "$RF/usr/bin/qeaf-install"
+
+# MTP responder (USB file transfer over FunctionFS)
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -o "$RF/usr/bin/mtp-responder" \
+    /mnt/d/os-system/LinuxViolet/tools/mtp/mtp-responder.c
+
+# Bluetooth HCI attach helper
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -o "$RF/usr/bin/btattach" \
+    /mnt/d/os-system/LinuxViolet/tools/bt/btattach.c
+
+# Bluetooth HAL diagnostics (raw HCI socket, no BlueZ/D-Bus)
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -o "$RF/usr/bin/bt_diag" \
+    /mnt/d/os-system/LinuxViolet/tools/bt/hal/bt_diag.c \
+    /mnt/d/os-system/LinuxViolet/tools/bt/hal/qeaf_bt_hal.c
+
+# web browser app (Qeafbrowser engine port + nova-ui front-end)
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -o "$RF/usr/bin/nova-browser" \
+    /mnt/d/os-system/LinuxViolet/tools/browser/main.c \
+    /mnt/d/os-system/LinuxViolet/tools/browser/wml.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c
+
+# Wi-Fi userland: QRTR stack, WLFW BDF/cal client, wpa_supplicant + iw
+for b in qrtr-ns rmtfs tqftpserv pd-mapper wlfwprobe; do
+    install -m 0755 "/mnt/d/os-system/LinuxViolet/out/$b" "$RF/usr/bin/$b"
+done
+WPKG=/root/build/wlan-pkgs
+install -m 0755 "$WPKG/wproot/sbin/wpa_supplicant" "$RF/sbin/wpa_supplicant"
+install -m 0755 "$WPKG/wproot/sbin/wpa_cli" "$RF/sbin/wpa_cli"
+install -m 0755 "$WPKG/wproot/sbin/wpa_passphrase" "$RF/sbin/wpa_passphrase"
+install -m 0755 "$WPKG/wproot/usr/sbin/iw" "$RF/usr/sbin/iw"
+mkdir -p "$RF/usr/lib" "$RF/lib/firmware"
+for l in libnl-3.so.200 libnl-genl-3.so.200 libpcsclite.so.1 \
+         libpcsclite_real.so.1 libdbus-1.so.3 libssl.so.3 libcrypto.so.3; do
+    cp -L "$WPKG/wproot/usr/lib/$l" "$RF/usr/lib/$l"
+done
+cp -L "$WPKG/wproot/lib/firmware/regulatory.db" "$RF/lib/firmware/"
+cp -L "$WPKG/wproot/lib/firmware/regulatory.db.p7s" "$RF/lib/firmware/"
+chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join"
+
+printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
+for t in init usr/bin/nova-launcher usr/bin/gptnames usr/bin/qeaf-run usr/bin/qeaf-install \
+         usr/bin/mtp-responder usr/bin/nova-browser usr/bin/btattach usr/bin/bt_diag \
+         usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
+         usr/bin/dbus-daemon usr/bin/dbus-uuidgen \
+         usr/bin/bluealsad usr/bin/mpg123 usr/bin/aplay usr/bin/tinymix \
+         usr/lib/libasound.so.2 usr/lib/alsa-lib/libasound_module_pcm_bluealsa.so \
+         usr/bin/audio-probe usr/bin/bt-audio \
+         usr/bin/wifi-up.sh usr/bin/wifi-join \
+         usr/bin/wlfwprobe sbin/wpa_supplicant usr/sbin/iw; do
+    [ -x "$RF/$t" ] || { echo "missing: $t"; exit 1; }
+done
+HASH=$(openssl passwd -6 novalinux)
+sed -i "s|^root:[^:]*:|root:$HASH:|" "$RF/etc/shadow"
+grep '^root:' "$RF/etc/shadow"
+mkdir -p "$RF/etc/dropbear" "$RF/proc" "$RF/sys" "$RF/dev" "$RF/tmp" "$RF/run"
+ln -sf ../usr/lib/libz.so.1 "$RF/lib/libz.so.1"
+ln -sf ../usr/lib/libutmps.so.0.1 "$RF/lib/libutmps.so.0.1"
+ls -la "$RF/lib/libz.so.1" "$RF/lib/libutmps.so.0.1"
+
+cd "$RF"
+find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 > "$OUT"
+ls -la "$OUT"

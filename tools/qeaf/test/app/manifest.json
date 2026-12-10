@@ -1,0 +1,25 @@
+{
+  "abi_version": 6,
+  "architecture": [
+    "arm64"
+  ],
+  "author": "QEAF SDK",
+  "dependencies": [],
+  "description": "Native QEAF v6 Material Design app on NovaLinux",
+  "entry": "native/arm64/app.qen",
+  "font": "google-sans-flex",
+  "format": "qeapp",
+  "format_version": 2,
+  "icon": "assets/icon.rgba",
+  "id": "org.novalinux.hello",
+  "min_os": "0.2.0",
+  "name": "Hello QEAF",
+  "permissions": [
+    "ui.display",
+    "input.receive"
+  ],
+  "publisher": "NovaLinux",
+  "runtime": "native",
+  "signature": null,
+  "version": "1.0.0"
+}

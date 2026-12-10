@@ -1,0 +1,364 @@
+/* QEAF native ABI v6 host: canvas drawing + v6 function table. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "nova-ui.h"
+#include "qeaf_host.h"
+#include "font8x8.h"
+
+static uint16_t g_canvas[QEAF_CANVAS_W * QEAF_CANVAS_H];
+static uint32_t g_granted;
+static char g_dir[512];
+
+/* ---------- raw canvas primitives (RGB565) ---------- */
+
+static void cfill(int x, int y, int w, int h, uint16_t color)
+{
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x >= QEAF_CANVAS_W || y >= QEAF_CANVAS_H) return;
+    if (x + w > QEAF_CANVAS_W) w = QEAF_CANVAS_W - x;
+    if (y + h > QEAF_CANVAS_H) h = QEAF_CANVAS_H - y;
+    if (w <= 0 || h <= 0) return;
+    for (int j = 0; j < h; j++) {
+        uint16_t *row = g_canvas + (size_t)(y + j) * QEAF_CANVAS_W + x;
+        for (int i = 0; i < w; i++) row[i] = color;
+    }
+}
+
+static void crounded(int x, int y, int w, int h, int radius, uint16_t color)
+{
+    if (w <= 0 || h <= 0) return;
+    if (radius <= 0) { cfill(x, y, w, h, color); return; }
+    for (int py = y; py < y + h; py++) {
+        int left = 0, right = 0;
+        if (qeaf_rounded_rect_row(x, y, w, h, radius, py, &left, &right) != 0)
+            continue;
+        cfill(left, py, right - left, 1, color);
+    }
+}
+
+static void cglyph(int x, int y, int scale, const unsigned char *g,
+                   uint16_t fg, int bold)
+{
+    for (int row = 0; row < 8; row++) {
+        unsigned bits = g[row];
+        for (int col = 0; col < 8; col++) {
+            if (!(bits & (0x80u >> col))) continue;
+            cfill(x + col * scale, y + row * scale, scale, scale, fg);
+            if (bold) cfill(x + col * scale + 1, y + row * scale, scale, scale, fg);
+        }
+    }
+}
+
+/* Draws one line of text; has_bg fills every 8x8*scale cell with bg first so
+ * a redraw cannot ghost over the previous frame. Non-printable bytes render
+ * as '?', matching qeaf_text_metrics_compute() counting them as one cell. */
+static int text_core(int x, int y, const char *s, uint32_t size_px,
+                     uint32_t weight, uint16_t fg, int has_bg, uint16_t bg)
+{
+    if (s == NULL) return -1;
+    if (weight > QEAF_TEXT_WEIGHT_BOLD) return -1;
+    if (!(g_granted & QEAF_PERM_UI_DISPLAY)) return -1;
+    uint32_t scale = size_px / 8u;
+    if (scale == 0u) scale = 1u;
+    int adv = (int)(8u * scale);
+    int cx = x;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        if (c < 32 || c > 126) c = '?';
+        if (has_bg) cfill(cx, y, adv, adv, bg);
+        cglyph(cx, y, (int)scale, qeaf_font8x8[c - 32], fg,
+               weight == QEAF_TEXT_WEIGHT_BOLD);
+        cx += adv;
+    }
+    return 0;
+}
+
+/* ---------- permissions ---------- */
+
+static char *read_whole(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n <= 0 || n > (1 << 20)) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = malloc((size_t)n + 1);
+    if (buf == NULL) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    buf[got] = 0;
+    if (len) *len = got;
+    return buf;
+}
+
+uint32_t qeaf_host_permissions(const char *app_dir)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/manifest.json", app_dir);
+    uint32_t mask = 0;
+    size_t len = 0;
+    char *json = read_whole(path, &len);
+    if (json != NULL) {
+        char *key = strstr(json, "\"permissions\"");
+        char *open = key ? strchr(key, '[') : NULL;
+        char *close = open ? strchr(open, ']') : NULL;
+        if (open && close && close > open) {
+            char *p = open;
+            while ((p = strchr(p, '"')) != NULL && p < close) {
+                char *q = strchr(p + 1, '"');
+                if (q == NULL || q >= close) break;
+                char name[64];
+                size_t n = (size_t)(q - p - 1);
+                if (n >= sizeof(name)) n = sizeof(name) - 1;
+                memcpy(name, p + 1, n);
+                name[n] = 0;
+                mask |= qeaf_permission_bit(name);
+                p = q + 1;
+            }
+        }
+        free(json);
+    }
+    if (mask == 0)
+        mask = QEAF_PERM_UI_DISPLAY | QEAF_PERM_INPUT_RECEIVE;
+    return mask;
+}
+
+/* ---------- state ---------- */
+
+void qeaf_host_clear(void)
+{
+    memset(g_canvas, 0, sizeof(g_canvas));
+}
+
+void qeaf_host_init(const char *app_dir, uint32_t granted)
+{
+    snprintf(g_dir, sizeof(g_dir), "%s", app_dir ? app_dir : ".");
+    g_granted = granted;
+    qeaf_host_clear();
+}
+
+/* ---------- v6 function table ---------- */
+
+static void QEAF_APP_CALL api_log_utf8(const char *message)
+{
+    fprintf(stderr, "[app] %s\n", message ? message : "(null)");
+}
+
+static int QEAF_APP_CALL api_draw_text(int x, int y, const char *utf8)
+{
+    return text_core(x, y, utf8, QEAF_TEXT_SIZE_BODY, QEAF_TEXT_WEIGHT_REGULAR,
+                     0xFFFF, 0, 0);
+}
+
+static int QEAF_APP_CALL api_request_permission(const char *permission)
+{
+    uint32_t bit = qeaf_permission_bit(permission);
+    int ok = bit != 0u && (g_granted & bit) != 0u;
+    fprintf(stderr, "[app] permission %s: %s\n", permission ? permission : "(null)",
+            ok ? "granted" : "denied");
+    return ok ? 1 : 0;
+}
+
+static int sandbox_path(const char *path, char *out, size_t out_len)
+{
+    if (path == NULL || path[0] == 0 || path[0] == '/') return -1;
+    if (strstr(path, "..") != NULL) return -1;
+    size_t dl = strlen(g_dir), pl = strlen(path);
+    if (dl + pl + 2 > out_len) return -1;
+    memcpy(out, g_dir, dl);
+    out[dl] = '/';
+    memcpy(out + dl + 1, path, pl + 1);
+    return 0;
+}
+
+static int QEAF_APP_CALL api_read_file(const char *path, void **out, size_t *size)
+{
+    if (out == NULL || size == NULL) return -1;
+    *out = NULL;
+    *size = 0;
+    if (!(g_granted & QEAF_PERM_STORAGE_READ)) return -1;
+    char real[700];
+    if (sandbox_path(path, real, sizeof(real)) != 0) return -1;
+    size_t len = 0;
+    char *buf = read_whole(real, &len);
+    if (buf == NULL) return -1;
+    *out = buf;
+    *size = len;
+    return 0;
+}
+
+static void QEAF_APP_CALL api_free(void *ptr)
+{
+    free(ptr);
+}
+
+static int QEAF_APP_CALL api_blit_pixels(int x, int y, int w, int h, int stride,
+                                         const uint16_t *rgb565)
+{
+    if (rgb565 == NULL || w <= 0 || h <= 0 || stride < w) return -1;
+    if (!(g_granted & QEAF_PERM_UI_DISPLAY)) return -1;
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > QEAF_CANVAS_W) x1 = QEAF_CANVAS_W;
+    if (y1 > QEAF_CANVAS_H) y1 = QEAF_CANVAS_H;
+    for (int j = y0; j < y1; j++) {
+        const uint16_t *src = rgb565 + (size_t)(j - y) * (size_t)stride + (x0 - x);
+        uint16_t *dst = g_canvas + (size_t)j * QEAF_CANVAS_W + x0;
+        memcpy(dst, src, (size_t)(x1 - x0) * sizeof(uint16_t));
+    }
+    return 0;
+}
+
+static int QEAF_APP_CALL api_read_file_part(const char *path, uint32_t offset,
+                                            size_t size, void *out)
+{
+    if (out == NULL) return -1;
+    if (!(g_granted & QEAF_PERM_STORAGE_READ)) return -1;
+    char real[700];
+    if (sandbox_path(path, real, sizeof(real)) != 0) return -1;
+    FILE *f = fopen(real, "rb");
+    if (f == NULL) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long len = ftell(f);
+    if (len < 0 || (uint64_t)offset + size > (uint64_t)len) { fclose(f); return -1; }
+    if (fseek(f, (long)offset, SEEK_SET) != 0) { fclose(f); return -1; }
+    size_t got = fread(out, 1, size, f);
+    fclose(f);
+    return got == size ? 0 : -1;
+}
+
+static int QEAF_APP_CALL api_draw_text_weighted(int x, int y, const char *utf8,
+                                                uint32_t weight)
+{
+    return text_core(x, y, utf8, QEAF_TEXT_SIZE_BODY, weight, 0xFFFF, 0, 0);
+}
+
+static int QEAF_APP_CALL api_layout_split_weighted(int x, int y, int w, int h,
+                                                  uint32_t axis,
+                                                  const uint32_t *weights,
+                                                  uint32_t n, uint32_t gap,
+                                                  qeaf_rect_t *out)
+{
+    return qeaf_layout_split_rect(x, y, w, h, axis, weights, n, gap, out);
+}
+
+static int QEAF_APP_CALL api_measure_text(const char *utf8, uint32_t size_px,
+                                          qeaf_text_metrics_t *out)
+{
+    return qeaf_text_metrics_compute(utf8, size_px, out);
+}
+
+static int QEAF_APP_CALL api_draw_text_ex(int x, int y, const char *utf8,
+                                          uint32_t size_px, uint32_t weight,
+                                          uint16_t fg, uint16_t bg)
+{
+    return text_core(x, y, utf8, size_px, weight, fg, 1, bg);
+}
+
+static int QEAF_APP_CALL api_fill_rounded_rect(int x, int y, int w, int h,
+                                               int radius, uint16_t color)
+{
+    if (!(g_granted & QEAF_PERM_UI_DISPLAY)) return -1;
+    if (w <= 0 || h <= 0) return -1;
+    crounded(x, y, w, h, radius, color);
+    return 0;
+}
+
+static int QEAF_APP_CALL api_draw_elevation(int x, int y, int w, int h,
+                                            int radius, uint32_t level)
+{
+    if (!(g_granted & QEAF_PERM_UI_DISPLAY)) return -1;
+    if (level > QEAF_ELEVATION_HIGH) return -1;
+    static const uint16_t shade[4] = { 0x0000, 0x18E3, 0x2104, 0x2945 };
+    for (uint32_t i = 1; i <= level; i++) {
+        int off = (int)(3u * (level - i + 1u));
+        crounded(x - off / 2, y + off / 2, w + off, h, radius + off,
+                 shade[level - i + 1u]);
+    }
+    return 0;
+}
+
+static const qeaf_app_api_v6 g_api = {
+    sizeof(qeaf_app_api_v6),
+    VQEAF_APP_API_V6_VERSION,
+    api_log_utf8,
+    api_draw_text,
+    api_request_permission,
+    api_read_file,
+    api_free,
+    api_blit_pixels,
+    api_read_file_part,
+    api_draw_text_weighted,
+    api_layout_split_weighted,
+    api_measure_text,
+    api_draw_text_ex,
+    api_fill_rounded_rect,
+    api_draw_elevation,
+};
+
+const qeaf_app_api_v6 *qeaf_host_api(void)
+{
+    return &g_api;
+}
+
+/* ---------- presentation ---------- */
+
+void qeaf_host_present(void)
+{
+    const struct nv_fb *fb = nv_fb();
+    if (fb == NULL || fb->mem == NULL || fb->w <= 0 || fb->h <= 0) return;
+    for (int dy = 0; dy < fb->h; dy++) {
+        int sy = (int)((int64_t)dy * QEAF_CANVAS_H / fb->h);
+        if (sy >= QEAF_CANVAS_H) sy = QEAF_CANVAS_H - 1;
+        const uint16_t *src = g_canvas + (size_t)sy * QEAF_CANVAS_W;
+        uint8_t *row = fb->mem + (size_t)dy * fb->stride;
+        if (fb->rgb565) {
+            uint16_t *dst = (uint16_t *)row;
+            for (int dx = 0; dx < fb->w; dx++) {
+                int sx = (int)((int64_t)dx * QEAF_CANVAS_W / fb->w);
+                if (sx >= QEAF_CANVAS_W) sx = QEAF_CANVAS_W - 1;
+                dst[dx] = src[sx];
+            }
+        } else {
+            uint32_t *dst = (uint32_t *)row;
+            for (int dx = 0; dx < fb->w; dx++) {
+                int sx = (int)((int64_t)dx * QEAF_CANVAS_W / fb->w);
+                if (sx >= QEAF_CANVAS_W) sx = QEAF_CANVAS_W - 1;
+                uint16_t v = src[sx];
+                uint32_t r5 = (v >> 11) & 0x1F, g6 = (v >> 5) & 0x3F, b5 = v & 0x1F;
+                uint32_t r8 = (r5 << 3) | (r5 >> 2);
+                uint32_t g8 = (g6 << 2) | (g6 >> 4);
+                uint32_t b8 = (b5 << 3) | (b5 >> 2);
+                dst[dx] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
+            }
+        }
+    }
+    nv_present();
+}
+
+int qeaf_host_snapshot(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return -1;
+    fprintf(f, "P6\n%d %d\n255\n", QEAF_CANVAS_W, QEAF_CANVAS_H);
+    uint8_t row[QEAF_CANVAS_W * 3];
+    for (int y = 0; y < QEAF_CANVAS_H; y++) {
+        const uint16_t *src = g_canvas + (size_t)y * QEAF_CANVAS_W;
+        for (int x = 0; x < QEAF_CANVAS_W; x++) {
+            uint16_t v = src[x];
+            uint32_t r5 = (v >> 11) & 0x1F, g6 = (v >> 5) & 0x3F, b5 = v & 0x1F;
+            row[x * 3 + 0] = (uint8_t)(((r5 << 3) | (r5 >> 2)) & 0xFF);
+            row[x * 3 + 1] = (uint8_t)(((g6 << 2) | (g6 >> 4)) & 0xFF);
+            row[x * 3 + 2] = (uint8_t)(((b5 << 3) | (b5 >> 2)) & 0xFF);
+        }
+        fwrite(row, 1, sizeof(row), f);
+    }
+    fclose(f);
+    return 0;
+}
