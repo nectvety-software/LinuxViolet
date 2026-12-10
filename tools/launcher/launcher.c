@@ -5281,6 +5281,9 @@ static void draw_current(int tick)
 	case SCR_APPINFO: draw_appinfo(); break;
 	case SCR_WIFI: draw_wifi(); break;
 	}
+	/* screens that do not draw the keyboard themselves (Home and Wi-Fi do) */
+	if (kb_open && screen != SCR_HOME && screen != SCR_WIFI)
+		draw_keyboard();
 	debug_frame();
 	need_redraw = 0;
 }
