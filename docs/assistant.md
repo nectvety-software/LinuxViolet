@@ -1,5 +1,16 @@
 # Trợ lý AI local (Assistant)
 
+## Giới hạn dung lượng ROM và chỗ đặt model
+
+- Boot partition của violet chỉ **64 MiB** (image ROM hiện ~48 MB). Model AI
+  **không thể** nhét vào ROM image.
+- Model đặt trên **userdata** (`/opt/model/`), phân vùng 58 GB - sống qua
+  mọi lần flash ROM.
+- Model Q2_K hiện dùng:
+  `DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q2_K.gguf` (~1,96 GB) - vừa
+  RAM 5,7 GB của điện thoại (khác với bản BF16 8,2 GB không chạy nổi).
+- Runtime: `llama.cpp` build aarch64 static, cài trong rootfs.
+
 ## Kiến trúc
 
 ```
