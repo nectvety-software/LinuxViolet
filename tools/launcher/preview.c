@@ -15,9 +15,22 @@
 
 #define PW 1080
 #define PH 2340
+#define MAXD 2340
 
-static uint32_t canvas[PH][PW];
+static uint32_t canvas[MAXD][MAXD];
 static struct nv_fb mock_fb = { .w = PW, .h = PH, .bpp = 32, .stride = PW * 4 };
+
+static int mock_rot;
+int nv_rotation(void) { return mock_rot; }
+void nv_set_rotation(int deg)
+{
+	mock_rot = ((deg % 360) + 360) % 360;
+	int landscape = mock_rot == 90 || mock_rot == 270;
+	mock_fb.w = landscape ? PH : PW;
+	mock_fb.h = landscape ? PW : PH;
+	mock_fb.stride = mock_fb.w * 4;
+}
+void nv_touch_map(int *x, int *y) { (void)x; (void)y; }
 
 const struct nv_fb *nv_fb(void) { return &mock_fb; }
 void nv_present(void) {}
@@ -26,8 +39,8 @@ void nv_fill(int x, int y, int w, int h, uint32_t rgb)
 {
 	if (x < 0) { w += x; x = 0; }
 	if (y < 0) { h += y; y = 0; }
-	if (x + w > PW) w = PW - x;
-	if (y + h > PH) h = PH - y;
+	if (x + w > mock_fb.w) w = mock_fb.w - x;
+	if (y + h > mock_fb.h) h = mock_fb.h - y;
 	if (w <= 0 || h <= 0)
 		return;
 	for (int j = 0; j < h; j++)
@@ -55,8 +68,8 @@ void nv_blit_rgb(int x, int y, int w, int h, const uint8_t *rgb, int sw, int sh,
 	if (y1 > cy + ch) y1 = cy + ch;
 	if (x0 < 0) x0 = 0;
 	if (y0 < 0) y0 = 0;
-	if (x1 > PW) x1 = PW;
-	if (y1 > PH) y1 = PH;
+	if (x1 > mock_fb.w) x1 = mock_fb.w;
+	if (y1 > mock_fb.h) y1 = mock_fb.h;
 	for (int yy = y0; yy < y1; yy++) {
 		int sy = (int)((long)(yy - y) * sh / h);
 		const uint8_t *srow = rgb + (size_t)sy * sw * 3;
@@ -91,7 +104,7 @@ void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
 
 void nv_text_center(int y, int s, uint32_t rgb, const char *str)
 {
-	int x = (PW - nv_textw(s, str)) / 2;
+	int x = (mock_fb.w - nv_textw(s, str)) / 2;
 	if (x < 0) x = 0;
 	nv_text(x, y, s, rgb, str);
 }
@@ -127,9 +140,9 @@ static void dump(const char *path)
 {
 	FILE *f = fopen(path, "wb");
 	if (!f) { perror(path); return; }
-	fprintf(f, "P6\n%d %d\n255\n", PW, PH);
-	for (int y = 0; y < PH; y++)
-		for (int x = 0; x < PW; x++) {
+	fprintf(f, "P6\n%d %d\n255\n", mock_fb.w, mock_fb.h);
+	for (int y = 0; y < mock_fb.h; y++)
+		for (int x = 0; x < mock_fb.w; x++) {
 			uint32_t c = canvas[y][x];
 			unsigned char rgb[3] = { (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff };
 			fwrite(rgb, 1, 3, f);
@@ -496,6 +509,8 @@ int main(int argc, char **argv)
 
 	set_item = 10;  /* Battery */
 	screen = SCR_SETTING; draw_current(0); dump("setting_battery.ppm");
+	set_item = 9;   /* Hotspot: entry point to the USB chooser */
+	screen = SCR_SETTING; draw_current(0); dump("setting_hotspot.ppm");
 	set_item = 6;   /* Wi-Fi */
 	screen = SCR_SETTING; draw_current(0); dump("setting_wifi.ppm");
 	set_item = 5;   /* Sleep & display */
@@ -511,5 +526,37 @@ int main(int argc, char **argv)
 	si.bat_cap = 55;
 	snprintf(si.bat_status, sizeof(si.bat_status), "Charging");
 	screen = SCR_HOME; draw_current(0); dump("home_charge.ppm");
+
+	/* "Use USB for" sheet over the home screen */
+	usb_mode = USB_MTP;
+	usb_seen = 1;
+	usb_sheet = 1;
+	screen = SCR_HOME; draw_current(0); dump("usb_sheet.ppm");
+	usb_sheet = 0;
+
+	/* landscape (rotation 90): every reflowed screen */
+	nv_set_rotation(90);
+	layout_init();
+	printf("landscape layout: W=%d H=%d unit=%d col=%d\n",
+	       W(), H(), ui_u, col_w);
+	space = 0; screen = SCR_HOME; draw_current(0); dump("land_home.ppm");
+	space = 1; draw_current(0); dump("land_home_apps.ppm");
+	screen = SCR_SETTINGS; draw_current(0); dump("land_settings.ppm");
+	set_item = 10; screen = SCR_SETTING; draw_current(0);
+	dump("land_setting.ppm");
+	screen = SCR_QUICK; draw_current(0); dump("land_quick.ppm");
+	screen = SCR_LOCK; draw_current(0); dump("land_lock.ppm");
+	snprintf(pin_stored, sizeof(pin_stored), "%s",
+		 "9f2b7c1d4e6a8b0c3d5e7f9a1b2c4d6e8f0a2b4c6d8e0f1a3b5c7d9e1f2a4b6c");
+	lock_len = 2;
+	draw_current(0); dump("land_lock_pin.ppm");
+	pin_stored[0] = 0;
+	lock_len = 0;
+	screen = SCR_RECENTS; draw_current(0); dump("land_recents.ppm");
+	usb_mode = USB_TETHER;
+	usb_seen = 1;
+	usb_sheet = 1;
+	screen = SCR_HOME; draw_current(0); dump("land_usb_sheet.ppm");
+	usb_sheet = 0;
 	return 0;
 }

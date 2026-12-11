@@ -18,11 +18,13 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [camera.md](camera.md) | Ứng dụng camera UVC (`nova-camera`): V4L2 trên `/dev/video*`, preview, chụp JPEG, quay AVI MJPG/YUY2, lưu `/opt/state/DCIM`, build/test và giới hạn |
 | [ui-prompt.md](ui-prompt.md) | Prompt spec ngắn gọn cho việc chỉnh UI launcher bằng AI: lưới bắt buộc, quy tắc code, quy trình kiểm chứng |
 | [qeaf.md](qeaf.md) | Runtime QEAF: định dạng `.qeapp` / `.vqea` / `.vqea-run`, module `.qen`, ABI v6, lifecycle, quyền, installer, công cụ build |
+| [rust-qeapp-prompt.md](rust-qeapp-prompt.md) | Prompt spec tự chứa để tích hợp Rust vào đường build QEAPP: khoảng trống đã đo, ràng buộc ABI v6, bẫy linker/libc, tiêu chí nghiệm thu |
 | [bluetooth.md](bluetooth.md) | Kiến trúc WCN3990 (Wi-Fi + BT), HSUART/regulator/Device Tree, khác biệt mainline vs downstream CAF, BlueZ userspace, trạng thái bring-up thực tế và hướng port |
 | [telephony.md](telephony.md) | SIM/telephony trên SM6150: UIM trong modem baseband, QRTR/QMI, trạng thái đo được trên NovaLinux và hướng hoàn thiện |
 | [audio.md](audio.md) | Âm thanh: ADSP/Bolero/WCD937x/TAS2563, BlueALSA A2DP (nhạc qua Bluetooth), soundcard nội bộ, chẩn đoán và giới hạn ACDB |
 | [http-server.md](http-server.md) | HTTP server `tools/serve.py` phục vụ `out/` (ảnh boot/recovery, store) qua RNDIS: cách chạy, kiểm tra, lỗi thường gặp, prompt mẫu |
 | [http-server-prompt.md](http-server-prompt.md) | Prompt spec ngắn gọn để AI/agent bật và kiểm chứng HTTP server: ràng buộc, tích hợp, định nghĩa hoàn thành |
+| [usb.md](usb.md) | "Use USB for": nhận diện cắm cáp, 3 chế độ charge/MTP/tether, đổi gadget configfs, MTP qua FunctionFS (cây thư mục ảo, không UMS), kiểm chứng và hạn chế |
 | [wifi.md](wifi.md) | Wi-Fi: kiến trúc QRTR/WLFW, chuỗi `wifi-up.sh`, BDF/cal, `icnss`/`qcacld`, `wpa_supplicant`/`wifi-join`, UI launcher, build và xử lý sự cố |
 | [wifi-prompt.md](wifi-prompt.md) | Prompt spec tự chứa để AI/agent duy trì/sửa tính năng Wi-Fi: ràng buộc an toàn, hợp đồng script, checklist kiểm chứng, mẫu báo cáo |
 

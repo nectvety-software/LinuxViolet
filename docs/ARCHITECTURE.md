@@ -37,10 +37,13 @@ Không có thành phần nào trong mục "đích" được coi là đã tồn t
 - **Không có hệ thống service độc lập**: PID 1 khởi động mọi thứ bằng shell;
   Wi-Fi/BT/audio là các tiến trình nền rời.
 - **Mỗi app tự quản lý cửa sổ**: không compositor, không window manager; chỉ
-  một app toàn màn hình tại một thời điểm. Chuyển app do launcher `fork/exec`.
+  một app toàn màn hình tại một thời điểm. Chuyển app do launcher `fork/exec`
+  (không Binder/ATMS); quy trình chi tiết từ chạm icon đến khung hình QEAPP
+  ở [qeaf.md](qeaf.md) mục 6.
 - **UI CPU**: mọi pixel vẽ bằng CPU vào dumb buffer 32bpp; chưa dùng GPU.
-- **QEAF**: module ARM64 freestanding gọi bảng `qeaf_app_api_v6`; quyền mới ở
-  mức runtime (`request_permission`), chưa có kernel/userspace sandbox.
+- **QEAF**: module ARM64 native freestanding (không phải bytecode/VM) gọi
+  bảng `qeaf_app_api_v6`; quyền mới ở mức runtime (`request_permission`),
+  chưa có kernel/userspace sandbox.
 
 ## 2. Kiến trúc đích (to-be)
 

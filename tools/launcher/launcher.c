@@ -45,6 +45,11 @@
 #define DND_FILE    STATE_DIR "/dnd"
 #define TORCH_FILE  STATE_DIR "/torch"
 #define AIR_FILE    STATE_DIR "/airplane"
+#define USB_MODE_FILE STATE_DIR "/usb_mode"
+#define USB_SCRIPT  "/usr/bin/usb-mode"
+
+/* USB data modes, in the order shown by the "Use USB for" sheet */
+enum { USB_CHARGE, USB_MTP, USB_TETHER, USB_MODES };
 
 #define MAX_APPS    48
 #define MAX_STORE   64
@@ -77,6 +82,7 @@ static void screenshot_take(void);
 static void scan_photos(void);
 static void photo_unload(void);
 static void shot_thumb_open(void);
+static void kb_close(void);
 static int tap_x, tap_y;           /* last tap, used as the launch origin */
 
 enum { SCR_HOME, SCR_BUSY, SCR_CONFIRM, SCR_RESULT, SCR_LOCK, SCR_QUICK, SCR_RECENTS, SCR_FILES, SCR_VIEW, SCR_SETTING, SCR_PROMPT, SCR_APPINFO, SCR_SETTINGS, SCR_WIFI, SCR_BROWSER, SCR_MUSIC, SCR_PLAYER, SCR_DRIVES, SCR_ASSIST, SCR_GALLERY, SCR_PHOTO, SCR_OOBE };
@@ -128,6 +134,11 @@ static char recent_ids[MAX_RECENT][32];
 static int nrecent;
 
 static int wifi_avail, bt_avail;
+static int usb_sheet;              /* "Use USB for" sheet on top of the UI */
+static int usb_pending;            /* cable arrived while locked/screen off */
+static int usb_seen;               /* cable present at the last poll */
+static int usb_mode = USB_TETHER;  /* persisted choice, default matches init */
+static int kb_open;                /* on-screen keyboard visible */
 
 /* OOBE (first-boot setup) state; steps below */
 static int oobe_active;
@@ -694,10 +705,15 @@ static int ind_h;        /* home indicator zone, 24 dp */
 
 static int dp(int v) { return v * ui_u; }
 
+/* the panel is 1080x2340; when rotated, W/H swap and the UI reflows */
+static int land(void) { return W() > H(); }
+
 static void layout_init(void)
 {
 	int w = nv_fb()->w > 0 ? nv_fb()->w : 1080;
-	ui_u = w / 360;
+	int h = nv_fb()->h > 0 ? nv_fb()->h : 2340;
+	int short_side = w < h ? w : h;
+	ui_u = short_side / 360;
 	if (ui_u < 1) ui_u = 1;
 	margin = dp(16);
 	gutter = dp(16);
@@ -1219,6 +1235,254 @@ static void trunc_txt(char *dst, size_t dlen, const char *src, int maxpx, int s)
 	snprintf(dst, dlen, "%.*s", maxc, src);
 }
 
+/* ---------- USB data mode ("Use USB for") ----------
+ * The cable leaves the gadget bound, so a PC normally enumerates RNDIS at
+ * boot. Plugging in opens a sheet over the current launcher screen; the
+ * choice is handed to /usr/bin/usb-mode, which rebuilds the configfs gadget
+ * (RNDIS + ACM, FunctionFS MTP, or no functions) and persists the mode.
+ * MTP exposes /opt/storage as a virtual tree; no block device is exported.
+ */
+
+static const char *usb_mode_name(int m)
+{
+	return m == USB_CHARGE ? "charge" : m == USB_MTP ? "mtp" : "tether";
+}
+
+static int usb_cable_present(void)
+{
+	static const char *nodes[] = {
+		"/sys/class/power_supply/usb/present",
+		"/sys/class/power_supply/usb/online",
+		"/sys/class/power_supply/usb_charger/present",
+		"/sys/class/power_supply/charger/online",
+	};
+	for (int i = 0; i < (int)(sizeof(nodes) / sizeof(nodes[0])); i++)
+		if (access(nodes[i], R_OK) == 0 && nv_read_int(nodes[i], 0) > 0)
+			return 1;
+	/* charge-only leaves the UDC unbound, so the charger is the only
+	 * cable signal left; a wall charger also matches (documented). */
+	char st[32] = "";
+	nv_read_str("/sys/class/power_supply/battery/status", st, sizeof(st));
+	if (strstr(st, "Charg") || strstr(st, "Full"))
+		return 1;
+	DIR *d = opendir("/sys/class/udc");
+	if (d) {
+		struct dirent *de;
+		while ((de = readdir(d))) {
+			if (de->d_name[0] == '.')
+				continue;
+			char p[128], s[32] = "";
+			snprintf(p, sizeof(p), "/sys/class/udc/%s/state", de->d_name);
+			if (nv_read_str(p, s, sizeof(s)) == 0 &&
+			    strncmp(s, "not attached", 12) != 0) {
+				closedir(d);
+				return 1;
+			}
+		}
+		closedir(d);
+	}
+	return 0;
+}
+
+static void usb_mode_load(void)
+{
+	char b[16] = "";
+	nv_read_str(USB_MODE_FILE, b, sizeof(b));
+	if (!strcmp(b, "charge"))
+		usb_mode = USB_CHARGE;
+	else if (!strcmp(b, "mtp"))
+		usb_mode = USB_MTP;
+	else
+		usb_mode = USB_TETHER;
+}
+
+/* fork/exec the switch script; close the display and input fds so the
+ * background mtp-responder never inherits DRM master or evdev */
+static void usb_mode_apply(int m)
+{
+	const char *name = usb_mode_name(m);
+	mkdir(STATE_DIR, 0755);
+	FILE *mf = fopen(USB_MODE_FILE, "w");
+	if (mf) {
+		fprintf(mf, "%s\n", name);
+		fclose(mf);
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		for (int fd = 3; fd < 64; fd++)
+			close(fd);
+		int lf = open("/tmp/usb-mode.log",
+			      O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (lf >= 0) {
+			dup2(lf, 1);
+			dup2(lf, 2);
+			if (lf > 2)
+				close(lf);
+		}
+		execl(USB_SCRIPT, "usb-mode", name, (char *)NULL);
+		_exit(127);
+	}
+	int ok = 0;
+	if (pid > 0) {
+		int st = 0;
+		if (waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0)
+			ok = 1;
+	}
+	if (ok) {
+		usb_mode = m;
+		char msg[48];
+		snprintf(msg, sizeof(msg), "USB: %s", m == USB_CHARGE ? "Charge only" :
+			 m == USB_MTP ? "File transfer (MTP)" : "USB tethering");
+		toast(msg);
+	} else {
+		toast("USB mode switch failed");
+	}
+	need_redraw = 1;
+}
+
+struct usb_geo {
+	int x, y, w, h, row_h, rx;
+	int ry[USB_MODES];
+};
+
+static void usb_geo(struct usb_geo *g)
+{
+	int maxw = dp(420);
+	g->w = W() - 2 * margin;
+	if (g->w > maxw)
+		g->w = maxw;
+	g->x = (W() - g->w) / 2;
+	g->row_h = dp(60);
+	g->h = dp(48) + USB_MODES * g->row_h + dp(12);
+	g->y = nav_y() - g->h - dp(8);
+	if (g->y < sb_h)
+		g->y = sb_h + dp(4);
+	g->rx = g->x + g->w - dp(24);
+	for (int i = 0; i < USB_MODES; i++)
+		g->ry[i] = g->y + dp(48) + i * g->row_h;
+}
+
+static void draw_usb_sheet(void)
+{
+	static const char *names[USB_MODES] = {
+		"Charge only", "File transfer", "USB tethering",
+	};
+	static const char *subs[USB_MODES] = {
+		"No data shared with the PC",
+		"Browse storage over MTP",
+		"Share the USB network (SSH)",
+	};
+	static const char *icons[USB_MODES] = { "battery", "files", "hotspot" };
+	static const uint32_t cols[USB_MODES] = { NV_GREEN, NV_ORANGE, NV_BLUE };
+	struct usb_geo g;
+	usb_geo(&g);
+
+	nv_fill(g.x - dp(2), g.y - dp(2), g.w + dp(4), g.h + dp(4), NV_BG);
+	panel(g.x, g.y, g.w, g.h, NV_PANEL, NV_ACCENT);
+	nv_text(g.x + dp(16), g.y + dp(8), 3, NV_TEXT, "Use USB for");
+	nv_text(g.x + dp(16), g.y + dp(28), 2, NV_DIM,
+		"Choose what the PC can access");
+
+	for (int i = 0; i < USB_MODES; i++) {
+		int ry = g.ry[i];
+		int sel = usb_mode == i;
+		int rx = g.x + dp(8), rw = g.w - dp(16);
+		nv_fill(rx, ry, rw, g.row_h, sel ? NV_PANEL2 : NV_PANEL);
+		if (sel)
+			nv_frame(rx, ry, rw, g.row_h, 2, NV_ACCENT);
+		int is = dp(36);
+		app_icon(g.x + dp(16), ry + (g.row_h - is) / 2, is, cols[i], icons[i]);
+		int tx = g.x + dp(16) + is + dp(12);
+		int tw = g.rx - tx - dp(14);
+		char t[64];
+		trunc_txt(t, sizeof(t), names[i], tw, 3);
+		nv_text(tx, ry + dp(10), 3, NV_TEXT, t);
+		trunc_txt(t, sizeof(t), subs[i], tw, 2);
+		nv_text(tx, ry + dp(34), 2, NV_DIM, t);
+		int cy = ry + g.row_h / 2;
+		disc(g.rx, cy, dp(9), sel ? NV_ACCENT : NV_BORDER);
+		disc(g.rx, cy, dp(5), NV_BG);
+	}
+}
+
+static void usb_sheet_open(void)
+{
+	usb_mode_load();
+	if (kb_open)
+		kb_close();
+	usb_pending = 0;
+	usb_sheet = 1;
+	need_redraw = 1;
+}
+
+static void usb_sheet_tap(int x, int y)
+{
+	struct usb_geo g;
+	usb_geo(&g);
+	if (x < g.x || x >= g.x + g.w || y < g.y || y >= g.y + g.h) {
+		usb_sheet = 0;
+		need_redraw = 1;
+		return;
+	}
+	for (int i = 0; i < USB_MODES; i++) {
+		if (y < g.ry[i] || y >= g.ry[i] + g.row_h)
+			continue;
+		usb_sheet = 0;
+		if (i != usb_mode)
+			usb_mode_apply(i);
+		need_redraw = 1;
+		return;
+	}
+}
+
+static void usb_poll(void)
+{
+	static time_t usb_seen_at;
+	static int usb_baseline;
+	time_t now = time(NULL);
+	if (now == usb_seen_at)
+		return;
+	usb_seen_at = now;
+	int present = usb_cable_present();
+	if (!usb_baseline) {
+		/* cable already in at launcher start: not a plug event */
+		usb_baseline = 1;
+		usb_seen = present;
+		return;
+	}
+	if (present && !usb_seen) {
+		usb_seen = 1;
+		if (screen_off || oobe_active || screen == SCR_LOCK ||
+		    screen == SCR_BUSY)
+			usb_pending = 1;
+		else {
+			usb_mode_load();
+			usb_sheet = 1;
+			need_redraw = 1;
+		}
+	} else if (!present) {
+		usb_seen = 0;
+		usb_pending = 0;
+		if (usb_sheet) {
+			usb_sheet = 0;
+			need_redraw = 1;
+		}
+	}
+	if (usb_pending && !screen_off && !oobe_active && screen != SCR_LOCK &&
+	    screen != SCR_BUSY) {
+		usb_pending = 0;
+		usb_mode_load();
+		usb_sheet = 1;
+		need_redraw = 1;
+	}
+	if (usb_sheet && screen == SCR_LOCK) {
+		usb_sheet = 0;
+		usb_pending = 1;
+		need_redraw = 1;
+	}
+}
+
+
 static int is_charging(void)
 {
 	return strstr(si.bat_status, "Charg") != NULL || strstr(si.bat_status, "Full") != NULL;
@@ -1351,27 +1615,49 @@ struct home_geo {
 
 static void home_geo(struct home_geo *g)
 {
-	g->hero_y = sb_h + dp(16);
-	g->date_y = g->hero_y + dp(64);
-	g->net_y = g->date_y + dp(24);
-	g->feat_w = col_span(2);
-	g->feat_x = W() - margin - g->feat_w;
-	g->feat_y = g->hero_y;
-	g->feat_h = dp(104);
-	g->search_y = g->feat_y + g->feat_h + dp(16);
-	g->search_h = dp(36);
-	g->cards_y = g->search_y + g->search_h + dp(16);
-	g->card_w = col_span(2);
-	g->card2_x = col_x(2);
-	g->card_h = dp(130);
-	g->grid_y = sb_h + dp(16);
-	g->cols = 5;
-	g->tile_w = (W() - 2 * margin - 4 * gutter) / 5;
-	g->tile_h = dp(84);
+	if (land()) {
+		/* two columns: clock/date/net + search and the system card on the
+		 * left, media and the calendar on the right */
+		g->hero_y = sb_h + dp(4);
+		g->date_y = g->hero_y + dp(40);
+		g->net_y = g->date_y + dp(20);
+		g->feat_x = col_x(2);
+		g->feat_y = g->hero_y;
+		g->feat_w = col_span(2);
+		g->feat_h = dp(104);
+		g->search_y = g->net_y + dp(22);
+		g->search_h = dp(32);
+		g->cards_y = g->search_y + g->search_h + dp(12);
+		g->card_w = col_span(2);
+		g->card2_x = col_x(2);
+		g->card_h = dp(64);
+		g->grid_y = sb_h + dp(8);
+		g->cols = 6;
+		g->tile_w = (W() - 2 * margin - 5 * gutter) / 6;
+		g->tile_h = dp(64);
+	} else {
+		g->hero_y = sb_h + dp(16);
+		g->date_y = g->hero_y + dp(64);
+		g->net_y = g->date_y + dp(24);
+		g->feat_w = col_span(2);
+		g->feat_x = W() - margin - g->feat_w;
+		g->feat_y = g->hero_y;
+		g->feat_h = dp(104);
+		g->search_y = g->feat_y + g->feat_h + dp(16);
+		g->search_h = dp(36);
+		g->cards_y = g->search_y + g->search_h + dp(16);
+		g->card_w = col_span(2);
+		g->card2_x = col_x(2);
+		g->card_h = dp(130);
+		g->grid_y = sb_h + dp(16);
+		g->cols = 5;
+		g->tile_w = (W() - 2 * margin - 4 * gutter) / 5;
+		g->tile_h = dp(84);
+	}
 	/* keep the dock out of the bottom Home/Recents gesture strip */
 	g->dock_y = H() - nv_gesture_strip_height() - nav_h;
 	g->dock_h = nav_h;
-	g->dots_y = g->dock_y - dp(20);
+	g->dots_y = g->dock_y - dp(16);
 }
 
 static void media_geo(int x, int y, int w, int h, struct media_geo *m)
@@ -1852,6 +2138,7 @@ static const struct set_item settings_items[] = {
 };
 
 static int set_item;
+static int setting_off;   /* vertical scroll of the detail page, px */
 
 static int set_count(void)
 {
@@ -1865,7 +2152,6 @@ static int set_count(void)
  * the Apps space filter.
  */
 
-static int kb_open;
 static char kb_text[160];
 static int kb_len;
 static int kb_shift;
@@ -3016,62 +3302,17 @@ static int apps_hit(const struct home_geo *g, int x, int y)
 	return -1;
 }
 
-/* dashboard space: clock, media widget, search, system/calendar */
-static void draw_space_dash(const struct home_geo *g)
+/* system card: title + CPU/RAM/storage gauges (+ battery row when tall) */
+static void system_card(int x, int y, int w, int h, int compact)
 {
-	time_t t = time(NULL);
-	struct tm tm;
-	localtime_r(&t, &tm);
-	char big[8], date[48];
-	snprintf(big, sizeof(big), "%02d:%02d", tm.tm_hour, tm.tm_min);
-	static const char *wd[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-	static const char *wd_l[] = { "Sunday", "Monday", "Tuesday", "Wednesday",
-				      "Thursday", "Friday", "Saturday" };
-	static const char *mo[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-				    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-	static const char *mo_l[] = { "January", "February", "March", "April", "May",
-				      "June", "July", "August", "September",
-				      "October", "November", "December" };
-	snprintf(date, sizeof(date), "%s, %02d %s %d", wd[tm.tm_wday], tm.tm_mday,
-		 mo[tm.tm_mon], tm.tm_year + 1900);
+	card(x, y, w, h, dp(16), 0x1a1640, 0x0d1030);
+	icon_center(x + dp(6), y + dp(6), dp(20), dp(20), "chip", NV_MAGENTA);
+	nv_text(x + dp(28), y + dp(10), compact ? 2 : 3, NV_TEXT, "System");
+	nv_text_right(x + w - dp(10), y + dp(10), compact ? 2 : 3, NV_DIM, ">");
 
-	nv_text(margin, g->hero_y, 11, NV_TEXT, big);
-	nv_text(margin, g->date_y, 3, NV_DIM, date);
-	int up = strstr(si.net_state, "up") != NULL;
-	char net[96];
-	int nn;
-	if (up && si.net_ip[0])
-		nn = snprintf(net, sizeof(net), "USB %s", si.net_ip);
-	else
-		nn = snprintf(net, sizeof(net), "USB link %s", up ? "up" : "down");
-	if (wifi_link && wifi_ssid[0])
-		snprintf(net + nn, sizeof(net) - nn, "   Wi-Fi %s", wifi_ssid);
-	char tr[96];
-	trunc_txt(tr, sizeof(tr), net, W() - 2 * margin, 2);
-	nv_text(margin, g->net_y, 2, up || wifi_link ? NV_SKY : NV_DIM, tr);
-
-	draw_media(g->feat_x, g->feat_y, g->feat_w, g->feat_h);
-
-	/* search bar: jumps to the apps space */
-	int sh = g->search_h;
-	rrect(margin, g->search_y, W() - 2 * margin, sh, sh / 2, NV_BORDER);
-	rrect(margin + 2, g->search_y + 2, W() - 2 * margin - 4, sh - 4, sh / 2 - 2, NV_PANEL);
-	int scy = g->search_y + sh / 2;
-	icon_blit(margin + dp(12), scy - dp(8), "search", 2, NV_DIM);
-	nv_text(margin + dp(30), scy - 24, 3, NV_DIM, "Search apps, files...");
-	icon_blit(W() - margin - dp(42), scy - dp(8), "mic", 2, NV_DIM);
-	icon_blit(W() - margin - dp(20), scy - dp(8), "scan", 2, NV_DIM);
-
-	/* system card */
-	int cx1 = margin;
-	card(cx1, g->cards_y, g->card_w, g->card_h, dp(16), 0x1a1640, 0x0d1030);
-	icon_center(cx1 + dp(6), g->cards_y + dp(6), dp(20), dp(20), "chip", NV_MAGENTA);
-	nv_text(cx1 + dp(28), g->cards_y + dp(10), 3, NV_TEXT, "System");
-	nv_text_right(cx1 + g->card_w - dp(10), g->cards_y + dp(10), 3, NV_DIM, ">");
-
-	int gd = dp(44);
-	int gx0 = cx1 + (g->card_w - (3 * gd + 2 * dp(8))) / 2;
-	int gy = g->cards_y + dp(34);
+	int gd = compact ? dp(24) : dp(44);
+	int gx0 = x + (w - (3 * gd + 2 * dp(8))) / 2;
+	int gy = y + (compact ? dp(24) : dp(34));
 	int met = si.mem_total_kb > 0
 		? (si.mem_total_kb - si.mem_free_kb) * 100 / si.mem_total_kb : 0;
 	struct statvfs sv;
@@ -3089,30 +3330,93 @@ static void draw_space_dash(const struct home_geo *g)
 		nv_text(gx + (gd - nv_textw(2, glbl[i])) / 2, gy + gd + dp(2), 2,
 			NV_DIM, glbl[i]);
 	}
-	/* battery row */
-	int bry = g->cards_y + g->card_h - dp(24);
+	if (compact)
+		return;
+	int bry = y + h - dp(24);
 	char bat[64];
 	uint32_t bcol = battery_label(bat, sizeof(bat));
-	icon_center(cx1 + dp(6), bry - dp(10), dp(16), dp(16), "battery", bcol);
-	nv_text(cx1 + dp(28), bry - dp(8), 2, bcol, bat);
+	icon_center(x + dp(6), bry - dp(10), dp(16), dp(16), "battery", bcol);
+	nv_text(x + dp(28), bry - dp(8), 2, bcol, bat);
 	if (bat_display() >= 0 && bat_display() <= 15)
-		icon_blit(cx1 + dp(28) + nv_textw(2, bat) + dp(4), bry - dp(10),
+		icon_blit(x + dp(28) + nv_textw(2, bat) + dp(4), bry - dp(10),
 			  "alert", 1, NV_DANGER);
+}
 
-	/* calendar card */
-	int cx2 = g->card2_x;
-	card(cx2, g->cards_y, g->card_w, g->card_h, dp(16), 0x2a1650, 0x150d38);
-	icon_center(cx2 + dp(6), g->cards_y + dp(6), dp(20), dp(20), "calendar", NV_MAGENTA);
-	nv_text(cx2 + dp(28), g->cards_y + dp(10), 3, NV_TEXT, "Today");
-	nv_text_right(cx2 + g->card_w - dp(10), g->cards_y + dp(10), 3, NV_DIM, ">");
-
-	nv_text(cx2 + dp(8), g->cards_y + dp(28), 3, NV_TEXT, wd_l[tm.tm_wday]);
+/* calendar card: weekday + day number (+ month and events when tall) */
+static void calendar_card(int x, int y, int w, int h, int compact)
+{
+	struct tm tm;
+	time_t t = time(NULL);
+	localtime_r(&t, &tm);
+	static const char *wd_l[] = { "Sunday", "Monday", "Tuesday", "Wednesday",
+				      "Thursday", "Friday", "Saturday" };
+	static const char *mo_l[] = { "January", "February", "March", "April", "May",
+				      "June", "July", "August", "September",
+				      "October", "November", "December" };
+	card(x, y, w, h, dp(16), 0x2a1650, 0x150d38);
+	icon_center(x + dp(6), y + dp(6), dp(20), dp(20), "calendar", NV_MAGENTA);
+	nv_text(x + dp(28), y + dp(10), compact ? 2 : 3, NV_TEXT, "Today");
+	nv_text_right(x + w - dp(10), y + dp(10), compact ? 2 : 3, NV_DIM, ">");
 	char day[4];
 	snprintf(day, sizeof(day), "%02d", tm.tm_mday);
-	nv_text(cx2 + dp(8), g->cards_y + dp(42), 9, NV_MAGENTA, day);
-	nv_text(cx2 + dp(8), g->cards_y + dp(96), 3, NV_DIM, mo_l[tm.tm_mon]);
-	nv_fill(cx2 + dp(8), g->cards_y + dp(112), g->card_w - dp(16), 2, NV_BORDER);
-	nv_text(cx2 + dp(8), g->cards_y + dp(118), 2, NV_DIM, "No events");
+	if (compact) {
+		nv_text(x + dp(8), y + dp(22), 2, NV_TEXT, wd_l[tm.tm_wday]);
+		nv_text(x + dp(8), y + dp(34), 4, NV_MAGENTA, day);
+		nv_text(x + dp(8) + nv_textw(4, day) + dp(8), y + dp(48), 3,
+			NV_DIM, mo_l[tm.tm_mon]);
+		return;
+	}
+	nv_text(x + dp(8), y + dp(28), 3, NV_TEXT, wd_l[tm.tm_wday]);
+	nv_text(x + dp(8), y + dp(42), 9, NV_MAGENTA, day);
+	nv_text(x + dp(8), y + dp(96), 3, NV_DIM, mo_l[tm.tm_mon]);
+	nv_fill(x + dp(8), y + dp(112), w - dp(16), 2, NV_BORDER);
+	nv_text(x + dp(8), y + dp(118), 2, NV_DIM, "No events");
+}
+
+/* dashboard space: clock, media widget, search, system/calendar */
+static void draw_space_dash(const struct home_geo *g)
+{
+	time_t t = time(NULL);
+	struct tm tm;
+	localtime_r(&t, &tm);
+	char big[8], date[48];
+	snprintf(big, sizeof(big), "%02d:%02d", tm.tm_hour, tm.tm_min);
+	static const char *wd[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+	static const char *mo[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+				    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+	snprintf(date, sizeof(date), "%s, %02d %s %d", wd[tm.tm_wday], tm.tm_mday,
+		 mo[tm.tm_mon], tm.tm_year + 1900);
+
+	nv_text(margin, g->hero_y, land() ? 7 : 11, NV_TEXT, big);
+	nv_text(margin, g->date_y, 3, NV_DIM, date);
+	int up = strstr(si.net_state, "up") != NULL;
+	char net[96];
+	int nn;
+	if (up && si.net_ip[0])
+		nn = snprintf(net, sizeof(net), "USB %s", si.net_ip);
+	else
+		nn = snprintf(net, sizeof(net), "USB link %s", up ? "up" : "down");
+	if (wifi_link && wifi_ssid[0])
+		snprintf(net + nn, sizeof(net) - nn, "   Wi-Fi %s", wifi_ssid);
+	char tr[96];
+	trunc_txt(tr, sizeof(tr), net, W() - 2 * margin, 2);
+	nv_text(margin, g->net_y, 2, up || wifi_link ? NV_SKY : NV_DIM, tr);
+
+	draw_media(g->feat_x, g->feat_y, g->feat_w, g->feat_h);
+
+	/* search bar: jumps to the apps space (left column in landscape) */
+	int sh = g->search_h;
+	int swid = land() ? col_span(2) : W() - 2 * margin;
+	rrect(margin, g->search_y, swid, sh, sh / 2, NV_BORDER);
+	rrect(margin + 2, g->search_y + 2, swid - 4, sh - 4, sh / 2 - 2, NV_PANEL);
+	int scy = g->search_y + sh / 2;
+	icon_blit(margin + dp(12), scy - dp(8), "search", 2, NV_DIM);
+	nv_text(margin + dp(30), scy - 24, 3, NV_DIM, "Search apps, files...");
+	icon_blit(margin + swid - dp(42), scy - dp(8), "mic", 2, NV_DIM);
+	icon_blit(margin + swid - dp(20), scy - dp(8), "scan", 2, NV_DIM);
+
+	system_card(margin, g->cards_y, g->card_w, g->card_h, land());
+	calendar_card(g->card2_x, g->cards_y, g->card_w, g->card_h, land());
 }
 
 /* apps space: responsive 5-column icon grid over the whole app registry */
@@ -3158,23 +3462,45 @@ static void draw_space_apps(const struct home_geo *g)
 			       kb_text[0] ? "No matches" : "No apps installed");
 }
 
-/* Settings is a standalone screen (an app in PXA terms), not a Home tab. */
+/* Settings is a standalone screen (an app in PXA terms), not a Home tab.
+ * The list is a 4-column grid in landscape so it fits the short screen. */
+static void settings_geo(int i, int *x, int *y, int *w, int *h)
+{
+	if (land()) {
+		const int cols = 4, gap = dp(4), rh = dp(44);
+		int cw = (W() - 2 * margin - 3 * gap) / cols;
+		*x = margin + (i % cols) * (cw + gap);
+		*y = body_y() + dp(16) + (i / cols) * (rh + gap);
+		*w = cw;
+		*h = rh;
+	} else {
+		const int gap = dp(4), rh = dp(50);
+		*x = margin;
+		*y = body_y() + dp(16) + i * (rh + gap);
+		*w = W() - 2 * margin;
+		*h = rh;
+	}
+}
+
 static void draw_settings(void)
 {
 	nv_fill(0, 0, W(), H(), NV_BG);
 	status_bar();
 	app_bar("SETTINGS", "NovaLinux");
-	int rh = dp(50);
-	int y0 = body_y() + dp(16);
 	for (int i = 0; i < set_count(); i++) {
-		int y = y0 + i * (rh + dp(4));
-		panel(margin, y, W() - 2 * margin, rh, NV_PANEL, NV_BORDER);
+		int x, y, w, h;
+		settings_geo(i, &x, &y, &w, &h);
+		panel(x, y, w, h, NV_PANEL, NV_BORDER);
 		int ic = dp(30);
-		app_icon(margin + dp(6), y + (rh - ic) / 2, ic,
+		app_icon(x + dp(6), y + (h - ic) / 2, ic,
 			 settings_items[i].col, settings_items[i].icon);
-		nv_text(margin + dp(44), y + (rh - 48) / 2, 3, NV_TEXT,
-			settings_items[i].label);
-		nv_text_right(W() - margin - dp(8), y + (rh - 48) / 2, 3, NV_DIM, ">");
+		char lbl[64];
+		trunc_txt(lbl, sizeof(lbl), settings_items[i].label,
+			  w - dp(72), land() ? 2 : 3);
+		nv_text(x + dp(44), y + (h - 16 * (land() ? 2 : 3)) / 2,
+			land() ? 2 : 3, NV_TEXT, lbl);
+		nv_text_right(x + w - dp(8), y + (h - 16 * (land() ? 2 : 3)) / 2,
+			land() ? 2 : 3, NV_DIM, ">");
 	}
 	home_indicator();
 
@@ -3368,6 +3694,19 @@ struct pinpad_geo { int x0, y0, bw, bh, gapx, gapy; };
 
 static void pinpad_geo(struct pinpad_geo *g)
 {
+	if (land()) {
+		/* right half: a shorter keypad that fits the landscape height */
+		g->bw = dp(52);
+		g->bh = dp(44);
+		g->gapx = dp(8);
+		g->gapy = dp(6);
+		int kw = 3 * g->bw + 2 * g->gapx;
+		int rx = W() / 2 + dp(24);
+		g->x0 = rx + (W() - margin - rx - kw) / 2;
+		int total = 4 * g->bh + 3 * g->gapy;
+		g->y0 = H() - ind_h - dp(12) - total;
+		return;
+	}
 	g->bw = dp(68);
 	g->bh = dp(60);
 	g->gapx = dp(10);
@@ -3407,17 +3746,22 @@ static int pinpad_hit(const struct pinpad_geo *g, int x, int y)
 	return -3;
 }
 
-static void draw_pin_dots(int y, int filled, int bad)
+static void pin_dots_at(int cx, int y, int filled, int bad)
 {
 	for (int i = 0; i < 4; i++) {
-		int cx = W() / 2 + (i - 2) * dp(34) + dp(17);
+		int x = cx + (i - 2) * dp(34) + dp(17);
 		if (i < filled) {
-			disc(cx, y, dp(8), bad ? NV_DANGER : NV_ACCENT);
+			disc(x, y, dp(8), bad ? NV_DANGER : NV_ACCENT);
 		} else {
-			disc(cx, y, dp(8), NV_PANEL2);
-			disc(cx, y, dp(5), NV_BG);
+			disc(x, y, dp(8), NV_PANEL2);
+			disc(x, y, dp(5), NV_BG);
 		}
 	}
+}
+
+static void draw_pin_dots(int y, int filled, int bad)
+{
+	pin_dots_at(W() / 2, y, filled, bad);
 }
 
 static void draw_result(void)
@@ -3451,31 +3795,63 @@ static void draw_lock(void)
 	static const char *mo[] = { "January", "February", "March", "April", "May", "June",
 				    "July", "August", "September", "October", "November", "December" };
 	snprintf(date, sizeof(date), "%s, %d %s", wd[tm.tm_wday], tm.tm_mday, mo[tm.tm_mon]);
-	int cy = H() * 27 / 100;
-	nv_text_center(cy, 16, NV_TEXT, big);
-	nv_text_center(cy + dp(96), 4, NV_DIM, date);
-
 	char bat[64];
 	uint32_t bcol = battery_label(bat, sizeof(bat));
-	if (bat_display() >= 0)
-		nv_text_center(cy + dp(136), 3, bcol, bat);
-	nv_fill(W() / 2 - dp(40), H() * 52 / 100, dp(80), dp(2),
-		bedtime ? NV_PURPLE : NV_ACCENT);
-	if (pin_stored[0] && !bedtime) {
-		nv_text_center(H() * 47 / 100, 3, NV_DIM, "Enter PIN");
-		int bad = lock_bad && time(NULL) < lock_bad;
-		if (bad)
-			nv_text_center(H() * 47 / 100 + dp(24), 2, NV_DANGER,
-				       "Wrong PIN - try again");
-		draw_pin_dots(H() * 52 / 100, lock_len, bad);
-		struct pinpad_geo pg;
-		pinpad_geo(&pg);
-		draw_pinpad(&pg);
+	int bad = lock_bad && time(NULL) < lock_bad;
+	int show_pin = pin_stored[0] && !bedtime;
+
+	if (land()) {
+		/* clock on the left half, keypad on the right */
+		int lx = W() / 4;
+		int cy = H() * 12 / 100;
+		nv_text(lx - nv_textw(10, big) / 2, cy, 10, NV_TEXT, big);
+		nv_text(lx - nv_textw(3, date) / 2, cy + dp(36), 3, NV_DIM, date);
+		if (bat_display() >= 0)
+			nv_text(lx - nv_textw(2, bat) / 2, cy + dp(62), 2, bcol, bat);
+		int dv = cy + dp(84);
+		nv_fill(lx - dp(40), dv, dp(80), dp(2),
+			bedtime ? NV_PURPLE : NV_ACCENT);
+		if (show_pin) {
+			nv_text(lx - nv_textw(3, "Enter PIN") / 2, dv + dp(12),
+				3, NV_DIM, "Enter PIN");
+			if (bad)
+				nv_text(lx - nv_textw(2, "Wrong PIN - try again") / 2,
+					dv + dp(40), 2, NV_DANGER,
+					"Wrong PIN - try again");
+			pin_dots_at(lx, dv + dp(66), lock_len, bad);
+			struct pinpad_geo pg;
+			pinpad_geo(&pg);
+			draw_pinpad(&pg);
+		} else {
+			const char *m1 = bedtime ? "Good night - tap to wake" : "tap to unlock";
+			const char *m2 = bedtime ? "Bedtime mode" : "NovaLinux";
+			nv_text(lx - nv_textw(3, m1) / 2, dv + dp(20), 3, NV_DIM, m1);
+			nv_text(lx - nv_textw(2, m2) / 2, dv + dp(52), 2,
+				bedtime ? NV_PURPLE : NV_BORDER, m2);
+		}
 	} else {
-		nv_text_center(H() * 55 / 100, 3, NV_DIM,
-			       bedtime ? "Good night - tap to wake" : "tap to unlock");
-		nv_text_center(H() * 60 / 100, 2, bedtime ? NV_PURPLE : NV_BORDER,
-			       bedtime ? "Bedtime mode" : "NovaLinux");
+		int cy = H() * 27 / 100;
+		nv_text_center(cy, 16, NV_TEXT, big);
+		nv_text_center(cy + dp(96), 4, NV_DIM, date);
+		if (bat_display() >= 0)
+			nv_text_center(cy + dp(136), 3, bcol, bat);
+		nv_fill(W() / 2 - dp(40), H() * 52 / 100, dp(80), dp(2),
+			bedtime ? NV_PURPLE : NV_ACCENT);
+		if (show_pin) {
+			nv_text_center(H() * 47 / 100, 3, NV_DIM, "Enter PIN");
+			if (bad)
+				nv_text_center(H() * 47 / 100 + dp(24), 2, NV_DANGER,
+					       "Wrong PIN - try again");
+			draw_pin_dots(H() * 52 / 100, lock_len, bad);
+			struct pinpad_geo pg;
+			pinpad_geo(&pg);
+			draw_pinpad(&pg);
+		} else {
+			nv_text_center(H() * 55 / 100, 3, NV_DIM,
+				       bedtime ? "Good night - tap to wake" : "tap to unlock");
+			nv_text_center(H() * 60 / 100, 2, bedtime ? NV_PURPLE : NV_BORDER,
+				       bedtime ? "Bedtime mode" : "NovaLinux");
+		}
 	}
 	/* a hidden status bar is revealed by the first pull-down */
 	if (bar_reveal) {
@@ -3494,19 +3870,40 @@ static void draw_lock(void)
 #define CC_GAP   dp(16)
 
 struct quick_geo {
+	int land;
 	int y0;
 	int clx, cly, clw;              /* 2x2 connectivity cluster */
 	int bpx, bpy, bpw, bph;         /* brightness pill (vertical) */
 	int volx;                      /* volume pill (same metrics) */
-	int media_y, media_h;          /* now playing */
+	int mx, mw, media_y, media_h;  /* now playing */
 	int cy0, cd, cslot;            /* toggle circles */
 	int info_y;                    /* USB/WLAN status line */
 };
 
 static void quick_geo(struct quick_geo *g)
 {
+	g->land = land();
 	g->y0 = sb_h + dp(16);
 	g->clx = margin;
+	if (g->land) {
+		/* everything in one row of columns: cluster, two vertical
+		 * pills, then now playing filling the remaining width */
+		g->cly = g->y0 + dp(12);
+		g->clw = 2 * CC_D + CC_GAP + 2 * CC_PAD;
+		g->bpw = dp(56);
+		g->bph = g->clw;
+		g->bpx = g->clx + g->clw + dp(20);
+		g->volx = g->bpx + g->bpw + dp(20);
+		g->bpy = g->cly;
+		g->mx = g->volx + g->bpw + dp(20);
+		g->mw = W() - margin - g->mx;
+		g->media_y = g->cly;
+		g->media_h = dp(104);
+		g->cd = dp(44);
+		g->cy0 = g->cly + g->clw + dp(24) + g->cd / 2;
+		g->info_y = g->cy0 + g->cd / 2 + dp(32);
+		return;
+	}
 	g->cly = g->y0 + dp(16);
 	g->clw = col_span(2);
 	g->bpx = col_x(2);
@@ -3514,12 +3911,27 @@ static void quick_geo(struct quick_geo *g)
 	g->bpy = g->cly;
 	g->bpw = col_w;
 	g->bph = g->clw;
+	g->mx = margin;
+	g->mw = W() - 2 * margin;
 	g->media_y = g->cly + g->clw + dp(16);
 	g->media_h = dp(104);
 	g->cd = dp(52);
 	g->cslot = col_w + gutter;
 	g->cy0 = g->media_y + g->media_h + dp(24) + g->cd / 2;
 	g->info_y = g->cy0 + g->cd / 2 + dp(44) + g->cd + dp(8);
+}
+
+/* toggle grid: 4x2 in portrait, a single row of 8 in landscape */
+static void toggle_center(const struct quick_geo *g, int i, int *cx, int *cy)
+{
+	if (g->land) {
+		int slot = (W() - 2 * margin) / 8;
+		*cx = margin + slot / 2 + i * slot;
+		*cy = g->cy0;
+		return;
+	}
+	*cx = margin + col_w / 2 + (i % 4) * g->cslot;
+	*cy = g->cy0 + (i / 4) * (g->cd + dp(4) + 32 + dp(12));
 }
 
 static void cluster_center(const struct quick_geo *g, int i, int *cx, int *cy)
@@ -3594,6 +4006,34 @@ static void quick_slider(int x, int y, int persist)
 		slider_target = 0;
 }
 
+/* circular arrow for the rotate toggle (the icon set has no asset) */
+static void rotate_glyph(int cx, int cy, int d, uint32_t col)
+{
+	static const int ux[24] = { 1000, 966, 866, 707, 500, 259, 0, -259,
+		-500, -707, -866, -966, -1000, -966, -866, -707,
+		-500, -259, 0, 259, 500, 707, 866, 966 };
+	static const int uy[24] = { 0, 259, 500, 707, 866, 966, 1000, 966,
+		866, 707, 500, 259, 0, -259, -500, -707,
+		-866, -966, -1000, -966, -866, -707, -500, -259 };
+	int r = d * 30 / 100;
+	int th = d / 11;
+	if (th < 2) th = 2;
+	/* three-quarter ring, gap at the top */
+	for (int i = 2; i <= 17; i++) {
+		int x = cx + ux[i] * r / 1000;
+		int y = cy + uy[i] * r / 1000;
+		nv_fill(x - th / 2, y - th / 2, th, th, col);
+	}
+	/* arrow head on the right end of the gap, pointing clockwise */
+	int ax = cx + ux[1] * r / 1000;
+	int ay = cy + uy[1] * r / 1000;
+	for (int k = 0; k < th * 3; k += 2) {
+		int hh = th * 2 - k / 2;
+		if (hh <= 0) break;
+		nv_fill(ax - th + k, ay - hh, 2, hh * 2, col);
+	}
+}
+
 /* round toggle with a pixel glyph and a caption */
 static void quick_circle(int cx, int cy, int d, const char *icon,
 			 const char *label, int on, int avail, uint32_t col)
@@ -3601,8 +4041,11 @@ static void quick_circle(int cx, int cy, int d, const char *icon,
 	disc(cx, cy, d / 2, !avail ? NV_BORDER : on ? col : NV_BORDER);
 	disc(cx, cy, d / 2 - dp(3),
 	     on ? lerp_color(col, 0x000000, 72, 100) : NV_PANEL2);
-	icon_center(cx - d / 2, cy - d / 2, d, d, icon,
-		    !avail ? NV_BORDER : on ? col : NV_DIM);
+	uint32_t ic = !avail ? NV_BORDER : on ? col : NV_DIM;
+	if (!strcmp(icon, "rotate"))
+		rotate_glyph(cx, cy, d, ic);
+	else
+		icon_center(cx - d / 2, cy - d / 2, d, d, icon, ic);
 	nv_text(cx - nv_textw(2, label) / 2, cy + d / 2 + dp(4), 2,
 		!avail ? NV_BORDER : NV_DIM, label);
 }
@@ -3674,21 +4117,20 @@ static void draw_quick(void)
 	}
 
 	/* now playing */
-	draw_media(margin, g.media_y, W() - 2 * margin, g.media_h);
+	draw_media(g.mx, g.media_y, g.mw, g.media_h);
 
 	/* round toggles */
 	static const char *ticon[8] = { "bolt", "lock", "store", "power",
-					"files", "recents", "settings", "play" };
+					"files", "recents", "settings", "rotate" };
 	static const char *tlabel[8] = { "Torch", "Lock", "Store", "Power",
-					 "Files", "Recent", "Settings", "Media" };
+					 "Files", "Recent", "Settings", "Rotate" };
 	static const uint32_t tcol[8] = { NV_WARN, NV_BLUE, NV_BLUE, NV_DANGER,
-					  NV_ORANGE, NV_MAGENTA, NV_PURPLE, NV_MAGENTA };
-	int ton[8] = { st_torch, 0, 0, 0, 0, 0, 0, md.playing };
+					  NV_ORANGE, NV_MAGENTA, NV_PURPLE, NV_BLUE };
+	int ton[8] = { st_torch, 0, 0, 0, 0, 0, 0, nv_rotation() != 0 };
 	for (int i = 0; i < 8; i++) {
-		int cx = margin + col_w / 2 + (i % 4) * g.cslot;
-		int cy = g.cy0 + (i / 4) * (g.cd + dp(4) + 32 + dp(12));
-		const char *ic = i == 7 ? (md.playing ? "pause" : "play") : ticon[i];
-		quick_circle(cx, cy, g.cd, ic, tlabel[i], ton[i], 1, tcol[i]);
+		int cx, cy;
+		toggle_center(&g, i, &cx, &cy);
+		quick_circle(cx, cy, g.cd, ticon[i], tlabel[i], ton[i], 1, tcol[i]);
 	}
 
 	/* status lines */
@@ -5307,7 +5749,7 @@ static void draw_setting(void)
 	const struct set_item *it = &settings_items[set_item];
 	app_bar(it->label, NULL);
 	app_back();
-	int y = body_y() + dp(12);
+	int y = body_y() + dp(12) - setting_off;
 	int x = margin, w = W() - 2 * margin;
 	char buf[128];
 
@@ -5491,6 +5933,8 @@ static void draw_setting(void)
 	} else if (!strcmp(it->id, "datetime")) {
 		nav_btn(0, 2, "Timezone", NV_ACCENT, 0);
 		nav_btn(1, 2, "Set clock", NV_BLUE, 0);
+	} else if (!strcmp(it->id, "hotspot")) {
+		nav_btn(0, 1, "USB options", NV_BLUE, 0);
 	}
 	draw_toast(nav_y() - dp(8) - 32);
 	home_indicator();
@@ -6710,6 +7154,8 @@ static void draw_current(int tick)
 	 * frame-old content under DRM double buffering. */
 	if (kb_open && screen != SCR_HOME && screen != SCR_WIFI)
 		draw_keyboard();
+	if (usb_sheet)
+		draw_usb_sheet();
 	draw_shot_chip();
 	nv_present();
 	debug_frame();
@@ -6746,6 +7192,10 @@ static void handle_tap(int x, int y)
 	if (shot_chip_rect(&cx, &cy, &cw, &ch) &&
 	    x >= cx - 2 && x < cx + cw + 2 && y >= cy - 2 && y < cy + ch + 2) {
 		shot_thumb_open();
+		return;
+	}
+	if (usb_sheet) {
+		usb_sheet_tap(x, y);
 		return;
 	}
 	switch (screen) {
@@ -6837,7 +7287,7 @@ static void handle_tap(int x, int y)
 		}
 		/* media controls */
 		struct media_geo mg;
-		media_geo(margin, g.media_y, W() - 2 * margin, g.media_h, &mg);
+		media_geo(g.mx, g.media_y, g.mw, g.media_h, &mg);
 		if (y >= mg.ctrl_y && y < mg.ctrl_y + dp(16)) {
 			for (int i = 0; i < 3; i++) {
 				int bx = mg.ctrl_x + i * dp(20);
@@ -6849,8 +7299,8 @@ static void handle_tap(int x, int y)
 		}
 		/* round toggles */
 		for (int i = 0; i < 8; i++) {
-			int cx = margin + col_w / 2 + (i % 4) * g.cslot;
-			int cy = g.cy0 + (i / 4) * (g.cd + dp(4) + 32 + dp(12));
+			int cx, cy;
+			toggle_center(&g, i, &cx, &cy);
 			int dx = x - cx, dy = y - cy;
 			if (dx * dx + dy * dy > (g.cd / 2) * (g.cd / 2))
 				continue;
@@ -6879,9 +7329,16 @@ static void handle_tap(int x, int y)
 			case 6: /* settings */
 				screen = SCR_SETTINGS;
 				break;
-			case 7: /* media play/pause */
-				media_cmd("toggle");
+			case 7: { /* rotate: 0 -> 90 -> 180 -> 270 */
+				int nr = (nv_rotation() + 90) % 360;
+				nv_set_rotation(nr);
+				layout_init();
+				setting_off = 0;
+				char msg[32];
+				snprintf(msg, sizeof(msg), "Rotation %d", nr);
+				toast(msg);
 				break;
+			}
 			}
 			need_redraw = 1;
 			return;
@@ -6971,12 +7428,12 @@ static void handle_tap(int x, int y)
 		break;
 	}
 	case SCR_SETTINGS: {
-		int rh = dp(50);
-		int y0 = body_y() + dp(16);
 		for (int i = 0; i < set_count(); i++) {
-			int ry = y0 + i * (rh + dp(4));
-			if (y >= ry && y < ry + rh && x >= margin && x < W() - margin) {
+			int sx, sy, sw, sh;
+			settings_geo(i, &sx, &sy, &sw, &sh);
+			if (x >= sx && x < sx + sw && y >= sy && y < sy + sh) {
 				set_item = i;
+				setting_off = 0;
 				if (!strcmp(settings_items[i].id, "wifi")) {
 					wifi_open();
 					return;
@@ -7182,6 +7639,11 @@ static void handle_tap(int x, int y)
 			break;
 		}
 		int bh = nav_h - dp(12), by = nav_y() + dp(6);
+		if (!strcmp(settings_items[set_item].id, "hotspot") &&
+		    y >= by && y < by + bh) {
+			usb_sheet_open();
+			return;
+		}
 		if (!strcmp(settings_items[set_item].id, "sleep") &&
 		    y >= by && y < by + bh) {
 			int bw = (W() - 2 * margin - 2 * gutter) / 3;
@@ -7510,6 +7972,7 @@ static void handle_back(void)
 	}
 	if (screen == SCR_SETTING) {
 		screen = SCR_SETTINGS;
+		setting_off = 0;
 		need_redraw = 1;
 		return;
 	}
@@ -7559,6 +8022,12 @@ static void handle_gesture(int kind)
 {
 	if (kind == NV_GESTURE_NONE)
 		return;
+	if (usb_sheet) {
+		usb_sheet = 0;
+		usb_pending = 0;
+		need_redraw = 1;
+		return;
+	}
 	if (oobe_active) {
 		if (kind == NV_GESTURE_BACK && screen == SCR_OOBE &&
 		    ob_step > OB_WELCOME && ob_step != OB_PIN) {
@@ -7674,6 +8143,14 @@ static void handle_gesture(int kind)
 			if (view_off < 0) view_off = 0;
 			need_redraw = 1;
 		}
+		return;
+	}
+	if (screen == SCR_SETTING &&
+	    (kind == NV_GESTURE_SCROLL_UP || kind == NV_GESTURE_SCROLL_DOWN)) {
+		setting_off += kind == NV_GESTURE_SCROLL_UP ? dp(60) : -dp(60);
+		if (setting_off < 0) setting_off = 0;
+		if (setting_off > dp(400)) setting_off = dp(400);
+		need_redraw = 1;
 		return;
 	}
 	if (screen == SCR_WIFI && !kb_open &&
@@ -7995,6 +8472,7 @@ int main(void)
 	scan_apps();
 	refresh_toggles();
 	dock_load();
+	usb_mode_load();
 
 	if (nv_ui_init() < 0) {
 		fprintf(stderr, "launcher: display init failed\n");
@@ -8108,6 +8586,7 @@ int main(void)
 		debug_poll();
 		ime_poll();
 		media_poll();
+		usb_poll();
 		music_pos_now();
 
 		if (task_type != TASK_NONE)

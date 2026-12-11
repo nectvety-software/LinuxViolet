@@ -10,8 +10,10 @@ lớp UI); double buffer + page flip có chờ vblank sau mỗi lần flip nên 
 Bố cục lấy theo spec lưới mobile tham khảo (4 cột, margin/gutter 16 px,
 status bar 24 px, app bar và bottom nav 56 px):
 
-- **1 dp = `W() / 360` px** → 3 px trên màn 1080. Mọi kích thước đi qua
-  `dp(n)` (hàm) thay vì hằng số px.
+- **1 dp = `min(W,H) / 360` px** → 3 px trên màn 1080. Mọi kích thước đi qua
+  `dp(n)` (hàm) thay vì hằng số px. Khi xoay ngang (W=2340, H=1080) dp vẫn
+  là 3 px nên UI không phình to; các màn hình chính reflow theo `land()`
+  (xem mục 14).
 - Lưới **4 cột** cho nội dung, kiểu stretch: `margin = gutter = 16 dp` (48 px),
   `col_w = (W - 2·margin - 3·gutter) / 4 = 210 px` (70 dp).
   - `col_x(i)` = x của cột `i` (0..3): 48, 306, 564, 822.
@@ -80,8 +82,15 @@ chấm chỉ báo riêng phía trên dock:
 | `HOME` — space 0 (dashboard) | Wallpaper gradient; đồng hồ lớn (cỡ 11) + ngày + dòng USB link; widget **Now Playing**; search bar; card **System** (gauge CPU/RAM/Storage + pin), card **Today** (lịch) | Chạm status bar mở Control Center, chạm search bar mở bàn phím lọc app, nút media prev/toggle/next |
 | `HOME` — space 1 (apps) | Lưới icon 5 cột cuộn dọc: shortcut hệ thống (Phone, Messages, Camera, Gallery, Browser, Settings, Files, Music, Recent) rồi app đã cài; dock ở đáy; khi bàn phím mở có ô lọc phía trên | Chạm để chạy; vuốt dọc để cuộn; **giữ 500 ms** icon để kéo vào dock |
 | `SETTINGS` | Danh sách cài đặt chung: About device, Software update, Storage, Language, Date & time, Sleep & display, Wi-Fi, Bluetooth, Mobile network, Hotspot, Battery | Chạm một mục để mở chi tiết (`SETTING`) |
-| `SETTING` | Chi tiết một mục với dữ liệu thật (kernel/hostname/uptime, dung lượng, IP, pin, ...) | Mũi tên **Back trên title bar** (56 px, kiểu Material `arrow_back`); không còn nút Back ở đáy |
+| `SETTING` | Chi tiết một mục với dữ liệu thật (kernel/hostname/uptime, dung lượng, IP, pin, ...) | Mũi tên **Back trên title bar** (56 px, kiểu Material `arrow_back`); không còn nút Back ở đáy; trang **Hotspot** có nút đáy **USB options** mở sheet "Use USB for" |
 | `WIFI` | Bộ chọn mạng: thẻ trạng thái (SSID, IP, cường độ), danh sách AP quét được (Open/Secured, băng tần, dBm) và sheet nhập mật khẩu dùng bàn phím ảo | Chạm AP để nối; Enter nối, Hide huỷ; nút Scan; Back bằng mũi tên trên title bar |
+
+Ngoài các `SCR_*` còn có **sheet overlay "Use USB for"** (`draw_usb_sheet`):
+tiêu đề + phụ đề, 3 hàng radio **Charge only** (không chia sẻ dữ liệu),
+**File transfer** (MTP qua FunctionFS), **USB tethering** (RNDIS + SSH).
+Sheet tự mở khi phát hiện cắm cáp (màn hình đang mở khoá, không OOBE/BUSY),
+tự đóng khi rút cáp, chạm ra ngoài để đóng; chạy `usb-mode <mode>` ở nền và
+lưu `/opt/state/usb_mode`. Chi tiết ở [usb.md](usb.md).
 
 Chuyển space: vuốt ngang (PAGE) hoặc chạm nửa trái/phải của hàng chấm. Settings
 là **màn hình riêng** (shortcut Settings trong dock/lưới), không nằm trên pager.
@@ -265,8 +274,11 @@ toggle đường kính 156 px trên lưới 4 cột.
   vẽ lại khi giá trị đổi nên kéo không bị nháy.
 - Card media: dùng chung `draw_media()` với widget ở Home; 3 nút
   prev/toggle/next gửi lệnh tới `/opt/state/media.ctl`.
-- 8 nút tròn: Torch, Lock, Music, Power, Files, Recent, Settings, **Media**
-  (play/pause; icon đổi theo trạng thái phát).
+- 8 nút tròn: Torch, Lock, Music, Power, Files, Recent, Settings, **Rotate**
+  (mỗi lần chạm xoay 90°: 0 → 90 → 180 → 270 → 0, xem mục 14).
+- Bố cục ngang (`quick_geo()` khi `land()`): cụm kết nối 468×468 px, hai pill
+  dọc cao 468 px, card media chiếm phần còn lại bên phải; 8 nút tròn xếp
+  **một hàng ngang** (`toggle_center()`), dòng USB/WLAN bên dưới.
 - **Chụp màn hình**: vuốt **3 ngón** bất kỳ hướng (tâm dịch ≥ 200 px) hoặc
   tổ hợp **VOLUMEDOWN + POWER**. Nếu Control Center đang mở, panel được ẩn
   trước rồi mới chụp. Ảnh PNG 24-bit ghi đúng khung đang hiển thị (buffer
@@ -628,3 +640,42 @@ Giới hạn: app QEAF vẽ chữ bằng font 8×8 ASCII riêng của runtime, n
 tiếng Việt nhận qua `/run/nova-ime.sock` vẫn hiển thị `?` cho tới khi runtime
 có bảng dấu (xem [qeaf.md](qeaf.md)). Launcher, Settings, Files, Wi-Fi và
 browser (dùng `nova-ui.c`) hiển thị đủ dấu.
+
+## 14. Xoay màn hình (manual rotation)
+
+Máy không có cảm biến gia tốc được driver hỗ trợ, nên xoay là **thủ công**:
+nút **Rotate** trong Control Center chạy
+`nv_set_rotation((nv_rotation() + 90) % 360)` rồi `layout_init()` để reflow.
+Góc hiện tại ghi vào `/opt/state/rotation` và được `nv_ui_init()` đọc lại, nên
+mọi app dùng nova-ui (launcher, browser, camera, QEAF host) khởi động ở đúng
+chiều đã chọn, kể cả sau reboot.
+
+Mô hình trong `nova-ui.c`:
+
+- App luôn vẽ trên **canvas logic** `fb.mem` (một dumb buffer thứ ba, kích
+  thước `lw×lh`); với 90/270 thì `fb.w/h` đổi chỗ (2340×1080).
+- Hai dumb buffer vật lý (1080×2340) là `fb.scan[0..1]`; mỗi `nv_present()`
+  gọi `rot_copy()` đổi hệ toạ độ logical → physical rồi `PAGE_FLIP` + chờ
+  vblank. Không bật `fb.dbl` ở chế độ xoay (code chụp màn hình dựa vào
+  `dbl == 0` để đọc `fb.mem`).
+- Công thức: 90° `(x,y) → (lh-1-y, x)`; 180° `(x,y) → (lw-1-x, lh-1-y)`;
+  270° `(x,y) → (y, lw-1-x)`.
+- Toạ độ cảm ứng thô (1080×2340) được `nv_touch_map()` đảo ngược về canvas
+  logic ngay trong `nv_poll()`, nên hit-test và cử chỉ không cần biết đang
+  xoay. Vùng cử chỉ hệ thống (`nv_gesture_strip_height()` v.v.) là pixel
+  logic.
+- Chụp màn hình ở chế độ xoay đọc `fb.mem` (canvas logic) nên ảnh ra đúng
+  chiều người dùng đang thấy.
+- `nv_set_rotation()` ghi state, rồi `nv_ui_release()` + `nv_ui_init()`
+  (modeset lại, giữ DRM master). App phải gọi lại `layout_init()` sau đó.
+
+Reflow đã làm: Home (dashboard 2 cột, lưới app 6 cột, dock), Settings (lưới
+4 cột), Setting detail (cuộn dọc bằng gesture), Control Center, Lock/PIN
+(keypad nửa phải, đồng hồ nửa trái). App QEAF giữ canvas 720×1560 và được
+letterbox giữa màn hình, input biên dịch tương ứng (`qeaf_host.c`,
+`qeaf-run.c`). Browser và camera dùng dp theo cạnh ngắn nhưng bố cục vẫn
+theo chiều dọc — chưa có layout ngang riêng; OOBE chỉ hỗ trợ dọc.
+
+Host preview: `tools/launcher/preview.c` chạy thêm một lượt landscape và xuất
+`preview-out/land_{home,home_apps,settings,setting,quick,lock,lock_pin,recents}.png`
+(nv_set_rotation/nv_rotation/nv_touch_map được mock).

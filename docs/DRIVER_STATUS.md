@@ -32,7 +32,7 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 | Thermal | vendor defconfig | nhiều thermal_zone | VERIFIED | Đọc được CPU/GPU/modem/wlan/display |
 | eMMC / ext4 | vendor defconfig | mmcblk0 | VERIFIED | `/opt` p87 ext4 rw |
 | SD/MMC | vendor defconfig | mmcblk1 | PARTIAL | Watcher exFAT/VFAT có; chưa cắm thẻ |
-| MTP FunctionFS | `CONFIG_USB_CONFIGFS_F_FS=y` | — | IMPLEMENTED | `tools/mtp`; chưa đo truyền file |
+| MTP FunctionFS | `CONFIG_USB_CONFIGFS_F_FS=y` | — | IMPLEMENTED | `tools/mtp` + `usb-mode` (charge/mtp/tether); test host PASS, chưa đo truyền trên máy |
 | PIL (modem/adsp/cdsp/venus) | vendor defconfig | `/dev/subsys_*` | PARTIAL | Modem boot OK; ADSP "service in use"; Venus chưa dùng |
 | IPA | vendor defconfig | — | PARTIAL | Phục vụ modem/Wi-Fi path; chưa có data cellular |
 | GNSS | — | — | MISSING | Không có driver userspace/daemon |

@@ -500,6 +500,7 @@ static int extract_package(const char *path, char *dir, size_t dir_len)
 static int g_fd[MAX_DEV];
 static int g_ndev;
 static int g_tx, g_ty;
+static int g_rx, g_ry;       /* raw panel position */
 static int g_tx0, g_ty0;     /* touch down position, for system gestures */
 static int g_touch_active;
 static int g_sent_down;
@@ -527,19 +528,38 @@ static void input_close(void)
     g_ndev = 0;
 }
 
-static int to_canvas_x(int raw)
+/* same letterbox as qeaf_host_present() */
+static void view_rect(int *ox, int *oy, int *vw, int *vh)
 {
-    static int maxx = 1080;
-    int v = raw * QEAF_CANVAS_W / maxx;
+    const struct nv_fb *fb = nv_fb();
+    int fw = fb->w > 0 ? fb->w : 1080, fh = fb->h > 0 ? fb->h : 2340;
+    *vh = fh;
+    *vw = (int)((int64_t)QEAF_CANVAS_W * fh / QEAF_CANVAS_H);
+    if (*vw > fw) {
+        *vw = fw;
+        *vh = (int)((int64_t)QEAF_CANVAS_H * fw / QEAF_CANVAS_W);
+    }
+    if (*vw < 1) *vw = 1;
+    if (*vh < 1) *vh = 1;
+    *ox = (fw - *vw) / 2;
+    *oy = (fh - *vh) / 2;
+}
+
+static int to_canvas_x(int lx)
+{
+    int ox, oy, vw, vh;
+    view_rect(&ox, &oy, &vw, &vh);
+    int v = (lx - ox) * QEAF_CANVAS_W / vw;
     if (v < 0) v = 0;
     if (v >= QEAF_CANVAS_W) v = QEAF_CANVAS_W - 1;
     return v;
 }
 
-static int to_canvas_y(int raw)
+static int to_canvas_y(int ly)
 {
-    static int maxy = 2340;
-    int v = raw * QEAF_CANVAS_H / maxy;
+    int ox, oy, vw, vh;
+    view_rect(&ox, &oy, &vw, &vh);
+    int v = (ly - oy) * QEAF_CANVAS_H / vh;
     if (v < 0) v = 0;
     if (v >= QEAF_CANVAS_H) v = QEAF_CANVAS_H - 1;
     return v;
@@ -576,12 +596,19 @@ static void handle_events(struct input_ctx *ctx, int fd)
     struct input_event ev;
     while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type == EV_ABS) {
-            if (ev.code == ABS_MT_TRACKING_ID)
+            if (ev.code == ABS_MT_TRACKING_ID) {
                 g_touch_active = ev.value != -1;
-            else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X)
-                g_tx = ev.value;
-            else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y)
-                g_ty = ev.value;
+            } else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
+                g_rx = ev.value;
+                g_tx = g_rx;
+                g_ty = g_ry;
+                nv_touch_map(&g_tx, &g_ty);
+            } else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
+                g_ry = ev.value;
+                g_tx = g_rx;
+                g_ty = g_ry;
+                nv_touch_map(&g_tx, &g_ty);
+            }
         } else if (ev.type == EV_KEY) {
             if (ev.code == BTN_TOUCH) {
                 g_touch_active = ev.value != 0;
@@ -608,14 +635,17 @@ static void handle_events(struct input_ctx *ctx, int fd)
                 /* system gestures: bottom swipe-up = home, edge swipe = back */
                 int dx = g_tx - g_tx0, dy = g_ty - g_ty0;
                 int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
-                if (g_ty0 >= 2340 - 170 && dy <= -260 && ady > 2 * adx) {
+                const struct nv_fb *fb = nv_fb();
+                int sw = fb->w > 0 ? fb->w : 1080;
+                int sh = fb->h > 0 ? fb->h : 2340;
+                if (g_ty0 >= sh - 170 && dy <= -260 && ady > 2 * adx) {
                     /* Home belongs to the launcher: tell the app, then leave. */
                     emit_event(ctx, QEAF_INPUT_KEY, KEY_HOME, 0, 0, 1u);
                     emit_event(ctx, QEAF_INPUT_KEY, KEY_HOME, 0, 0, 0u);
                     fprintf(stderr, "qeaf-run: home gesture, exiting\n");
                     g_exit = 1;
                 } else if ((g_tx0 < 90 && dx >= 220 && adx > 2 * ady) ||
-                           (g_tx0 > 1080 - 90 && dx <= -220 && adx > 2 * ady)) {
+                           (g_tx0 > sw - 90 && dx <= -220 && adx > 2 * ady)) {
                     /* Back stays inside the app: it decides what to do. */
                     emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 1u);
                     emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 0u);

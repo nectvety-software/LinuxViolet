@@ -153,7 +153,11 @@ typedef struct {
 Canvas và font:
 
 - Canvas logic **720×1560**, RGB565; runtime phóng 1.5× ra 1080×2340
-  XRGB8888 khi present.
+  XRGB8888 khi present. Khi màn hình xoay ngang, canvas vẫn 720×1560 và được
+  **letterbox** giữa màn 2340×1080; `qeaf-run` đổi toạ độ chạm qua
+  `nv_touch_map()` rồi trừ offset thư viện trước khi gửi `QEAF_INPUT_TOUCH`.
+- `qeaf_host_present()` xoá nền đen và blit canvas vào đúng khung
+  letterbox (tỉ lệ 720:1560 luôn giữ nguyên).
 - Glyph 8×8 raster; `size_px` được làm tròn xuống bội số 8
   (`scale = size_px / 8`), ký tự không phải ASCII vẽ thành `?`.
 - Thang cỡ chữ Material: `CAPTION 16`, `LABEL 20`, `BODY 24`, `TITLE 32`,
@@ -202,7 +206,77 @@ App gọi `request_permission("...")`; runtime đối chiếu với manifest đ�
 SDK validate. Import `qeaf_app_api_vN` là kiểm tra năng lực, không phải bind
 địa chỉ — con trỏ bảng hàm chỉ đến từ `create()`.
 
-## 6. CLI và biến môi trường
+## 6. Quy trình khởi chạy: từ chạm icon đến khung hình QEAPP
+
+NovaLinux **không phải Android**: không có Binder, System Server, ATMS,
+Zygote, ART/DEX hay SurfaceFlinger. Mỗi app là **một tiến trình Linux riêng**
+do launcher `fork/exec`; không compositor, chỉ một app toàn màn hình giữ DRM
+master. "Intent MAIN/LAUNCHER" ở đây tương đương một dòng `app.conf` +
+`run.sh`, và **không có bytecode**: `.qen` là **mã máy ARM64 native** do
+VQEAF SDK biên dịch (`zig cc -ffreestanding -fPIC`), `qeaf-run` map thẳng
+vào bộ nhớ rồi gọi export — không có máy ảo/trình thông dịch.
+
+Đối chiếu với mô tả kiểu Android:
+
+| Android (mô tả tham khảo) | NovaLinux / QEAF |
+|---|---|
+| Launcher gửi `Intent` qua Binder tới System Server | Launcher đọc `/opt/apps/<id>/app.conf`, kiểm tra `EXEC` rồi `fork/exec` |
+| ActivityTaskManagerService (ATMS) điều phối | `launch_app()` + `run_program()` trong Nova Shell (`launcher.c`) |
+| PackageManager đọc APK/manifest | `qeaf-install` ghi `app.conf`; `qeaf-run` đọc `manifest.json` |
+| Zygote fork tiến trình app | `fork()` + `setsid()` + `execl(run.sh)`; tiến trình mới, không VM ấm |
+| DEX/ART nạp bytecode | `.qen` native: `qen_load()` kiểm tra + `mmap` |
+| Activity lifecycle `onCreate/onStart` | export `create` / `start` (bảng `qeaf_app_api_v6`) |
+| SurfaceFlinger / WindowManager | Không có; app tự vẽ DRM/KMS toàn màn hình |
+| InputDispatcher | `qeaf-run` tự đọc `/dev/input/event*` |
+
+Các bước:
+
+1. **Chạm icon** — Home/dock/Recents hit-test gọi `launch_app(i)`:
+   `recent_push()`, hiệu ứng mở app, rồi `run_program(path, NULL, dir)`.
+   `path` là `EXEC` trong `app.conf` (thường `run.sh`), `dir` là
+   `/opt/apps/<id>`.
+2. **Nhường màn hình** — `run_program()` gọi `nv_ui_release()`: drop DRM
+   master, unmap framebuffer, đóng evdev. Từ đây app sở hữu display.
+3. **Tiến trình riêng** — launcher `fork()`; con `setsid()`, `chdir(dir)`,
+   `execl(path, ...)`; cha `waitpid()`. `run.sh` do `qeaf-install` sinh chạy
+   `exec /usr/bin/qeaf-run "$PWD"`, nên PID của `qeaf-run` thay thế shell.
+4. **Chuẩn bị gói** — `qeaf-run <dir>` đọc `manifest.json`, lấy `entry`
+   (mặc định `native/arm64/app.qen`). Với gói rời: `.qeapp`/`.vqea` được
+   `unzip` vào `/tmp/qeaf-pkg.<pid>`; `.vqea` kiểm size/SHA-256 payload theo
+   `manifest.vqea.json`; `.vqea-run` bỏ footer `QEAFBNDL` và giải nén vào
+   `/tmp/qeaf-bundle.<pid>`.
+5. **Quyền** — `qeaf_host_permissions()` đọc mảng `permissions` trong
+   manifest thành bitmask (`ui.display`, `storage.read`, ...). API runtime
+   nào thiếu bit thì trả lỗi; đường dẫn `storage.*` bị sandbox trong thư mục
+   app (`..` và đường dẫn tuyệt đối bị từ chối).
+6. **Nạp module** — `qen_load()` kiểm header 64 byte: magic `QEAF-QEN1`,
+   module_version 1, ABI 2–6, `arch = arm64`, kích thước section, FNV-1a32
+   payload, bảng imports/exports; bắt buộc import đúng `qeaf_app_api_vN`.
+   Loader `mmap` RWX, copy `code|rodata|data`, zero `bss`, flush icache,
+   `mprotect` phần code thành RX, rồi tra export `create`, `start`, `stop`,
+   `destroy`, `on_input`.
+7. **Nhận display** — nếu không đặt `QEAF_HEADLESS`, `nv_ui_init()` mở
+   `/dev/dri/card0`, modeset, đọc `/opt/state/rotation`, mở evdev; launcher
+   đã nhả master nên không tranh chấp.
+8. **Tạo app** — `create(&qeaf_app_api_v6)` trả handle; `start(handle)` dựng
+   frame đầu; `qeaf_host_present()` scale 1.5× canvas 720×1560 sang
+   XRGB8888 (letterbox nếu màn ngang) rồi `nv_present()` page-flip.
+9. **Vòng sự kiện** — `select()` trên evdev; toạ độ thô được map qua rotation
+   và letterbox rồi gửi `on_input`; app đặt `dirty` thì present. Vuốt đáy
+   phát `KEY_HOME` rồi app thoát, vuốt cạnh phát `KEY_BACK` cho app tự xử lý;
+   nút nguồn thoát app.
+10. **Kết thúc** — `stop()`/`destroy()`, `qen_unload()` munmap,
+    `nv_ui_release()`, tiến trình thoát; `waitpid()` ở launcher trả về,
+    launcher `scan_apps()`, `nv_ui_init()` lấy lại master, `layout_init()`,
+    áp lại đèn nền và về Home (hoặc Recents nếu app ghi
+    `/opt/state/after_app`).
+
+App chạy trong tiến trình riêng nên crash không làm sập launcher. Module không
+có libc/thread/heap hệ thống và chỉ giao tiếp qua bảng hàm runtime; lớp quyền
+là kiểm tra ở mức API của runtime, không phải sandbox kernel (module native
+vẫn là mã máy chạy trong tiến trình đó).
+
+## 7. CLI và biến môi trường
 
 ```sh
 qeaf-run /opt/apps/<id>        # thư mục app đã cài
@@ -217,7 +291,7 @@ qeaf-run                       # mặc định dùng thư mục hiện tại
 - `QEAF_SNAPSHOT=/tmp/frame.ppm` — dump frame đầu ra PPM để so sánh pixel
   với host.
 
-## 7. Cài đặt trên máy
+## 8. Cài đặt trên máy
 
 `/usr/bin/qeaf-install <package>` (busybox `unzip`):
 
@@ -234,7 +308,7 @@ qeaf-run                       # mặc định dùng thư mục hiện tại
 Launcher coi thư mục `/opt/apps/*` là app; store cài `.tgz` bằng `tar`, còn
 lại giao cho `qeaf-install`.
 
-## 8. Công cụ build
+## 9. Công cụ build
 
 | Công cụ | Việc |
 |---|---|
@@ -270,11 +344,13 @@ Biên dịch native của SDK dùng `zig cc` với target `x86_64-linux-gnu` /
 -Wall -Wextra -Werror`; thêm `-mstrict-align` cho arm64 vì loader map theo
 alignment thường (truy cập lệch alignment gây Data Abort DFSC=0x21).
 
-## 9. Hạn chế
+## 10. Hạn chế
 
 - Không hỗ trợ Unicode ngoài ASCII (glyph `?`).
 - Không có libc/thread/heap hệ thống: app tự quản lý bộ nhớ tĩnh, runtime chỉ
   cấp canvas và file qua API.
 - Giới hạn gói và in ấn như mục 1; vượt quá sẽ bị `qecompile.py` từ chối.
-- DRM chỉ có một master: muốn chạy app thật khi launcher đang chạy phải dùng
-  `QEAF_HEADLESS=1`, hoặc dừng launcher/recovery-ui để nhường display.
+- DRM chỉ có một master: launcher nhả master trước khi `fork/exec` và lấy
+  lại sau khi app thoát (mục 6), nên app chạy bình thường khi mở từ icon.
+  `QEAF_HEADLESS=1` chỉ dành cho chạy song song qua SSH khi launcher vẫn giữ
+  display; đừng chạy hai app/QEAF cùng lúc vì sẽ tranh master.

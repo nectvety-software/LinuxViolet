@@ -25,13 +25,22 @@ short constraint list before editing.
 
 ## Layout contract
 
-- `1 dp = W()/360` px; every size goes through `dp(n)`.
+- `1 dp = min(W,H)/360` px; every size goes through `dp(n)` (stays 3 px when
+  the screen is rotated to landscape).
 - 4-column content grid, `margin = gutter = 16 dp`; apps space is a 5-column
-  icon grid. Interactive controls stay out of the gesture strips
+  icon grid (6 columns and other per-screen branches under `land()` when
+  W > H). Interactive controls stay out of the gesture strips
   (`nv_gesture_strip_height()`, `nv_back_strip_width()`,
   `nv_status_strip_height()`).
 - Each screen declares its geometry in one `*_geo()` function shared by
   drawing and hit-testing.
+- Rotation is manual (no accelerometer): the Control Center Rotate toggle
+  calls `nv_set_rotation((nv_rotation() + 90) % 360)` and persists the angle
+  in `/opt/state/rotation`; call `layout_init()` afterwards. Apps draw on the
+  logical canvas `fb.w/h`; nova-ui rotates into two physical buffers via
+  `rot_copy()` + PAGE_FLIP and remaps touches in `nv_poll()`. Screens
+  reachable in landscape must branch on `land()`; QEAF keeps its 720x1560
+  canvas letterboxed.
 - OS status bar is shown by default on every app.
 
 ## Gesture contract

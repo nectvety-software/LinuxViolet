@@ -94,8 +94,10 @@ cp -a "$OVL"/. "$RF"/
 sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" "$RF/etc/motd" "$RF/etc/nova-ui.conf" \
     "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join" \
     "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio" \
+    "$RF/usr/bin/usb-mode" \
     "$RF/etc/wpa_supplicant.conf" 2>/dev/null || true
-chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio"
+chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio" \
+    "$RF/usr/bin/usb-mode"
 
 # dbus-daemon drops to the messagebus user; BlueZ policy uses group bluetooth
 grep -q '^messagebus:' "$RF/etc/group" || echo 'messagebus:x:100:' >> "$RF/etc/group"
@@ -186,6 +188,11 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/camera/cam.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c -lm
 
+# Native Qualcomm camera control (CAM_REQ_MGR / cam-sensor / cam-csiphy)
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -o "$RF/usr/bin/camctl" \
+    /mnt/d/os-system/LinuxViolet/tools/camera/camctl.c
+
 # Wi-Fi userland: QRTR stack, WLFW BDF/cal client, wpa_supplicant + iw
 for b in qrtr-ns rmtfs tqftpserv pd-mapper wlfwprobe; do
     install -m 0755 "/mnt/d/os-system/LinuxViolet/out/$b" "$RF/usr/bin/$b"
@@ -206,14 +213,14 @@ chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join"
 
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-launcher usr/bin/gptnames usr/bin/qeaf-run usr/bin/qeaf-install \
-         usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-camera \
+         usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-camera usr/bin/camctl \
          usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
          usr/bin/dbus-daemon usr/bin/dbus-uuidgen \
          usr/bin/bluealsad usr/bin/mpg123 usr/bin/aplay usr/bin/tinymix \
          usr/lib/libasound.so.2 usr/lib/alsa-lib/libasound_module_pcm_bluealsa.so \
          usr/bin/audio-probe usr/bin/bt-audio \
-         usr/bin/wifi-up.sh usr/bin/wifi-join \
+         usr/bin/wifi-up.sh usr/bin/wifi-join usr/bin/usb-mode \
          usr/bin/wlfwprobe sbin/wpa_supplicant usr/sbin/iw; do
     [ -x "$RF/$t" ] || { echo "missing: $t"; exit 1; }
 done

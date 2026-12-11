@@ -57,7 +57,9 @@ trong lúc build).
 1. Mount `proc`, `sysfs`, `devtmpfs`, `devpts`, tmpfs cho `/tmp` và `/run`.
 2. Hostname `violet-linux`, `/etc/resolv.conf` → `1.1.1.1`.
 3. USB gadget `g1` qua configfs: **RNDIS** (`rndis.usb0`) + **ACM**
-   (`acm.usb0`), VID:PID `1d6b:0104`.
+   (`acm.usb0`), VID:PID `1d6b:0104`. Đây là chế độ **tether** mặc định; sau
+   khi mount `userdata`, `usb-mode boot` áp lại lựa chọn đã lưu ở
+   `/opt/state/usb_mode` (charge / MTP / tether). Xem [usb.md](usb.md).
 4. Chờ 3 s, dò interface `usb*`/`rndis*`, đặt `192.168.42.1/24`,
    chạy `udhcpd` để cấp IP cho PC (thường là `192.168.42.2`).
 5. `getty` trên `/dev/ttyGS0` (serial console qua cổng COM của Windows).

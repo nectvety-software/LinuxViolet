@@ -480,7 +480,7 @@ int main(int argc, char **argv)
 	}
 	if (nv_ui_init() < 0)
 		return 1;
-	ui_u = nv_fb()->w / 360;
+	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
 	if (ui_u < 1)
 		ui_u = 1;
 	margin = dp(16);

@@ -33,8 +33,9 @@ Bảng dưới chỉ dùng trạng thái có bằng chứng. Các mục ghi "the
 | microSD | PARTIAL | Init có watcher exFAT/VFAT `/mnt/sdcard` | Chưa cắm thẻ trong audit |
 | USB gadget RNDIS | VERIFIED | `rndis0` UP, DHCP server, SSH hoạt động | Tốc độ RNDIS chưa đo |
 | USB ACM console | VERIFIED | getty `ttyGS0`; dùng COM trên Windows | Chưa test đồng thời với MTP |
+| USB mode switch | IMPLEMENTED | `usb-mode` (configfs gadget) + sheet "Use USB for" | Chưa test teardown/rebuild lặp trên máy |
 | USB host/OTG | PARTIAL | DWC3 + extcon có trong kernel; UVC cần OTG | Chưa đo role switch trong audit |
-| MTP responder | IMPLEMENTED | `tools/mtp` (FunctionFS) | Chưa kiểm chứng truyền file trong audit |
+| MTP responder | IMPLEMENTED | `tools/mtp` (FunctionFS) + `usb-mode`; chọn chế độ trong sheet "Use USB for" | Test host PASS; chưa kiểm chứng truyền file trong audit |
 | Modem/SIM | PARTIAL | Modem PIL-boot cho Wi-Fi; UIM probe từng trả result=0 | Chưa có voice/SMS; layout card status chưa kết luận |
 | GNSS | MISSING | Không có daemon/tool | Cần GNSS engine + NMEA |
 | Vibration | MISSING | Chưa có driver/daemon trong repo | Cần kiểm tra `qcom,haptics`/gpio |

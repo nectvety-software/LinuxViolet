@@ -174,6 +174,11 @@ def main():
               "SendObject OK")
         check((root / "up.txt").read_bytes() == payload, "uploaded file matches")
 
+        # PC-supplied names must stay inside the shared tree
+        r = s.xfer(SEND_OBJECT_INFO, STORAGE, 1,
+                   data=object_info("../evil.txt", 4), ncont=1)[0]
+        check(r[1] == 0x201D, "SendObjectInfo rejects path traversal")
+
         # delete
         check(s.xfer(DELETE_OBJECT, up_handle, ncont=1)[0][1] == 0x2001,
               "DeleteObject OK")

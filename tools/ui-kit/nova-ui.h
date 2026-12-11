@@ -22,6 +22,14 @@ struct nv_fb {
 	uint8_t *mem2;               /* second buffer for page flips */
 	size_t len;
 	uint32_t drm_fb_id, drm_fb_id2, pf_crtc;
+	/* software rotation: apps draw on a logical canvas (w/h) that is
+	 * rotated into the physical scanout buffers (pw/ph) at present time */
+	int rot;                     /* 0, 90, 180, 270 degrees */
+	int pw, ph;                  /* physical panel size */
+	size_t pstride, scan_len;
+	uint8_t *scan[2];
+	uint32_t scan_id[2];
+	int cur;
 };
 
 /* fb_init + input_scan + backlight on. 0 = ok. */
@@ -31,6 +39,15 @@ void nv_ui_release(void);
 
 const struct nv_fb *nv_fb(void);
 void nv_present(void);
+
+/* Screen rotation. nv_ui_init() applies /opt/state/rotation; nv_set_rotation()
+ * re-modesets to that angle and persists it for the next process. Apps keep
+ * drawing in their normal coordinates: w/h become the logical canvas (so
+ * 90/270 swap them) and touches are mapped back automatically. */
+void nv_set_rotation(int deg);
+int  nv_rotation(void);
+/* Map a raw panel touch position to the current logical canvas. */
+void nv_touch_map(int *x, int *y);
 
 void nv_fill(int x, int y, int w, int h, uint32_t rgb);
 /* nearest-neighbour RGB (3 bytes/px) blit, clipped to the given rect */

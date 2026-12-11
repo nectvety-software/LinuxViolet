@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/select.h>
 #include <linux/fb.h>
 #include <linux/input.h>
@@ -19,14 +20,46 @@
 #include "font8x16.h"
 #include "nova-xlit.h"
 
-static struct nv_fb fb;
+static struct nv_fb fb = { .fd = -1 };
 static int use_drm;
+static int g_rot;          /* requested rotation, degrees */
+#define ROT_FILE "/opt/state/rotation"
 
 static const char *bl_paths[] = {
 	"/sys/class/backlight/panel0-backlight/brightness",
 	"/sys/class/backlight/backlight/brightness", NULL };
 
 const struct nv_fb *nv_fb(void) { return &fb; }
+
+static int rot_norm(int deg)
+{
+	deg %= 360;
+	if (deg < 0)
+		deg += 360;
+	return deg == 90 || deg == 180 || deg == 270 ? deg : 0;
+}
+
+int nv_rotation(void) { return fb.rot; }
+
+/* raw panel touch -> logical canvas, inverse of the present-time rotation */
+void nv_touch_map(int *x, int *y)
+{
+	int rx = *x, ry = *y;
+	switch (fb.rot) {
+	case 90:
+		*x = ry;
+		*y = fb.h - 1 - rx;
+		break;
+	case 180:
+		*x = fb.w - 1 - rx;
+		*y = fb.h - 1 - ry;
+		break;
+	case 270:
+		*x = fb.w - 1 - ry;
+		*y = rx;
+		break;
+	}
+}
 
 static inline void putpx(int x, int y, uint32_t rgb)
 {
@@ -327,10 +360,95 @@ void nv_backlight(int level)
 	}
 }
 
+/* Rotate the logical canvas (fb.mem) into a physical scanout buffer. */
+static void rot_copy(const struct nv_fb *f, uint8_t *dst)
+{
+	const uint32_t *s = (const uint32_t *)f->mem;
+	uint32_t *d = (uint32_t *)dst;
+	int lw = f->w, lh = f->h;
+	size_t sp = f->stride / 4, dp = f->pstride / 4;
+
+	switch (f->rot) {
+	case 90:   /* (x,y) -> (lh-1-y, x) */
+		for (int y = 0; y < lh; y++) {
+			const uint32_t *sr = s + (size_t)y * sp;
+			int px = lh - 1 - y;
+			for (int x = 0; x < lw; x++)
+				d[(size_t)x * dp + px] = sr[x];
+		}
+		break;
+	case 180:  /* (x,y) -> (lw-1-x, lh-1-y) */
+		for (int y = 0; y < lh; y++) {
+			const uint32_t *sr = s + (size_t)y * sp;
+			uint32_t *dr = d + (size_t)(lh - 1 - y) * dp;
+			for (int x = 0; x < lw; x++)
+				dr[lw - 1 - x] = sr[x];
+		}
+		break;
+	case 270:  /* (x,y) -> (y, lw-1-x) */
+		for (int y = 0; y < lh; y++) {
+			const uint32_t *sr = s + (size_t)y * sp;
+			for (int x = 0; x < lw; x++)
+				d[(size_t)(lw - 1 - x) * dp + y] = sr[x];
+		}
+		break;
+	}
+}
+
+static int page_flip(uint32_t fb_id)
+{
+	struct drm_mode_crtc_page_flip pf;
+	int rc = -1;
+	memset(&pf, 0, sizeof(pf));
+	pf.crtc_id = fb.pf_crtc;
+	pf.fb_id = fb_id;
+	for (int try = 0; try < 12; try++) {
+		rc = ioctl(fb.fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf);
+		if (rc == 0 || errno != EBUSY)
+			break;
+		usleep(2000);
+	}
+	return rc;
+}
+
+static void wait_vblank(void)
+{
+	union drm_wait_vblank vbl;
+	memset(&vbl, 0, sizeof(vbl));
+	vbl.request.type = _DRM_VBLANK_RELATIVE;
+	vbl.request.sequence = 1;
+	ioctl(fb.fd, DRM_IOCTL_WAIT_VBLANK, &vbl);
+}
+
 void nv_present(void)
 {
 	if (!use_drm)
 		return;
+	if (fb.rot) {
+		if (!fb.scan[0])
+			return;
+		static int flip_reported;
+		int t = fb.scan[1] ? 1 - fb.cur : fb.cur;
+		rot_copy(&fb, fb.scan[t]);
+		if (fb.scan[1]) {
+			int rc = page_flip(fb.scan_id[t]);
+			if (!flip_reported) {
+				flip_reported = 1;
+				fprintf(stderr, "flip: %s (rot %d)\n",
+					rc == 0 ? "ok" : strerror(errno), fb.rot);
+			}
+			if (rc == 0) {
+				wait_vblank();
+				fb.cur = t;
+				return;
+			}
+		}
+		struct drm_mode_fb_dirty_cmd d;
+		memset(&d, 0, sizeof(d));
+		d.fb_id = fb.scan_id[fb.cur];
+		ioctl(fb.fd, DRM_IOCTL_MODE_DIRTYFB, &d);
+		return;
+	}
 	if (fb.dbl) {
 		static int flip_reported;
 		struct drm_mode_crtc_page_flip pf;
@@ -459,6 +577,13 @@ static int drm_init(void)
 	fprintf(stderr, "drm: conn=%u crtc=%u mode=%s %ux%u\n", conn_id, crtc_id,
 		mode.name, mode.hdisplay, mode.vdisplay);
 
+	int rot = g_rot;
+	int lw = mode.hdisplay, lh = mode.vdisplay;
+	if (rot == 90 || rot == 270) {
+		lw = mode.vdisplay;
+		lh = mode.hdisplay;
+	}
+
 	struct drm_mode_create_dumb cd;
 	memset(&cd, 0, sizeof(cd));
 	cd.width = mode.hdisplay;
@@ -511,6 +636,33 @@ static int drm_init(void)
 			mem2 = NULL;
 	}
 
+	/* rotation needs a separate logical canvas in the rotated dimensions */
+	uint8_t *lmem = NULL;
+	size_t llen = 0;
+	int lpitch = 0;
+	if (rot) {
+		struct drm_mode_create_dumb cd3;
+		memset(&cd3, 0, sizeof(cd3));
+		cd3.width = lw;
+		cd3.height = lh;
+		cd3.bpp = 32;
+		struct drm_mode_map_dumb md3;
+		memset(&md3, 0, sizeof(md3));
+		if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd3) == 0) {
+			md3.handle = cd3.handle;
+			if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md3) != 0)
+				goto fail;
+			lmem = mmap(NULL, cd3.size, PROT_READ | PROT_WRITE,
+				    MAP_SHARED, fd, md3.offset);
+			if (lmem == MAP_FAILED)
+				goto fail;
+			llen = cd3.size;
+			lpitch = cd3.pitch;
+		} else {
+			goto fail;
+		}
+	}
+
 	struct drm_mode_crtc crt;
 	memset(&crt, 0, sizeof(crt));
 	crt.crtc_id = crtc_id;
@@ -523,24 +675,44 @@ static int drm_init(void)
 		goto fail;
 
 	fb.fd = fd;
-	fb.mem = mem;
-	fb.w = cd.width;
-	fb.h = cd.height;
-	fb.stride = cd.pitch;
-	fb.len = cd.size;
 	fb.bpp = 32;
 	fb.rgb565 = 0;
 	fb.drm = 1;
 	fb.drm_fb_id = f.fb_id;
 	fb.pf_crtc = crtc_id;
-	if (mem2) {
-		fb.dbl = 1;
-		/* draw into the buffer that is not being scanned out: avoids
-		 * tearing on the first frame after a modeset */
-		fb.mem = mem2;
-		fb.mem2 = mem;
-		fb.drm_fb_id = f2.fb_id;
-		fb.drm_fb_id2 = f.fb_id;
+	fb.pw = mode.hdisplay;
+	fb.ph = mode.vdisplay;
+	fb.pstride = cd.pitch;
+	fb.scan_len = cd.size;
+	if (rot) {
+		fb.rot = rot;
+		fb.w = lw;
+		fb.h = lh;
+		fb.stride = lpitch;
+		fb.len = llen;
+		fb.mem = lmem;
+		fb.mem2 = NULL;
+		fb.dbl = 0;          /* mem is always the logical canvas */
+		fb.scan[0] = mem;
+		fb.scan[1] = mem2;
+		fb.scan_id[0] = f.fb_id;
+		fb.scan_id[1] = mem2 ? f2.fb_id : f.fb_id;
+		fb.cur = 0;
+	} else {
+		fb.mem = mem;
+		fb.w = cd.width;
+		fb.h = cd.height;
+		fb.stride = cd.pitch;
+		fb.len = cd.size;
+		if (mem2) {
+			fb.dbl = 1;
+			/* draw into the buffer that is not being scanned out: avoids
+			 * tearing on the first frame after a modeset */
+			fb.mem = mem2;
+			fb.mem2 = mem;
+			fb.drm_fb_id = f2.fb_id;
+			fb.drm_fb_id2 = f.fb_id;
+		}
 	}
 	use_drm = 1;
 	return 0;
@@ -584,6 +756,7 @@ static int cur_slot;
 /* per-slot state for multi-finger recognition */
 #define MAX_SLOTS 10
 static int slot_x[MAX_SLOTS], slot_y[MAX_SLOTS], slot_on[MAX_SLOTS];
+static int raw_x[MAX_SLOTS], raw_y[MAX_SLOTS];   /* panel coordinates */
 static int multi_touch;   /* >1 finger seen: suppress taps */
 static int three_track;   /* 3-finger swipe being measured */
 static int three_fired;
@@ -770,12 +943,20 @@ int nv_poll(int *cx, int *cy)
 						tactive = 1;
 					}
 				} else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
-					tcur_x = ev.value;
-					slot_x[cur_slot] = ev.value;
+					raw_x[cur_slot] = ev.value;
+					slot_x[cur_slot] = raw_x[cur_slot];
+					slot_y[cur_slot] = raw_y[cur_slot];
+					nv_touch_map(&slot_x[cur_slot], &slot_y[cur_slot]);
+					tcur_x = slot_x[cur_slot];
+					tcur_y = slot_y[cur_slot];
 					if (ev.code == ABS_X) tactive = 1;
 				} else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
-					tcur_y = ev.value;
-					slot_y[cur_slot] = ev.value;
+					raw_y[cur_slot] = ev.value;
+					slot_x[cur_slot] = raw_x[cur_slot];
+					slot_y[cur_slot] = raw_y[cur_slot];
+					nv_touch_map(&slot_x[cur_slot], &slot_y[cur_slot]);
+					tcur_x = slot_x[cur_slot];
+					tcur_y = slot_y[cur_slot];
 					/* remember when the bottom-edge upward swipe
 					 * becomes a home gesture; a later hold turns it
 					 * into recents */
@@ -944,6 +1125,7 @@ void nv_drain_input(void)
 
 int nv_ui_init(void)
 {
+	g_rot = rot_norm(nv_read_int(ROT_FILE, 0));
 	if (fbdev_init() < 0 && drm_init() < 0)
 		return -1;
 	input_scan();
@@ -954,6 +1136,10 @@ void nv_ui_release(void)
 {
 	if (fb.drm && fb.fd >= 0)
 		ioctl(fb.fd, DRM_IOCTL_DROP_MASTER, 0);
+	if (fb.scan[0])
+		munmap(fb.scan[0], fb.scan_len);
+	if (fb.scan[1] && fb.scan[1] != fb.scan[0])
+		munmap(fb.scan[1], fb.scan_len);
 	if (fb.mem && fb.mem != MAP_FAILED)
 		munmap(fb.mem, fb.len);
 	if (fb.mem2)
@@ -963,6 +1149,24 @@ void nv_ui_release(void)
 	memset(&fb, 0, sizeof(fb));
 	fb.fd = -1;
 	use_drm = 0;
+}
+
+void nv_set_rotation(int deg)
+{
+	deg = rot_norm(deg);
+	mkdir("/opt/state", 0755);
+	FILE *f = fopen(ROT_FILE, "w");
+	if (f) {
+		fprintf(f, "%d\n", deg);
+		fclose(f);
+	}
+	if (deg == g_rot && fb.fd >= 0)
+		return;
+	g_rot = deg;
+	if (fb.fd >= 0) {
+		nv_ui_release();
+		nv_ui_init();
+	}
 }
 
 int nv_read_int(const char *path, int def)

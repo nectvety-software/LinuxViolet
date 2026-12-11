@@ -13,9 +13,13 @@ Roboto (`gen_font_roboto.py`; đổi font thì sinh lại bảng, không sửa t
 
 ## Lưới bố cục (bắt buộc dùng)
 
-- `1 dp = W()/360` px (3 px tại 1080); mọi kích thước đi qua `dp(n)`.
+- `1 dp = min(W,H)/360` px (3 px tại 1080, giữ nguyên khi xoay ngang); mọi
+  kích thước đi qua `dp(n)`.
 - Lưới nội dung **4 cột**: `margin = gutter = 16 dp`; `col_w = 210 px`;
   `col_x(i)`, `col_span(n)`. Space Apps dùng lưới icon **5 cột** cuộn dọc.
+- Màn hình có thể xoay ngang bằng nút **Rotate** ở Control Center
+  (`nv_set_rotation()` + `layout_init()`); màn nào mở được ở landscape phải
+  rẽ nhánh theo `land()` (W > H), không hardcode kích thước dọc.
 - Điều khiển tương tác phải nằm ngoài dải cử chỉ hệ thống, lấy hình học từ
   `nv_gesture_strip_height()`, `nv_back_strip_width()`,
   `nv_status_strip_height()` (không hardcode lại).
@@ -71,7 +75,9 @@ shortcut Browser chạy app `nova-browser` trong `tools/browser/` với trang ch
 kiểu browser launcher: search pill, chips, lời chào, ô AI gradient, lưới
 shortcut 4×2, card trợ lý, recent tabs, thẻ tin đề xuất và bottom nav 5 mục), `STORE`,
 `BUSY`, `CONFIRM`, `RESULT`, `LOCK`, `QUICK` (Control Center: 2 thanh dọc
-sáng/âm lượng, card media, 8 nút tròn, card pin), `RECENTS`.
+sáng/âm lượng, card media, 8 nút tròn, card pin), `RECENTS`. Sheet overlay
+**"Use USB for"** (charge / MTP / tether) tự mở khi cắm cáp và mở tay từ
+Settings → Hotspot → USB options; xem [usb.md](usb.md).
 
 Trạng thái ngủ: `screen_timeout`/`deepsleep`/`bedtime` ở `/opt/state/`
 (xem ui.md §9). Đồng hồ hệ thống khôi phục từ `/opt/state/time` lúc boot.

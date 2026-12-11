@@ -380,7 +380,7 @@ static int devinfo(uint8_t *p)
 	put16(p + o, FMT_UNDEF); o += 2;
 	put32(p + o, 1); o += 4;                         /* playback formats */
 	put16(p + o, FMT_UNDEF); o += 2;
-	o += put_str(p + o, "SmartArduino");
+	o += put_str(p + o, "NovaLinux");
 	o += put_str(p + o, "NovaLinux violet");
 	o += put_str(p + o, "1.0");
 	o += put_str(p + o, "0123456789ABCDEF");
@@ -537,6 +537,12 @@ static void op_send_object_info(uint32_t storage, uint32_t parent, uint32_t tid,
 	char name[128];
 	get_str(d + off, dlen - off, name, sizeof(name));
 	if (!name[0]) { respond(RC_INVALID_PARAM, tid, NULL, 0); return; }
+	/* the PC supplies this name: keep it a leaf inside the shared tree */
+	if (strchr(name, '/') || strchr(name, '\\') ||
+	    !strcmp(name, ".") || !strcmp(name, "..")) {
+		respond(RC_INVALID_PARAM, tid, NULL, 0);
+		return;
+	}
 	path_join(pending_path, sizeof(pending_path), dir, name);
 	pending_handle = handle_for(pending_path, 0);
 	pending_ok = 1;
@@ -808,7 +814,7 @@ static int write_descriptors(int ep0)
 	put32(buf + o, 2); o += 4;          /* str_count */
 	put32(buf + o, 1); o += 4;          /* lang_count */
 	put16(buf + o, 0x0409); o += 2;     /* language code: LE16 */
-	ffs_str(buf, &o, "SmartArduino");
+	ffs_str(buf, &o, "NovaLinux");
 	ffs_str(buf, &o, "NovaLinux violet");
 	put32(buf + 4, o);
 	if (write(ep0, buf, o) != o) {

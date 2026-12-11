@@ -11,6 +11,7 @@
 | Template boot | `/root/build/violet-ota/boot.img` + `dtb.img` |
 | Firmware nguồn | `/mnt/d/os-system/Homo-OS/out/stock-firmware` |
 | Python host | 3.x (paramiko cho `tools/ssh-exec.py`) |
+| Rust (cho app QEAPP native) | `rustc` 1.100+ **và** target `aarch64-unknown-none`, `x86_64-unknown-none`. Dùng bởi `sdk/compiler/qenrust.py`; xem `docs/rust-qeapp-prompt.md` |
 
 Không có container/CI; mọi bước là script bash chạy tay. Repo không chứa
 kernel source, rootfs Alpine, hay firmware blob (trừ script tham chiếu đường
@@ -114,6 +115,15 @@ Flash gần nhất (2026-12-10 15:46 UTC, sau khi thêm ảnh inline cho browser
 `/usr/bin/nova-browser` hash `397a9dbf…` và `/usr/bin/nova-launcher`
 `a672733a…`, khớp với `out/ui`. Hash boot khác lần build tay `4fd21767…`
 vì `auto.ps1` tạo lại initramfs (cpio không tất định).
+
+Flash gần nhất (2026-12-11 05:25 UTC, tính năng "Use USB for"):
+`tools\auto.ps1 -Flash` build lại rootfs/boot, BCB `boot-recovery` tạm ở
+`misc`, ghi `boot` (p76) sha256 `3eecadd7…`, recovery in
+`VERIFIED: boot (/dev/mmcblk0p76) written and read back byte for byte`,
+trả `misc` về 0 và reboot `violet-linux`; SSH đọc lại
+`/usr/bin/nova-launcher` `31fc4e07…` khớp, `/usr/bin/usb-mode` có trong
+rootfs và `init` gọi `usb-mode boot` sau khi mount `/opt`. Chưa test chuyển
+chế độ và truyền MTP thực tế trên máy.
 
 ## 4. Khoảng trống so với yêu cầu
 

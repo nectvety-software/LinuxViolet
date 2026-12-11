@@ -309,33 +309,54 @@ const qeaf_app_api_v6 *qeaf_host_api(void)
 
 /* ---------- presentation ---------- */
 
+/* The 720x1560 canvas keeps its aspect ratio; a landscape display (or any
+ * other size) gets it letterboxed and centred. */
+static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
+{
+    *vh = fh;
+    *vw = (int)((int64_t)QEAF_CANVAS_W * fh / QEAF_CANVAS_H);
+    if (*vw > fw) {
+        *vw = fw;
+        *vh = (int)((int64_t)QEAF_CANVAS_H * fw / QEAF_CANVAS_W);
+    }
+    if (*vw < 1) *vw = 1;
+    if (*vh < 1) *vh = 1;
+    *ox = (fw - *vw) / 2;
+    *oy = (fh - *vh) / 2;
+}
+
 void qeaf_host_present(void)
 {
     const struct nv_fb *fb = nv_fb();
     if (fb == NULL || fb->mem == NULL || fb->w <= 0 || fb->h <= 0) return;
-    for (int dy = 0; dy < fb->h; dy++) {
-        int sy = (int)((int64_t)dy * QEAF_CANVAS_H / fb->h);
+    int ox, oy, vw, vh;
+    canvas_view(fb->w, fb->h, &ox, &oy, &vw, &vh);
+    for (int dy = 0; dy < fb->h; dy++)
+        memset(fb->mem + (size_t)dy * fb->stride, 0,
+               (size_t)fb->w * (fb->rgb565 ? 2 : 4));
+    for (int dy = 0; dy < vh; dy++) {
+        int sy = (int)((int64_t)dy * QEAF_CANVAS_H / vh);
         if (sy >= QEAF_CANVAS_H) sy = QEAF_CANVAS_H - 1;
         const uint16_t *src = g_canvas + (size_t)sy * QEAF_CANVAS_W;
-        uint8_t *row = fb->mem + (size_t)dy * fb->stride;
+        uint8_t *row = fb->mem + (size_t)(oy + dy) * fb->stride;
         if (fb->rgb565) {
             uint16_t *dst = (uint16_t *)row;
-            for (int dx = 0; dx < fb->w; dx++) {
-                int sx = (int)((int64_t)dx * QEAF_CANVAS_W / fb->w);
+            for (int dx = 0; dx < vw; dx++) {
+                int sx = (int)((int64_t)dx * QEAF_CANVAS_W / vw);
                 if (sx >= QEAF_CANVAS_W) sx = QEAF_CANVAS_W - 1;
-                dst[dx] = src[sx];
+                dst[ox + dx] = src[sx];
             }
         } else {
             uint32_t *dst = (uint32_t *)row;
-            for (int dx = 0; dx < fb->w; dx++) {
-                int sx = (int)((int64_t)dx * QEAF_CANVAS_W / fb->w);
+            for (int dx = 0; dx < vw; dx++) {
+                int sx = (int)((int64_t)dx * QEAF_CANVAS_W / vw);
                 if (sx >= QEAF_CANVAS_W) sx = QEAF_CANVAS_W - 1;
                 uint16_t v = src[sx];
                 uint32_t r5 = (v >> 11) & 0x1F, g6 = (v >> 5) & 0x3F, b5 = v & 0x1F;
                 uint32_t r8 = (r5 << 3) | (r5 >> 2);
                 uint32_t g8 = (g6 << 2) | (g6 >> 4);
                 uint32_t b8 = (b5 << 3) | (b5 >> 2);
-                dst[dx] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
+                dst[ox + dx] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
             }
         }
     }

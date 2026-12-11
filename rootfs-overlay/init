@@ -13,7 +13,9 @@ mkdir -p /run/lock
 /bin/busybox hostname violet-linux 2>/dev/null
 echo "nameserver 1.1.1.1" > /etc/resolv.conf
 
-# USB gadget: RNDIS (network) + ACM (serial console)
+# USB gadget: RNDIS (network) + ACM (serial console) is the tether default.
+# The launcher can switch to MTP or charge-only later via usb-mode; the saved
+# mode is re-applied after /opt is mounted (see below).
 mount -t configfs none /sys/kernel/config 2>/dev/null
 G=/sys/kernel/config/usb_gadget/g1
 if [ ! -d "$G" ]; then
@@ -78,6 +80,12 @@ if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
         # timezone for every process (POSIX TZ string; default GMT+7)
         export TZ="$(cat /opt/state/tz 2>/dev/null || echo ICT-7)"
     fi
+fi
+
+# USB data mode chosen in the launcher ("Use USB for") survives reboots.
+# tether is already configured above, so this is a no-op for it.
+if [ -x /usr/bin/usb-mode ]; then
+    /usr/bin/usb-mode boot >/tmp/usb-mode-boot.log 2>&1
 fi
 
 # External microSD: mmcblk1, mounted rw at /mnt/sdcard. Cards can be inserted

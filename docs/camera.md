@@ -1,17 +1,86 @@
-# Camera (nova-camera, UVC)
+# Camera
 
-App camera của NovaLinux làm việc với **webcam USB UVC** trên `/dev/video*`:
-xem trước trực tiếp, chụp ảnh JPEG, quay video AVI. Camera trong máy
-(IMX586 phía sau, cảm biến trước) **không dùng được** trên NovaLinux — xem
-mục "Giới hạn".
+NovaLinux có hai đường camera độc lập:
+
+- **Camera trong máy (Qualcomm Spectra)** — userspace Linux native `camctl`
+  nói trực tiếp với kernel `CAM_REQ_MGR` / `cam-sensor` / `cam-csiphy`,
+  không cần HAL Android. Hiện đã: probe cảm biến, cấp nguồn (MCLK/rail/reset),
+  nạp bảng khởi tạo IMX586 4000×3000 10-bit và stream MIPI (sensor + CSIPHY).
+  Tầng CSID/VFE (ISP) để lấy frame vào bộ nhớ còn đang triển khai — xem
+  mục "Pipeline camera native (Qualcomm)".
+- **Webcam USB UVC** — app `nova-camera` xem trước, chụp JPEG, quay AVI.
 
 | Thành phần | Vai trò |
 |---|---|
-| `tools/camera/cam.c` `cam.h` | Core V4L2: quét thiết bị, chọn định dạng, streaming mmap, chụp still, ghi AVI |
+| `tools/camera/camctl.c` | Điều khiển camera native: liệt kê node, session, caps, mem, probe, bringup (sensor + CSIPHY) |
+| `tools/camera/imx586_regs.h` | Bảng 258 thanh ghi mode 4000×3000 10-bit (sinh từ driver tham chiếu Intel IMX586) |
+| `tools/camera/cam.c` `cam.h` | Core V4L2 UVC: quét thiết bị, chọn định dạng, streaming mmap, chụp still, ghi AVI |
 | `tools/camera/main.c` | Giao diện nova-ui: preview, nút chụp/quay, chuyển camera |
 | `tools/camera/vendor/` | `stb_image.h` (decode JPEG preview), `stb_image_write.h` (encode JPEG) |
 | `tools/camera/test_avi.c` | Test host cho AVI writer, không cần camera |
 | Launcher | Shortcut **Camera** trong dock chạy `/usr/bin/nova-camera` |
+
+## Pipeline camera native (Qualcomm)
+
+### Bản đồ node (violet)
+
+| Node | Tên sysfs | Vai trò |
+|---|---|---|
+| `/dev/video0` | `cam-req-mgr` | Session, cấp phát buffer lệnh (mem mgr) |
+| `/dev/video1` | `cam_sync` | Fence đồng bộ |
+| `/dev/v4l-subdev1` | `cam-isp` | CSID + ISPIF + VFE |
+| `/dev/v4l-subdev2..4` | `cam-csiphy-driver` | CSIPHY 0/1/2 |
+| `/dev/v4l-subdev9..15` | `cam-sensor-driver` | Slot cảm biến 0..6 |
+| `/dev/v4l-subdev5..8` | `cam-actuator-driver` | Actuator |
+| `/dev/v4l-subdev16..19` | `cam-flash-dev` | Flash |
+| `/dev/v4l-subdev20..23` | `cam-eeprom` | EEPROM |
+| `/dev/v4l-subdev24/25/26` | `cam-icp`/`cam-jpeg`/`cam-lrme` | ICP, JPEG, LRME |
+
+Slot violet: **1 = IMX586** (camera chính), 0 = S5K5E8, 2 = OV13855.
+IMX586 dùng `camera_id=1`, CCI slave 8-bit `0x34`, chip id `0x0016=0x0586`,
+CSIPHY 0 (4 lane), MCLK 24 MHz, rail `cam_vio 1.8V / cam_vana 2.9V / cam_vaf 2.8V`.
+
+### `camctl`
+
+```sh
+camctl nodes                 # liệt kê /dev/video* và /dev/v4l-subdev* + driver
+camctl caps                  # CAM_QUERY_CAP từng cam-sensor-driver
+camctl mem                   # cấp phát + mmap thử buffer lệnh
+camctl probe 1 imx586        # power-up tạm + đọc chip id (tự đóng fd -> tắt nguồn)
+camctl bringup 1 imx586      # probe + acquire + init + stream-on + CSIPHY
+```
+
+`bringup` giữ **cùng một fd** cho probe/acquire/config/start vì
+`cam_sensor_shutdown()` chạy mỗi lần đóng subdev và sẽ reset trạng thái.
+Không mở/đóng lại node cảm biến khi đang stream (kể cả để query caps).
+
+### Chuỗi ioctl đã kiểm chứng
+
+1. `CAM_REQ_MGR_CREATE_SESSION` trên `/dev/video0`.
+2. `CAM_ACQUIRE_DEV` trên sensor subdev → kernel cấp nguồn (MCLK, rail,
+   RESET/STANDBY, CUSTOM_GPIO) và trả `device_handle`.
+3. `CAM_CONFIG_DEV` gói `cam_packet`, header `op_code =
+   CAM_SENSOR_PACKET_OPCODE_SENSOR_INITIAL_CONFIG`, cmd buffer chứa
+   `cam_cmd_i2c_info` + random-write 258 thanh ghi (`addr_type=WORD`,
+   `data_type=BYTE`).
+4. `CAM_CONFIG_DEV` gói `op_code = STREAMON` chứa `0x0100 = 0x01`.
+5. `CAM_START_DEV` → kernel áp stream-on; log `CAM_START_DEV Success`.
+6. CSIPHY: `CAM_ACQUIRE_DEV` (`info_handle` → `cam_csiphy_acquire_dev_info`),
+   `CAM_CONFIG_DEV` với `cam_csiphy_info` (lane_mask `0x1F`, lane_assign
+   `0x4321`, 4 lane, data_rate `1.12 Gbps/lane`), rồi `CAM_START_DEV`.
+7. Teardown: `CAM_STOP_DEV` + `CAM_RELEASE_DEV` cho CSIPHY và sensor,
+   `CAM_REQ_MGR_DESTROY_SESSION`.
+
+Buffer lệnh cấp qua `CAM_REQ_MGR_ALLOC_BUF` với
+`CMD_BUF_TYPE | KMD_ACCESS | UMD_ACCESS`, mmap để ghi `cam_packet`.
+
+### Còn lại: CSID + VFE
+
+`cam-isp` gộp CSID/ISPIF/VFE; muốn có frame cần gửi packet
+`CAM_ISP_PACKET_INIT_DEV` với `cam_isp_in_port_info` (CSID: lane, VC/DT, kích
+thước) và `cam_isp_out_port_info` (RDI0, format, width/height), kèm buffer
+IO (`cam_buf_io_cfg`) trỏ tới frame và các blob cấu hình VFE. Đây là phần
+lớn nhất còn lại — hiện chưa có frame đọc ra `/opt`.
 
 ## Phần cứng và kernel
 
@@ -20,9 +89,9 @@ mục "Giới hạn".
   cổng USB-C chạy host mode khi cắm cáp OTG.
 - Cắm webcam qua adapter USB-C OTG; kiểm tra bằng
   `ls /dev/video*` và `dmesg | grep -i uvc`.
-- Camera nội bộ Qualcomm (CamX/Spectra) đã build trong kernel nhưng cần HAL
-  Android userspace (`com.qti.sensor.imx586.so`…), không chạy trên musl
-  initramfs, nên app chỉ hỗ trợ UVC.
+- Camera nội bộ Qualcomm (CamX/Spectra) chạy được ở mức kernel + userspace
+  native qua `camctl` (sensor + CSIPHY); app `nova-camera` vẫn chỉ dùng UVC
+  cho tới khi tầng CSID/VFE hoàn tất.
 
 ## Luồng V4L2
 
@@ -116,7 +185,8 @@ Lỗi thường gặp:
 
 ## Giới hạn
 
-- Chỉ UVC; không hỗ trợ camera trong máy (cần CamX HAL Android).
+- App `nova-camera` chỉ dùng UVC; camera trong máy cần tầng CSID/VFE của
+  `camctl` (đang triển khai) trước khi có frame cho app.
 - Video không có tiếng (không capture UVC audio).
 - Không flash, không zoom số, không chỉnh phơi sáng; phụ thuộc khả năng
   của webcam.

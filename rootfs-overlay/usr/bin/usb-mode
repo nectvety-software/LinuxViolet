@@ -1,0 +1,190 @@
+#!/bin/sh
+# usb-mode - choose what the violet USB port exposes to a PC.
+#
+#   usb-mode charge    no data functions (UDC left unbound)
+#   usb-mode mtp       MTP over FunctionFS, virtual tree of /opt/storage
+#   usb-mode tether    RNDIS network + ACM console (default at boot)
+#   usb-mode boot      re-apply the saved mode (tether is already set by init)
+#
+# The launcher calls this from the "Use USB for" sheet and saves the choice
+# in /opt/state/usb_mode. MTP never exports a raw block device: mtp-responder
+# walks /opt/storage and answers PTP/MTP containers itself.
+set -u
+
+G=/sys/kernel/config/usb_gadget/g1
+FFS_DIR=/dev/ffs-mtp
+PID_FILE=/run/mtp-responder.pid
+MODE_FILE=/opt/state/usb_mode
+READY_FILE=/tmp/mtp-ready
+
+log() { echo "usb-mode: $*" >&2; }
+
+save_mode() {
+	mkdir -p /opt/state
+	printf '%s\n' "$1" > "$MODE_FILE" 2>/dev/null
+}
+
+stop_mtp() {
+	if [ -f "$PID_FILE" ]; then
+		kill "$(cat "$PID_FILE")" 2>/dev/null
+		rm -f "$PID_FILE"
+	fi
+	killall mtp-responder 2>/dev/null
+	rm -f "$READY_FILE"
+	i=0
+	while pidof mtp-responder >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+		sleep 0.05
+		i=$((i + 1))
+	done
+	grep -q " $FFS_DIR " /proc/mounts 2>/dev/null && umount "$FFS_DIR" 2>/dev/null
+	return 0
+}
+
+gadget_off() {
+	[ -d "$G" ] || return 0
+	echo "" > "$G/UDC" 2>/dev/null
+	for l in "$G"/configs/c.1/*; do
+		[ -L "$l" ] && rm -f "$l"
+	done
+	for f in "$G"/functions/*; do
+		[ -d "$f" ] && rmdir "$f" 2>/dev/null
+	done
+	rmdir "$G"/configs/c.1/strings/0x409 "$G"/configs/c.1 \
+	      "$G"/strings/0x409 "$G" 2>/dev/null
+	return 0
+}
+
+gadget_new() { # vid pid product
+	mkdir -p "$G" || return 1
+	echo "$1" > "$G/idVendor" || return 1
+	echo "$2" > "$G/idProduct" || return 1
+	echo 0x0100 > "$G/bcdDevice"
+	echo 0x0200 > "$G/bcdUSB"
+	mkdir -p "$G/strings/0x409"
+	echo "NovaLinux-violet" > "$G/strings/0x409/serialnumber"
+	echo "NovaLinux" > "$G/strings/0x409/manufacturer"
+	echo "$3" > "$G/strings/0x409/product"
+	mkdir -p "$G/configs/c.1/strings/0x409"
+	echo "NovaLinux" > "$G/configs/c.1/strings/0x409/configuration"
+	echo 250 > "$G/configs/c.1/MaxPower"
+	return 0
+}
+
+gadget_bind() {
+	UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+	[ -n "$UDC" ] || { log "no UDC"; return 1; }
+	echo "$UDC" > "$G/UDC" || return 1
+}
+
+net_up() {
+	NETIF=
+	i=0
+	while [ "$i" -lt 30 ]; do
+		NETIF=$(ls /sys/class/net 2>/dev/null | grep -E '^(usb|rndis)' | head -1)
+		[ -n "$NETIF" ] && break
+		sleep 0.2
+		i=$((i + 1))
+	done
+	[ -n "$NETIF" ] || { log "RNDIS interface did not appear"; return 1; }
+	ip link set "$NETIF" up 2>/dev/null
+	ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
+	sed "s/^interface .*/interface $NETIF/" /etc/udhcpd.conf > /run/udhcpd.conf
+	killall udhcpd 2>/dev/null
+	/bin/busybox-extras udhcpd /run/udhcpd.conf >/tmp/udhcpd.log 2>&1 &
+	i=0
+	while [ ! -c /dev/ttyGS0 ] && [ "$i" -lt 20 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ -c /dev/ttyGS0 ]; then
+		killall getty 2>/dev/null
+		/bin/busybox getty -L 115200 ttyGS0 vt100 >/dev/null 2>&1 &
+	fi
+	return 0
+}
+
+mode=${1:-}
+boot=0
+case "$mode" in
+charge|mtp|tether) ;;
+boot)
+	boot=1
+	mode=$(cat "$MODE_FILE" 2>/dev/null || echo tether)
+	;;
+*)
+	echo "usage: usb-mode charge|mtp|tether|boot" >&2
+	exit 2
+	;;
+esac
+case "$mode" in charge|mtp|tether) ;; *) mode=tether ;; esac
+
+# init builds the RNDIS gadget before /opt exists; nothing to redo then
+if [ "$boot" = 1 ] && [ "$mode" = tether ]; then
+	exit 0
+fi
+
+grep -q " /sys/kernel/config " /proc/mounts 2>/dev/null || \
+	mount -t configfs none /sys/kernel/config 2>/dev/null
+
+stop_mtp
+gadget_off
+
+case "$mode" in
+charge)
+	# UDC stays unbound: the PC only sees a charger. Cable presence is
+	# detected by the launcher through the charger/power_supply nodes.
+	log "charge only"
+	save_mode charge
+	;;
+mtp)
+	[ -d /opt ] || exit 1
+	mkdir -p /opt/storage/Documents /opt/storage/Downloads /opt/storage/Videos
+	mkdir -p /opt/state/DCIM
+	[ -d /opt/music ] || mkdir -p /opt/music
+	[ -e /opt/storage/Music ] || ln -s /opt/music /opt/storage/Music
+	[ -e /opt/storage/Pictures ] || ln -s /opt/state/DCIM /opt/storage/Pictures
+
+	gadget_new 0x18d1 0x4ee1 "NovaLinux MTP" || exit 1
+	mkdir -p "$G/functions/ffs.mtp" || exit 1
+	mkdir -p "$FFS_DIR"
+	if ! mount -t functionfs mtp "$FFS_DIR" 2>/dev/null; then
+		umount "$FFS_DIR" 2>/dev/null
+		mount -t functionfs mtp "$FFS_DIR" || exit 1
+	fi
+	rm -f "$READY_FILE"
+	/usr/bin/mtp-responder --ffs "$FFS_DIR" --root /opt/storage \
+		>/tmp/mtp.log 2>&1 &
+	echo $! > "$PID_FILE"
+	i=0
+	while [ ! -f "$READY_FILE" ] && [ "$i" -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ ! -f "$READY_FILE" ]; then
+		log "MTP responder did not become ready"
+		stop_mtp
+		gadget_off
+		exit 1
+	fi
+	ln -s "$G/functions/ffs.mtp" "$G/configs/c.1/ffs.mtp"
+	if ! gadget_bind; then
+		log "cannot bind MTP function"
+		stop_mtp
+		exit 1
+	fi
+	log "MTP over FunctionFS, root /opt/storage"
+	save_mode mtp
+	;;
+tether)
+	gadget_new 0x1d6b 0x0104 "NovaLinux (Alpine) phone" || exit 1
+	mkdir -p "$G/functions/rndis.usb0" "$G/functions/acm.usb0"
+	ln -s "$G/functions/rndis.usb0" "$G/configs/c.1/rndis.usb0"
+	ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0"
+	gadget_bind || exit 1
+	net_up
+	log "RNDIS tethering"
+	save_mode tether
+	;;
+esac
+
+exit 0
