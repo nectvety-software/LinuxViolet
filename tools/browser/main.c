@@ -1190,12 +1190,12 @@ static void draw_kb_key(const struct kb_geo *g, int row, int pos, int halves,
 {
 	int x, y, w, h;
 	key_rect(g, row, pos, halves, &x, &y, &w, &h);
-	uint32_t bg = 0x252b3d, fg = NV_TEXT;
+	uint32_t bg = NV_PANEL2, fg = NV_TEXT;
 	if (code == 3) {          /* GO */
 		bg = NV_BLUE;
-		fg = 0x0b1030;
+		fg = NV_ON_ACCENT;
 	} else if (code != 0) {    /* special */
-		bg = 0x1b2131;
+		bg = NV_PANEL;
 	}
 	rrect(x, y, w, h, dp(5), bg);
 	if (code == 1) {          /* space */
@@ -1209,7 +1209,7 @@ static void draw_keyboard(void)
 {
 	struct kb_geo g;
 	kb_geo(&g);
-	nv_fill(0, g.y, W(), g.h, 0x10152a);
+	nv_fill(0, g.y, W(), g.h, NV_BG);
 	const char *row0 = kb_page ? kb_digits[0] : kb_letters[0];
 	const char *row1 = kb_page ? kb_digits[1] : kb_letters[1];
 	for (int i = 0; row0[i]; i++) {
@@ -1369,9 +1369,9 @@ static void draw_nav(void)
 {
 	struct nav_geo g;
 	nav_geo(&g);
-	nv_fill(0, g.y, W(), g.h, 0x0d1424);
-	nv_fill(0, g.y, W(), 2, NV_BORDER);
-	uint32_t bg = 0x0d1424;
+	nv_fill(0, g.y, W(), g.h, NV_PANEL);
+	nv_fill(0, g.y, W(), 2, NV_DIVIDER);
+	uint32_t bg = NV_PANEL;
 	int cy = g.y + dp(16);
 	static const char *labels[5] = { "Home", "Saved", "", "Tabs", "Menu" };
 	for (int i = 0; i < 5; i++) {
@@ -1381,7 +1381,7 @@ static void draw_nav(void)
 			       (i == 3 && view == V_LIST && list_kind == 1) ? NV_BLUE : NV_DIM;
 		if (i == 2) {
 			disc(cx, cy - dp(2), dp(20), NV_BLUE);
-			ic_plus(cx, cy - dp(2), dp(10), 0x0b1030);
+			ic_plus(cx, cy - dp(2), dp(10), NV_ON_ACCENT);
 		} else if (i == 0) {
 			ic_home(cx, cy, dp(9), col, bg);
 		} else if (i == 1) {
@@ -1393,7 +1393,7 @@ static void draw_nav(void)
 				snprintf(b, sizeof(b), "%d", ntabs);
 				disc(cx + dp(9), cy - dp(9), dp(7), NV_MAGENTA);
 				nv_text(cx + dp(9) - nv_textw(1, b) / 2, cy - dp(9) - 8, 1,
-					0x0b1030, b);
+					NV_ON_ACCENT, b);
 			}
 		} else if (i == 4) {
 			ic_menu(cx, cy, dp(8), col);
@@ -1540,10 +1540,10 @@ static void draw_home_view(void)
 
 	{
 		int cy = g.card_y, chh = g.card_h;
-		rrect(margin, cy, w, chh, dp(16), NV_BORDER);
-		for (int j = 0; j < chh - 4; j++)
-			nv_fill(margin + 2, cy + 2 + j, w - 4, 1,
-				lerp(0x2a1650, 0x101a38, j, chh));
+		nv_rrect_outline(margin, cy, w, chh, dp(16), dp(1), NV_BORDER);
+		for (int j = 0; j < chh - 2; j++)
+			nv_fill(margin + dp(1), cy + dp(1) + j, w - dp(2), 1,
+				lerp(NV_ACCENT_SOFT, NV_PANEL, j, chh));
 		nv_text(margin + dp(10), cy + dp(8), 3, NV_TEXT, "Nova Assistant");
 		nv_text(margin + dp(10), cy + dp(26), 2, NV_DIM,
 			"Engine Qeafbrowser v1.7 - no AI backend");
@@ -1553,7 +1553,7 @@ static void draw_home_view(void)
 		for (int i = 0; i < 3; i++) {
 			int px = margin + dp(6) + i * (pw2 + dp(6));
 			int py = cy + chh - dp(28);
-			rrect(px, py, pw2, dp(20), dp(10), 0x1a2240);
+			rrect(px, py, pw2, dp(20), dp(10), NV_PANEL2);
 			nv_frame(px, py, pw2, dp(20), 2, NV_BORDER);
 			char l[16];
 			trunc_txt(l, sizeof(l), acts[i], pw2 - dp(6), 2);
@@ -1571,8 +1571,8 @@ static void draw_home_view(void)
 		int x = margin + i * (g.tab_w + dp(10));
 		int y = g.tabs_y;
 		rrect(x, y, g.tab_w, g.tabs_h, dp(10), NV_BORDER);
-		rrect(x + 2, y + 2, g.tab_w - 4, dp(52), dp(8), 0x1a2a4a);
-		ic_tabs(x + g.tab_w / 2, y + dp(26), dp(8), NV_BLUE, 0x1a2a4a);
+		rrect(x + 2, y + 2, g.tab_w - 4, dp(52), dp(8), NV_PANEL2);
+		ic_tabs(x + g.tab_w / 2, y + dp(26), dp(8), NV_BLUE, NV_PANEL2);
 		char host[48];
 		const char *sl = strstr(visits[nvisits - 1 - i].url, "://");
 		snprintf(host, sizeof(host), "%s", sl ? sl + 3 :
@@ -1587,12 +1587,12 @@ static void draw_home_view(void)
 	/* suggestion card */
 	nv_text(margin, g.news_title_y, 3, NV_TEXT, "Suggested");
 	rrect(margin, g.news_y, w, g.news_h, dp(12), NV_PANEL);
-	rrect(margin + 2, g.news_y + 2, w - 4, g.news_h - 4, dp(10), 0x121a2c);
+	rrect(margin + 2, g.news_y + 2, w - 4, g.news_h - 4, dp(10), NV_PANEL2);
 	nv_text(margin + dp(8), g.news_y + dp(8), 3, NV_TEXT,
 		"VnExpress - latest news");
 	nv_text(margin + dp(8), g.news_y + dp(30), 2, NV_DIM,
 		"vnexpress.net  -  tap to open");
-	ic_tabs(margin + dp(8), g.news_y + dp(52), dp(6), NV_DIM, 0x121a2c);
+	ic_tabs(margin + dp(8), g.news_y + dp(52), dp(6), NV_DIM, NV_PANEL2);
 	int th2 = g.news_h - dp(16);
 	rrect(margin + w - th2 - dp(8), g.news_y + dp(8), th2, th2, dp(8), 0xe6002d);
 	txtc(margin + w - th2 - dp(8), g.news_y + dp(8), th2, th2, 5, 0xffffff, "V");
@@ -1674,10 +1674,10 @@ static void draw_title_bar(void)
 {
 	struct tb_geo g;
 	tb_geo(&g);
-	nv_fill(0, g.y, W(), g.h, 0x0d1424);
-	nv_fill(0, g.y + g.h, W(), 2, NV_BORDER);
+	nv_fill(0, g.y, W(), g.h, NV_PANEL);
+	nv_fill(0, g.y + g.h, W(), 2, NV_DIVIDER);
 	struct tab *t = &tabs[cur_tab];
-	uint32_t dim = 0x546070;
+	uint32_t dim = NV_FAINT;
 	ic_chevron(dp(22), g.cy, dp(7), dp(2), t->nb ? NV_TEXT : dim, -1);
 	ic_chevron(dp(66), g.cy, dp(7), dp(2), t->nf ? NV_TEXT : dim, 1);
 
@@ -1706,7 +1706,7 @@ static void draw_title_bar(void)
 			  NV_PANEL2);
 
 	int tabs_x = W() - dp(88);
-	ic_tabs(tabs_x + dp(14), g.cy, dp(7), NV_DIM, 0x0d1424);
+	ic_tabs(tabs_x + dp(14), g.cy, dp(7), NV_DIM, NV_PANEL);
 	char cnt[8];
 	snprintf(cnt, sizeof(cnt), "%d", ntabs);
 	nv_text(tabs_x + dp(27), g.cy - dp(10), 2, NV_BLUE, cnt);
@@ -1716,7 +1716,7 @@ static void draw_title_bar(void)
 static void draw_list_bar(void)
 {
 	int tb = sbh + dp(56);
-	nv_fill(0, sbh, W(), dp(56), 0x0d1424);
+	nv_fill(0, sbh, W(), dp(56), NV_PANEL);
 	ic_chevron(dp(22), sbh + dp(28), dp(7), dp(2), NV_TEXT, -1);
 	const char *t = list_kind == 0 ? "Bookmarks" :
 			list_kind == 1 ? "History" : "Tabs";
@@ -1727,7 +1727,7 @@ static void draw_list_bar(void)
 	else if (list_kind == 2)
 		nv_text_right(W() - margin, sbh + (dp(56) - 40) / 2, 2,
 			      NV_BLUE, "+ New");
-	nv_fill(0, tb, W(), 2, NV_BORDER);
+	nv_fill(0, tb, W(), 2, NV_DIVIDER);
 }
 
 static int content_y(void)

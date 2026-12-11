@@ -145,6 +145,145 @@ void nv_frame(int x, int y, int w, int h, int t, uint32_t rgb)
 	nv_fill(x + w - t, y, t, h, rgb);
 }
 
+/* ---------------- QEAFIVELS design tokens ---------------- */
+
+#define THEME_FILE "/opt/state/theme"
+
+struct nv_theme_t nv_theme_state;
+
+static const struct nv_theme_t theme_dark = {
+	.bg = 0x0f1317, .surface = 0x171c22, .surface_hi = 0x20262e,
+	.surface_lo = 0x0b0e12, .border = 0x2c353f, .divider = 0x232b34,
+	.text = 0xf2f5f7, .text2 = 0xa7b3be, .text3 = 0x71808c,
+	.accent = 0x2bb095, .accent_hi = 0x43cfb2, .accent_soft = 0x14352f,
+	.on_accent = 0x032019, .danger = 0xff5d5d, .warn = 0xf3b34d,
+	.success = 0x37c994, .info = 0x4cb8ff, .scrim = 0x07090c,
+	.dark = 1,
+};
+
+static const struct nv_theme_t theme_light = {
+	.bg = 0xf4f6f7, .surface = 0xffffff, .surface_hi = 0xeef2f4,
+	.surface_lo = 0xe6ebee, .border = 0xd9e1e7, .divider = 0xe7edf1,
+	.text = 0x151f29, .text2 = 0x53626e, .text3 = 0x83919c,
+	.accent = 0x128f79, .accent_hi = 0x2bb095, .accent_soft = 0xd8efe9,
+	.on_accent = 0xffffff, .danger = 0xd64040, .warn = 0xa87312,
+	.success = 0x148a5d, .info = 0x0f7cc7, .scrim = 0xdfe6ea,
+	.dark = 0,
+};
+
+const struct nv_theme_t *nv_theme(void) { return &nv_theme_state; }
+int nv_theme_is_dark(void) { return nv_theme_state.dark; }
+
+void nv_theme_init(void)
+{
+	char v[16] = "";
+	const char *env = getenv("NOVA_THEME");
+	if (env)
+		snprintf(v, sizeof(v), "%s", env);
+	else
+		nv_read_str(THEME_FILE, v, sizeof(v));
+	nv_theme_state = (v[0] == 'l' || v[0] == 'L') ? theme_light : theme_dark;
+}
+
+void nv_theme_set_dark(int dark)
+{
+	nv_theme_state = dark ? theme_dark : theme_light;
+	mkdir("/opt/state", 0755);
+	FILE *f = fopen(THEME_FILE, "w");
+	if (f) {
+		fprintf(f, "%s\n", dark ? "dark" : "light");
+		fclose(f);
+	}
+}
+
+static int rr_sqrt(int v)
+{
+	if (v <= 0)
+		return 0;
+	int r = v;
+	for (int i = 0; i < 16 && r > 1; i++) {
+		int nr = (r + v / r) / 2;
+		if (nr >= r)
+			break;
+		r = nr;
+	}
+	while (r * r > v)
+		r--;
+	return r;
+}
+
+/* horizontal inset of a rounded row at dy into a corner of radius r */
+static int rr_inset(int dy, int h, int r)
+{
+	if (r < 1)
+		return 0;
+	int d = dy < r ? r - dy : (dy >= h - r ? dy - (h - r) + 1 : 0);
+	if (d <= 0)
+		return 0;
+	return r - rr_sqrt(r * r - d * d);
+}
+
+void nv_rrect(int x, int y, int w, int h, int r, uint32_t rgb)
+{
+	if (w <= 0 || h <= 0)
+		return;
+	if (r < 0)
+		r = 0;
+	if (r * 2 > w)
+		r = w / 2;
+	if (r * 2 > h)
+		r = h / 2;
+	for (int j = 0; j < h; j++) {
+		int inset = rr_inset(j, h, r);
+		nv_fill(x + inset, y + j, w - 2 * inset, 1, rgb);
+	}
+}
+
+void nv_rrect_outline(int x, int y, int w, int h, int r, int t, uint32_t rgb)
+{
+	if (w <= 0 || h <= 0 || t <= 0)
+		return;
+	if (r < 0)
+		r = 0;
+	if (r * 2 > w)
+		r = w / 2;
+	if (r * 2 > h)
+		r = h / 2;
+	if (t * 2 >= h || t * 2 >= w) {
+		nv_rrect(x, y, w, h, r, rgb);
+		return;
+	}
+	int ir = r > t ? r - t : 0;
+	for (int j = 0; j < h; j++) {
+		int oi = rr_inset(j, h, r);
+		int ox0 = x + oi, ox1 = x + w - oi;
+		if (j >= t && j < h - t) {
+			int ii = rr_inset(j - t, h - 2 * t, ir);
+			int ix0 = x + t + ii, ix1 = x + w - t - ii;
+			if (ix0 > ox0)
+				nv_fill(ox0, y + j, ix0 - ox0, 1, rgb);
+			if (ox1 > ix1)
+				nv_fill(ix1, y + j, ox1 - ix1, 1, rgb);
+		} else {
+			nv_fill(ox0, y + j, ox1 - ox0, 1, rgb);
+		}
+	}
+}
+
+uint32_t nv_mix(uint32_t a, uint32_t b, int t)
+{
+	if (t < 0)
+		t = 0;
+	if (t > 255)
+		t = 255;
+	int ar = (a >> 16) & 0xff, ag = (a >> 8) & 0xff, ab = a & 0xff;
+	int br = (b >> 16) & 0xff, bg = (b >> 8) & 0xff, bb = b & 0xff;
+	int r = ar + (br - ar) * t / 255;
+	int g = ag + (bg - ag) * t / 255;
+	int bl = ab + (bb - ab) * t / 255;
+	return (uint32_t)((r << 16) | (g << 8) | bl);
+}
+
 /* decode one UTF-8 codepoint, advance the pointer */
 static int utf8_next(const char **pp)
 {
@@ -1125,6 +1264,7 @@ void nv_drain_input(void)
 
 int nv_ui_init(void)
 {
+	nv_theme_init();
 	g_rot = rot_norm(nv_read_int(ROT_FILE, 0));
 	if (fbdev_init() < 0 && drm_init() < 0)
 		return -1;

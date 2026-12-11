@@ -202,7 +202,7 @@ static void draw_toast(void)
 	int h = dp(40);
 	int y = ctl_y() - dp(12) - h;
 	int w = W() - 2 * margin;
-	rrect(margin, y, w, h, dp(8), 0x252b3d);
+	rrect(margin, y, w, h, dp(8), NV_PANEL2);
 	nv_text_center(y + h / 2, 2, NV_TEXT, toast_msg);
 }
 
@@ -225,7 +225,8 @@ static void draw(void)
 	}
 
 	/* top bar */
-	nv_fill(0, 0, W(), top_h(), 0x101418);
+	nv_fill(0, 0, W(), top_h(), NV_BG);
+	nv_fill(0, top_h() - dp(1), W(), dp(1), NV_DIVIDER);
 	nv_text(margin, sbh + dp(12), 3, NV_TEXT, "<");
 	nv_text_center(sbh + dp(12) + dp(16), 2, NV_TEXT, "Camera");
 	if (cam_is_open()) {

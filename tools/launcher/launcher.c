@@ -471,7 +471,7 @@ static void scan_apps(void)
 
 static const uint32_t app_colors[] = {
 	NV_PURPLE, NV_BLUE, NV_MAGENTA, NV_GREEN, NV_ORANGE,
-	NV_CYAN, NV_PINK, NV_ACCENT, 0x4db6ac, 0xba68c8
+	NV_CYAN, NV_PINK, 0x2bb095, 0x4db6ac, 0xba68c8
 };
 
 /* pick an app glyph from the app name; "apps" is the fallback */
@@ -741,10 +741,13 @@ static void draw_toast(int y)
 }
 
 
+/* QEAFIVELS panel: 1 dp outline + rounded surface */
 static void panel(int x, int y, int w, int h, uint32_t bg, uint32_t bd)
 {
-	nv_fill(x, y, w, h, bg);
-	nv_frame(x, y, w, h, 2, bd);
+	int r = dp(14);
+	nv_rrect_outline(x, y, w, h, r, dp(1), bd ? bd : NV_BORDER);
+	nv_rrect(x + dp(1), y + dp(1), w - dp(2), h - dp(2),
+		 r > dp(1) ? r - dp(1) : 0, bg);
 }
 
 /* filled circle (Bresenham spans); used for the iOS-style control center */
@@ -820,11 +823,17 @@ static void grad_rrect(int x, int y, int w, int h, int r, uint32_t c1, uint32_t 
 	}
 }
 
-/* card: 2 px border + gradient interior */
+/* card: flat themed surface with a hairline outline. The per-widget
+ * gradient arguments are kept for call compatibility but the Fluent
+ * Minimal look uses neutral surfaces and lets the icon carry the hue. */
 static void card(int x, int y, int w, int h, int r, uint32_t c1, uint32_t c2)
 {
-	rrect(x, y, w, h, r, NV_BORDER);
-	grad_rrect(x + 2, y + 2, w - 4, h - 4, r - 2, c1, c2);
+	(void)c1;
+	(void)c2;
+	r = dp(20);
+	nv_rrect_outline(x, y, w, h, r, dp(1), NV_BORDER);
+	nv_rrect(x + dp(1), y + dp(1), w - dp(2), h - dp(2),
+		 r > dp(1) ? r - dp(1) : 0, NV_PANEL);
 }
 
 /* horizontal progress bar */
@@ -1118,7 +1127,7 @@ static void launch_anim(uint32_t col, const char *icon)
 		int sz = size + (2 * maxs - size) * f / frames;
 		int x = x0 + (W() / 2 - x0) * f / frames;
 		int y = y0 + (H() / 2 - y0) * f / frames;
-		nv_fill(0, 0, W(), H(), 0x05070f);
+		nv_fill(0, 0, W(), H(), NV_BG);
 		rrect(x - sz / 2, y - sz / 2, sz, sz, sz / 5, col);
 		if (sz <= W())
 			icon_center(x - sz / 2, y - sz / 2, sz, sz, icon, 0x14141e);
@@ -1144,7 +1153,7 @@ static void app_bar(const char *title, const char *right)
 	nv_text_center(y + (appbar_h - 16 * ts) / 2, ts, NV_TEXT, title);
 	if (right && right[0])
 		nv_text_right(W() - margin, y + (appbar_h - 32) / 2, 2, NV_DIM, right);
-	nv_fill(0, y + appbar_h - 2, W(), 2, NV_BORDER);
+	nv_fill(margin, y + appbar_h - 2, W() - 2 * margin, 2, NV_DIVIDER);
 }
 
 /* Material-style back arrow for app bars (56 px, Google Fonts arrow_back) */
@@ -1206,26 +1215,26 @@ static void icon_signal(int xr, int cy, int bars, uint32_t col, uint32_t dim)
 	}
 }
 
-/* iOS battery: outline + cap + proportional fill, right edge at xr.
- * While charging a bolt is drawn inside the battery. */
+/* Fluent battery: rounded outline + proportional fill, bolt while charging.
+ * Right edge of the outline is at xr. */
 static void icon_battery(int xr, int y, int cap, int charging)
 {
-	int bw = 80, bh = 42;
-	int bx = xr - bw - 8;
+	int bw = 74, bh = 42;
+	int bx = xr - bw;
 	uint32_t col = charging ? NV_ACCENT :
 		(cap >= 0 && cap <= 15 ? NV_DANGER : NV_TEXT);
-	nv_frame(bx, y, bw, bh, 3, NV_TEXT);
-	nv_fill(bx + bw + 2, y + 12, 6, 18, NV_TEXT);
+	nv_rrect_outline(bx, y, bw, bh, dp(11), dp(2), NV_DIM);
 	if (cap < 0)
 		return;
-	int inw = bw - 8;
+	int inw = bw - dp(8);
 	int fillw = inw * cap / 100;
-	if (cap > 0 && fillw < 4)
-		fillw = 4;
-	nv_fill(bx + 4, y + 4, fillw, bh - 8, col);
+	if (cap > 0 && fillw < dp(6))
+		fillw = dp(6);
+	if (fillw > 0)
+		nv_rrect(bx + dp(4), y + dp(4), fillw, bh - dp(8), dp(8), col);
 	if (charging)
 		icon_blit(bx + (bw - NOVA_ICON_W) / 2, y + (bh - NOVA_ICON_H) / 2,
-			  "bolt", 1, NV_BG);
+			  "bolt", 1, 0x0c1013);
 }
 
 static void trunc_txt(char *dst, size_t dlen, const char *src, int maxpx, int s)
@@ -1536,12 +1545,12 @@ static void status_bar(void)
 
 	int wcx = xr - 96 - 76 - 32;
 	int wifi_on = wifi_avail && st_wifi;
-	icon_wifi(wcx, cy, !wifi_on ? NV_BORDER :
+	icon_wifi(wcx, cy, !wifi_on ? NV_FAINT :
 		  wifi_link && wifi_ip[0] ? NV_ACCENT : NV_TEXT);
 
 	int up = strstr(si.net_state, "up") != NULL;
 	int bars = !up ? 0 : (si.net_ip[0] ? 4 : 2);
-	icon_signal(wcx - 48, cy, bars, NV_TEXT, NV_BORDER);
+	icon_signal(wcx - 48, cy, bars, NV_TEXT, NV_FAINT);
 }
 
 /* ---------- home screen ---------- */
@@ -1682,8 +1691,9 @@ static void draw_media(int x, int y, int w, int h)
 	card(x, y, w, h, dp(16), 0x241a4a, 0x101a38);
 	nv_text(x + dp(8), y + dp(6), 2, NV_DIM, "NOW PLAYING");
 
-	rrect(m.art_x, m.art_y, m.art, m.art, dp(8), 0x3a2a70);
-	icon_center(m.art_x, m.art_y, m.art, m.art, "music", NV_MAGENTA);
+	rrect(m.art_x, m.art_y, m.art, m.art, dp(8),
+	      nv_mix(NV_ACCENT_SOFT, NV_PANEL, 60));
+	icon_center(m.art_x, m.art_y, m.art, m.art, "music", NV_ACCENT2);
 
 	int tw = x + w - dp(8) - m.title_x;
 	char t[64];
@@ -1696,7 +1706,7 @@ static void draw_media(int x, int y, int w, int h)
 	nv_fill(bx, m.bar_y, m.bar_w, dp(2), NV_BORDER);
 	if (md.dur > 0) {
 		int fw = m.bar_w * (md.pos > md.dur ? md.dur : md.pos) / md.dur;
-		nv_fill(bx, m.bar_y, fw, dp(2), NV_MAGENTA);
+		nv_fill(bx, m.bar_y, fw, dp(2), NV_ACCENT2);
 	}
 
 	icon_blit(m.ctrl_x, m.ctrl_y, "prev", 2, NV_TEXT);
@@ -1712,14 +1722,22 @@ static void draw_media(int x, int y, int w, int h)
 /* dark blue-violet wallpaper with two diagonal glow streaks */
 static void wallpaper(void)
 {
+	int dark = nv_theme_is_dark();
+	uint32_t top = dark ? 0x0c1115 : 0xf8fafb;
+	uint32_t bot = dark ? 0x131b21 : 0xe7edf0;
+	uint32_t c1  = dark ? 0x2bb095 : 0x9fd8cb;
+	uint32_t c2  = dark ? 0x3f8fb8 : 0xbfd3de;
 	for (int y = 0; y < H(); y++) {
-		uint32_t bg = lerp_color(0x090e2a, 0x1e0f3a, y, H());
+		uint32_t bg = lerp_color(top, bot, y, H());
 		nv_fill(0, y, W(), 1, bg);
+		/* soft diagonal glow bands in the QEAF teal / blue pair */
 		for (int k = 0; k < 2; k++) {
 			int gx = ((y * 3 + k * 1100) % (W() + 900)) - 450;
-			uint32_t c = k ? 0x5a2ac0 : 0x2a4ad0;
-			nv_fill(gx, y, 320, 1, lerp_color(bg, c, 40, 100));
-			nv_fill(gx + 90, y, 140, 1, lerp_color(bg, c, 65, 100));
+			uint32_t c = k ? c2 : c1;
+			nv_fill(gx, y, 320, 1,
+				lerp_color(bg, c, dark ? 26 : 55, 100));
+			nv_fill(gx + 90, y, 140, 1,
+				lerp_color(bg, c, dark ? 40 : 75, 100));
 		}
 	}
 }
@@ -2008,9 +2026,12 @@ static void dock_draw(const struct home_geo *g)
 {
 	int pad = dp(8);
 	int slotw = (W() - 2 * margin - 2 * pad) / 4;
-	rrect(margin, g->dock_y, W() - 2 * margin, g->dock_h, dp(18), NV_BORDER);
-	rrect(margin + 2, g->dock_y + 2, W() - 2 * margin - 4, g->dock_h - 4,
-	      dp(16), 0x18203a);
+	int r = dp(26);
+	nv_rrect_outline(margin, g->dock_y, W() - 2 * margin, g->dock_h, r,
+			 dp(1), NV_BORDER);
+	nv_rrect(margin + dp(1), g->dock_y + dp(1),
+		 W() - 2 * margin - dp(2), g->dock_h - dp(2),
+		 r > dp(1) ? r - dp(1) : 0, NV_PANEL);
 	for (int i = 0; i < DOCK_SLOTS; i++) {
 		struct dock_item it;
 		dock_resolve(i, &it);
@@ -2019,7 +2040,7 @@ static void dock_draw(const struct home_geo *g)
 		int ix = x + (slotw - ic) / 2;
 		int iy = g->dock_y + dp(6);
 		if (it.kind == 0) {
-			nv_frame(ix, iy, ic, ic, 3, NV_BORDER);
+			nv_rrect_outline(ix, iy, ic, ic, dp(10), dp(2), NV_DIVIDER);
 			continue;
 		}
 		app_icon(ix, iy, ic, it.col, it.icon);
@@ -2032,8 +2053,9 @@ static void dock_draw(const struct home_geo *g)
 	if (drag_kind) {
 		int s = home_hit_dock(drag_x, drag_y);
 		if (s >= 0)
-			nv_frame(margin + pad + s * slotw + 1, g->dock_y + 1,
-				 slotw - 2, g->dock_h - 2, 3, NV_ACCENT);
+			nv_rrect_outline(margin + dp(2) + s * slotw, g->dock_y + dp(2),
+					 slotw - dp(4), g->dock_h - dp(4), dp(18),
+					 dp(2), NV_ACCENT);
 	}
 }
 
@@ -2168,13 +2190,6 @@ static void wifi_commit(void);
 
 enum { K_CHAR, K_SHIFT, K_BACK, K_PAGE, K_GLOBE, K_SPACE, K_ENTER, K_EMOJI, K_LANG };
 
-/* dark palette, following the reference keyboard */
-#define KB_BG   0x12141C
-#define KB_KEY  0x181B26
-#define KB_MOD  0x101320
-#define KB_CYAN 0x00E5FF
-#define KB_TEAL 0x00BFA5
-
 struct kb_key {
 	const char *label;
 	int halves;      /* width in half-key units (2 = one key) */
@@ -2274,7 +2289,8 @@ static void draw_keyboard(void)
 {
 	struct kb_geo g;
 	kb_geo(&g);
-	nv_fill(0, g.y, W(), g.h, KB_BG);
+	uint32_t kb_key = NV_PANEL2, kb_mod = NV_PANEL;
+	nv_fill(0, g.y, W(), g.h, NV_BG);
 
 	/* toolbar: search, GIF, sticker, emoji, settings, clipboard, mic */
 	static const char *toolicon[7] = { "search", "play", "gallery", "apps",
@@ -2284,7 +2300,7 @@ static void draw_keyboard(void)
 	for (int i = 0; i < 7; i++) {
 		int cx = g.kbm + slot / 2 + i * slot;
 		int cy = g.tool_y + g.tool_h / 2;
-		disc(cx, cy, td / 2, 0x1b2030);
+		disc(cx, cy, td / 2, NV_PANEL);
 		icon_center(cx - td / 2, cy - td / 2, td, td, toolicon[i], NV_DIM);
 	}
 
@@ -2294,26 +2310,28 @@ static void draw_keyboard(void)
 			const struct kb_key *k = &rows[r].keys[i];
 			int x, y, w, h;
 			kb_key_rect(&g, r, i, &x, &y, &w, &h);
-			uint32_t bg = KB_KEY, fg = NV_TEXT;
+			uint32_t bg = kb_key, fg = NV_TEXT;
 			if (k->code == K_ENTER) {
-				/* teal key with a soft glow */
-				rrect(x - 3, y - 3, w + 6, h + 6, dp(9), 0x00332e);
-				rrect(x - 1, y - 1, w + 2, h + 2, dp(8), 0x00695c);
-				bg = KB_TEAL;
-				fg = 0x04120f;
+				/* accent key with a soft glow */
+				rrect(x - 3, y - 3, w + 6, h + 6, dp(9),
+				      nv_mix(NV_ACCENT, NV_BG, 190));
+				rrect(x - 1, y - 1, w + 2, h + 2, dp(8),
+				      nv_mix(NV_ACCENT, NV_BG, 120));
+				bg = NV_ACCENT;
+				fg = NV_ON_ACCENT;
 			} else if (k->code != K_CHAR) {
-				bg = KB_MOD;
+				bg = kb_mod;
 			}
 			if ((k->code == K_SHIFT && kb_shift) ||
 			    (k->code == K_PAGE && kb_page) ||
 			    (k->code == K_LANG && kb_vi)) {
-				bg = 0x003a40;
-				fg = KB_CYAN;
+				bg = NV_ACCENT_SOFT;
+				fg = NV_ACCENT;
 			}
 			rrect(x, y, w, h, dp(7), bg);
 			/* inner glow: slightly lit top edge */
 			nv_fill(x + dp(7), y + 2, w - 2 * dp(7), 2,
-				lerp_color(bg, 0xffffff, 12, 100));
+				lerp_color(bg, NV_TEXT, 8, 100));
 			if (k->code == K_CHAR) {
 				char lb[2] = { k->label[0], 0 };
 				if (lb[0] >= 'a' && lb[0] <= 'z' && kb_shift)
@@ -2333,7 +2351,7 @@ static void draw_keyboard(void)
 				nv_text(x + (w - nv_textw(2, lbl)) / 2,
 					y + (h - 32) / 2, 2, fg, lbl);
 			} else if (k->code == K_SPACE) {
-				icon_center(x, y, w, h, "mic", NV_BORDER);
+				icon_center(x, y, w, h, "mic", NV_FAINT);
 			} else {
 				icon_center(x, y, w, h, k->label, fg);
 			}
@@ -3088,7 +3106,7 @@ static void draw_wifi(void)
 		scol = NV_DIM;
 		snprintf(sub, sizeof(sub), "Tap a network to join");
 	}
-	icon_wifi(x + dp(18), g.card_y + dp(22), wifi_avail ? scol : NV_BORDER);
+	icon_wifi(x + dp(18), g.card_y + dp(22), wifi_avail ? scol : NV_FAINT);
 	nv_text(x + dp(42), g.card_y + dp(6), 3, scol, state);
 	char tr[96];
 	trunc_txt(tr, sizeof(tr), sub, w - dp(100), 2);
@@ -3096,7 +3114,7 @@ static void draw_wifi(void)
 	if (wifi_link) {
 		int bars = wifi_sig >= -50 ? 4 : wifi_sig >= -60 ? 3 :
 			   wifi_sig >= -70 ? 2 : 1;
-		icon_signal(x + w - dp(10), g.card_y + dp(30), bars, NV_TEXT, NV_BORDER);
+		icon_signal(x + w - dp(10), g.card_y + dp(30), bars, NV_TEXT, NV_FAINT);
 	}
 
 	int maxoff = nwnets > g.maxrows ? nwnets - g.maxrows : 0;
@@ -3131,7 +3149,7 @@ static void draw_wifi(void)
 		/* password sheet above the keyboard */
 		struct kb_geo kg;
 		kb_geo(&kg);
-		nv_fill(0, sb_h, W(), kg.y - sb_h, 0x05070a);
+		nv_fill(0, sb_h, W(), kg.y - sb_h, NV_BG);
 		int py = kg.y - dp(150);
 		panel(margin, py, W() - 2 * margin, dp(136), NV_PANEL, NV_ACCENT);
 		nv_text(margin + dp(8), py + dp(8), 2, NV_DIM, "JOIN NETWORK");
@@ -3408,7 +3426,7 @@ static void draw_space_dash(const struct home_geo *g)
 	int sh = g->search_h;
 	int swid = land() ? col_span(2) : W() - 2 * margin;
 	rrect(margin, g->search_y, swid, sh, sh / 2, NV_BORDER);
-	rrect(margin + 2, g->search_y + 2, swid - 4, sh - 4, sh / 2 - 2, NV_PANEL);
+	rrect(margin + 2, g->search_y + 2, swid - 4, sh - 4, sh / 2 - 2, NV_PANEL2);
 	int scy = g->search_y + sh / 2;
 	icon_blit(margin + dp(12), scy - dp(8), "search", 2, NV_DIM);
 	nv_text(margin + dp(30), scy - 24, 3, NV_DIM, "Search apps, files...");
@@ -3427,7 +3445,7 @@ static void draw_space_apps(const struct home_geo *g)
 		/* live filter field above the grid */
 		int fy = sb_h + dp(8), fh = dp(32);
 		rrect(margin, fy, W() - 2 * margin, fh, fh / 2, NV_BORDER);
-		rrect(margin + 2, fy + 2, W() - 2 * margin - 4, fh - 4, fh / 2 - 2, NV_PANEL);
+		rrect(margin + 2, fy + 2, W() - 2 * margin - 4, fh - 4, fh / 2 - 2, NV_PANEL2);
 		icon_blit(margin + dp(10), fy + (fh - 24) / 2, "search", 1, NV_DIM);
 		char line[80];
 		if (kb_text[0])
@@ -3510,7 +3528,7 @@ static void draw_space_dots(const struct home_geo *g)
 {
 	for (int i = 0; i < 2; i++)
 		disc(W() / 2 + (i * 2 - 1) * dp(5), g->dots_y + dp(3), dp(3),
-		     i == space ? NV_MAGENTA : NV_BORDER);
+		     i == space ? NV_ACCENT : NV_FAINT);
 }
 
 static void draw_home(void)
@@ -3809,8 +3827,8 @@ static void draw_lock(void)
 		if (bat_display() >= 0)
 			nv_text(lx - nv_textw(2, bat) / 2, cy + dp(62), 2, bcol, bat);
 		int dv = cy + dp(84);
-		nv_fill(lx - dp(40), dv, dp(80), dp(2),
-			bedtime ? NV_PURPLE : NV_ACCENT);
+		nv_rrect(lx - dp(40), dv, dp(80), dp(2), dp(1),
+			 bedtime ? NV_PURPLE : NV_ACCENT);
 		if (show_pin) {
 			nv_text(lx - nv_textw(3, "Enter PIN") / 2, dv + dp(12),
 				3, NV_DIM, "Enter PIN");
@@ -3827,7 +3845,7 @@ static void draw_lock(void)
 			const char *m2 = bedtime ? "Bedtime mode" : "NovaLinux";
 			nv_text(lx - nv_textw(3, m1) / 2, dv + dp(20), 3, NV_DIM, m1);
 			nv_text(lx - nv_textw(2, m2) / 2, dv + dp(52), 2,
-				bedtime ? NV_PURPLE : NV_BORDER, m2);
+				bedtime ? NV_PURPLE : NV_FAINT, m2);
 		}
 	} else {
 		int cy = H() * 27 / 100;
@@ -3835,8 +3853,8 @@ static void draw_lock(void)
 		nv_text_center(cy + dp(96), 4, NV_DIM, date);
 		if (bat_display() >= 0)
 			nv_text_center(cy + dp(136), 3, bcol, bat);
-		nv_fill(W() / 2 - dp(40), H() * 52 / 100, dp(80), dp(2),
-			bedtime ? NV_PURPLE : NV_ACCENT);
+		nv_rrect(W() / 2 - dp(40), H() * 52 / 100, dp(80), dp(2), dp(1),
+			 bedtime ? NV_PURPLE : NV_ACCENT);
 		if (show_pin) {
 			nv_text_center(H() * 47 / 100, 3, NV_DIM, "Enter PIN");
 			if (bad)
@@ -3849,7 +3867,7 @@ static void draw_lock(void)
 		} else {
 			nv_text_center(H() * 55 / 100, 3, NV_DIM,
 				       bedtime ? "Good night - tap to wake" : "tap to unlock");
-			nv_text_center(H() * 60 / 100, 2, bedtime ? NV_PURPLE : NV_BORDER,
+			nv_text_center(H() * 60 / 100, 2, bedtime ? NV_PURPLE : NV_FAINT,
 				       bedtime ? "Bedtime mode" : "NovaLinux");
 		}
 	}
@@ -3865,18 +3883,19 @@ static void draw_lock(void)
 }
 
 /* ---------- Control Center ---------- */
-#define CC_D     dp(48)   /* connectivity circle diameter */
+#define CC_D     dp(48)   /* connectivity tile size */
 #define CC_PAD   dp(22)
-#define CC_GAP   dp(16)
+#define CC_GAP   dp(24)   /* room for the label under the top row */
 
 struct quick_geo {
 	int land;
 	int y0;
 	int clx, cly, clw;              /* 2x2 connectivity cluster */
+	int ccd;                       /* connectivity tile size          */
 	int bpx, bpy, bpw, bph;         /* brightness pill (vertical) */
 	int volx;                      /* volume pill (same metrics) */
 	int mx, mw, media_y, media_h;  /* now playing */
-	int cy0, cd, cslot;            /* toggle circles */
+	int cy0, cd, cslot;            /* toggle tiles */
 	int info_y;                    /* USB/WLAN status line */
 };
 
@@ -3890,6 +3909,7 @@ static void quick_geo(struct quick_geo *g)
 		 * pills, then now playing filling the remaining width */
 		g->cly = g->y0 + dp(12);
 		g->clw = 2 * CC_D + CC_GAP + 2 * CC_PAD;
+		g->ccd = CC_D;
 		g->bpw = dp(56);
 		g->bph = g->clw;
 		g->bpx = g->clx + g->clw + dp(20);
@@ -3906,6 +3926,7 @@ static void quick_geo(struct quick_geo *g)
 	}
 	g->cly = g->y0 + dp(16);
 	g->clw = col_span(2);
+	g->ccd = (g->clw - CC_GAP - 2 * CC_PAD) / 2;
 	g->bpx = col_x(2);
 	g->volx = col_x(3);
 	g->bpy = g->cly;
@@ -3936,8 +3957,8 @@ static void toggle_center(const struct quick_geo *g, int i, int *cx, int *cy)
 
 static void cluster_center(const struct quick_geo *g, int i, int *cx, int *cy)
 {
-	*cx = g->clx + CC_PAD + CC_D / 2 + (i % 2) * (CC_D + CC_GAP);
-	*cy = g->cly + CC_PAD + CC_D / 2 + (i / 2) * (CC_D + CC_GAP);
+	*cx = g->clx + CC_PAD + g->ccd / 2 + (i % 2) * (g->ccd + CC_GAP);
+	*cy = g->cly + CC_PAD + g->ccd / 2 + (i / 2) * (g->ccd + CC_GAP);
 }
 
 static int volume = 50;   /* 0..100, persisted in /opt/state/volume */
@@ -4034,20 +4055,36 @@ static void rotate_glyph(int cx, int cy, int d, uint32_t col)
 	}
 }
 
-/* round toggle with a pixel glyph and a caption */
+/* Fluent toggle tile: rounded square, hue-filled when on, hairline when
+ * off, label underneath. Used by both the connectivity cluster and the
+ * quick-action grid. */
 static void quick_circle(int cx, int cy, int d, const char *icon,
 			 const char *label, int on, int avail, uint32_t col)
 {
-	disc(cx, cy, d / 2, !avail ? NV_BORDER : on ? col : NV_BORDER);
-	disc(cx, cy, d / 2 - dp(3),
-	     on ? lerp_color(col, 0x000000, 72, 100) : NV_PANEL2);
-	uint32_t ic = !avail ? NV_BORDER : on ? col : NV_DIM;
+	int x = cx - d / 2, y = cy - d / 2;
+	int r = d * 34 / 100;
+	uint32_t fill = on && avail ? col :
+		(avail ? NV_PANEL2 : nv_mix(NV_PANEL2, NV_BORDER, 60));
+	if (on && avail) {
+		nv_rrect(x, y, d, d, r, fill);
+	} else {
+		nv_rrect_outline(x, y, d, d, r, dp(1),
+				 avail ? NV_BORDER : NV_DIVIDER);
+		nv_rrect(x + dp(1), y + dp(1), d - dp(2), d - dp(2),
+			 r > dp(1) ? r - dp(1) : 0, fill);
+	}
+	int lum = ((int)((col >> 16) & 0xff) * 299 +
+		   (int)((col >> 8) & 0xff) * 587 +
+		   (int)(col & 0xff) * 114) / 1000;
+	uint32_t ic = !avail ? NV_FAINT : on ? (lum > 150 ? 0x0c1013 : 0xffffff)
+					   : NV_DIM;
 	if (!strcmp(icon, "rotate"))
 		rotate_glyph(cx, cy, d, ic);
 	else
-		icon_center(cx - d / 2, cy - d / 2, d, d, icon, ic);
-	nv_text(cx - nv_textw(2, label) / 2, cy + d / 2 + dp(4), 2,
-		!avail ? NV_BORDER : NV_DIM, label);
+		icon_center(x, y, d, d, icon, ic);
+	int lts = d >= dp(50) ? 2 : 1;
+	nv_text(cx - nv_textw(lts, label) / 2, cy + d / 2 + dp(6), lts,
+		!avail ? NV_FAINT : on ? NV_TEXT : NV_DIM, label);
 }
 
 static void draw_quick(void)
@@ -4057,7 +4094,7 @@ static void draw_quick(void)
 	media_refresh();
 	nv_fill(0, 0, W(), sb_h, NV_BG);
 	status_bar();
-	nv_fill(0, sb_h, W(), H() - sb_h, 0x05070a);
+	nv_fill(0, sb_h, W(), H() - sb_h, NV_BG);
 	struct quick_geo g;
 	quick_geo(&g);
 
@@ -4079,17 +4116,20 @@ static void draw_quick(void)
 			 i == 1 ? (wifi_avail && wifi_link && wifi_ssid[0]) :
 			 i == 2 ? st_bt : st_dnd;
 		int avail = i == 1 ? wifi_avail : i == 2 ? bt_avail : 1;
-		quick_circle(cx, cy, CC_D, cicon[i], clabel[i], on, avail, ccol[i]);
+		quick_circle(cx, cy, g.ccd, cicon[i], clabel[i], on, avail, ccol[i]);
 	}
 
 	/* brightness pill (vertical, like the reference) */
 	int bpct = (brightness - 256) * 100 / (4095 - 256);
-	rrect(g.bpx, g.bpy, g.bpw, g.bph, g.bpw / 2, NV_PANEL);
+	int pr = g.bpw / 2;
+	nv_rrect_outline(g.bpx, g.bpy, g.bpw, g.bph, pr, dp(1), NV_BORDER);
+	nv_rrect(g.bpx + dp(1), g.bpy + dp(1), g.bpw - dp(2), g.bph - dp(2),
+		 pr > dp(1) ? pr - dp(1) : 0, NV_PANEL2);
 	{
 		int ty = g.bpy + dp(40), th = g.bph - dp(80);
 		int fh = th * bpct / 100;
 		if (fh > 0)
-			rrect(g.bpx + dp(6), ty + th - fh, g.bpw - dp(12), fh, dp(8), NV_TEXT);
+			nv_rrect(g.bpx + dp(6), ty + th - fh, g.bpw - dp(12), fh, dp(8), NV_TEXT);
 	}
 	disc(g.bpx + g.bpw / 2, g.bpy + dp(16), dp(7), NV_WARN);
 	{
@@ -4100,13 +4140,15 @@ static void draw_quick(void)
 	}
 
 	/* volume pill (vertical) */
-	rrect(g.volx, g.bpy, g.bpw, g.bph, g.bpw / 2, NV_PANEL);
+	nv_rrect_outline(g.volx, g.bpy, g.bpw, g.bph, pr, dp(1), NV_BORDER);
+	nv_rrect(g.volx + dp(1), g.bpy + dp(1), g.bpw - dp(2), g.bph - dp(2),
+		 pr > dp(1) ? pr - dp(1) : 0, NV_PANEL2);
 	{
 		int ty = g.bpy + dp(40), th = g.bph - dp(80);
 		int fh = th * volume / 100;
 		if (fh > 0)
-			rrect(g.volx + dp(6), ty + th - fh, g.bpw - dp(12), fh, dp(8),
-			     NV_MAGENTA);
+			nv_rrect(g.volx + dp(6), ty + th - fh, g.bpw - dp(12), fh, dp(8),
+			     NV_ACCENT2);
 	}
 	icon_center(g.volx, g.bpy + dp(8), g.bpw, dp(24), "music", NV_TEXT);
 	{
@@ -4119,14 +4161,15 @@ static void draw_quick(void)
 	/* now playing */
 	draw_media(g.mx, g.media_y, g.mw, g.media_h);
 
-	/* round toggles */
-	static const char *ticon[8] = { "bolt", "lock", "store", "power",
+	/* Fluent tile grid */
+	static const char *ticon[8] = { "bolt", "moon", "lock", "power",
 					"files", "recents", "settings", "rotate" };
-	static const char *tlabel[8] = { "Torch", "Lock", "Store", "Power",
+	static const char *tlabel[8] = { "Torch", "Theme", "Lock", "Power",
 					 "Files", "Recent", "Settings", "Rotate" };
-	static const uint32_t tcol[8] = { NV_WARN, NV_BLUE, NV_BLUE, NV_DANGER,
+	static const uint32_t tcol[8] = { 0xf3b34d, 0x2bb095, NV_BLUE, 0xff5d5d,
 					  NV_ORANGE, NV_MAGENTA, NV_PURPLE, NV_BLUE };
-	int ton[8] = { st_torch, 0, 0, 0, 0, 0, 0, nv_rotation() != 0 };
+	int ton[8] = { st_torch, !nv_theme_is_dark(), 0, 0, 0, 0, 0,
+		       nv_rotation() != 0 };
 	for (int i = 0; i < 8; i++) {
 		int cx, cy;
 		toggle_center(&g, i, &cx, &cy);
@@ -4185,7 +4228,7 @@ static void draw_recents(void)
 		int y = g.y0 + row * (g.ch + g.gap);
 		panel(x, y, g.cw, g.ch, NV_PANEL, NV_BORDER);
 		int ic = dp(40), ix = x + (g.cw - ic) / 2, iy = y + dp(8);
-		static const uint32_t colors[] = { NV_ACCENT, NV_BLUE, NV_WARN, 0xba68c8, NV_DANGER, 0x4db6ac };
+		static const uint32_t colors[] = { 0x2bb095, NV_BLUE, 0xf3b34d, 0xba68c8, 0xff5d5d, 0x4db6ac };
 		app_icon(ix, iy, ic, colors[ai % 6], app_icon_name(apps[ai].name));
 		char nm[64];
 		trunc_txt(nm, sizeof(nm), apps[ai].name, g.cw - dp(8), 2);
@@ -4197,7 +4240,7 @@ static void draw_recents(void)
 		nv_text_center(g.y0 + dp(80), 3, NV_DIM, "No recent apps");
 		nv_text_center(g.y0 + dp(120), 2, NV_DIM, "Apps appear here after they run");
 	}
-	nv_text_center(nav_y() + (nav_h - 32) / 2, 2, NV_BORDER,
+	nv_text_center(nav_y() + (nav_h - 32) / 2, 2, NV_FAINT,
 		       "swipe up: home    hold a card + flick up: close");
 	if (drag_kind == 4) {
 		int sz = dp(44);
@@ -5363,9 +5406,9 @@ static void draw_music(void)
 		int ry = y + (i - music_off) * rh;
 		int sel = i == track_sel;
 		rrect(margin, ry, W() - 2 * margin, rh - 4, dp(8),
-		      sel ? 0x2a1650 : NV_PANEL);
+		      sel ? NV_ACCENT_SOFT : NV_PANEL);
 		if (sel)
-			nv_frame(margin, ry, W() - 2 * margin, rh - 4, 2, NV_MAGENTA);
+			nv_frame(margin, ry, W() - 2 * margin, rh - 4, 2, NV_ACCENT);
 		char nm[48];
 		trunc_txt(nm, sizeof(nm), tracks[i].title, W() - 2 * margin - dp(30), 3);
 		nv_text(margin + dp(8), ry + dp(4), 3, NV_TEXT, nm);
@@ -5385,7 +5428,7 @@ static void draw_music(void)
 	}
 
 	if (!has_soundcard())
-		nv_text_center(nav_y() - dp(22), 1, NV_BORDER,
+		nv_text_center(nav_y() - dp(22), 1, NV_FAINT,
 			       "No soundcard registered yet: session-only playback");
 	nav_btn(0, 2, music_playing ? "Pause" : "Play", NV_ACCENT, 0);
 	nav_btn(1, 2, "Rescan", NV_BLUE, 0);
@@ -5426,8 +5469,10 @@ static void draw_player(void)
 	app_bar("NOW PLAYING", music_playing ? "playing" : "paused");
 	app_back();
 
-	grad_rrect(g.art_x, g.art_y, g.art, g.art, dp(20), 0x3a2a70, 0x181030);
-	icon_center(g.art_x, g.art_y, g.art, g.art, "music", NV_MAGENTA);
+	grad_rrect(g.art_x, g.art_y, g.art, g.art, dp(20),
+		   nv_mix(NV_ACCENT_SOFT, NV_PANEL, 40),
+		   nv_mix(NV_ACCENT_SOFT, NV_BG, 170));
+	icon_center(g.art_x, g.art_y, g.art, g.art, "music", NV_ACCENT2);
 
 	if (track_sel >= 0 && track_sel < ntracks) {
 		char t[64];
@@ -5439,7 +5484,7 @@ static void draw_player(void)
 	}
 	int dur = track_sel >= 0 && track_sel < ntracks ? tracks[track_sel].dur : 0;
 	bar(margin, g.bar_y, W() - 2 * margin, dp(8),
-	    dur > 0 ? music_pos * 100 / dur : 0, NV_MAGENTA);
+	    dur > 0 ? music_pos * 100 / dur : 0, NV_ACCENT2);
 	char ts[48];
 	snprintf(ts, sizeof(ts), "%d:%02d / %d:%02d", music_pos / 60, music_pos % 60,
 		 dur / 60, dur % 60);
@@ -5453,7 +5498,7 @@ static void draw_player(void)
 	icon_center(cx - dp(70) - dp(22), cy - dp(22), dp(44), dp(44), "prev", NV_TEXT);
 	disc(cx, cy, dp(30), NV_ACCENT);
 	icon_center(cx - dp(30), cy - dp(30), dp(60), dp(60),
-		    music_playing ? "pause" : "play", 0x0b1030);
+		    music_playing ? "pause" : "play", NV_ON_ACCENT);
 	disc(cx + dp(70), cy, dp(22), NV_PANEL2);
 	icon_center(cx + dp(70) - dp(22), cy - dp(22), dp(44), dp(44), "next", NV_TEXT);
 	home_indicator();
@@ -6728,7 +6773,7 @@ static void ob_button(int x, int y, int w, int h, const char *label, int primary
 	panel(x, y, w, h, primary ? NV_ACCENT : NV_PANEL,
 	      primary ? NV_ACCENT : NV_BORDER);
 	nv_text(x + (w - nv_textw(3, label)) / 2, y + (h - 48) / 2, 3,
-		primary ? 0x101018 : NV_DIM, label);
+		primary ? NV_ON_ACCENT : NV_DIM, label);
 }
 
 static void ob_title(const char *t)
@@ -7245,12 +7290,12 @@ static void handle_tap(int x, int y)
 			need_redraw = 1;
 			return;
 		}
-		/* connectivity circles: airplane / Wi-Fi / Bluetooth / DND */
+		/* connectivity tiles: airplane / Wi-Fi / Bluetooth / DND */
 		for (int i = 0; i < 4; i++) {
 			int cx, cy;
 			cluster_center(&g, i, &cx, &cy);
-			int dx = x - cx, dy = y - cy;
-			if (dx * dx + dy * dy > (CC_D / 2) * (CC_D / 2))
+			if (x < cx - g.ccd / 2 || x >= cx + g.ccd / 2 ||
+			    y < cy - g.ccd / 2 || y >= cy + g.ccd / 2)
 				continue;
 			switch (i) {
 			case 0: /* airplane */
@@ -7297,24 +7342,23 @@ static void handle_tap(int x, int y)
 				}
 			}
 		}
-		/* round toggles */
+		/* Fluent toggle tiles */
 		for (int i = 0; i < 8; i++) {
 			int cx, cy;
 			toggle_center(&g, i, &cx, &cy);
-			int dx = x - cx, dy = y - cy;
-			if (dx * dx + dy * dy > (g.cd / 2) * (g.cd / 2))
+			if (x < cx - g.cd / 2 || x >= cx + g.cd / 2 ||
+			    y < cy - g.cd / 2 || y >= cy + g.cd / 2)
 				continue;
 			switch (i) {
 			case 0: /* torch */
 				torch_set(!st_torch);
 				refresh_toggles();
 				break;
-			case 1: /* lock */
-				screen = SCR_LOCK;
+			case 1: /* light / dark theme */
+				nv_theme_set_dark(!nv_theme_is_dark());
 				break;
-			case 2: /* music */
-				scan_music();
-				screen = SCR_MUSIC;
+			case 2: /* lock screen */
+				screen = SCR_LOCK;
 				break;
 			case 3: /* power menu */
 				confirm_focus = 2;

@@ -125,6 +125,24 @@ trả `misc` về 0 và reboot `violet-linux`; SSH đọc lại
 rootfs và `init` gọi `usb-mode boot` sau khi mount `/opt`. Chưa test chuyển
 chế độ và truyền MTP thực tế trên máy.
 
+Build rootfs/boot cho UI QEAFIVELS Fluent (2026-12-11 11:15 UTC, **chưa
+flash** — máy còn kernel sống nhưng `usb0`/SSH không phản hồi, cần
+power-cycle vật lý trước khi vào recovery):
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` | 43.757.568 B | `0c187369c859c7f85cd4be999e0a86772a042201c610807fb9d68288bf94bede` |
+| `/root/build/initramfs.cpio.lzma` | 24.220.392 B | `6dd02e5667b5eb873935169be01f9f200164b78dbef59e16364e8297f3a69f08` |
+| `/root/build/rootfs/usr/bin/nova-launcher` | 992.112 B | `84e97df2f621f3790b9213d6e95b86ad10ad6838207305d2b578033fd6065041` |
+| `/root/build/rootfs/usr/bin/nova-browser` | 1.712.440 B | `94bc882a4eefddaa3dffe29b9af59551703d0fdceef0c8f4755064fc0cc91317` |
+| `/root/build/rootfs/usr/bin/nova-camera` | 860.320 B | `a6348141b9aa29cef47cd78f9ee4345c294d5c4d165510a907d8f975367f82cb` |
+
+Launcher trong rootfs khớp `out/ui/nova-launcher` (`84e97df2…`). Bản boot
+cũ `3eecadd7…` được giữ ở `out/boot-novalinux.prev.img`. Kế hoạch flash:
+dùng đúng artifact trên (không build lại) theo luồng BCB `misc` →
+recovery `flash-novalinux <sha> -y` → trả `misc` về 0 → reboot
+`violet-linux` → so hash launcher qua SSH.
+
 ## 4. Khoảng trống so với yêu cầu
 
 | Yêu cầu master plan | Hiện trạng |

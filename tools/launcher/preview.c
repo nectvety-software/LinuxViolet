@@ -132,6 +132,111 @@ int nv_read_int(const char *path, int def) { (void)path; return def; }
 int nv_read_str(const char *path, char *buf, int len)
 { (void)path; if (len) buf[0] = 0; return -1; }
 
+/* Theme tokens mirror tools/ui-kit/nova-ui.c so the preview can render both
+ * themes; NOVA_THEME=light switches the host canvas. */
+struct nv_theme_t nv_theme_state;
+static const struct nv_theme_t mtheme_dark = {
+	.bg = 0x0f1317, .surface = 0x171c22, .surface_hi = 0x20262e,
+	.surface_lo = 0x0b0e12, .border = 0x2c353f, .divider = 0x232b34,
+	.text = 0xf2f5f7, .text2 = 0xa7b3be, .text3 = 0x71808c,
+	.accent = 0x2bb095, .accent_hi = 0x43cfb2, .accent_soft = 0x14352f,
+	.on_accent = 0x032019, .danger = 0xff5d5d, .warn = 0xf3b34d,
+	.success = 0x37c994, .info = 0x4cb8ff, .scrim = 0x07090c, .dark = 1
+};
+static const struct nv_theme_t mtheme_light = {
+	.bg = 0xf4f6f7, .surface = 0xffffff, .surface_hi = 0xeef2f4,
+	.surface_lo = 0xe6ebee, .border = 0xd9e1e7, .divider = 0xe7edf1,
+	.text = 0x151f29, .text2 = 0x53626e, .text3 = 0x83919c,
+	.accent = 0x128f79, .accent_hi = 0x2bb095, .accent_soft = 0xd8efe9,
+	.on_accent = 0xffffff, .danger = 0xd64040, .warn = 0xa87312,
+	.success = 0x148a5d, .info = 0x0f7cc7, .scrim = 0xdfe6ea, .dark = 0
+};
+const struct nv_theme_t *nv_theme(void) { return &nv_theme_state; }
+int nv_theme_is_dark(void) { return nv_theme_state.dark; }
+void nv_theme_set_dark(int dark)
+{
+	nv_theme_state = dark ? mtheme_dark : mtheme_light;
+}
+void nv_theme_init(void)
+{
+	const char *e = getenv("NOVA_THEME");
+	nv_theme_set_dark(!(e && e[0] == 'l'));
+}
+
+uint32_t nv_mix(uint32_t a, uint32_t b, int t)
+{
+	if (t < 0) t = 0;
+	if (t > 255) t = 255;
+	int r = (((a >> 16) & 255) * (255 - t) + ((b >> 16) & 255) * t + 127) / 255;
+	int g = (((a >> 8) & 255) * (255 - t) + ((b >> 8) & 255) * t + 127) / 255;
+	int bl = ((a & 255) * (255 - t) + (b & 255) * t + 127) / 255;
+	return (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)bl;
+}
+
+static int misqrt(int v)
+{
+	int r = 0;
+	while ((r + 1) * (r + 1) <= v)
+		r++;
+	return r;
+}
+
+/* [x0,x1) covered by row yy of a rounded rect */
+static void mr_span(int yy, int x, int y, int w, int h, int r,
+		    int *x0, int *x1)
+{
+	if (yy < 0 || yy >= h || w <= 0) {
+		*x0 = *x1 = 0;
+		return;
+	}
+	int ins = 0;
+	if (yy < r) {
+		int dy = r - yy - 1;
+		ins = r - misqrt(r * r - dy * dy);
+	} else if (yy >= h - r) {
+		int dy = yy - (h - r);
+		ins = r - misqrt(r * r - dy * dy);
+	}
+	*x0 = x + ins;
+	*x1 = x + w - ins;
+}
+
+void nv_rrect(int x, int y, int w, int h, int r, uint32_t rgb)
+{
+	if (w <= 0 || h <= 0)
+		return;
+	if (r > w / 2) r = w / 2;
+	if (r > h / 2) r = h / 2;
+	for (int yy = 0; yy < h; yy++) {
+		int x0, x1;
+		mr_span(yy, 0, 0, w, h, r, &x0, &x1);
+		nv_fill(x + x0, y + yy, x1 - x0, 1, rgb);
+	}
+}
+
+void nv_rrect_outline(int x, int y, int w, int h, int r, int t, uint32_t rgb)
+{
+	if (w <= 0 || h <= 0 || t <= 0)
+		return;
+	if (r > w / 2) r = w / 2;
+	if (r > h / 2) r = h / 2;
+	int ir = r - t > 0 ? r - t : 0;
+	for (int yy = 0; yy < h; yy++) {
+		int o0, o1;
+		mr_span(yy, 0, 0, w, h, r, &o0, &o1);
+		int i0, i1;
+		mr_span(yy - t, 0, 0, w - 2 * t, h - 2 * t, ir, &i0, &i1);
+		i0 += t;
+		i1 += t;
+		if (i1 <= i0) {
+			nv_fill(x + o0, y + yy, o1 - o0, 1, rgb);
+			continue;
+		}
+		nv_fill(x + o0, y + yy, i0 - o0, 1, rgb);
+		nv_fill(x + i1, y + yy, o1 - i1, 1, rgb);
+	}
+}
+
 #define main launcher_main
 #include "launcher.c"
 #undef main
@@ -257,6 +362,7 @@ static void seed(void)
 
 int main(int argc, char **argv)
 {
+	nv_theme_init();
 	seed();
 	layout_init();
 

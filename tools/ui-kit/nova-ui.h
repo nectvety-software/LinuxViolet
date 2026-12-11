@@ -4,16 +4,56 @@
 
 #include <stdint.h>
 
-#define NV_BG      0x0b0f14
-#define NV_PANEL   0x141c25
-#define NV_PANEL2  0x1b2733
-#define NV_BORDER  0x2a3a49
-#define NV_TEXT    0xe8eef4
-#define NV_DIM     0x8fa1b3
-#define NV_ACCENT  0x00c853
-#define NV_DANGER  0xff5252
-#define NV_WARN    0xffb300
-#define NV_BLUE    0x40c4ff
+/* QEAFIVELS Fluent Minimal design tokens.
+ *
+ * Palette roles resolve at runtime so every screen renders in both the
+ * charcoal (dark) and neutral (light) themes; accent is the QEAFIVELS teal.
+ * Per-app icon hues stay fixed, only surfaces/text/accent are themed. */
+struct nv_theme_t {
+	uint32_t bg;          /* app background                  */
+	uint32_t surface;     /* card / panel                    */
+	uint32_t surface_hi;  /* elevated surface, inputs, tiles */
+	uint32_t surface_lo;  /* wells and slider tracks         */
+	uint32_t border;
+	uint32_t divider;
+	uint32_t text;
+	uint32_t text2;       /* secondary text                  */
+	uint32_t text3;       /* tertiary text / disabled        */
+	uint32_t accent;      /* QEAFIVELS teal                  */
+	uint32_t accent_hi;
+	uint32_t accent_soft; /* tinted accent surface           */
+	uint32_t on_accent;
+	uint32_t danger, warn, success, info;
+	uint32_t scrim;
+	int dark;
+};
+
+extern struct nv_theme_t nv_theme_state;
+
+const struct nv_theme_t *nv_theme(void);
+/* Loads /opt/state/theme (dark|light); charcoal when absent. */
+void nv_theme_init(void);
+/* Switch theme, persist it and repaint on the next present. */
+void nv_theme_set_dark(int dark);
+int  nv_theme_is_dark(void);
+
+#define NV_BG          (nv_theme()->bg)
+#define NV_PANEL       (nv_theme()->surface)
+#define NV_PANEL2      (nv_theme()->surface_hi)
+#define NV_PANEL3      (nv_theme()->surface_lo)
+#define NV_BORDER      (nv_theme()->border)
+#define NV_DIVIDER     (nv_theme()->divider)
+#define NV_TEXT        (nv_theme()->text)
+#define NV_DIM         (nv_theme()->text2)
+#define NV_FAINT       (nv_theme()->text3)
+#define NV_ACCENT      (nv_theme()->accent)
+#define NV_ACCENT2     (nv_theme()->accent_hi)
+#define NV_ACCENT_SOFT (nv_theme()->accent_soft)
+#define NV_ON_ACCENT   (nv_theme()->on_accent)
+#define NV_DANGER      (nv_theme()->danger)
+#define NV_WARN        (nv_theme()->warn)
+#define NV_DONE        (nv_theme()->success)
+#define NV_BLUE        0x4cb8ff
 
 struct nv_fb {
 	int fd, w, h, bpp, stride, rgb565, drm;
@@ -54,6 +94,11 @@ void nv_fill(int x, int y, int w, int h, uint32_t rgb);
 void nv_blit_rgb(int x, int y, int w, int h, const uint8_t *rgb, int sw, int sh,
 		 int cx, int cy, int cw, int ch);
 void nv_frame(int x, int y, int w, int h, int t, uint32_t rgb);
+/* Filled rounded rectangle and its outline (thickness t). */
+void nv_rrect(int x, int y, int w, int h, int r, uint32_t rgb);
+void nv_rrect_outline(int x, int y, int w, int h, int r, int t, uint32_t rgb);
+/* Blend a toward b; t is 0..255 (0 = a, 255 = b). */
+uint32_t nv_mix(uint32_t a, uint32_t b, int t);
 void nv_text(int x, int y, int s, uint32_t rgb, const char *str);
 int  nv_textw(int s, const char *str);
 void nv_text_center(int y, int s, uint32_t rgb, const char *str);

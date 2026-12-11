@@ -5,6 +5,37 @@ bộ kit `tools/ui-kit/nova-ui.c` cho framebuffer, vẽ chữ 8×16, evdev và n
 diện cử chỉ. Toạ độ UI là pixel thật của màn hình **1080×2340** (không scale
 lớp UI); double buffer + page flip có chờ vblank sau mỗi lần flip nên không nháy.
 
+## 0. Hệ thiết kế QEAFIVELS Fluent Minimal
+
+Palette là **token runtime** trong `struct nv_theme_t` (`nova-ui.h`), truy
+cập qua macro `NV_BG`, `NV_PANEL`, `NV_PANEL2`, `NV_PANEL3`, `NV_BORDER`,
+`NV_DIVIDER`, `NV_TEXT`, `NV_DIM`, `NV_FAINT`, `NV_ACCENT`, `NV_ACCENT2`,
+`NV_ACCENT_SOFT`, `NV_ON_ACCENT`, `NV_DANGER`, `NV_WARN`, `NV_DONE`,
+`NV_BLUE` (hằng cố định). Nhờ vậy mọi màn hình tự đổi theo theme mà không
+cần sửa từng chỗ; màu hue của icon/app vẫn là hằng compile-time.
+
+| Token | Dark (charcoal) | Light (neutral) |
+|---|---|---|
+| `bg` / `surface` / `surface_hi` | `#0f1317` / `#171c22` / `#20262e` | `#f4f6f7` / `#ffffff` / `#eef2f4` |
+| `border` / `divider` | `#2c353f` / `#232b34` | `#d9e1e7` / `#e7edf1` |
+| `text` / `text2` / `text3` | `#f2f5f7` / `#a7b3be` / `#71808c` | `#151f29` / `#53626e` / `#83919c` |
+| `accent` / `accent_hi` / soft | `#2bb095` / `#43cfb2` / `#14352f` | `#128f79` / `#2bb095` / `#d8efe9` |
+| `on_accent` | `#032019` | `#ffffff` |
+
+- `nv_theme_init()` đọc `NOVA_THEME` (dùng cho preview host) hoặc
+  `/opt/state/theme` (`dark`/`light`), gọi trong `nv_ui_init()`.
+- `nv_theme_set_dark()` đổi palette và ghi `/opt/state/theme`; tile **Theme**
+  trong Control Center gọi hàm này. Không cần khởi động lại app.
+- Hình khối Fluent: `nv_rrect()` / `nv_rrect_outline()` (bo góc theo inset
+  từng dòng) và `nv_mix()` (trộn màu 0..255) trong ui-kit. Panel chuẩn =
+  hairline `NV_BORDER` + surface `NV_PANEL` (`panel()`), card = surface
+  `NV_PANEL` bo 20 dp (`card()`), input = `NV_PANEL2`.
+- Wallpaper Home: gradient charcoal→teal (dark) hoặc trắng→xanh nhạt
+  (light) với hai dải sáng chéo màu teal/blue rất nhẹ, vẽ theo từng dòng.
+- Nút và phím dùng cùng ngôn ngữ: nền `NV_PANEL2`, hover/active bằng
+  `NV_ACCENT_SOFT`, CTA `NV_ACCENT` + chữ `NV_ON_ACCENT`. Không dùng emoji
+  làm icon; glyph vector/pixel-art giữ nguyên bộ hiện có.
+
 ## 1. Hệ lưới bố cục
 
 Bố cục lấy theo spec lưới mobile tham khảo (4 cột, margin/gutter 16 px,
@@ -50,18 +81,18 @@ icon bên phải.
 | Vị trí | Nội dung |
 |---|---|
 | Trái | Đồng hồ `HH:MM`, cỡ glyph 3 (48 px), tại `x = margin` |
-| Phải → trái | Pin: viền 80×42 + đầu pin, phần trăm nằm ngay bên trái viền (cỡ 2) |
+| Phải → trái | Pin: khung tròn 74×42 dp(1) outline + fill tỉ lệ, phần trăm nằm ngay bên trái (cỡ 2) |
 | | Wi-Fi: fan 3 vạch + chấm, rộng 64 px, tâm dọc `sb_h/2` |
 | | Sóng: 4 vạch cao 14/24/34/44 px, căn phải, tâm dọc `sb_h/2` |
 
-- Pin đổi màu: `NV_ACCENT` khi đang sạc/đầy, `NV_DANGER` khi ≤ 15%, `NV_GREEN`
-  khi đầy (100%/Full), còn lại `NV_TEXT`. Khi đang sạc, tia sét được vẽ chồng
-  bên trong icon pin. Không có pin (`capacity` âm) hiển thị `--`.
+- Pin đổi màu: `NV_ACCENT` khi đang sạc, `NV_DANGER` khi ≤ 15%, còn lại
+  `NV_TEXT`; nhãn phần trăm dùng `NV_GREEN` khi đầy. Khi đang sạc, tia sét
+  được vẽ chồng bên trong icon pin. Không có pin (`capacity` âm) hiển thị `--`.
 - Nhãn pin dùng chung `battery_label()`: `"78% Charging"`, `"14% Low"`,
   `"100% Full"` (hiện ở card System, màn khoá, Control Center); mức thấp kèm
   icon cảnh báo.
 - Wi-Fi vẽ `NV_ACCENT` khi đã vào mạng và có địa chỉ, `NV_TEXT` khi interface
-  bật nhưng chưa kết nối, `NV_BORDER` khi tắt hoặc không có phần cứng.
+  bật nhưng chưa kết nối, `NV_FAINT` khi tắt hoặc không có phần cứng.
 - Số vạch sóng phản ánh USB link: `0` khi interface down, `2` khi có link
   nhưng chưa có IP, `4` khi đã có địa chỉ.
 - Không đưa Bluetooth/chuông lên status bar. Màn khoá (`LOCK`) ẩn status bar;
@@ -96,10 +127,10 @@ Chuyển space: vuốt ngang (PAGE) hoặc chạm nửa trái/phải của hàng
 là **màn hình riêng** (shortcut Settings trong dock/lưới), không nằm trên pager.
 
 **Bàn phím ảo mặc định** (`draw_keyboard()`, `kb_geo()`, `kb_tap()`): thiết kế
-"premium QWERTY" theo ảnh tham chiếu — cao **264 dp (~792 px, khoảng 34%
-màn hình)**, nền `#12141C`, phím `#181B26` (`KB_MOD #101320`) bo góc có vệt
-sáng nhẹ ở cạnh trên, chữ trắng nét đậm; điểm nhấn **cyan `#00E5FF`** (Shift
-bật, trang `123`) và **teal `#00BFA5`** phát sáng cho phím **Enter**. Toolbar
+Fluent, cao **264 dp (~792 px, khoảng 34% màn hình)**. Nền `NV_BG`, phím
+`NV_PANEL2` / phím chức năng `NV_PANEL` bo góc có vệt sáng nhẹ ở cạnh trên;
+phím **Enter** tô `NV_ACCENT` với quầng accent và chữ `NV_ON_ACCENT`; phím
+bật (Shift, `123`, `VI`) dùng `NV_ACCENT_SOFT` + chữ `NV_ACCENT`. Toolbar
 7 icon tiện ích: search, GIF, sticker, emoji, settings, clipboard, mic. Bốn
 hàng phím: QWERTY, hàng `ASDF` thụt lề, hàng `Shift + ZXCVBNM + Backspace`,
 hàng cuối `123 / VI / "," / space (icon mic) / "." / Enter`. Phím chữ in
@@ -147,7 +178,7 @@ Enter → trả `OK <chuỗi>\n`; huỷ/Back → `CANCEL\n`. Launcher dùng tr�
 | `CONFIRM` | Modal Reboot / Power off / Cancel trên nền Home | Chạm lựa chọn |
 | `RESULT` | Kết quả DONE/FAILED + thông điệp (cắt theo bề rộng) + nút OK | Chạm OK để về Home và quét lại app |
 | `LOCK` | Đồng hồ lớn (cỡ 16), ngày, pin, gợi ý "tap to unlock", home indicator | Chạm bất kỳ để mở khoá; phím POWER cũng mở khoá |
-| `QUICK` | Control Center kiểu iOS (mục 4) | Chạm tile/circle, chạm nền trống để đóng |
+| `QUICK` | Control Center QEAFIVELS Fluent (mục 4) | Chạm tile Fluent/pill, chạm nền trống để đóng |
 | `RECENTS` | Tối đa 6 app gần nhất, thẻ 2 cột (icon + tên + OPEN) | Chạm thẻ để mở lại app; giữ thẻ rồi hất lên để tắt hẳn |
 | `MUSIC` | Thư viện nhạc **quét đệ quy toàn thiết bị** (wav/mp3/ogg/flac; bỏ proc/sys/dev/run/tmp/modem/btfw…), sắp theo đường dẫn, danh sách cuộn được; card Now Playing dùng chung `draw_media()` (art, tên, nghệ sĩ, tiến trình, prev/play/next), mỗi track hiện thời lượng + thư mục; nút Play/Pause và Rescan | Chạm track để phát và mở trình phát, chạm nút media, Rescan quét lại, vuốt dọc để cuộn danh sách |
 | `PLAYER` | Trình phát media toàn màn hình: bìa lớn, tên bài/nghệ sĩ, thanh tiến trình + thời gian, 3 nút tròn prev/play-pause/next; ghi chú "no audio output" khi chưa có soundcard | Chạm nút điều khiển; Back (title bar) về danh sách Music |
@@ -185,7 +216,7 @@ Mặc định: Phone / Messages / Browser / Settings. Giữ icon 500 ms rồi k�
 - kéo icon dock ra ngoài dock → xoá slot (hiện ô viền rỗng).
 
 Cấu hình lưu ở `/opt/state/dock` (4 dòng). Lock và Power chỉ còn trong
-Control Center (tile LOCK/POWER), không nằm ở dock.
+Control Center (tile POWER), không nằm ở dock.
 
 Giữ 500 ms **không di chuyển** rồi nhả = mở menu icon (**App info / Dock /
 Uninstall / Shortcuts**); nếu đã di chuyển thì là kéo-thả dock như trên
@@ -232,17 +263,17 @@ AP:
 Cơ chế firmware/QRTR/WLFW và luồng `wifi-join` được mô tả đầy đủ trong
 [wifi.md](wifi.md).
 
-## 4. Control Center (kiểu iOS)
+## 4. Control Center (QEAFIVELS Fluent)
 
-Mở bằng cử chỉ vuốt từ mép trên xuống hoặc chạm status bar ở Home. Nền tối
-toàn màn hình dưới status bar (`0x05070a`), các module nổi bên trên theo lưới.
+Mở bằng cử chỉ vuốt từ mép trên xuống hoặc chạm status bar ở Home. Nền
+`NV_BG` (không redraw wallpaper), các module nổi bên trên theo lưới.
 
 Bố cục (`quick_geo()`, đơn vị dp, 1080×2340):
 
 ```
 y0 = sb_h + 16          header: "CONTROL CENTER"  ...  pin %
-┌────────── 2 cột (156) ──────────┐ ┌── 1 cột ──┐ ┌── 1 cột ──┐
-│  Cụm kết nối 2×2 (156×156)     │ │ ☀ sáng    │ │ ♪ âm lượng│
+┌────────── 2 cột (468) ──────────┐ ┌── 1 cột ──┐ ┌── 1 cột ──┐
+│  Cụm kết nối 2×2 (468 vuông)   │ │ ☀ sáng    │ │ ♪ âm lượng│
 │  ⚑ W                            │ │ ▓▓▓▓▓     │ │ ▓▓▓       │
 │  B ☾                            │ │ 94%       │ │ 50%       │
 └─────────────────────────────────┘ └───────────┘ └───────────┘
@@ -250,34 +281,40 @@ y0 = sb_h + 16          header: "CONTROL CENTER"  ...  pin %
 │  ♪  Tên bài / nghệ sĩ                    thanh tiến trình            │
 │  ⏮  ⏯  ⏭                                          1:42 / 4:05        │
 └─────────────────────────────────────────────────────────────────────┘
-     ◉        ◉        ◉        ◉        (Torch / Lock / Music / Power)
-     ◉        ◉        ◉        ◉        (Files / Recent / Settings / Media)
+     ▢        ▢        ▢        ▢        (Torch / Theme / Lock / Power)
+     ▢        ▢        ▢        ▢        (Files / Recent / Settings / Rotate)
 USB UP 192.168.42.129   WLAN …
 ```
 
 Thông số (tại 1080×2340): lề `margin`, khoảng cách module `gutter`
-(48 px), hình tròn kết nối đường kính 144 px (`CC_D`), padding/gap
-66/48 px cho cụm; 2 pill dọc mỗi cái rộng 1 cột, cao 156 dp; nút tròn
-toggle đường kính 156 px trên lưới 4 cột.
+(48 px), **tile Fluent** kết nối 48 dp (144 px, `CC_D`), padding/gap
+66/72 px cho cụm; 2 pill dọc mỗi cái rộng 1 cột, cao bằng cụm; tile toggle
+52 dp (156 px) trên lưới 4 cột.
 
 - Header: "CONTROL CENTER" bên trái, nhãn pin (`battery_label()`) bên phải.
-- Cụm kết nối: máy bay, Wi-Fi, Bluetooth, không làm phiền. Bật: viền và icon
-  màu accent, nền tối cùng tông. Không khả dụng (Wi-Fi/BT): viền mờ, chạm
-  vào hiện toast giải thích.
+- **Tile Fluent** (`quick_circle()`): hình vuông bo `34%` cạnh. Bật: tô kín
+  màu hue của tile, glyph trắng hoặc tối theo độ sáng hue. Tắt: nền
+  `NV_PANEL2` + hairline `NV_BORDER`. Không khả dụng: nền trộn `NV_DIVIDER`,
+  glyph `NV_FAINT`, chạm vào hiện toast giải thích. Nhãn dưới tile (cỡ 1 cho
+  cụm, cỡ 2 cho grid).
+- Cụm kết nối: Airplane, Wi-Fi, Bluetooth, DND (hit-test theo hình chữ nhật
+  của tile).
 - Hai pill dọc dùng chung một *capture region* (`nv_capture_region()`): chạm
   và **kéo lên/xuống trong pill** phát `NV_EV_DRAG` liên tục thay vì tap/gesture:
-  - cột sáng: fill trắng, ánh xạ 256–4095, ghi ngay ra backlight;
-  - cột âm lượng: lưu mức vào `/opt/state/volume` và gửi `volume <n>` vào
-    `/opt/state/media.ctl` cho app media (chưa có driver âm thanh trong hệ).
+  - cột sáng: fill `NV_TEXT`, ánh xạ 256–4095, ghi ngay ra backlight;
+  - cột âm lượng: fill `NV_ACCENT2`, lưu mức vào `/opt/state/volume` và gửi
+    `volume <n>` vào `/opt/state/media.ctl` cho app media (chưa có driver âm
+    thanh trong hệ).
   Nhả tay (`NV_EV_DROP`) áp giá trị cuối và mới ghi state; thanh mục tiêu
   được khoá suốt một lần kéo nên rung tay qua rãnh không đổi thanh, và chỉ
   vẽ lại khi giá trị đổi nên kéo không bị nháy.
 - Card media: dùng chung `draw_media()` với widget ở Home; 3 nút
   prev/toggle/next gửi lệnh tới `/opt/state/media.ctl`.
-- 8 nút tròn: Torch, Lock, Music, Power, Files, Recent, Settings, **Rotate**
-  (mỗi lần chạm xoay 90°: 0 → 90 → 180 → 270 → 0, xem mục 14).
-- Bố cục ngang (`quick_geo()` khi `land()`): cụm kết nối 468×468 px, hai pill
-  dọc cao 468 px, card media chiếm phần còn lại bên phải; 8 nút tròn xếp
+- 8 tile: Torch, **Theme** (đổi dark/light và ghi `/opt/state/theme`), Lock,
+  Power, Files, Recent, Settings, **Rotate** (mỗi lần chạm xoay 90°:
+  0 → 90 → 180 → 270 → 0, xem mục 14).
+- Bố cục ngang (`quick_geo()` khi `land()`): cụm kết nối 2 cột, hai pill
+  dọc cùng chiều cao, card media chiếm phần còn lại bên phải; 8 tile xếp
   **một hàng ngang** (`toggle_center()`), dòng USB/WLAN bên dưới.
 - **Chụp màn hình**: vuốt **3 ngón** bất kỳ hướng (tâm dịch ≥ 200 px) hoặc
   tổ hợp **VOLUMEDOWN + POWER**. Nếu Control Center đang mở, panel được ẩn
@@ -288,7 +325,7 @@ toggle đường kính 156 px trên lưới 4 cột.
   thumbnail mở ngay ảnh đó trong `PHOTO`, hết hạn thì tự biến mất. Chỉ chụp
   được UI launcher; khi app (browser/camera) đang giữ màn hình thì không (app
   sở hữu DRM master và framebuffer riêng).
-- Dòng trạng thái USB link + IP và WLAN nằm ngay dưới lưới nút tròn.
+- Dòng trạng thái USB link + IP và WLAN nằm ngay dưới lưới tile.
 - Toast (`qmsg`) hiện phía trên home indicator 4 giây.
 - **Chỉ dải cử chỉ đáy (home indicator) đóng panel** bằng cử chỉ HOME; vuốt
   lên/xuống trong panel không còn đóng. Chạm vùng trống vẫn đóng.
@@ -413,6 +450,7 @@ lập nova-ui trên canvas 1080×2340 trong bộ nhớ và render mọi màn hì
 
 ```sh
 bash tools/launcher/preview.sh      # -> tools/launcher/preview-out/*.png
+NOVA_THEME=light bash tools/launcher/preview.sh   # bản light
 python3 tools/launcher/ascii.py tools/launcher/preview-out/home.ppm 96
 ```
 
@@ -531,8 +569,9 @@ trợ vì cần CamX HAL Android. Chi tiết V4L2, AVI, giới hạn và test:
   bằng `trunc()` theo bề rộng pixel trước khi vẽ.
 - Vẽ hình tròn bằng thuật toán Bresenham (`disc()`), không cần thư viện đồ
   hoạ hay `libm`.
-- Màu dùng chung bảng `nova-ui.h`
-  (`NV_BG/PANEL/PANEL2/BORDER/TEXT/DIM/ACCENT/DANGER/WARN/BLUE`).
+- Màu dùng chung token `nova-ui.h` (mục 0): `NV_BG/PANEL/PANEL2/PANEL3/
+  BORDER/DIVIDER/TEXT/DIM/FAINT/ACCENT/ACCENT2/ACCENT_SOFT/ON_ACCENT/
+  DANGER/WARN/DONE/BLUE`, đổi theo theme lúc chạy.
 - Icon ứng dụng vẽ bằng **glyph vector** trong `app_glyph()` (nét mượt ở mọi
   kích thước); icon chrome nhỏ (search/mic/scan, phím bàn phím, media…) là
   pixel-art 24×24 RGB565 vẽ trong **VPEPixel**
