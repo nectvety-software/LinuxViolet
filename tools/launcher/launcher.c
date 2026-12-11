@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -15,16 +16,24 @@
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#include <sys/time.h>
 #include <sys/reboot.h>
 #include <net/if.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <math.h>
 #include "nova-ui.h"
 #include "icons/nova_icons.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "vendor/stb_image_write.h"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_BMP
+#define STBI_ONLY_GIF
+#include "vendor/stb_image.h"
 
 #define CONF_FILE   "/etc/nova-ui.conf"
 #define APPS_DIR    "/opt/apps"
@@ -65,9 +74,12 @@ static void launch_anim(uint32_t col, const char *icon);
 static void debug_frame(void);
 static void screenshot_request(void);
 static void screenshot_take(void);
+static void scan_photos(void);
+static void photo_unload(void);
+static void shot_thumb_open(void);
 static int tap_x, tap_y;           /* last tap, used as the launch origin */
 
-enum { SCR_HOME, SCR_BUSY, SCR_CONFIRM, SCR_RESULT, SCR_LOCK, SCR_QUICK, SCR_RECENTS, SCR_FILES, SCR_VIEW, SCR_SETTING, SCR_PROMPT, SCR_APPINFO, SCR_SETTINGS, SCR_WIFI, SCR_BROWSER, SCR_MUSIC, SCR_PLAYER, SCR_DRIVES, SCR_ASSIST };
+enum { SCR_HOME, SCR_BUSY, SCR_CONFIRM, SCR_RESULT, SCR_LOCK, SCR_QUICK, SCR_RECENTS, SCR_FILES, SCR_VIEW, SCR_SETTING, SCR_PROMPT, SCR_APPINFO, SCR_SETTINGS, SCR_WIFI, SCR_BROWSER, SCR_MUSIC, SCR_PLAYER, SCR_DRIVES, SCR_ASSIST, SCR_GALLERY, SCR_PHOTO, SCR_OOBE };
 enum { TASK_NONE, TASK_INSTALL, TASK_UNINSTALL, TASK_SCAN, TASK_WIFI, TASK_FETCH, TASK_SD };
 
 struct app {
@@ -116,6 +128,20 @@ static char recent_ids[MAX_RECENT][32];
 static int nrecent;
 
 static int wifi_avail, bt_avail;
+
+/* OOBE (first-boot setup) state; steps below */
+static int oobe_active;
+static int ob_step;
+static int ob_lang, ob_region, ob_layout, ob_tzi;
+static int ob_priv_on[4];
+static char ob_pin[5], ob_first[5];
+static int ob_len, ob_stage;
+
+/* lock screen PIN: sha256 hex of the 4-digit code */
+static char pin_stored[65];
+static char lock_pin[4];
+static int lock_len;
+static time_t lock_bad;
 static int st_wifi, st_bt, st_dnd, st_torch, st_air;
 static char qmsg[128];
 static time_t qmsg_until;
@@ -1318,7 +1344,6 @@ struct home_geo {
 	int feat_x, feat_y, feat_w, feat_h;
 	int search_y, search_h;
 	int cards_y, card_w, card_h, card2_x;
-	int bat_y, bat_h;
 	int grid_y, tile_w, tile_h, cols;
 	int dots_y;
 	int dock_y, dock_h;
@@ -1339,8 +1364,6 @@ static void home_geo(struct home_geo *g)
 	g->card_w = col_span(2);
 	g->card2_x = col_x(2);
 	g->card_h = dp(130);
-	g->bat_y = g->cards_y + g->card_h + dp(16);
-	g->bat_h = dp(96);
 	g->grid_y = sb_h + dp(16);
 	g->cols = 5;
 	g->tile_w = (W() - 2 * margin - 4 * gutter) / 5;
@@ -1428,6 +1451,7 @@ static const struct {
 	{ "phone",    "Phone",    "phone",    NV_GREEN },
 	{ "messages", "Messages", "messages", NV_BLUE },
 	{ "camera",   "Camera",   "camera",   NV_PINK },
+	{ "gallery",  "Gallery",  "gallery",  NV_SKY },
 	{ "browser",  "Browser",  "browser",  NV_CYAN },
 	{ "settings", "Settings", "settings", NV_PURPLE },
 	{ "files",    "Files",    "files",    NV_ORANGE },
@@ -1572,6 +1596,9 @@ static void builtin_action(const char *id)
 			run_program("/usr/bin/nova-camera", NULL, NULL);
 		else
 			toast("Camera app missing");
+	} else if (!strcmp(id, "gallery")) {
+		scan_photos();
+		screen = SCR_GALLERY;
 	}
 	need_redraw = 1;
 }
@@ -1839,17 +1866,21 @@ static int set_count(void)
  */
 
 static int kb_open;
-static char kb_text[64];
+static char kb_text[160];
 static int kb_len;
 static int kb_shift;
 static int kb_page;      /* 0 letters, 1 numbers */
 static int kb_mode;      /* 0 apps filter, 1 Wi-Fi, 2 URL, 3 clock, 4 AI, 5 IME */
+static int kb_vi;        /* Vietnamese Telex input */
+static int tl_active;    /* composing the last word in Telex */
+static int tl_start;     /* where the composed word starts in kb_text */
+static char tl_raw[48];  /* raw Telex keystrokes of that word */
 static int ime_fd = -1;   /* system IME socket (/run/nova-ime.sock) */
 static int ime_client = -1;
 
 static void wifi_commit(void);
 
-enum { K_CHAR, K_SHIFT, K_BACK, K_PAGE, K_GLOBE, K_SPACE, K_ENTER, K_EMOJI };
+enum { K_CHAR, K_SHIFT, K_BACK, K_PAGE, K_GLOBE, K_SPACE, K_ENTER, K_EMOJI, K_LANG };
 
 /* dark palette, following the reference keyboard */
 #define KB_BG   0x12141C
@@ -1888,11 +1919,11 @@ static const struct kb_key kb_abc3[] = {
 	{ "n", 2, K_CHAR, "!" }, { "m", 2, K_CHAR, "+" }, { "backspace", 3, K_BACK },
 };
 static const struct kb_key kb_abc4[] = {
-	{ "123", 3, K_PAGE }, { "gallery", 2, K_EMOJI }, { ",", 2, K_CHAR },
+	{ "123", 3, K_PAGE }, { "VI", 2, K_LANG }, { ",", 2, K_CHAR },
 	{ "", 8, K_SPACE }, { ".", 2, K_CHAR }, { "enter", 3, K_ENTER },
 };
 static const struct kb_row kb_abc[] = {
-	{ kb_abc1, 10, 0 }, { kb_abc2, 9, 1 }, { kb_abc3, 9, 0 }, { kb_abc4, 5, 0 },
+	{ kb_abc1, 10, 0 }, { kb_abc2, 9, 1 }, { kb_abc3, 9, 0 }, { kb_abc4, 6, 0 },
 };
 
 static const struct kb_key kb_num1[] = {
@@ -1915,7 +1946,7 @@ static const struct kb_key kb_num4[] = {
 	{ "", 8, K_SPACE }, { ".", 2, K_CHAR }, { "enter", 3, K_ENTER },
 };
 static const struct kb_row kb_num[] = {
-	{ kb_num1, 10, 0 }, { kb_num2, 9, 1 }, { kb_num3, 9, 0 }, { kb_num4, 5, 0 },
+	{ kb_num1, 10, 0 }, { kb_num2, 9, 1 }, { kb_num3, 9, 0 }, { kb_num4, 6, 0 },
 };
 
 struct kb_geo {
@@ -1988,7 +2019,8 @@ static void draw_keyboard(void)
 				bg = KB_MOD;
 			}
 			if ((k->code == K_SHIFT && kb_shift) ||
-			    (k->code == K_PAGE && kb_page)) {
+			    (k->code == K_PAGE && kb_page) ||
+			    (k->code == K_LANG && kb_vi)) {
 				bg = 0x003a40;
 				fg = KB_CYAN;
 			}
@@ -2010,6 +2042,10 @@ static void draw_keyboard(void)
 			} else if (k->code == K_PAGE) {
 				nv_text(x + (w - nv_textw(2, k->label)) / 2,
 					y + (h - 32) / 2, 2, fg, k->label);
+			} else if (k->code == K_LANG) {
+				const char *lbl = kb_vi ? "VI" : "EN";
+				nv_text(x + (w - nv_textw(2, lbl)) / 2,
+					y + (h - 32) / 2, 2, fg, lbl);
 			} else if (k->code == K_SPACE) {
 				icon_center(x, y, w, h, "mic", NV_BORDER);
 			} else {
@@ -2028,6 +2064,327 @@ static void kb_insert(const char *s)
 	kb_text[kb_len] = 0;
 }
 
+/* ---------- Vietnamese input: Telex ----------
+ * Raw keystrokes of the current word are kept in tl_raw and re-evaluated on
+ * every key, so backspace just drops a keystroke and replays. The last word
+ * already in the field is seeded so a word can be continued. */
+enum { TL_ACUTE = 1, TL_GRAVE, TL_HOOK, TL_TILDE, TL_DOT };
+enum { VM_NONE, VM_BREVE, VM_CIRC, VM_HORN, VM_STROKE };
+
+struct tl_letter { unsigned char base, mod, tone, upper; };
+
+static const unsigned short vn_lower[12][6] = {
+	{0x0061,0x00E1,0x00E0,0x1EA3,0x00E3,0x1EA1},
+	{0x0103,0x1EAF,0x1EB1,0x1EB3,0x1EB5,0x1EB7},
+	{0x00E2,0x1EA5,0x1EA7,0x1EA9,0x1EAB,0x1EAD},
+	{0x0065,0x00E9,0x00E8,0x1EBB,0x1EBD,0x1EB9},
+	{0x00EA,0x1EBF,0x1EC1,0x1EC3,0x1EC5,0x1EC7},
+	{0x0069,0x00ED,0x00EC,0x1EC9,0x0129,0x1ECB},
+	{0x006F,0x00F3,0x00F2,0x1ECF,0x00F5,0x1ECD},
+	{0x00F4,0x1ED1,0x1ED3,0x1ED5,0x1ED7,0x1ED9},
+	{0x01A1,0x1EDB,0x1EDD,0x1EDF,0x1EE1,0x1EE3},
+	{0x0075,0x00FA,0x00F9,0x1EE7,0x0169,0x1EE5},
+	{0x01B0,0x1EE9,0x1EEB,0x1EED,0x1EEF,0x1EF1},
+	{0x0079,0x00FD,0x1EF3,0x1EF5,0x1EF7,0x1EF9},
+};
+static const unsigned short vn_upper[12][6] = {
+	{0x0041,0x00C1,0x00C0,0x1EA2,0x00C3,0x1EA0},
+	{0x0102,0x1EAE,0x1EB0,0x1EB2,0x1EB4,0x1EB6},
+	{0x00C2,0x1EA4,0x1EA6,0x1EA8,0x1EAA,0x1EAC},
+	{0x0045,0x00C9,0x00C8,0x1EBA,0x1EBC,0x1EB8},
+	{0x00CA,0x1EBE,0x1EC0,0x1EC2,0x1EC4,0x1EC6},
+	{0x0049,0x00CD,0x00CC,0x1EC8,0x0128,0x1ECA},
+	{0x004F,0x00D3,0x00D2,0x1ECE,0x00D5,0x1ECC},
+	{0x00D4,0x1ED0,0x1ED2,0x1ED4,0x1ED6,0x1ED8},
+	{0x01A0,0x1EDA,0x1EDC,0x1EDE,0x1EE0,0x1EE2},
+	{0x0055,0x00DA,0x00D9,0x1EE6,0x0168,0x1EE4},
+	{0x01AF,0x1EE8,0x1EEA,0x1EEC,0x1EEE,0x1EF0},
+	{0x0059,0x00DD,0x1EF2,0x1EF4,0x1EF6,0x1EF8},
+};
+
+static int tl_vowel(char c)
+{
+	return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y';
+}
+
+static int vn_row(int base, int mod)
+{
+	switch (base) {
+	case 'a': return mod == VM_BREVE ? 1 : mod == VM_CIRC ? 2 : 0;
+	case 'e': return mod == VM_CIRC ? 4 : 3;
+	case 'i': return 5;
+	case 'o': return mod == VM_CIRC ? 7 : mod == VM_HORN ? 8 : 6;
+	case 'u': return mod == VM_HORN ? 10 : 9;
+	case 'y': return 11;
+	}
+	return -1;
+}
+
+static int utf8_put(unsigned cp, char *o)
+{
+	if (cp < 0x80) {
+		o[0] = (char)cp;
+		return 1;
+	}
+	if (cp < 0x800) {
+		o[0] = (char)(0xC0 | (cp >> 6));
+		o[1] = (char)(0x80 | (cp & 0x3F));
+		return 2;
+	}
+	o[0] = (char)(0xE0 | (cp >> 12));
+	o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+	o[2] = (char)(0x80 | (cp & 0x3F));
+	return 3;
+}
+
+static int tl_tone_target(const struct tl_letter *L, int n)
+{
+	int start = 0;
+	if (n >= 3 && L[0].base == 'q' && L[0].mod == VM_NONE &&
+	    L[1].base == 'u' && L[1].mod == VM_NONE && tl_vowel((char)L[2].base))
+		start = 2;   /* qu- onset */
+	else if (n >= 3 && L[0].base == 'g' && L[0].mod == VM_NONE &&
+		 L[1].base == 'i' && L[1].mod == VM_NONE &&
+		 tl_vowel((char)L[2].base))
+		start = 2;   /* gi- onset */
+	int last = -1;
+	for (int i = start; i < n; i++)
+		if (tl_vowel((char)L[i].base))
+			last = i;
+	if (last < 0)
+		return -1;
+	int rs = last;
+	while (rs > start && tl_vowel((char)L[rs - 1].base))
+		rs--;
+	for (int i = last; i >= rs; i--)
+		if (L[i].mod == VM_BREVE || L[i].mod == VM_CIRC ||
+		    L[i].mod == VM_HORN)
+			return i;   /* ấ, ề, ướ...: tone on the modified vowel */
+	int len = last - rs + 1;
+	if (len >= 3)
+		return rs + len / 2;                  /* oai -> a */
+	if (len == 2)
+		return (last < n - 1) ? last : rs;    /* hoàn vs hòa */
+	return rs;
+}
+
+static void tl_append(struct tl_letter *L, int *np, char base, int upper)
+{
+	L[*np].base = (unsigned char)base;
+	L[*np].mod = VM_NONE;
+	L[*np].tone = 0;
+	L[*np].upper = (unsigned char)upper;
+	(*np)++;
+}
+
+static void tl_step(struct tl_letter *L, int *np, char rawc, char prev)
+{
+	int key = (rawc >= 'A' && rawc <= 'Z') ? rawc + 32 : rawc;
+	int upper = rawc >= 'A' && rawc <= 'Z';
+	int n = *np;
+
+	if (key == 's' || key == 'f' || key == 'r' || key == 'x' || key == 'j') {
+		int want = key == 's' ? TL_ACUTE : key == 'f' ? TL_GRAVE :
+			   key == 'r' ? TL_HOOK : key == 'x' ? TL_TILDE : TL_DOT;
+		if (prev == key) {
+			/* doubled tone key: drop the tone, type the letter */
+			for (int i = 0; i < n; i++)
+				L[i].tone = 0;
+			tl_append(L, &n, (char)key, upper);
+			*np = n;
+			return;
+		}
+		int has = 0;
+		for (int i = 0; i < n; i++)
+			if (tl_vowel((char)L[i].base))
+				has = 1;
+		if (!has) {
+			tl_append(L, &n, (char)key, upper);
+			*np = n;
+			return;
+		}
+		int t = tl_tone_target(L, n);
+		if (t >= 0)
+			L[t].tone = (unsigned char)want;
+		*np = n;
+		return;
+	}
+	if (key == 'z') {
+		int had = 0;
+		for (int i = 0; i < n; i++)
+			if (L[i].tone) {
+				L[i].tone = 0;
+				had = 1;
+			}
+		if (!had)
+			tl_append(L, &n, 'z', upper);
+		*np = n;
+		return;
+	}
+	if (key == 'w') {
+		if (n > 0) {
+			struct tl_letter *l = &L[n - 1];
+			if (l->base == 'a' && l->mod == VM_NONE) {
+				l->mod = VM_BREVE;
+				return;
+			}
+			if (l->base == 'a' && l->mod == VM_BREVE) {
+				tl_append(L, &n, 'w', upper);
+				*np = n;
+				return;
+			}
+			if (l->base == 'o' && l->mod == VM_NONE) {
+				l->mod = VM_HORN;
+				if (n > 1 && L[n - 2].base == 'u' &&
+				    L[n - 2].mod == VM_NONE)
+					L[n - 2].mod = VM_HORN;  /* uow -> ươ */
+				return;
+			}
+			if (l->base == 'o' && l->mod == VM_HORN) {
+				tl_append(L, &n, 'w', upper);
+				*np = n;
+				return;
+			}
+			if (l->base == 'u' && l->mod == VM_NONE) {
+				l->mod = VM_HORN;
+				return;
+			}
+			if (l->base == 'u' && l->mod == VM_HORN) {
+				tl_append(L, &n, 'w', upper);
+				*np = n;
+				return;
+			}
+		}
+		tl_append(L, &n, 'u', upper);
+		L[n - 1].mod = VM_HORN;      /* w alone -> ư */
+		*np = n;
+		return;
+	}
+	if ((key == 'a' || key == 'e' || key == 'o') && n > 0) {
+		struct tl_letter *l = &L[n - 1];
+		if (l->base == key && l->tone == 0 && l->mod == VM_NONE) {
+			l->mod = VM_CIRC;        /* aa, ee, oo */
+			return;
+		}
+	}
+	if (key == 'd' && n > 0) {
+		struct tl_letter *l = &L[n - 1];
+		if (l->base == 'd' && l->mod == VM_NONE) {
+			l->mod = VM_STROKE;      /* dd */
+			return;
+		}
+	}
+	tl_append(L, &n, (char)key, upper);
+	*np = n;
+}
+
+static void tl_eval(const char *raw, struct tl_letter *L, int *np)
+{
+	int n = 0;
+	char prev = 0;
+	for (const char *p = raw; *p; p++) {
+		tl_step(L, &n, *p, prev);
+		prev = (*p >= 'A' && *p <= 'Z') ? (char)(*p + 32) : *p;
+	}
+	*np = n;
+}
+
+static void tl_render(const struct tl_letter *L, int n, char *out, int cap)
+{
+	int o = 0;
+	for (int i = 0; i < n && o + 4 < cap; i++) {
+		unsigned cp;
+		int r = L[i].base == 'd' && L[i].mod == VM_STROKE ? -2 :
+			vn_row(L[i].base, L[i].mod);
+		if (r == -2) {
+			cp = L[i].upper ? 0x0110 : 0x0111;
+		} else if (r >= 0) {
+			cp = (L[i].upper ? vn_upper : vn_lower)[r][L[i].tone];
+		} else {
+			out[o++] = (char)(L[i].upper ? L[i].base - 32 : L[i].base);
+			continue;
+		}
+		o += utf8_put(cp, out + o);
+	}
+	out[o] = 0;
+}
+
+static void tl_apply(void)
+{
+	struct tl_letter L[48];
+	int n;
+	tl_eval(tl_raw, L, &n);
+	char buf[192];
+	int bl;
+	tl_render(L, n, buf, sizeof(buf));
+	bl = (int)strlen(buf);
+	kb_len = tl_start;
+	if (bl > (int)sizeof(kb_text) - 1 - kb_len)
+		bl = (int)sizeof(kb_text) - 1 - kb_len;
+	if (bl > 0) {
+		memcpy(kb_text + kb_len, buf, (size_t)bl);
+		kb_len += bl;
+	}
+	kb_text[kb_len] = 0;
+}
+
+static void tl_end(void)
+{
+	tl_active = 0;
+	tl_raw[0] = 0;
+}
+
+static void tl_key(char c)
+{
+	if (!tl_active) {
+		tl_active = 1;
+		tl_start = kb_len;
+		tl_raw[0] = 0;
+		int s = kb_len;
+		while (s > 0 && kb_len - s < 31) {
+			unsigned char pc = (unsigned char)kb_text[s - 1] | 32;
+			if (pc < 'a' || pc > 'z')
+				break;
+			s--;
+		}
+		if (s < kb_len) {
+			memcpy(tl_raw, kb_text + s, (size_t)(kb_len - s));
+			tl_raw[kb_len - s] = 0;
+			tl_start = s;
+		}
+	}
+	int rl = (int)strlen(tl_raw);
+	if (rl >= (int)sizeof(tl_raw) - 1)
+		return;
+	tl_raw[rl] = c;
+	tl_raw[rl + 1] = 0;
+	tl_apply();
+}
+
+static void tl_backspace(void)
+{
+	if (tl_active) {
+		int rl = (int)strlen(tl_raw);
+		if (rl > 0) {
+			tl_raw[rl - 1] = 0;
+			if (tl_raw[0]) {
+				tl_apply();
+			} else {
+				kb_len = tl_start;
+				kb_text[kb_len] = 0;
+				tl_active = 0;
+			}
+		}
+		return;
+	}
+	if (kb_len > 0) {
+		do {
+			kb_len--;
+		} while (kb_len > 0 && ((unsigned char)kb_text[kb_len] & 0xC0) == 0x80);
+		kb_text[kb_len] = 0;
+	}
+}
+
 static void ime_finish(int ok);
 
 static void kb_close(void)
@@ -2038,6 +2395,7 @@ static void kb_close(void)
 	kb_text[0] = 0;
 	kb_len = 0;
 	kb_shift = 0;
+	tl_end();
 }
 
 /* ---------- system IME ----------
@@ -2049,7 +2407,7 @@ static void ime_finish(int ok)
 {
 	if (ime_client < 0)
 		return;
-	char out[96];
+	char out[256];
 	int n;
 	if (ok)
 		n = snprintf(out, sizeof(out), "OK %s\n", kb_text);
@@ -2146,18 +2504,31 @@ static void kb_tap(int x, int y)
 					lb[0] -= 32;
 					kb_shift = 0;
 				}
-				kb_insert(lb);
+				int alpha = ((lb[0] | 32) >= 'a' &&
+					     (lb[0] | 32) <= 'z');
+				if (kb_vi && alpha && kb_mode != 1 && kb_mode != 2) {
+					tl_key(lb[0]);
+				} else {
+					tl_end();
+					kb_insert(lb);
+				}
 				break;
 			}
 			case K_SHIFT:
 				kb_shift = !kb_shift;
 				break;
 			case K_BACK:
-				if (kb_len > 0)
-					kb_text[--kb_len] = 0;
+				tl_backspace();
 				break;
 			case K_PAGE:
 				kb_page = !kb_page;
+				break;
+			case K_LANG:
+				kb_vi = !kb_vi;
+				state_set(STATE_DIR "/kb_vi", kb_vi);
+				tl_end();
+				toast(kb_vi ? "Telex: Vietnamese on" :
+					      "Telex: Vietnamese off");
 				break;
 			case K_GLOBE:
 				toast("Only English is available");
@@ -2166,6 +2537,7 @@ static void kb_tap(int x, int y)
 				toast("No emoji font");
 				break;
 			case K_SPACE:
+				tl_end();
 				kb_insert(" ");
 				break;
 			case K_ENTER:
@@ -2507,7 +2879,7 @@ static void draw_wifi(void)
 		draw_toast(nav_y() - dp(8) - 32);
 	}
 	home_indicator();
-	nv_present();
+
 }
 
 /* ---------- home: three spaces ---------- */
@@ -2644,27 +3016,7 @@ static int apps_hit(const struct home_geo *g, int x, int y)
 	return -1;
 }
 
-/* wide battery card, shared by the dashboard and the Control Center */
-static void draw_battery_card(int x, int y, int w, int h)
-{
-	card(x, y, w, h, dp(16), 0x14203a, 0x0d1226);
-	char bat[64];
-	uint32_t bcol = battery_label(bat, sizeof(bat));
-	char pct[16];
-	if (si.bat_cap >= 0)
-		snprintf(pct, sizeof(pct), "%d%%", si.bat_cap);
-	else
-		snprintf(pct, sizeof(pct), "--");
-	nv_text(x + dp(8), y + dp(8), 6, bcol, pct);
-	icon_center(x + w - dp(30), y + dp(8), dp(24), dp(24), "battery", bcol);
-	bar(x + dp(8), y + dp(46), w - dp(16), dp(6), si.bat_cap, bcol);
-	char line[96];
-	snprintf(line, sizeof(line), "%s   %d.%02d V   %d C", bat, si.bat_mv / 1000,
-		 (si.bat_mv % 1000) / 10, si.bat_temp);
-	nv_text(x + dp(8), y + dp(60), 2, NV_DIM, line);
-}
-
-/* dashboard space: clock, media widget, search, system/calendar/battery */
+/* dashboard space: clock, media widget, search, system/calendar */
 static void draw_space_dash(const struct home_geo *g)
 {
 	time_t t = time(NULL);
@@ -2761,9 +3113,6 @@ static void draw_space_dash(const struct home_geo *g)
 	nv_text(cx2 + dp(8), g->cards_y + dp(96), 3, NV_DIM, mo_l[tm.tm_mon]);
 	nv_fill(cx2 + dp(8), g->cards_y + dp(112), g->card_w - dp(16), 2, NV_BORDER);
 	nv_text(cx2 + dp(8), g->cards_y + dp(118), 2, NV_DIM, "No events");
-
-	/* battery card */
-	draw_battery_card(margin, g->bat_y, W() - 2 * margin, g->bat_h);
 }
 
 /* apps space: responsive 5-column icon grid over the whole app registry */
@@ -2828,7 +3177,7 @@ static void draw_settings(void)
 		nv_text_right(W() - margin - dp(8), y + (rh - 48) / 2, 3, NV_DIM, ">");
 	}
 	home_indicator();
-	nv_present();
+
 }
 
 static void draw_space_dots(const struct home_geo *g)
@@ -2864,7 +3213,7 @@ static void draw_home(void)
 		app_icon(drag_x - sz / 2, drag_y - sz / 2 - dp(12), sz, drag_col, drag_icon);
 	}
 	home_indicator();
-	nv_present();
+
 }
 
 
@@ -2910,7 +3259,7 @@ static void draw_busy(int tick)
 	}
 	nv_text_center(nav_y() + (nav_h - 32) / 2, 2, NV_DIM, "Please wait...");
 	home_indicator();
-	nv_present();
+
 }
 
 struct confirm_geo {
@@ -2946,7 +3295,7 @@ static void draw_confirm(void)
 		nv_text(rx + dp(8), ry + (g.row_h - 16 * 3) / 2, 3,
 			i == 2 ? NV_TEXT : (i == 1 ? NV_DANGER : NV_WARN), rows[i]);
 	}
-	nv_present();
+
 }
 
 struct result_geo {
@@ -2961,6 +3310,114 @@ static void result_geo(struct result_geo *g)
 	g->btn_h = dp(48);
 	g->btn_x = (W() - g->btn_w) / 2;
 	g->btn_y = H() * 72 / 100;
+}
+
+/* ---------- SHA-256 for the device PIN ---------- */
+static uint32_t ror32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_hex(const char *s, char out[65])
+{
+	uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+			  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+	static const uint32_t k[64] = {
+		0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+		0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+		0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+		0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+		0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+		0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+		0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+		0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
+	uint8_t msg[64];
+	size_t n = strlen(s);
+	if (n > 55) n = 55;   /* PINs are short: single block */
+	memcpy(msg, s, n);
+	msg[n] = 0x80;
+	memset(msg + n + 1, 0, 63 - n);
+	uint64_t bits = (uint64_t)n * 8;
+	for (int i = 0; i < 8; i++)
+		msg[63 - i] = (uint8_t)(bits >> (8 * i));
+	uint32_t w[64];
+	for (int i = 0; i < 16; i++)
+		w[i] = (uint32_t)msg[i * 4] << 24 | (uint32_t)msg[i * 4 + 1] << 16 |
+		       (uint32_t)msg[i * 4 + 2] << 8 | msg[i * 4 + 3];
+	for (int i = 16; i < 64; i++) {
+		uint32_t s0 = ror32(w[i - 15], 7) ^ ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+		uint32_t s1 = ror32(w[i - 2], 17) ^ ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+	}
+	uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+	for (int i = 0; i < 64; i++) {
+		uint32_t S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
+		uint32_t ch = (e & f) ^ (~e & g);
+		uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+		uint32_t S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
+		uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+		uint32_t t2 = S0 + mj;
+		hh = g; g = f; f = e; e = d + t1;
+		d = c; c = b; b = a; a = t1 + t2;
+	}
+	h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+	h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+	for (int i = 0; i < 8; i++)
+		sprintf(out + i * 8, "%08x", h[i]);
+}
+
+/* ---------- shared 4-digit PIN keypad ---------- */
+struct pinpad_geo { int x0, y0, bw, bh, gapx, gapy; };
+
+static void pinpad_geo(struct pinpad_geo *g)
+{
+	g->bw = dp(68);
+	g->bh = dp(60);
+	g->gapx = dp(10);
+	g->gapy = dp(8);
+	g->x0 = (W() - (3 * g->bw + 2 * g->gapx)) / 2;
+	g->y0 = H() * 58 / 100;
+}
+
+static void draw_pinpad(const struct pinpad_geo *g)
+{
+	static const char *k[12] = { "1", "2", "3", "4", "5", "6",
+				     "7", "8", "9", "DEL", "0", "" };
+	for (int i = 0; i < 12; i++) {
+		if (!k[i][0])
+			continue;
+		int cx = g->x0 + (i % 3) * (g->bw + g->gapx);
+		int cy = g->y0 + (i / 3) * (g->bh + g->gapy);
+		panel(cx, cy, g->bw, g->bh, NV_PANEL, NV_BORDER);
+		int ts = !strcmp(k[i], "DEL") ? 2 : 3;
+		nv_text(cx + (g->bw - nv_textw(ts, k[i])) / 2,
+			cy + (g->bh - 16 * ts) / 2, ts, NV_TEXT, k[i]);
+	}
+}
+
+/* returns digit 0-9, -1 delete, -2 empty slot, -3 miss */
+static int pinpad_hit(const struct pinpad_geo *g, int x, int y)
+{
+	for (int i = 0; i < 12; i++) {
+		int cx = g->x0 + (i % 3) * (g->bw + g->gapx);
+		int cy = g->y0 + (i / 3) * (g->bh + g->gapy);
+		if (x < cx || x >= cx + g->bw || y < cy || y >= cy + g->bh)
+			continue;
+		if (i == 9) return -1;
+		if (i == 11) return -2;
+		return i == 10 ? 0 : i + 1;
+	}
+	return -3;
+}
+
+static void draw_pin_dots(int y, int filled, int bad)
+{
+	for (int i = 0; i < 4; i++) {
+		int cx = W() / 2 + (i - 2) * dp(34) + dp(17);
+		if (i < filled) {
+			disc(cx, y, dp(8), bad ? NV_DANGER : NV_ACCENT);
+		} else {
+			disc(cx, y, dp(8), NV_PANEL2);
+			disc(cx, y, dp(5), NV_BG);
+		}
+	}
 }
 
 static void draw_result(void)
@@ -2978,7 +3435,7 @@ static void draw_result(void)
 	nv_text(g.btn_x + (g.btn_w - nv_textw(3, "OK")) / 2,
 		g.btn_y + (g.btn_h - 48) / 2, 3, NV_ACCENT, "OK");
 	home_indicator();
-	nv_present();
+
 }
 
 static void draw_lock(void)
@@ -3004,10 +3461,22 @@ static void draw_lock(void)
 		nv_text_center(cy + dp(136), 3, bcol, bat);
 	nv_fill(W() / 2 - dp(40), H() * 52 / 100, dp(80), dp(2),
 		bedtime ? NV_PURPLE : NV_ACCENT);
-	nv_text_center(H() * 55 / 100, 3, NV_DIM,
-		       bedtime ? "Good night - tap to wake" : "tap to unlock");
-	nv_text_center(H() * 60 / 100, 2, bedtime ? NV_PURPLE : NV_BORDER,
-		       bedtime ? "Bedtime mode" : "NovaLinux");
+	if (pin_stored[0] && !bedtime) {
+		nv_text_center(H() * 47 / 100, 3, NV_DIM, "Enter PIN");
+		int bad = lock_bad && time(NULL) < lock_bad;
+		if (bad)
+			nv_text_center(H() * 47 / 100 + dp(24), 2, NV_DANGER,
+				       "Wrong PIN - try again");
+		draw_pin_dots(H() * 52 / 100, lock_len, bad);
+		struct pinpad_geo pg;
+		pinpad_geo(&pg);
+		draw_pinpad(&pg);
+	} else {
+		nv_text_center(H() * 55 / 100, 3, NV_DIM,
+			       bedtime ? "Good night - tap to wake" : "tap to unlock");
+		nv_text_center(H() * 60 / 100, 2, bedtime ? NV_PURPLE : NV_BORDER,
+			       bedtime ? "Bedtime mode" : "NovaLinux");
+	}
 	/* a hidden status bar is revealed by the first pull-down */
 	if (bar_reveal) {
 		if (time(NULL) < bar_reveal)
@@ -3016,7 +3485,7 @@ static void draw_lock(void)
 			bar_reveal = 0;
 	}
 	home_indicator();
-	nv_present();
+
 }
 
 /* ---------- Control Center ---------- */
@@ -3031,7 +3500,6 @@ struct quick_geo {
 	int volx;                      /* volume pill (same metrics) */
 	int media_y, media_h;          /* now playing */
 	int cy0, cd, cslot;            /* toggle circles */
-	int bat_y, bat_h;              /* battery card */
 	int info_y;                    /* USB/WLAN status line */
 };
 
@@ -3051,9 +3519,7 @@ static void quick_geo(struct quick_geo *g)
 	g->cd = dp(52);
 	g->cslot = col_w + gutter;
 	g->cy0 = g->media_y + g->media_h + dp(24) + g->cd / 2;
-	g->bat_y = g->cy0 + g->cd / 2 + dp(44) + g->cd + dp(8);
-	g->bat_h = dp(96);
-	g->info_y = g->bat_y + g->bat_h + dp(12);
+	g->info_y = g->cy0 + g->cd / 2 + dp(44) + g->cd + dp(8);
 }
 
 static void cluster_center(const struct quick_geo *g, int i, int *cx, int *cy)
@@ -3237,13 +3703,12 @@ static void draw_quick(void)
 	else
 		snprintf(wl, sizeof(wl), "WLAN %s",
 			 wifi_avail ? "not connected" : "unavailable");
-	draw_battery_card(margin, g.bat_y, W() - 2 * margin, g.bat_h);
 	nv_text(margin, g.info_y, 2, NV_DIM, line);
 	nv_text(margin, g.info_y + dp(14), 2, NV_DIM, wl);
 
 	draw_toast(H() - ind_h - dp(8) - 32);
 	home_indicator();
-	nv_present();
+
 }
 
 struct recents_geo {
@@ -3297,7 +3762,7 @@ static void draw_recents(void)
 		app_icon(drag_x - sz / 2, drag_y - sz / 2 - dp(12), sz, drag_col, drag_icon);
 	}
 	home_indicator();
-	nv_present();
+
 }
 
 /* long-press source: an icon in the apps space or the dock (any space) */
@@ -3577,7 +4042,7 @@ static void draw_files(void)
 	nav_btn(4, 5, "Drives", NV_CYAN, 0);
 	draw_toast(nav_y() - dp(8) - 32);
 	home_indicator();
-	nv_present();
+
 }
 
 /* ---------- drives ---------- */
@@ -3695,7 +4160,7 @@ static void draw_drives(void)
 		nv_text_center(y0 + dp(40), 3, NV_DIM, "No block devices");
 	nav_btn(0, 1, "Files", NV_TEXT, 0);
 	home_indicator();
-	nv_present();
+
 }
 
 static void open_view(int idx)
@@ -3765,7 +4230,405 @@ static void draw_view(void)
 	nav_btn(0, 1, "Back", NV_TEXT, 0);
 	draw_toast(nav_y() - dp(8) - 32);
 	home_indicator();
-	nv_present();
+
+}
+
+/* ---------- gallery ----------
+ * Photos come from /opt/state/DCIM (camera JPEGs) and its Screenshots
+ * subdirectory. Thumbnails are decoded with stb_image and cached in a small
+ * round-robin table; the full frame is decoded only for the viewer.
+ */
+
+#define GALLERY_DIR   "/opt/state/DCIM"
+#define MAX_PHOTOS    256
+#define GTH_N         18
+#define GTH_W         320
+#define GTH_H         420
+
+struct photo {
+	char path[320];
+	time_t mtime;
+};
+
+static struct photo photos[MAX_PHOTOS];
+static int nphotos;
+static int photo_sel;
+static int gallery_off;
+static int gallery_more;
+
+static const char *gallery_root = GALLERY_DIR;
+
+struct gthumb {
+	char path[320];
+	time_t mtime;
+	unsigned char *px;   /* NULL = decode failed, do not retry */
+};
+
+static struct gthumb gth[GTH_N];
+static int gth_next;
+static int gth_loads;
+
+static unsigned char *photo_px;
+static int photo_w, photo_h;
+static int photo_loaded = -1;
+
+/* pinch zoom: scale applied on top of the fit size, anchored to the zoom
+ * in effect when the two-finger gesture began */
+#define PHOTO_ZOOM_MAX 6.0f
+static float photo_zoom = 1.0f;
+static float photo_zoom0 = 1.0f;
+static int photo_pinch;
+
+static int photo_ext_ok(const char *name)
+{
+	const char *dot = strrchr(name, '.');
+	if (!dot)
+		return 0;
+	return !strcasecmp(dot, ".png") || !strcasecmp(dot, ".jpg") ||
+	       !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".bmp") ||
+	       !strcasecmp(dot, ".gif");
+}
+
+static int photo_cmp(const void *a, const void *b)
+{
+	const struct photo *pa = a, *pb = b;
+	if (pa->mtime != pb->mtime)
+		return pa->mtime < pb->mtime ? 1 : -1;
+	return strcmp(pb->path, pa->path);
+}
+
+static void photo_add(const char *dir, const char *name)
+{
+	if (nphotos >= MAX_PHOTOS)
+		return;
+	char p[320];
+	snprintf(p, sizeof(p), "%s/%s", dir, name);
+	struct stat st;
+	if (stat(p, &st) != 0 || !S_ISREG(st.st_mode))
+		return;
+	struct photo *ph = &photos[nphotos++];
+	snprintf(ph->path, sizeof(ph->path), "%s", p);
+	ph->mtime = st.st_mtime;
+}
+
+static void scan_photos(void)
+{
+	nphotos = 0;
+	DIR *d = opendir(gallery_root);
+	if (d) {
+		struct dirent *e;
+		while ((e = readdir(d)) && nphotos < MAX_PHOTOS)
+			if (e->d_name[0] != '.' && photo_ext_ok(e->d_name))
+				photo_add(gallery_root, e->d_name);
+		closedir(d);
+	}
+	char sub[352];
+	snprintf(sub, sizeof(sub), "%s/Screenshots", gallery_root);
+	d = opendir(sub);
+	if (d) {
+		struct dirent *e;
+		while ((e = readdir(d)) && nphotos < MAX_PHOTOS)
+			if (e->d_name[0] != '.' && photo_ext_ok(e->d_name))
+				photo_add(sub, e->d_name);
+		closedir(d);
+	}
+	qsort(photos, nphotos, sizeof(photos[0]), photo_cmp);
+	gallery_off = 0;
+	photo_sel = 0;
+}
+
+static struct gthumb *gthumb_find(const char *path, time_t mt)
+{
+	for (int i = 0; i < GTH_N; i++)
+		if (gth[i].px || gth[i].path[0])
+			if (gth[i].mtime == mt && !strcmp(gth[i].path, path))
+				return &gth[i];
+	return NULL;
+}
+
+/* fit a decoded frame into the fixed thumbnail box, black bars */
+static unsigned char *gthumb_make(unsigned char *src, int w, int h)
+{
+	unsigned char *dst = calloc(1, (size_t)GTH_W * GTH_H * 3);
+	if (!dst)
+		return NULL;
+	int dw = GTH_W, dh = (int)((long)h * GTH_W / w);
+	if (dh > GTH_H) {
+		dh = GTH_H;
+		dw = (int)((long)w * GTH_H / h);
+	}
+	int ox = (GTH_W - dw) / 2, oy = (GTH_H - dh) / 2;
+	for (int y = 0; y < dh; y++) {
+		int sy = (int)((long)y * h / dh);
+		for (int x = 0; x < dw; x++) {
+			int sx = (int)((long)x * w / dw);
+			memcpy(dst + ((size_t)(oy + y) * GTH_W + ox + x) * 3,
+			       src + ((size_t)sy * w + sx) * 3, 3);
+		}
+	}
+	return dst;
+}
+
+static unsigned char *gthumb_get(const char *path, time_t mt)
+{
+	struct gthumb *t = gthumb_find(path, mt);
+	if (t)
+		return t->px;
+	if (gth_loads >= 2) {   /* spread decoding over a few frames */
+		gallery_more = 1;
+		return NULL;
+	}
+	gth_loads++;
+	int w = 0, h = 0, n = 0;
+	unsigned char *src = stbi_load(path, &w, &h, &n, 3);
+	t = &gth[gth_next++ % GTH_N];
+	free(t->px);
+	t->px = NULL;
+	t->mtime = mt;
+	snprintf(t->path, sizeof(t->path), "%s", path);
+	if (!src)
+		return NULL;
+	t->px = gthumb_make(src, w, h);
+	stbi_image_free(src);
+	return t->px;
+}
+
+static struct {
+	int x0, y0, cw, th, gap, cols, rows_vis, rows_total;
+} gal_geo;
+
+static void gallery_geo(void)
+{
+	gal_geo.cols = 3;
+	gal_geo.gap = dp(6);
+	gal_geo.x0 = margin;
+	gal_geo.y0 = body_y() + dp(8);
+	gal_geo.cw = (W() - 2 * margin - (gal_geo.cols - 1) * gal_geo.gap) / gal_geo.cols;
+	gal_geo.th = gal_geo.cw * GTH_H / GTH_W;
+	int avail = nav_y() - dp(8) - gal_geo.y0;
+	gal_geo.rows_vis = avail / (gal_geo.th + gal_geo.gap);
+	if (gal_geo.rows_vis < 1)
+		gal_geo.rows_vis = 1;
+	gal_geo.rows_total = (nphotos + gal_geo.cols - 1) / gal_geo.cols;
+}
+
+static void gallery_clamp(void)
+{
+	int maxoff = gal_geo.rows_total - gal_geo.rows_vis;
+	if (maxoff < 0)
+		maxoff = 0;
+	if (gallery_off > maxoff)
+		gallery_off = maxoff;
+	if (gallery_off < 0)
+		gallery_off = 0;
+}
+
+static void draw_gallery(void)
+{
+	nv_fill(0, 0, W(), H(), NV_BG);
+	status_bar();
+	char cnt[32];
+	snprintf(cnt, sizeof(cnt), "%d photos", nphotos);
+	app_bar("GALLERY", cnt);
+	app_back();
+
+	gallery_geo();
+	gallery_clamp();
+	gth_loads = 0;
+	gallery_more = 0;
+
+	if (nphotos == 0) {
+		nv_text_center(gal_geo.y0 + dp(96), 3, NV_DIM, "No photos yet");
+		nv_text_center(gal_geo.y0 + dp(124), 2, NV_DIM,
+			       "Screenshots and camera photos appear here");
+	}
+	for (int row = 0; row < gal_geo.rows_vis; row++)
+		for (int col = 0; col < gal_geo.cols; col++) {
+			int i = (gallery_off + row) * gal_geo.cols + col;
+			if (i >= nphotos)
+				break;
+			int x = gal_geo.x0 + col * (gal_geo.cw + gal_geo.gap);
+			int y = gal_geo.y0 + row * (gal_geo.th + gal_geo.gap);
+			panel(x, y, gal_geo.cw, gal_geo.th, NV_PANEL, NV_BORDER);
+			unsigned char *th = gthumb_get(photos[i].path, photos[i].mtime);
+			if (th) {
+				nv_blit_rgb(x + 2, y + 2, gal_geo.cw - 4, gal_geo.th - 4,
+					    th, GTH_W, GTH_H, x, y, gal_geo.cw, gal_geo.th);
+			} else {
+				nv_text(x + (gal_geo.cw - nv_textw(2, "...")) / 2,
+					y + gal_geo.th / 2 - 16, 2, NV_DIM, "...");
+			}
+		}
+
+	draw_toast(nav_y() - dp(8) - 32);
+	home_indicator();
+
+}
+
+static int photo_load(void)
+{
+	if (photo_sel < 0 || photo_sel >= nphotos)
+		return 0;
+	if (photo_loaded == photo_sel && photo_px)
+		return 1;
+	photo_unload();
+	int w = 0, h = 0, n = 0;
+	unsigned char *px = stbi_load(photos[photo_sel].path, &w, &h, &n, 3);
+	if (!px)
+		return 0;
+	photo_px = px;
+	photo_w = w;
+	photo_h = h;
+	photo_loaded = photo_sel;
+	return 1;
+}
+
+static void photo_unload(void)
+{
+	if (photo_px)
+		stbi_image_free(photo_px);
+	photo_px = NULL;
+	photo_w = photo_h = 0;
+	photo_loaded = -1;
+	photo_zoom = 1.0f;
+	photo_pinch = 0;
+}
+
+static void draw_photo(void)
+{
+	nv_fill(0, 0, W(), H(), 0x000000);
+	status_bar();
+	char nm[48] = "";
+	if (photo_sel >= 0 && photo_sel < nphotos) {
+		const char *base = strrchr(photos[photo_sel].path, '/');
+		trunc_txt(nm, sizeof(nm), base ? base + 1 : photos[photo_sel].path,
+			  W() - 2 * margin, 3);
+	}
+	if (photo_zoom > 1.01f)
+		snprintf(nm, sizeof(nm), "%.1fx", photo_zoom);
+	app_bar("PHOTO", nm);
+	app_back();
+
+	int top = body_y() + dp(8), bottom = nav_y() - dp(8);
+	if (!photo_load()) {
+		nv_text_center((top + bottom) / 2, 3, NV_DANGER, "Cannot open photo");
+	} else {
+		int availw = W() - 2 * margin, availh = bottom - top;
+		int dw = availw, dh = (int)((long)photo_h * availw / photo_w);
+		if (dh > availh) {
+			dh = availh;
+			dw = (int)((long)photo_w * availh / photo_h);
+		}
+		if (photo_zoom > 1.001f) {
+			dw = (int)(dw * photo_zoom + 0.5f);
+			dh = (int)(dh * photo_zoom + 0.5f);
+		}
+		int dx = (W() - dw) / 2, dy = top + (availh - dh) / 2;
+		nv_blit_rgb(dx, dy, dw, dh, photo_px, photo_w, photo_h,
+			    0, top, W(), bottom - top);
+	}
+
+	draw_toast(nav_y() - dp(8) - 32);
+	home_indicator();
+
+}
+
+/* ---------- screenshot chip ----------
+ * A small preview of the new screenshot sits in the bottom-left corner for
+ * five seconds; tapping it opens the photo viewer at that shot.
+ */
+
+static char shot_path[320];
+static int64_t shot_until;
+static unsigned char *shot_px;
+static int shot_pw, shot_ph;
+
+static void shot_decode(void)
+{
+	int w = 0, h = 0, n = 0;
+	unsigned char *src = stbi_load(shot_path, &w, &h, &n, 3);
+	if (!src) {
+		shot_path[0] = 0;
+		return;
+	}
+	int tw = dp(64), th = (int)((long)h * tw / w);
+	if (th > dp(150)) {
+		th = dp(150);
+		tw = (int)((long)w * th / h);
+	}
+	shot_px = malloc((size_t)tw * th * 3);
+	if (!shot_px) {
+		stbi_image_free(src);
+		shot_path[0] = 0;
+		return;
+	}
+	for (int y = 0; y < th; y++) {
+		int sy = (int)((long)y * h / th);
+		for (int x = 0; x < tw; x++) {
+			int sx = (int)((long)x * w / tw);
+			memcpy(shot_px + ((size_t)y * tw + x) * 3,
+			       src + ((size_t)sy * w + sx) * 3, 3);
+		}
+	}
+	stbi_image_free(src);
+	shot_pw = tw;
+	shot_ph = th;
+}
+
+static int shot_chip_rect(int *x, int *y, int *w, int *h)
+{
+	if (!shot_path[0] || !shot_px || wall_ms() >= shot_until)
+		return 0;
+	*w = shot_pw;
+	*h = shot_ph;
+	*x = dp(8);
+	*y = H() - nv_gesture_strip_height() - dp(8) - *h;
+	if (*y < sb_h)
+		return 0;
+	return 1;
+}
+
+static void draw_shot_chip(void)
+{
+	if (!shot_path[0])
+		return;
+	if (wall_ms() >= shot_until) {
+		shot_path[0] = 0;
+		free(shot_px);
+		shot_px = NULL;
+		shot_pw = shot_ph = 0;
+		return;
+	}
+	if (!shot_px)
+		shot_decode();
+	int x, y, w, h;
+	if (!shot_chip_rect(&x, &y, &w, &h))
+		return;
+	panel(x - 2, y - 2, w + 4, h + 4, NV_PANEL2, NV_BORDER);
+	nv_blit_rgb(x, y, w, h, shot_px, shot_pw, shot_ph, 0, 0, W(), H());
+}
+
+static void shot_thumb_open(void)
+{
+	scan_photos();
+	int found = -1;
+	for (int i = 0; i < nphotos; i++)
+		if (!strcmp(photos[i].path, shot_path)) {
+			found = i;
+			break;
+		}
+	photo_unload();
+	shot_path[0] = 0;
+	free(shot_px);
+	shot_px = NULL;
+	shot_pw = shot_ph = 0;
+	if (found >= 0) {
+		photo_sel = found;
+		screen = SCR_PHOTO;
+	} else {
+		screen = SCR_GALLERY;
+	}
+	need_redraw = 1;
 }
 
 /* ---------- music player ----------
@@ -4085,7 +4948,7 @@ static void draw_music(void)
 	nav_btn(0, 2, music_playing ? "Pause" : "Play", NV_ACCENT, 0);
 	nav_btn(1, 2, "Rescan", NV_BLUE, 0);
 	home_indicator();
-	nv_present();
+
 }
 
 /* ---------- media player screen ---------- */
@@ -4152,7 +5015,7 @@ static void draw_player(void)
 	disc(cx + dp(70), cy, dp(22), NV_PANEL2);
 	icon_center(cx + dp(70) - dp(22), cy - dp(22), dp(44), dp(44), "next", NV_TEXT);
 	home_indicator();
-	nv_present();
+
 }
 
 
@@ -4268,7 +5131,7 @@ static void draw_prompt(void)
 		nv_frame(rx, ry, rw, rh, 2, last ? NV_BORDER : col);
 		nv_text(rx + dp(8), ry + (rh - 48) / 2, 3, col, lbl);
 	}
-	nv_present();
+
 }
 
 /* single-quote a path for the shell */
@@ -4631,7 +5494,7 @@ static void draw_setting(void)
 	}
 	draw_toast(nav_y() - dp(8) - 32);
 	home_indicator();
-	nv_present();
+
 }
 
 /* ---------- app info ---------- */
@@ -4661,7 +5524,7 @@ static void draw_appinfo(void)
 	snprintf(path, sizeof(path), "%s/%s", APPS_DIR, apps[info_app].id);
 	kv_line(&y, "Location", path, NV_TEXT);
 	home_indicator();
-	nv_present();
+
 }
 
 /* ---------- web browser (HTML + small CSS subset, no JavaScript) ---------- */
@@ -4995,7 +5858,7 @@ static void draw_browser(void)
 	nav_btn(1, 2, "Home", NV_TEXT, 0);
 	draw_toast(nav_y() - dp(8) - 32);
 	home_indicator();
-	nv_present();
+
 }
 
 /* ---------- local AI assistant ----------
@@ -5019,12 +5882,13 @@ static char ai_action[192];
 static int ai_action_kind;      /* 0 none, 1 exec, 2 read, 3 write */
 static char ai_action_path[96];
 static char ai_action_data[192];
-static char ai_reply[512];
+static char ai_reply[2048];
 
 static const char *ai_endpoint(char *buf, int len)
 {
-	char ep[64] = "192.168.42.2:8080";
-	nv_read_str(STATE_DIR "/ai_endpoint", ep, sizeof(ep));
+	char ep[64];
+	if (nv_read_str(STATE_DIR "/ai_endpoint", ep, sizeof(ep)) != 0 || !ep[0])
+		snprintf(ep, sizeof(ep), "192.168.42.2:8080");
 	snprintf(buf, len, "%s", ep);
 	return buf;
 }
@@ -5060,6 +5924,10 @@ static int http_post(const char *hostport, const char *path, const char *body,
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0)
 		return -1;
+	/* a CPU-bound local model can take minutes to answer: wait, but bound it */
+	struct timeval tv = { .tv_sec = 300, .tv_usec = 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
@@ -5116,13 +5984,16 @@ static void json_escape(const char *in, char *out, int len)
 	out[o] = 0;
 }
 
-/* pull the first "content" string out of an OpenAI-style JSON reply */
-static int json_content(const char *json, char *out, int len)
+/* pull a string field out of an OpenAI-style JSON reply */
+static int json_str_field(const char *json, const char *key, char *out, int len)
 {
-	const char *p = strstr(json, "\"content\"");
+	char pat[64];
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	const char *p = strstr(json, pat);
 	if (!p)
 		return -1;
-	p = strchr(p, '"');
+	p += strlen(pat);       /* skip the key, land on ':' or spaces */
+	p = strchr(p, '"');     /* opening quote of the value */
 	if (!p)
 		return -1;
 	p++;
@@ -5145,6 +6016,16 @@ static int json_content(const char *json, char *out, int len)
 	}
 	out[o] = 0;
 	return o;
+}
+
+/* reasoning models may leave "content" empty and put the text in
+ * "reasoning_content": fall back to it */
+static int json_content(const char *json, char *out, int len)
+{
+	int n = json_str_field(json, "content", out, len);
+	if (n > 0)
+		return n;
+	return json_str_field(json, "reasoning_content", out, len);
 }
 
 /* find a tool request in the model text: [EXEC cmd], [READ path],
@@ -5342,9 +6223,457 @@ static void draw_assist(void)
 	nv_text_right(W() - margin - dp(10), g.input_y + (g.input_h - 32) / 2, 2, NV_ACCENT, "SEND");
 
 	home_indicator();
-	nv_present();
+
 }
 
+
+/* ---------- OOBE: first-boot setup wizard ---------- */
+enum { OB_WELCOME, OB_LANG, OB_REGION, OB_LAYOUT, OB_TZ, OB_NET, OB_UPD,
+       OB_IDENT, OB_PIN, OB_RESTORE, OB_PRIVACY, OB_DONE };
+
+static const char *ob_titles[] = {
+	"Welcome", "Language", "Region", "Keyboard layout", "Time zone",
+	"Network", "Updates and licenses", "Sign in", "Secure your device",
+	"Restore backup", "Privacy", "Done"
+};
+static const char *ob_langs[] = { "English", "Tiếng Việt", "中文", "日本語" };
+static const char *ob_regions[] = { "Vietnam", "United States", "China",
+				    "Japan", "India", "European Union" };
+static const char *ob_layouts[] = { "QWERTY", "AZERTY", "QWERTZ" };
+static const char *ob_priv_txt[] = { "Diagnostic data", "Location services",
+				     "Ads and personalization", "Device linking" };
+
+static void ob_save(const char *name, const char *val)
+{
+	char p[128];
+	mkdir(STATE_DIR, 0755);
+	snprintf(p, sizeof(p), STATE_DIR "/%s", name);
+	FILE *f = fopen(p, "w");
+	if (f) {
+		fprintf(f, "%s\n", val);
+		fclose(f);
+	}
+}
+
+static void ob_save_int(const char *name, int v)
+{
+	char b[16];
+	snprintf(b, sizeof(b), "%d", v);
+	ob_save(name, b);
+}
+
+static int ob_backups(void)
+{
+	int n = 0;
+	const char *dirs[] = { "/opt/backups", SD_MNT };
+	for (int d = 0; d < 2; d++) {
+		DIR *dpd = opendir(dirs[d]);
+		if (!dpd)
+			continue;
+		struct dirent *e;
+		while ((e = readdir(dpd)))
+			if (strstr(e->d_name, ".nova-backup"))
+				n++;
+		closedir(dpd);
+	}
+	return n;
+}
+
+static void ob_button(int x, int y, int w, int h, const char *label, int primary)
+{
+	panel(x, y, w, h, primary ? NV_ACCENT : NV_PANEL,
+	      primary ? NV_ACCENT : NV_BORDER);
+	nv_text(x + (w - nv_textw(3, label)) / 2, y + (h - 48) / 2, 3,
+		primary ? 0x101018 : NV_DIM, label);
+}
+
+static void ob_title(const char *t)
+{
+	nv_text_center(dp(88), 5, NV_TEXT, t);
+	nv_fill((W() - dp(56)) / 2, dp(168), dp(56), dp(3), NV_ACCENT);
+}
+
+static void ob_btn_geo(int *bx, int *by, int *bw, int *bh)
+{
+	*bw = dp(140);
+	*bh = dp(56);
+	*by = H() - dp(148);
+	*bx = W() - margin - *bw;
+}
+
+static void ob_list_geo(int n, int *cols, int *rh, int *gap, int *y0, int *colw)
+{
+	*cols = n > 4 ? 2 : 1;
+	*rh = dp(52);
+	*gap = dp(8);
+	*y0 = dp(210);
+	*colw = (W() - 2 * margin - (*cols - 1) * dp(12)) / *cols;
+}
+
+static void ob_advance(void)
+{
+	switch (ob_step) {
+	case OB_LANG:
+		ob_save("lang", ob_langs[ob_lang]);
+		kb_vi = ob_lang == 1;   /* "Tiếng Việt": Telex on */
+		state_set(STATE_DIR "/kb_vi", kb_vi);
+		break;
+	case OB_REGION:
+		ob_save("region", ob_regions[ob_region]);
+		break;
+	case OB_LAYOUT:
+		ob_save("kb_layout", ob_layouts[ob_layout]);
+		break;
+	case OB_TZ:
+		tz_set(ob_tzi);
+		break;
+	case OB_UPD:
+		ob_save("license_ack", "1");
+		break;
+	case OB_IDENT:
+		ob_save("owner", "local");
+		break;
+	case OB_PRIVACY:
+		ob_save_int("diag", ob_priv_on[0]);
+		ob_save_int("location", ob_priv_on[1]);
+		ob_save_int("persona", ob_priv_on[2]);
+		ob_save_int("devlink", ob_priv_on[3]);
+		ob_save("oobe_done", "1");
+		oobe_active = 0;
+		space = 0;
+		screen = SCR_HOME;
+		need_redraw = 1;
+		return;
+	}
+	ob_step++;
+	need_redraw = 1;
+}
+
+static void draw_oobe(void)
+{
+	nv_fill(0, 0, W(), H(), NV_BG);
+
+	if (ob_step == OB_WELCOME) {
+		nv_text_center(H() * 28 / 100, 7, NV_TEXT, "Welcome");
+		nv_text_center(H() * 28 / 100 + 7 * 16 + dp(10), 5, NV_ACCENT, "NovaLinux");
+		nv_text_center(H() * 42 / 100, 3, NV_DIM, "A few quick steps and your");
+		nv_text_center(H() * 42 / 100 + 48 + dp(4), 3, NV_DIM, "phone is ready to use.");
+		int w = dp(220), h = dp(60), cx = (W() - w) / 2, cy = H() * 62 / 100;
+		ob_button(cx, cy, w, h, "Get started", 1);
+		home_indicator();
+		return;
+	}
+
+	if (ob_step <= OB_PRIVACY) {
+		char prog[32];
+		snprintf(prog, sizeof(prog), "Step %d of 10", ob_step);
+		nv_text_right(W() - margin, dp(40), 2, NV_DIM, prog);
+	}
+	ob_title(ob_titles[ob_step]);
+
+	switch (ob_step) {
+	case OB_LANG:
+	case OB_REGION:
+	case OB_LAYOUT:
+	case OB_TZ: {
+		int n = ob_step == OB_LANG ? 4 :
+			ob_step == OB_REGION ? 6 :
+			ob_step == OB_LAYOUT ? 3 : tz_count();
+		int cols, rh, gap, y0, colw;
+		ob_list_geo(n, &cols, &rh, &gap, &y0, &colw);
+		int sel_all = ob_step == OB_LANG ? ob_lang :
+			      ob_step == OB_REGION ? ob_region :
+			      ob_step == OB_LAYOUT ? ob_layout : ob_tzi;
+		for (int i = 0; i < n; i++) {
+			int c = i % cols, r = i / cols;
+			int rx = margin + c * (colw + dp(12));
+			int ry = y0 + r * (rh + gap);
+			int sel = i == sel_all;
+			panel(rx, ry, colw, rh, sel ? NV_PANEL2 : NV_PANEL,
+			      sel ? NV_ACCENT : NV_BORDER);
+			int dcx = rx + dp(26), dcy = ry + rh / 2;
+			disc(dcx, dcy, dp(9), sel ? NV_ACCENT : NV_BORDER);
+			if (sel)
+				disc(dcx, dcy, dp(4), NV_BG);
+			const char *lbl = ob_step == OB_LANG ? ob_langs[i] :
+					  ob_step == OB_REGION ? ob_regions[i] :
+					  ob_step == OB_LAYOUT ? ob_layouts[i] :
+					  tz_list[i].name;
+			nv_text(rx + dp(48), ry + (rh - 48) / 2, 3,
+				sel ? NV_TEXT : NV_DIM, lbl);
+		}
+		const char *note = ob_step == OB_LANG ?
+			"Used for date formats and future apps." :
+			ob_step == OB_LAYOUT ?
+			"The built-in on-screen keyboard stays QWERTY for now." :
+			ob_step == OB_TZ ? "Applied to the clock right away." : NULL;
+		if (note)
+			nv_text_center(y0 + ((n + cols - 1) / cols) * (rh + gap) + dp(18),
+				       2, NV_DIM, note);
+		break;
+	}
+	case OB_NET: {
+		int cy = dp(210), cw = W() - 2 * margin;
+		panel(margin, cy, cw, dp(120), NV_PANEL, NV_BORDER);
+		char l1[96], l2[128];
+		snprintf(l1, sizeof(l1), "Wi-Fi: %s",
+			 wifi_link && wifi_ssid[0] ? wifi_ssid : "not connected");
+		if (wifi_link && wifi_ip[0])
+			snprintf(l2, sizeof(l2), "IP address: %s", wifi_ip);
+		else if (net_iface_up("rndis0") == 1 || net_iface_up("usb0") == 1)
+			snprintf(l2, sizeof(l2), "USB network: connected");
+		else
+			snprintf(l2, sizeof(l2), "Connect now or later; updates need a network");
+		nv_text(margin + dp(20), cy + dp(24), 3,
+			wifi_link ? NV_ACCENT : NV_TEXT, l1);
+		nv_text(margin + dp(20), cy + dp(70), 2, NV_DIM, l2);
+		int bw = dp(190), bh = dp(52);
+		ob_button((W() - bw) / 2, cy + dp(150), bw, bh, "Open Wi-Fi", 0);
+		break;
+	}
+	case OB_UPD: {
+		char rel[64], kl[96];
+		nv_read_str("/proc/sys/kernel/osrelease", rel, sizeof(rel));
+		snprintf(kl, sizeof(kl), "Kernel: %s", rel);
+		const char *lines[] = {
+			"NovaLinux 0.1 for violet (SM6150)", kl,
+			"Updates are delivered as OS images written from a PC;",
+			"no over-the-air update service is configured.",
+			"",
+			"Included open-source licenses: Alpine Linux, BlueZ,",
+			"BlueALSA, wpa_supplicant, llama.cpp, QuickJS.",
+			"By continuing you accept these licenses.",
+		};
+		int y = dp(200);
+		for (int i = 0; i < 8; i++, y += dp(16)) {
+			if (!lines[i][0])
+				continue;
+			nv_text(margin, y, 2, i == 0 ? NV_TEXT : NV_DIM, lines[i]);
+		}
+		int bw = dp(190), bh = dp(52);
+		ob_button((W() - bw) / 2, y + dp(8), bw, bh, "Check now", 0);
+		break;
+	}
+	case OB_IDENT: {
+		int cy = dp(210), cw = W() - 2 * margin;
+		panel(margin, cy, cw, dp(96), NV_PANEL2, NV_ACCENT);
+		nv_text(margin + dp(20), cy + dp(16), 3, NV_TEXT, "Local account");
+		nv_text(margin + dp(20), cy + dp(56), 2, NV_DIM, "No online account required");
+		nv_text(margin, cy + dp(130), 2, NV_DIM, "Microsoft, Google and similar cloud");
+		nv_text(margin, cy + dp(152), 2, NV_DIM, "accounts are not available on NovaLinux");
+		nv_text(margin, cy + dp(174), 2, NV_DIM, "yet. You can add one in a later release.");
+		break;
+	}
+	case OB_PIN: {
+		nv_text_right(W() - margin, dp(32), 3, NV_ACCENT, "Skip");
+		nv_text_center(dp(210), 3, ob_stage == 0 ? NV_TEXT : NV_DIM,
+			       ob_stage == 0 ? "Choose a 4-digit PIN" : "Confirm your PIN");
+		nv_text_center(dp(210) + dp(24), 2, NV_DIM,
+			       "Used to unlock the screen. Skip to continue without one.");
+		draw_pin_dots(dp(300), ob_len, 0);
+		struct pinpad_geo g;
+		pinpad_geo(&g);
+		draw_pinpad(&g);
+		break;
+	}
+	case OB_RESTORE: {
+		int n = ob_backups();
+		int cy = dp(210);
+		panel(margin, cy, W() - 2 * margin, dp(96), NV_PANEL, NV_BORDER);
+		if (n > 0) {
+			char l[96];
+			snprintf(l, sizeof(l), "%d backup found on this device", n);
+			nv_text(margin + dp(20), cy + dp(18), 3, NV_ACCENT, l);
+			nv_text(margin + dp(20), cy + dp(60), 2, NV_DIM,
+				"Restoring apps and photos comes with a later release.");
+		} else {
+			nv_text(margin + dp(20), cy + dp(18), 3, NV_TEXT, "No backup found");
+			nv_text(margin + dp(20), cy + dp(60), 2, NV_DIM,
+				"Looked on this device and the microSD card.");
+		}
+		nv_text_center(cy + dp(150), 2, NV_DIM,
+			       "You can restore a backup later from Settings.");
+		break;
+	}
+	case OB_PRIVACY: {
+		int y0 = dp(200), rh = dp(56), gap = dp(8);
+		for (int i = 0; i < 4; i++) {
+			int ry = y0 + i * (rh + gap);
+			panel(margin, ry, W() - 2 * margin, rh,
+			      ob_priv_on[i] ? NV_PANEL2 : NV_PANEL, NV_BORDER);
+			nv_text(margin + dp(18), ry + (rh - 48) / 2, 3, NV_TEXT,
+				ob_priv_txt[i]);
+			int sw = dp(52), sh = dp(28);
+			int sx = W() - margin - dp(18) - sw, sy = ry + (rh - sh) / 2;
+			rrect(sx, sy, sw, sh, sh / 2,
+			      ob_priv_on[i] ? NV_ACCENT : NV_PANEL2);
+			int kx = ob_priv_on[i] ? sx + sw - sh / 2 : sx + sh / 2;
+			disc(kx, sy + sh / 2, sh / 2 - dp(3), NV_TEXT);
+		}
+		nv_text(margin, y0 + 4 * (rh + gap) + dp(14), 2, NV_DIM,
+			"You can change all of these later in Settings.");
+		break;
+	}
+	case OB_DONE: {
+		nv_text_center(H() * 30 / 100, 6, NV_ACCENT, "You're all set");
+		nv_text_center(H() * 30 / 100 + 6 * 16 + dp(12), 3, NV_TEXT,
+			       "NovaLinux is ready");
+		nv_text_center(H() * 30 / 100 + 6 * 16 + dp(52), 2, NV_DIM,
+			       "Language, region, keyboard and time zone were saved.");
+		int w = dp(300), h = dp(60), cx = (W() - w) / 2, cy = H() - dp(160);
+		ob_button(cx, cy, w, h, "Start using NovaLinux", 1);
+		break;
+	}
+	}
+
+	if (ob_step != OB_PIN && ob_step != OB_DONE) {
+		int bx, by, bw, bh;
+		ob_btn_geo(&bx, &by, &bw, &bh);
+		ob_button(margin, by, dp(110), bh, "Back", 0);
+		ob_button(bx, by, bw, bh,
+			  ob_step == OB_PRIVACY ? "Finish" : "Next", 1);
+	}
+	home_indicator();
+}
+
+static void oobe_tap(int x, int y)
+{
+	if (ob_step == OB_WELCOME) {
+		int w = dp(220), h = dp(60), cx = (W() - w) / 2, cy = H() * 62 / 100;
+		if (x >= cx && x < cx + w && y >= cy && y < cy + h) {
+			ob_step = OB_LANG;
+			need_redraw = 1;
+		}
+		return;
+	}
+	if (ob_step == OB_PIN) {
+		if (x >= W() - margin - dp(90) && y >= dp(24) && y < dp(24) + dp(56)) {
+			remove(STATE_DIR "/pin_sha256");
+			pin_stored[0] = 0;
+			ob_len = ob_stage = 0;
+			ob_advance();
+			return;
+		}
+		struct pinpad_geo g;
+		pinpad_geo(&g);
+		int d = pinpad_hit(&g, x, y);
+		if (d == -1) {
+			if (ob_len > 0)
+				ob_len--;
+			need_redraw = 1;
+			return;
+		}
+		if (d < 0)
+			return;
+		if (ob_len < 4)
+			ob_pin[ob_len++] = (char)('0' + d);
+		if (ob_len == 4) {
+			ob_pin[4] = 0;
+			if (ob_stage == 0) {
+				memcpy(ob_first, ob_pin, 5);
+				ob_len = 0;
+				ob_stage = 1;
+			} else if (!strcmp(ob_pin, ob_first)) {
+				char hex[65];
+				sha256_hex(ob_pin, hex);
+				ob_save("pin_sha256", hex);
+				snprintf(pin_stored, sizeof(pin_stored), "%s", hex);
+				ob_len = ob_stage = 0;
+				ob_advance();
+				return;
+			} else {
+				ob_len = 0;
+				ob_stage = 0;
+				ob_first[0] = 0;
+				toast("PINs do not match - try again");
+			}
+		}
+		need_redraw = 1;
+		return;
+	}
+	if (ob_step == OB_DONE) {
+		int w = dp(300), h = dp(60), cx = (W() - w) / 2, cy = H() - dp(160);
+		if (x >= cx && x < cx + w && y >= cy && y < cy + h) {
+			oobe_active = 0;
+			space = 0;
+			screen = SCR_HOME;
+			need_redraw = 1;
+		}
+		return;
+	}
+
+	int n = ob_step == OB_LANG ? 4 :
+		ob_step == OB_REGION ? 6 :
+		ob_step == OB_LAYOUT ? 3 :
+		ob_step == OB_TZ ? tz_count() : 0;
+	if (n > 0) {
+		int cols, rh, gap, y0, colw;
+		ob_list_geo(n, &cols, &rh, &gap, &y0, &colw);
+		for (int i = 0; i < n; i++) {
+			int c = i % cols, r = i / cols;
+			int rx = margin + c * (colw + dp(12));
+			int ry = y0 + r * (rh + gap);
+			if (x < rx || x >= rx + colw || y < ry || y >= ry + rh)
+				continue;
+			if (ob_step == OB_LANG) ob_lang = i;
+			else if (ob_step == OB_REGION) ob_region = i;
+			else if (ob_step == OB_LAYOUT) ob_layout = i;
+			else ob_tzi = i;
+			need_redraw = 1;
+			return;
+		}
+	}
+	if (ob_step == OB_NET) {
+		int cy = dp(210), bw = dp(190), bh = dp(52);
+		if (x >= (W() - bw) / 2 && x < (W() + bw) / 2 &&
+		    y >= cy + dp(150) && y < cy + dp(150) + bh) {
+			wifi_open();
+			return;
+		}
+	}
+	if (ob_step == OB_PRIVACY) {
+		int y0 = dp(200), rh = dp(56), gap = dp(8);
+		for (int i = 0; i < 4; i++) {
+			int ry = y0 + i * (rh + gap);
+			if (x >= margin && x < W() - margin &&
+			    y >= ry && y < ry + rh) {
+				ob_priv_on[i] = !ob_priv_on[i];
+				need_redraw = 1;
+				return;
+			}
+		}
+	}
+	int bx, by, bw, bh;
+	ob_btn_geo(&bx, &by, &bw, &bh);
+	if (y >= by && y < by + bh) {
+		if (x >= margin && x < margin + dp(110)) {
+			if (ob_step > OB_WELCOME)
+				ob_step--;
+			need_redraw = 1;
+			return;
+		}
+		if (x >= bx && x < bx + bw) {
+			ob_advance();
+			return;
+		}
+	}
+}
+
+static void oobe_begin(void)
+{
+	oobe_active = 1;
+	ob_step = OB_WELCOME;
+	ob_lang = ob_region = ob_layout = 0;
+	ob_tzi = tz_current();
+	memset(ob_priv_on, 0, sizeof(ob_priv_on));
+	ob_priv_on[0] = 1;
+	ob_len = ob_stage = 0;
+	ob_pin[0] = ob_first[0] = 0;
+	if (kb_open)
+		kb_close();
+	screen = SCR_OOBE;
+	need_redraw = 1;
+}
 
 static void draw_current(int tick)
 {
@@ -5359,6 +6688,8 @@ static void draw_current(int tick)
 	case SCR_QUICK: draw_quick(); break;
 	case SCR_RECENTS: draw_recents(); break;
 	case SCR_FILES: draw_files(); break;
+	case SCR_GALLERY: draw_gallery(); break;
+	case SCR_PHOTO: draw_photo(); break;
 	case SCR_DRIVES: draw_drives(); break;
 	case SCR_ASSIST: draw_assist(); break;
 	case SCR_VIEW: draw_view(); break;
@@ -5370,12 +6701,23 @@ static void draw_current(int tick)
 	case SCR_PROMPT: draw_prompt(); break;
 	case SCR_APPINFO: draw_appinfo(); break;
 	case SCR_WIFI: draw_wifi(); break;
+	case SCR_OOBE: draw_oobe(); break;
 	}
-	/* screens that do not draw the keyboard themselves (Home and Wi-Fi do) */
+	/* Screens that do not draw the keyboard themselves (Home and Wi-Fi do).
+	 * Overlays are drawn into the same buffer as the screen, and the single
+	 * present below flips that whole buffer: presenting a screen and then
+	 * drawing overlays into the other buffer would show them on top of one
+	 * frame-old content under DRM double buffering. */
 	if (kb_open && screen != SCR_HOME && screen != SCR_WIFI)
 		draw_keyboard();
+	draw_shot_chip();
+	nv_present();
 	debug_frame();
+	if (gallery_more && screen != SCR_GALLERY)
+		gallery_more = 0;
 	need_redraw = 0;
+	if (gallery_more)
+		need_redraw = 1;   /* more thumbnails to decode next frame */
 }
 
 /* ---------- input ---------- */
@@ -5400,8 +6742,47 @@ static void handle_tap(int x, int y)
 {
 	tap_x = x;
 	tap_y = y;
+	int cx, cy, cw, ch;
+	if (shot_chip_rect(&cx, &cy, &cw, &ch) &&
+	    x >= cx - 2 && x < cx + cw + 2 && y >= cy - 2 && y < cy + ch + 2) {
+		shot_thumb_open();
+		return;
+	}
 	switch (screen) {
+	case SCR_OOBE:
+		oobe_tap(x, y);
+		return;
 	case SCR_LOCK:
+		if (pin_stored[0] && !bedtime) {
+			struct pinpad_geo g;
+			pinpad_geo(&g);
+			int d = pinpad_hit(&g, x, y);
+			if (d == -1) {
+				if (lock_len > 0) lock_len--;
+				need_redraw = 1;
+				return;
+			}
+			if (d < 0)
+				return;
+			if (lock_len < 4)
+				lock_pin[lock_len++] = (char)('0' + d);
+			lock_bad = 0;
+			if (lock_len == 4) {
+				char buf[8], hex[65];
+				snprintf(buf, sizeof(buf), "%c%c%c%c",
+					 lock_pin[0], lock_pin[1], lock_pin[2], lock_pin[3]);
+				sha256_hex(buf, hex);
+				lock_len = 0;
+				if (!strcmp(hex, pin_stored)) {
+					lock_bad = 0;
+					screen = oobe_active ? SCR_OOBE : SCR_HOME;
+				} else {
+					lock_bad = time(NULL) + 2;
+				}
+			}
+			need_redraw = 1;
+			return;
+		}
 		screen = SCR_HOME;
 		need_redraw = 1;
 		return;
@@ -5452,14 +6833,6 @@ static void handle_tap(int x, int y)
 		/* volume pill */
 		if (x >= g.volx && x < g.volx + g.bpw && y >= g.bpy && y < g.bpy + g.bph) {
 			volume_from_y(y, 1);
-			return;
-		}
-		/* battery card opens the battery settings page */
-		if (y >= g.bat_y && y < g.bat_y + g.bat_h &&
-		    x >= margin && x < W() - margin) {
-			set_item = 9;
-			screen = SCR_SETTING;
-			need_redraw = 1;
 			return;
 		}
 		/* media controls */
@@ -5860,7 +7233,7 @@ static void handle_tap(int x, int y)
 			return;
 		}
 		if (back_hit(x, y)) {
-			screen = SCR_HOME;
+			screen = oobe_active ? SCR_OOBE : SCR_HOME;
 			need_redraw = 1;
 			return;
 		}
@@ -6045,6 +7418,38 @@ static void handle_tap(int x, int y)
 		}
 		break;
 	}
+	case SCR_GALLERY: {
+		if (back_hit(x, y)) {
+			screen = SCR_HOME;
+			need_redraw = 1;
+			break;
+		}
+		gallery_geo();
+		gallery_clamp();
+		if (x >= gal_geo.x0 && y >= gal_geo.y0) {
+			int col = (x - gal_geo.x0) / (gal_geo.cw + gal_geo.gap);
+			int row = (y - gal_geo.y0) / (gal_geo.th + gal_geo.gap);
+			if (col >= 0 && col < gal_geo.cols &&
+			    row >= 0 && row < gal_geo.rows_vis) {
+				int i = (gallery_off + row) * gal_geo.cols + col;
+				if (i < nphotos) {
+					photo_sel = i;
+					photo_unload();
+					screen = SCR_PHOTO;
+					need_redraw = 1;
+				}
+			}
+		}
+		break;
+	}
+	case SCR_PHOTO: {
+		if (back_hit(x, y)) {
+			photo_unload();
+			screen = SCR_GALLERY;
+			need_redraw = 1;
+		}
+		break;
+	}
 	case SCR_PLAYER: {
 		if (back_hit(x, y)) {
 			screen = SCR_MUSIC;
@@ -6123,6 +7528,17 @@ static void handle_back(void)
 		need_redraw = 1;
 		return;
 	}
+	if (screen == SCR_PHOTO) {
+		photo_unload();
+		screen = SCR_GALLERY;
+		need_redraw = 1;
+		return;
+	}
+	if (screen == SCR_GALLERY) {
+		screen = SCR_HOME;
+		need_redraw = 1;
+		return;
+	}
 	if (screen == SCR_FILES) {
 		if (strcmp(files_path, "/")) {
 			files_join("..");
@@ -6143,6 +7559,14 @@ static void handle_gesture(int kind)
 {
 	if (kind == NV_GESTURE_NONE)
 		return;
+	if (oobe_active) {
+		if (kind == NV_GESTURE_BACK && screen == SCR_OOBE &&
+		    ob_step > OB_WELCOME && ob_step != OB_PIN) {
+			ob_step--;
+			need_redraw = 1;
+		}
+		return;
+	}
 	if (screen == SCR_BUSY) {
 		/* gestures stay inert while an install is running */
 		if (kind != NV_GESTURE_BACK)
@@ -6194,6 +7618,31 @@ static void handle_gesture(int kind)
 		} else if (space == 1 && kind == NV_GESTURE_SCROLL_DOWN) {
 			apps_off -= 3;
 			apps_clamp(&g);
+			need_redraw = 1;
+		}
+		return;
+	}
+	if (screen == SCR_GALLERY) {
+		gallery_geo();
+		if (kind == NV_GESTURE_PAGE_NEXT || kind == NV_GESTURE_SCROLL_UP) {
+			gallery_off += kind == NV_GESTURE_PAGE_NEXT ? gal_geo.rows_vis : 1;
+			gallery_clamp();
+			need_redraw = 1;
+		} else if (kind == NV_GESTURE_PAGE_PREV || kind == NV_GESTURE_SCROLL_DOWN) {
+			gallery_off -= kind == NV_GESTURE_PAGE_PREV ? gal_geo.rows_vis : 1;
+			gallery_clamp();
+			need_redraw = 1;
+		}
+		return;
+	}
+	if (screen == SCR_PHOTO) {
+		if (kind == NV_GESTURE_PAGE_NEXT && photo_sel + 1 < nphotos) {
+			photo_sel++;
+			photo_unload();
+			need_redraw = 1;
+		} else if (kind == NV_GESTURE_PAGE_PREV && photo_sel > 0) {
+			photo_sel--;
+			photo_unload();
 			need_redraw = 1;
 		}
 		return;
@@ -6416,9 +7865,12 @@ static void screenshot_take(void)
 		toast("Screenshot failed");
 		return;
 	}
-	char msg[128];
-	snprintf(msg, sizeof(msg), "Saved %s", strrchr(path, '/') + 1);
-	toast(msg);
+	/* preview chip in the bottom-left corner for five seconds */
+	snprintf(shot_path, sizeof(shot_path), "%s", path);
+	shot_until = wall_ms() + 5000;
+	free(shot_px);
+	shot_px = NULL;
+	shot_pw = shot_ph = 0;
 }
 
 /* ---------- USB debugging ----------
@@ -6471,6 +7923,7 @@ static void debug_poll(void)
 			kb_text[0] = 0;
 			kb_len = 0;
 		}
+		tl_end();
 		kb_insert(line + 5);
 		need_redraw = 1;
 	} else if (!strncmp(line, "space ", 6)) {
@@ -6481,8 +7934,18 @@ static void debug_poll(void)
 		}
 	} else if (!strncmp(line, "launch ", 7)) {
 		launch_app(atoi(line + 7));
+	} else if (!strcmp(line, "oobe")) {
+		remove(STATE_DIR "/oobe_done");
+		oobe_begin();
 	} else if (!strcmp(line, "screenshot")) {
 		screenshot_request();
+	} else if (!strcmp(line, "kbtext")) {
+		FILE *kf = fopen(DBG_DIR "/kb_text.txt", "w");
+		if (kf) {
+			fprintf(kf, "%s\nkb_vi=%d tl_active=%d\n",
+				kb_text, kb_vi, tl_active);
+			fclose(kf);
+		}
 	}
 }
 
@@ -6569,6 +8032,11 @@ int main(void)
 		tzset();
 	}
 
+	nv_read_str(STATE_DIR "/pin_sha256", pin_stored, sizeof(pin_stored));
+	kb_vi = state_get(STATE_DIR "/kb_vi", 0);
+	if (access(STATE_DIR "/oobe_done", F_OK) != 0)
+		oobe_begin();   /* first boot: setup runs before the shell */
+
 	for (;;) {
 		int x = 0, y = 0;
 		/* slider capture: a touch on the brightness pill streams drags */
@@ -6610,6 +8078,27 @@ int main(void)
 			handle_drop(x, y);
 		else if (ev == NV_EV_SCREENSHOT)
 			screenshot_request();
+		else if (ev == NV_EV_PINCH) {
+			if (screen == SCR_PHOTO) {
+				if (!photo_pinch) {
+					photo_pinch = 1;
+					photo_zoom0 = photo_zoom;
+				}
+				int base = nv_pinch_base_dist2();
+				if (base > 0) {
+					double s = sqrt((double)nv_pinch_dist2() / base);
+					float z = (float)(photo_zoom0 * s);
+					if (z < 1.0f) z = 1.0f;
+					if (z > PHOTO_ZOOM_MAX) z = PHOTO_ZOOM_MAX;
+					if (fabsf(z - photo_zoom) > 0.005f) {
+						photo_zoom = z;
+						need_redraw = 1;
+					}
+				}
+			}
+		}
+		if (ev && ev != NV_EV_PINCH)
+			photo_pinch = 0;
 
 		if (power_wait_until && wall_ms() >= power_wait_until) {
 			power_wait_until = 0;
@@ -6655,6 +8144,7 @@ int main(void)
 			  now >= last_draw + 30 || (spin && now != last_draw) ||
 			  (music_playing && (screen == SCR_MUSIC || screen == SCR_PLAYER) && now != last_draw) ||
 			  (qmsg[0] && now >= qmsg_until) ||
+			  (shot_path[0] && wall_ms() >= shot_until) ||
 			  (bar_reveal && now >= bar_reveal));
 		if (due) {
 			sys_refresh();

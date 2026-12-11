@@ -70,15 +70,15 @@ icon bên phải.
 
 `enum` màn hình: `SCR_HOME, SCR_BUSY, SCR_CONFIRM, SCR_RESULT,
 SCR_LOCK, SCR_QUICK, SCR_RECENTS, SCR_FILES, SCR_VIEW, SCR_SETTING, SCR_PROMPT,
-SCR_APPINFO`.
+SCR_APPINFO, SCR_GALLERY, SCR_PHOTO`.
 
 `SCR_HOME` là một pager **2 space** vuốt ngang (`space` = 0/1), mỗi space có
 chấm chỉ báo riêng phía trên dock:
 
 | Màn hình | Nội dung chính | Tương tác |
 |---|---|---|
-| `HOME` — space 0 (dashboard) | Wallpaper gradient; đồng hồ lớn (cỡ 11) + ngày + dòng USB link; widget **Now Playing**; search bar; card **System** (gauge CPU/RAM/Storage + pin), card **Today** (lịch) và card **Battery** | Chạm status bar mở Control Center, chạm search bar mở bàn phím lọc app, nút media prev/toggle/next |
-| `HOME` — space 1 (apps) | Lưới icon 5 cột cuộn dọc: shortcut hệ thống (Phone, Messages, Browser, Settings, Files, Music, Recent) rồi app đã cài; dock ở đáy; khi bàn phím mở có ô lọc phía trên | Chạm để chạy; vuốt dọc để cuộn; **giữ 500 ms** icon để kéo vào dock |
+| `HOME` — space 0 (dashboard) | Wallpaper gradient; đồng hồ lớn (cỡ 11) + ngày + dòng USB link; widget **Now Playing**; search bar; card **System** (gauge CPU/RAM/Storage + pin), card **Today** (lịch) | Chạm status bar mở Control Center, chạm search bar mở bàn phím lọc app, nút media prev/toggle/next |
+| `HOME` — space 1 (apps) | Lưới icon 5 cột cuộn dọc: shortcut hệ thống (Phone, Messages, Camera, Gallery, Browser, Settings, Files, Music, Recent) rồi app đã cài; dock ở đáy; khi bàn phím mở có ô lọc phía trên | Chạm để chạy; vuốt dọc để cuộn; **giữ 500 ms** icon để kéo vào dock |
 | `SETTINGS` | Danh sách cài đặt chung: About device, Software update, Storage, Language, Date & time, Sleep & display, Wi-Fi, Bluetooth, Mobile network, Hotspot, Battery | Chạm một mục để mở chi tiết (`SETTING`) |
 | `SETTING` | Chi tiết một mục với dữ liệu thật (kernel/hostname/uptime, dung lượng, IP, pin, ...) | Mũi tên **Back trên title bar** (56 px, kiểu Material `arrow_back`); không còn nút Back ở đáy |
 | `WIFI` | Bộ chọn mạng: thẻ trạng thái (SSID, IP, cường độ), danh sách AP quét được (Open/Secured, băng tần, dBm) và sheet nhập mật khẩu dùng bàn phím ảo | Chạm AP để nối; Enter nối, Hide huỷ; nút Scan; Back bằng mũi tên trên title bar |
@@ -90,20 +90,33 @@ là **màn hình riêng** (shortcut Settings trong dock/lưới), không nằm t
 "premium QWERTY" theo ảnh tham chiếu — cao **264 dp (~792 px, khoảng 34%
 màn hình)**, nền `#12141C`, phím `#181B26` (`KB_MOD #101320`) bo góc có vệt
 sáng nhẹ ở cạnh trên, chữ trắng nét đậm; điểm nhấn **cyan `#00E5FF`** (Shift
-bật, trang `?123`) và **teal `#00BFA5`** phát sáng cho phím **Enter**. Toolbar
+bật, trang `123`) và **teal `#00BFA5`** phát sáng cho phím **Enter**. Toolbar
 7 icon tiện ích: search, GIF, sticker, emoji, settings, clipboard, mic. Bốn
 hàng phím: QWERTY, hàng `ASDF` thụt lề, hàng `Shift + ZXCVBNM + Backspace`,
-hàng cuối `?123 / emoji / "," / space (icon mic) / "." / Enter`. Phím chữ in
+hàng cuối `123 / VI / "," / space (icon mic) / "." / Enter`. Phím chữ in
 **ký hiệu phụ ở trên** (`1…0` trên `Q…P`, `- / : ; ( ) $ & "` trên `A…L`,
 `@ . # ~ ? ! +` trên `Z…M`). Hàng phím rộng 20 đơn vị nửa phím; phím thường
-2, shift/backspace 3, space 8, enter 3. Trang số (`?123`) có chữ số, ký hiệu
+2, shift/backspace 3, space 8, enter 3. Trang số (`123`) có chữ số, ký hiệu
 và nút `ABC`. Bàn phím dùng chung hình học `kb_geo()` cho cả vẽ lẫn hit-test.
+
+Phím **VI/EN** (hàng cuối) bật/tắt bộ gõ **Telex** tiếng Việt; trạng thái
+lưu ở `/opt/state/kb_vi` (mặc định tắt, chọn "Tiếng Việt" trong OOBE sẽ
+bật). Telex chỉ áp dụng cho chế độ nhập văn bản (lọc app, AI, IME), không
+áp dụng mật khẩu Wi-Fi/URL — quy tắc và cách vẽ dấu ở mục 13.
 
 Mở bằng cách chạm search bar ở dashboard; gõ để lọc lưới Apps ngay khi nhập
 (`space_match()`). `Enter`/`Hide` đóng và xoá lọc; nút Back (cử chỉ mép hoặc
 `handle_back()`) đóng bàn phím trước khi back màn hình. `Mic/Paste/Emoji` báo
 toast vì chưa có dịch vụ tương ứng. Hiện bàn phím thuộc shell (launcher) —
 app khách chưa có kênh IME riêng.
+
+Vẽ khung: mỗi `draw_*()` chỉ vẽ vào back buffer, không tự `nv_present()`;
+`draw_current()` vẽ màn hình, chồng bàn phím ảo + chip screenshot rồi
+`nv_present()` **một lần**. Với DRM double buffering, present sau khi vẽ
+overlay sẽ page-flip đúng buffer vừa vẽ — tránh lỗi bàn phím không hiện
+(present trong `draw_*()` rồi vẽ overlay lên buffer kia) hoặc overlay đè lên
+khung cũ (present lần hai sau overlay). Hàng phím cuối có **6 phím**
+(`kb_abc4`/`kb_num4`, kể cả Enter teal); khai báo số phím phải khớp mảng.
 
 **IME hệ thống**: mọi app (hệ thống hoặc app cài) có thể xin nhập văn bản qua
 Unix socket `/run/nova-ime.sock` (`ime_start()`, `ime_poll()`,
@@ -116,6 +129,8 @@ Enter → trả `OK <chuỗi>\n`; huỷ/Back → `CANCEL\n`. Launcher dùng tr�
 | `FILES` | Trình quản lý tệp: đường dẫn hiện tại, danh sách mục (icon thư mục/tệp, tên, DIR hoặc dung lượng), nút Up / Root / Apps / **SD** / **Drives** trong bottom nav. **SD** phát hiện thẻ nhớ ngoài (`/dev/mmcblk1`) và mở `/mnt/sdcard`; nếu thẻ đã cắm nhưng chưa mount thì launcher tự mount (exFAT/VFAT) qua task nền "Mounting SD card" | Chạm thư mục để mở, chạm `..` để lên, chạm tệp để xem; tệp `.qeapp/.vqea/.vqea-run` mở hộp Install/Run; vuốt dọc để cuộn; chạm SD khi không có thẻ báo "No SD card", rút thẻ khi đang duyệt SD tự quay về `/` |
 | `DRIVES` | Danh sách phân vùng `mmcblk0p*`: tên GPT (qua `gptnames`), `/dev/...`, dung lượng MB, mount point hoặc "not mounted"; cuộn được | Chạm ổ đã mount để duyệt trong FILES; ổ chưa mount được mount **read-only** vào `/mnt/<tên>` rồi mở; nút Files để quay lại |
 | `VIEW` | Xem nội dung tệp text (tối đa 4 KB đầu), tệp nhị phân chỉ báo dung lượng; nút Back | Vuốt dọc để cuộn, chạm Back để về FILES |
+| `GALLERY` | Thư viện ảnh: quét `/opt/state/DCIM` (ảnh JPEG của camera) và `/opt/state/DCIM/Screenshots`, sắp mới nhất trước; lưới 3 cột thumbnail 320×420 fit-khung (giữ tỉ lệ), decode bằng `stb_image` và cache 18 ảnh, tối đa 2 ảnh decode mỗi khung để không chặn UI; header hiện số ảnh | Chạm thumbnail mở `PHOTO`; vuốt dọc cuộn 1 hàng, vuốt ngang cuộn 1 trang; icon back ở titlebar về Home |
+| `PHOTO` | Xem ảnh toàn màn hình: decode kích thước gốc, fit vào vùng nội dung (viền đen), tên tệp trên app bar | Vuốt ngang chuyển ảnh trước/sau; **chụm hai ngón để phóng to (1×–6×, thu nhỏ về 1×)**, khi zoom app bar hiện hệ số; icon back ở titlebar hoặc cử chỉ Back quay lại `GALLERY` |
 | `PROMPT` | Action sheet dùng chung: gói QEAF (tên tệp, loại gói, **Install / Run / Cancel**), menu app (**App info / Dock / Uninstall / Shortcuts / Cancel**) với submenu **Shortcuts** (**Open app / Clear recent / Back**) và xác nhận gỡ cài đặt | Install chạy `qeaf-install` ở nền rồi quét lại app; Run chuyển màn hình cho `qeaf-run` (hoặc chạy trực tiếp `.vqea-run`); Dock ghim/bỏ ghim app khỏi dock; Clear recent xoá app khỏi danh sách recent; Uninstall xoá `/opt/apps/<id>` sau khi xác nhận |
 | `APPINFO` | Thông tin app: icon, tên, App ID, Execute, Icon key, đường dẫn cài đặt | Mũi tên Back trên title bar |
 | `BROWSER` | Trình duyệt tích hợp (fallback): thanh địa chỉ (sửa bằng bàn phím ảo), trang `about:nova` (trạng thái Wi-Fi/USB), nội dung render HTML thành text kèm màu CSS cơ bản; nút Go/Home. Shortcut **Browser** ưu tiên chạy app `nova-browser` (`tools/browser/`) khi có trong rootfs | Chạm thanh địa chỉ để gõ URL, Go để tải (`wget`), vuốt dọc để cuộn trang, Back về Home |
@@ -132,11 +147,11 @@ Hình học chính (1080×2340):
 
 - **HOME** (`home_geo()`): space 0 — đồng hồ `y = 120` (cỡ 11), ngày
   `y = 312`, dòng USB link `y = 384`, widget media 468×312 góc phải, search
-  bar `y = 480` cao 108, card System/Today `y = 636` cao 390, card Battery
-  `y = 1074` cao 288. Space 1 — lưới icon bắt đầu `y = 120`, ô 158×252 cách
-  48 px, cuộn theo hàng. Space 2 — tiêu đề Settings `y = 96`, danh sách
-  `y = 192`, mỗi mục cao 156 px cách 12 px. Dock `y = 2002` cao 168 (trên dải
-  cử chỉ đáy 170 px), chấm space `y = 1942`, home indicator ở đáy.
+  bar `y = 480` cao 108, card System/Today `y = 636` cao 390. Space 1 — lưới
+  icon bắt đầu `y = 120`, ô 158×252 cách 48 px, cuộn theo hàng. Space 2 — tiêu
+  đề Settings `y = 96`, danh sách `y = 192`, mỗi mục cao 156 px cách 12 px.
+  Dock `y = 2002` cao 168 (trên dải cử chỉ đáy 170 px), chấm space `y = 1942`,
+  home indicator ở đáy.
 - **BUSY**: spinner tại `y = 264`; khung log từ `y = 384` tới `body_bottom`,
   mỗi dòng 36 px; "Please wait..." trong vùng bottom nav.
 - **CONFIRM** (`confirm_geo()`): hộp 936×588 căn giữa; 3 hàng cao 120 px,
@@ -228,7 +243,6 @@ y0 = sb_h + 16          header: "CONTROL CENTER"  ...  pin %
 └─────────────────────────────────────────────────────────────────────┘
      ◉        ◉        ◉        ◉        (Torch / Lock / Music / Power)
      ◉        ◉        ◉        ◉        (Files / Recent / Settings / Media)
-┌──────────────────────────── card Battery ───────────────────────────┐
 USB UP 192.168.42.129   WLAN …
 ```
 
@@ -257,11 +271,12 @@ toggle đường kính 156 px trên lưới 4 cột.
   tổ hợp **VOLUMEDOWN + POWER**. Nếu Control Center đang mở, panel được ẩn
   trước rồi mới chụp. Ảnh PNG 24-bit ghi đúng khung đang hiển thị (buffer
   front `mem2` sau flip) vào `/opt/state/DCIM/Screenshots/` với tên
-  `Screenshot_YYYYmmdd_HHMMSS.png`, rồi toast tên file. Chỉ chụp được UI
-  launcher; khi app (browser/camera) đang giữ màn hình thì không (app sở hữu
-  DRM master và framebuffer riêng).
-- Card Battery ở dưới (chạm mở mục Battery trong Settings), rồi dòng
-  trạng thái USB link + IP và WLAN.
+  `Screenshot_YYYYmmdd_HHMMSS.png`. Sau khi lưu, **thumbnail xem trước** hiện
+  ở góc trái dưới (khung 192 px rộng, trên dải cử chỉ) trong 5 giây; chạm
+  thumbnail mở ngay ảnh đó trong `PHOTO`, hết hạn thì tự biến mất. Chỉ chụp
+  được UI launcher; khi app (browser/camera) đang giữ màn hình thì không (app
+  sở hữu DRM master và framebuffer riêng).
+- Dòng trạng thái USB link + IP và WLAN nằm ngay dưới lưới nút tròn.
 - Toast (`qmsg`) hiện phía trên home indicator 4 giây.
 - **Chỉ dải cử chỉ đáy (home indicator) đóng panel** bằng cử chỉ HOME; vuốt
   lên/xuống trong panel không còn đóng. Chạm vùng trống vẫn đóng.
@@ -327,13 +342,18 @@ thường không bị hiểu nhầm thành điều hướng. Ngưỡng tính the
 - `PAGE_NEXT/PREV` ở Home: chuyển space (dashboard ↔ apps ↔ settings).
 - `SCROLL_*` ở space Apps: cuộn lưới icon 3 hàng mỗi lần.
 - `PAGE_*` = chuyển trang: ở Files cuộn đúng một trang
-  (`store_geo().maxrows`, `files_geo().maxrows` dòng), ở VIEW cuộn 40 dòng;
-  có kẹp biên.
+  (`store_geo().maxrows`, `files_geo().maxrows` dòng), ở VIEW cuộn 40 dòng,
+  ở Gallery cuộn một trang lưới, ở Photo chuyển ảnh trước/sau; có kẹp biên.
 - `SCROLL_*` = cuộn nội dung: Files cuộn 3 dòng mỗi lần, VIEW cuộn
-  10 dòng, space Apps cuộn 3 hàng.
+  10 dòng, space Apps cuộn 3 hàng, Gallery cuộn 1 hàng.
 - Ở các màn hình khác, `PAGE_*` quy về `BACK`.
 - **3 ngón vuốt** (bất kỳ hướng, tâm dịch ≥ 200 px) = chụp màn hình; chạm
   bằng ≥ 2 ngón không bao giờ kích hoạt nút/tap bên dưới.
+- **2 ngón chụm/mở** = pinch, trả event `NV_EV_PINCH` (tâm hai ngón); app đọc
+  `nv_pinch_dist2()/nv_pinch_base_dist2()` để lấy tỉ lệ so với lúc bắt đầu
+  (absolute, không mất mốc vì `nv_poll` chỉ trả một event mỗi lần). Photo
+  dùng tỉ lệ này nhân với zoom lúc đặt ngón, giới hạn 1×–6×. Pinch không
+  kích hoạt long-press/drag.
 
 Phím cứng (`handle_key()`): VOLUMEUP/VOLUMEDOWN chỉnh độ sáng ±341 và vẽ
 lại Control Center nếu đang mở; POWER bật/tắt màn khoá. Tổ hợp
@@ -449,6 +469,14 @@ duyệt tích hợp chỉ còn là fallback.
   thống.
 - Trang được wrap theo `SCR_W = 984` px; scale chữ theo style của engine
   (`style_scale()` dùng chung cho layout và vẽ); chạm dòng có link để mở.
+  Giới hạn một trang: 8192 dòng, 512 link, 128 ảnh, buffer HTML 2 MB.
+- **Ảnh inline**: parser nhận `<img>` (`src`, `data-src`, `srcset`); URL
+  tương đối được resolve theo địa chỉ trang. Ảnh tải bằng `wget` vào
+  `/opt/state/nova-cache/img/` và giải mã PNG/JPEG/BMP/GIF bằng `stb_image`
+  (vendor, public domain). Ảnh scale vừa bề rộng nội dung 984 px (không phóng
+  to ảnh nhỏ), chặn cao 400 dp, canh giữa, vẽ qua `nv_blit_rgb()` và clip
+  theo vùng nội dung. Mỗi lần tải trang lấy tối đa 24 ảnh mới, tổng pixel đã
+  giải mã chặn ở 24 MB; ảnh lỗi hiển thị alt text như trước.
 - **Debug USB** (giống launcher): ghi lệnh vào `/opt/state/debug/cmd`
   (`tap X Y`, `url <url>`, `swipe up|down|left|right|back`, `reload`,
   `key 116`), tạo `/opt/state/debug/want_frame` để nhận
@@ -472,17 +500,23 @@ duyệt tích hợp chỉ còn là fallback.
 `tools/camera/` là app camera cho **webcam USB UVC** (`/dev/video*`): preview
 trực tiếp, chụp JPEG, quay AVI (MJPEG/YUY2), lưu vào `/opt/state/DCIM`; được
 cài tại `/usr/bin/nova-camera` và chạy từ shortcut **Camera** trong dock.
+Ảnh JPEG và screenshot đều xem lại được trong **Gallery** của launcher.
 Thanh trên hiện độ phân giải/định dạng/fps và đồng hồ REC; nút chuyển camera
 chỉ hiện khi có từ hai thiết bị trở lên. Camera trong máy (IMX586) không hỗ
 trợ vì cần CamX HAL Android. Chi tiết V4L2, AVI, giới hạn và test:
 [camera.md](camera.md).
 
 ## 10. Ghi chú triển khai
-- Mọi glyph là ô 8×16 phóng to theo hệ số nguyên; font ASCII. Văn bản UTF-8
-  được giải mã theo codepoint và chuyển thành ASCII qua bảng sinh tự động
-  `tools/ui-kit/nova-xlit.h` (`gen_xlit.py`): chữ Latin/tiếng Việt có dấu →
-  không dấu ("Hình ảnh" → "Hinh anh"); ký tự không ánh xạ được in thành `?`.
-  Câu chữ dài được cắt bằng `trunc()` theo bề rộng pixel trước khi vẽ.
+- Mọi glyph là ô 8×16 phóng to theo hệ số nguyên. Bảng font sinh từ
+  **Roboto** (wght 400, wdth 75 để vừa ô 8 px; baseline hàng 13) bằng
+  `tools/ui-kit/gen_font_roboto.py`; glyph rộng hơn 8 px bị thu ngang, font
+  gốc + license OFL nằm ở `tools/ui-kit/fonts/`. **Tiếng Việt
+  có dấu** được vẽ thật: `nv_text()` tách codepoint qua bảng `vn_lo`/`vn_up`
+  thành glyph gốc + ô dấu trong lưới 8×16 (xem mục 13). Ký tự Latin có dấu
+  **không** thuộc bảng Việt (ü, ñ, ö, ç…) đi qua bảng sinh tự động
+  `tools/ui-kit/nova-xlit.h` (`gen_xlit.py`) để bỏ dấu ("München" →
+  "Munchen"); ký tự không ánh xạ được in thành `?`. Câu chữ dài được cắt
+  bằng `trunc()` theo bề rộng pixel trước khi vẽ.
 - Vẽ hình tròn bằng thuật toán Bresenham (`disc()`), không cần thư viện đồ
   hoạ hay `libm`.
 - Màu dùng chung bảng `nova-ui.h`
@@ -522,3 +556,75 @@ Hai cơ chế tách biệt:
 Wi-Fi mặc định bật: `refresh_toggles()` chạy trong mỗi `sys_refresh()` nên khi
 `wlan0` xuất hiện muộn (firmware load lúc boot), UI tự cập nhật thay vì báo
 "hardware not available" mãi.
+
+## 12. OOBE (thiết lập lần đầu) và PIN khoá máy
+
+Khi `/opt/state/oobe_done` chưa tồn tại, `main()` gọi `oobe_begin()` trước khi
+vào Home: chuỗi thiết lập chạy ngay trong launcher (giai đoạn cấu hình hệ
+thống, trước shell). Trong OOBE, gesture Home/Recents/Notifications bị chặn;
+Back chỉ lùi một bước. Chạy lại bằng debug command `oobe` (xoá cờ trước).
+
+Các bước (`enum OB_*`, 11 màn + màn kết):
+
+| Bước | Nội dung | Trạng thái ghi |
+|---|---|---|
+| Welcome | giới thiệu | — |
+| Language | English / Tiếng Việt / 中文 / 日本語 | `/opt/state/lang` |
+| Region | 6 khu vực | `/opt/state/region` |
+| Keyboard | QWERTY / AZERTY / QWERTZ (bàn phím ảo hiện vẫn QWERTY) | `/opt/state/kb_layout` |
+| Time zone | 8 mục, dùng chung `tz_list` với Settings, áp dụng ngay | `/opt/state/tzi`, `/opt/state/tz` |
+| Network | Wi-Fi hiện trạng + nút mở `SCR_WIFI`; RNDIS USB | — |
+| Updates | phiên bản, kernel, ghi chú cập nhật qua ảnh OS từ PC, license OSS | `/opt/state/license_ack` |
+| Sign in | "Local account" (không có tài khoản cloud) | `/opt/state/owner=local` |
+| PIN | keypad 4 số, nhập 2 lần | `/opt/state/pin_sha256` (SHA-256 hex) |
+| Restore | dò `/opt/backups` + microSD tên `*.nova-backup` | — |
+| Privacy | 4 toggle: diagnostic data, location, ads/personalization, device linking | `/opt/state/{diag,location,persona,devlink}` |
+| Done | "Start using NovaLinux" | `/opt/state/oobe_done` |
+
+Khi đã đặt PIN, màn khoá (`draw_lock()`) vẽ `draw_pinpad()` (dùng chung với
+OOBE, hit-test qua `pinpad_hit()`); nhập đủ 4 số thì so SHA-256, sai hiện
+"Wrong PIN - try again" 2 s và giữ màn khoá. Chưa đặt PIN thì giữ hành vi cũ
+(tap để mở). Bedtime mode vẫn tap-to-wake như trước.
+
+## 13. Bàn phím ảo: gõ tiếng Việt (Telex)
+
+Bàn phím có phím `VI`/`EN` ở hàng cuối (giữa `123` và dấu `,`) để bật/tắt
+chế độ Telex; trạng thái lưu ở `/opt/state/kb_vi` (mặc định tắt khi file chưa
+có; bật bằng phím VI hoặc chọn "Tiếng Việt" ở bước Language của OOBE).
+Chỉ áp dụng cho các chế độ nhập văn bản (lọc app, AI, IME); mật khẩu Wi-Fi
+và URL luôn gõ thô.
+
+Quy tắc Telex (`tl_step` trong `launcher.c`):
+
+| Gõ | Ra | Ghi chú |
+|---|---|---|
+| `s f r x j` | sắc, huyền, hỏi, ngã, nặng | gõ lại phím đó để lấy chữ thô (`ass` → `as`) |
+| `z` | bỏ dấu thanh | nếu không có dấu thì ra chữ `z` |
+| `aa ee oo` | â ê ô | khi chưa có dấu thanh |
+| `w` | ư / ơ / ă | `uow` → `ươ`; `ww` ra `w` |
+| `dd` | đ | |
+
+Đặt dấu thanh: ưu tiên nguyên âm đã biến đổi (`â ê ô ơ ư ă`), từ 3 nguyên âm
+trở lên đặt giữa, 2 nguyên âm đặt cuối nếu có phụ âm cuối, ngược lại đặt đầu
+(`hoaf` → `hòa`); bỏ qua âm đầu `qu`/`gi` (`quas` → `quá`, `giaf` → `già`).
+Mỗi từ được soạn lại từ chuỗi phím thô khi thêm/bớt ký tự, nên Backspace
+tính lại dấu (`vieejt` → `việt`, Backspace → `việ`), Space/dấu câu/Enter
+chốt từ hiện tại.
+
+Vẽ dấu: `nova-ui.c` tách glyph ASCII gốc từ bảng 12×6 (`vn_lo`/`vn_up`)
+rồi vẽ thêm các ô dấu trong lưới 8×16 — thanh ở hàng 0–2 (0–1 khi có dấu
+mũ/trăng/móc), chấm dưới hàng 13–14, mũ/trăng/móc hàng 2–6, gạch ngang `đ`
+hàng 9. Ký tự Việt được tính rộng 1 ô (8 px × scale). Ký tự Latin có dấu
+khác bảng Việt (ü, ñ…) và emoji vẫn qua bảng chuyển tự `nova-xlit.h`.
+
+Kiểm thử host: `tools/ui-kit/test-vn-render.c` render từng dấu rồi kiểm tra
+pixel (hàng dấu, độ rộng, chồng dấu); `preview.c` kiểm tra chuỗi Telex
+(`telex ... OK/FAIL`) và xuất `keyboard_vi.ppm`
+(`gcc -O1 -I../ui-kit preview.c -o preview -lm`). Debug command `kbtext`
+ghi nội dung ô nhập (UTF-8) ra `/opt/state/debug/kb_text.txt` để kiểm tra
+trên máy thật.
+
+Giới hạn: app QEAF vẽ chữ bằng font 8×8 ASCII riêng của runtime, nên chuỗi
+tiếng Việt nhận qua `/run/nova-ime.sock` vẫn hiển thị `?` cho tới khi runtime
+có bảng dấu (xem [qeaf.md](qeaf.md)). Launcher, Settings, Files, Wi-Fi và
+browser (dùng `nova-ui.c`) hiển thị đủ dấu.

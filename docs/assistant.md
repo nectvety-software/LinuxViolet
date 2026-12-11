@@ -61,3 +61,19 @@ Lượng tử hoá (ví dụ, chạy trên PC):
   cấu hình bên ngoài.
 - Hành động chạy với quyền root của launcher - luôn xác nhận trước khi Run.
 - Không có TLS: endpoint là HTTP trong mạng USB cục bộ.
+
+## Model cục bộ chạy ngay trên máy (llama-server)
+
+- Runtime: `llama-server` static aarch64 (cross-compile từ `/root/llama-preui`,
+  upstream ggml-org/llama.cpp 62e9a6c56, `-march=armv8.2-a+dotprod+fp16`).
+  Build được cài vào ROM tại `/usr/bin/llama-server`.
+- Model GGUF đặt trên userdata: `/opt/model/*.gguf` (boot chỉ 64 MiB nên
+  không chứa model; hiện dùng DeepSeek-V4-Pro-Qwen3.5-4B Q2_K).
+- `init` tự chạy `llama-server -m <gguf> --host 127.0.0.1 --port 8080 -c 4096
+  -t 8` (respawn mỗi 10 s), tạo `/opt/state/ai_endpoint = 127.0.0.1:8080`
+  nếu chưa có. Cần `lo` up (static glibc getaddrinfo + AI_ADDRCONFIG).
+- Launcher đọc `content`, nếu rỗng thì fallback `reasoning_content` (model
+  reasoning hay trả lời trong tag `think`).
+- Tốc độ thực đo trên SM6150 (A55): ~0.14 tok/s sinh token, prompt ~2.5 tok/s
+  → câu ngắn mất 10–20 s; không phải nhiệt/CPU governor (1.7/2.0 GHz, 37 °C).
+  Muốn nhanh hơn: dùng endpoint PC qua `tools/ai_relay.py` hoặc model nhỏ hơn.

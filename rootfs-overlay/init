@@ -38,6 +38,10 @@ if [ ! -d "$G" ]; then
     cd /
 fi
 
+# loopback first: local services (llama-server, IME, numeric getaddrinfo)
+# need 127.0.0.1 to exist as an "up" interface
+ip link set lo up 2>/dev/null
+
 # network over USB: interface may appear as usb0 or rndis0
 sleep 3
 NETIF=$(ls /sys/class/net | grep -E '^(usb|rndis)' | head -1)
@@ -186,6 +190,20 @@ fi
         cp /tmp/audio-boot.log /opt/state/audio-boot.log 2>/dev/null
     fi
 ) &
+
+# local AI assistant: the GGUF model lives on userdata (/opt/model, too big
+# for the 64 MiB boot image); the runtime ships in the ROM. The assistant app
+# talks to 127.0.0.1:8080 by default when this server is up.
+AI_MODEL=$(ls /opt/model/*.gguf 2>/dev/null | head -1)
+if [ -x /usr/bin/llama-server ] && [ -n "$AI_MODEL" ]; then
+    mkdir -p /opt/state
+    [ -f /opt/state/ai_endpoint ] || echo 127.0.0.1:8080 > /opt/state/ai_endpoint
+    ( while true; do
+        /usr/bin/llama-server -m "$AI_MODEL" --host 127.0.0.1 --port 8080 \
+            -c 4096 -t 8
+        sleep 10
+    done ) </dev/null >/tmp/llama-server.log 2>&1 &
+fi
 
 # touch launcher (direct DRM/KMS); restart it if it ever dies
 [ -e /sys/class/backlight/panel0-backlight/brightness ] && \

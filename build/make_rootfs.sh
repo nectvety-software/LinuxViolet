@@ -4,7 +4,9 @@ set -euo pipefail
 DL=/root/build/dl
 RF=/root/build/rootfs
 OVL=/mnt/d/os-system/LinuxViolet/rootfs-overlay
-OUT=/root/build/initramfs.cpio.gz
+# LZMA instead of gzip: same kernel support (CONFIG_RD_LZMA), ~24 MB vs
+# ~38 MB, below the bootloader's boot image/ramdisk limit on violet.
+OUT=/root/build/initramfs.cpio.lzma
 BASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64
 mkdir -p "$DL"
 
@@ -132,6 +134,14 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c -lm
 install -m 0755 /root/build/gptnames-aarch64 "$RF/usr/bin/gptnames"
 
+# local AI runtime: aarch64 static llama-server built from
+# /root/llama-preui with -march=armv8.2-a+dotprod+fp16 (see BUILD_SYSTEM.md)
+if [ -x /root/llama-preui/build/bin/llama-server ]; then
+    install -m 0755 /root/llama-preui/build/bin/llama-server "$RF/usr/bin/llama-server"
+else
+    echo "warning: llama-server not built, assistant runs without local AI"
+fi
+
 # QEAF native ABI v6 runtime + .qeapp/.vqea installer
 bash /mnt/d/os-system/LinuxViolet/tools/qeaf/build.sh "$RF/usr/bin/qeaf-run"
 install -m 0755 /mnt/d/os-system/LinuxViolet/rootfs-overlay/usr/bin/qeaf-install \
@@ -216,5 +226,5 @@ ln -sf ../usr/lib/libutmps.so.0.1 "$RF/lib/libutmps.so.0.1"
 ls -la "$RF/lib/libz.so.1" "$RF/lib/libutmps.so.0.1"
 
 cd "$RF"
-find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 > "$OUT"
+find . -print0 | cpio --null -o -H newc 2>/dev/null | xz --format=lzma -9 -c > "$OUT"
 ls -la "$OUT"

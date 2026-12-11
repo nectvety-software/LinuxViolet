@@ -15,8 +15,8 @@ short constraint list before editing.
 
 | Path | Content |
 |---|---|
-| `tools/launcher/launcher.c` | launcher: Home (2 spaces), Control Center, keyboard, Settings, Files, Store, Recents, action sheets |
-| `tools/ui-kit/nova-ui.{c,h}` | DRM/KMS framebuffer, evdev input, gesture classifier, drag/drop, capture regions |
+| `tools/launcher/launcher.c` | launcher: Home (2 spaces), Control Center, keyboard (Telex VI), Settings, Files, Store, Recents, action sheets |
+| `tools/ui-kit/nova-ui.{c,h}` | DRM/KMS framebuffer, evdev input, gesture classifier, drag/drop, capture regions, Vietnamese glyph marks |
 | `tools/launcher/preview.c` + `preview.sh` + `ascii.py` | host preview: renders every screen to PPM/PNG without a device |
 | `tools/browser/` | `nova-browser` app: Qeafbrowser engine port (`wml.c`) + nova-ui front-end |
 | `tools/mtp/` | MTP responder for USB file transfer (FunctionFS) |
@@ -88,7 +88,11 @@ combo; recovery re-creates the USB gadget from scratch.
 ## Utilities
 
 - `tools/debug.py` - USB debugging: `screen`, `tap`, `swipe`, `text`, `key`,
-  `space`, `launch` through `/opt/state/debug/`.
+  `space`, `launch`, `kbtext` (dump the Telex-composed input) through
+  `/opt/state/debug/`.
+- `tools/ui-kit/gen_font_roboto.py` - regenerate `font8x16.h` from
+  `tools/ui-kit/fonts/Roboto-wd75.ttf` (SIL OFL); copy the result to
+  `tools/recovery-ui/font8x16.h` too, then rerun `test-vn-render`.
 - `tools/timesync.py` - set the phone clock (the RTC reads 1970, which breaks
   HTTPS certificate checks).
 - `tools/serial_*.ps1` - serial console helpers (COM5).

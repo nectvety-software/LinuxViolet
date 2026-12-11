@@ -92,7 +92,7 @@ static void image_srcset_pick(const char *set, char *out, int cap) {
     while (ue < end && !isspace((unsigned char)*ue)) ue++;
     size_t n = (size_t)(ue - start);
     if (n > 0 && n < (size_t)cap) {
-      char candidate[192];
+      char candidate[512];
       size_t copy = n < sizeof candidate - 1 ? n : sizeof candidate - 1;
       memcpy(candidate, start, copy);
       candidate[copy] = 0;
@@ -465,8 +465,8 @@ bool doc_parse(Doc *d, const char *src, size_t n) {
   if (feed_mode) fprintf(stderr, "[feed] RSS/Atom detected\n");
 
   size_t i = 0;
-  static char name[24], href[192], title[64], alt[96], src_url[192];
-  static char lazy_url[192], srcset_url[512], image_url[192];
+  static char name[24], href[192], title[64], alt[96], src_url[512];
+  static char lazy_url[512], srcset_url[512], image_url[512];
   static char word[256]; int wi = 0;
 
   while (i < n) {

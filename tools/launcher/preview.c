@@ -4,7 +4,7 @@
  * every screen to PPM, so layout changes can be checked without a device.
  *
  * Build (from tools/launcher, on Linux/WSL):
- *   gcc -O1 -I../ui-kit preview.c -o preview && ./preview
+ *   gcc -O1 -I../ui-kit preview.c -o preview -lm && ./preview
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +41,32 @@ void nv_frame(int x, int y, int w, int h, int t, uint32_t rgb)
 	nv_fill(x, y + h - t, w, t, rgb);
 	nv_fill(x, y, t, h, rgb);
 	nv_fill(x + w - t, y, t, h, rgb);
+}
+
+void nv_blit_rgb(int x, int y, int w, int h, const uint8_t *rgb, int sw, int sh,
+		 int cx, int cy, int cw, int ch)
+{
+	if (!rgb || w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
+		return;
+	int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+	if (x0 < cx) x0 = cx;
+	if (y0 < cy) y0 = cy;
+	if (x1 > cx + cw) x1 = cx + cw;
+	if (y1 > cy + ch) y1 = cy + ch;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > PW) x1 = PW;
+	if (y1 > PH) y1 = PH;
+	for (int yy = y0; yy < y1; yy++) {
+		int sy = (int)((long)(yy - y) * sh / h);
+		const uint8_t *srow = rgb + (size_t)sy * sw * 3;
+		for (int xx = x0; xx < x1; xx++) {
+			int sx = (int)((long)(xx - x) * sw / w);
+			const uint8_t *p = srow + (size_t)sx * 3;
+			canvas[yy][xx] = ((uint32_t)p[0] << 16) |
+					 ((uint32_t)p[1] << 8) | p[2];
+		}
+	}
 }
 
 #include "../ui-kit/font8x16.h"
@@ -83,6 +109,8 @@ int nv_back_strip_width(void) { return 90; }
 int nv_status_strip_height(void) { return 150; }
 void nv_capture_region(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
 int nv_poll(int *x, int *y) { (void)x; (void)y; return 0; }
+int nv_pinch_dist2(void) { return 1; }
+int nv_pinch_base_dist2(void) { return 1; }
 int nv_gesture_kind(void) { return 0; }
 int nv_wait(int ms) { (void)ms; return 0; }
 int nv_ui_init(void) { return 0; }
@@ -187,6 +215,31 @@ static void seed(void)
 	music_playing = 1;
 	music_pos = 42;
 
+	/* sample gallery: a few PNGs in a temp folder */
+	gallery_root = "/tmp/nova-gallery";
+	mkdir(gallery_root, 0755);
+	char gsub[128];
+	snprintf(gsub, sizeof(gsub), "%s/Screenshots", gallery_root);
+	mkdir(gsub, 0755);
+	for (int k = 0; k < 6; k++) {
+		int w = 360, h = 640;
+		unsigned char *px = malloc((size_t)w * h * 3);
+		if (!px)
+			break;
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++) {
+				unsigned char *p = px + ((size_t)y * w + x) * 3;
+				p[0] = (unsigned char)(40 + k * 30 + x / 8);
+				p[1] = (unsigned char)(80 + y / 8);
+				p[2] = (unsigned char)(140 + k * 10);
+			}
+		char pth[160];
+		snprintf(pth, sizeof(pth), "%s/Screenshot_20261211_%02d.png", gsub, k);
+		stbi_write_png(pth, w, h, 3, px, w * 3);
+		free(px);
+	}
+	scan_photos();
+
 }
 
 int main(int argc, char **argv)
@@ -214,7 +267,53 @@ int main(int argc, char **argv)
 	kb_len = 2;
 	draw_current(0); dump("keyboard.ppm");
 	kb_close();
-	/* drag & drop snapshot: app #2 hovering over dock slot 1 */
+	/* Vietnamese Telex: "vieejt ddang gox tieengs vieejt" */
+	kb_open = 1;
+	kb_vi = 1;
+	kb_text[0] = 0;
+	kb_len = 0;
+	tl_end();
+	for (const char *p = "vieejt ddang gox tieengs vieejt"; *p; p++) {
+		if (*p == ' ') {
+			tl_end();
+			kb_insert(" ");
+		} else {
+			tl_key(*p);
+		}
+	}
+	tl_end();
+	printf("telex: [%s] %s\n", kb_text,
+	       strcmp(kb_text, "việt đang gõ tiếng việt") ? "FAIL" : "OK");
+	draw_current(0); dump("keyboard_vi.ppm");
+	kb_close();
+
+	/* more Telex edge cases: w transforms, tone placement, qu-/gi- */
+	{
+		static const struct {
+			const char *in, *want;
+		} tv[] = {
+			{ "truowngf", "trường" },
+			{ "ddawng", "đăng" },
+			{ "hoaf", "hòa" },
+			{ "quas", "quá" },
+			{ "giaf", "già" },
+			{ "uow", "ươ" },
+			{ "vieejt", "việt" },
+		};
+		for (unsigned i = 0; i < sizeof(tv) / sizeof(tv[0]); i++) {
+			kb_open = 1;
+			kb_vi = 1;
+			kb_text[0] = 0;
+			kb_len = 0;
+			tl_end();
+			for (const char *p = tv[i].in; *p; p++)
+				tl_key(*p);
+			tl_end();
+			printf("telex %-10s -> [%s] %s\n", tv[i].in, kb_text,
+			       strcmp(kb_text, tv[i].want) ? "FAIL" : "OK");
+			kb_close();
+		}
+	}
 	{
 		struct home_geo hg;
 		home_geo(&hg);
@@ -242,9 +341,37 @@ int main(int argc, char **argv)
 	snprintf(result_msg, sizeof(result_msg), "Installed Paint");
 	screen = SCR_RESULT; draw_current(0); dump("result.ppm");
 	screen = SCR_LOCK; draw_current(0); dump("lock.ppm");
+	snprintf(pin_stored, sizeof(pin_stored), "%s",
+		 "9f2b7c1d4e6a8b0c3d5e7f9a1b2c4d6e8f0a2b4c6d8e0f1a3b5c7d9e1f2a4b6c");
+	lock_len = 2;
+	draw_current(0); dump("lock_pin.ppm");
+	pin_stored[0] = 0;
+	lock_len = 0;
 	bedtime = 1;
 	draw_current(0); dump("lock_bedtime.ppm");
 	bedtime = 0;
+
+	/* OOBE wizard steps */
+	oobe_active = 1;
+	oobe_begin();
+	for (int s = 0; s < OB_DONE; s++) {
+		ob_step = s;
+		char name[32];
+		snprintf(name, sizeof(name), "oobe_%02d.ppm", s);
+		if (s == OB_PIN) {
+			ob_len = 2;
+			ob_stage = 0;
+		}
+		if (s == OB_PRIVACY) {
+			ob_priv_on[0] = 1;
+			ob_priv_on[2] = 1;
+		}
+		draw_current(0);
+		dump(name);
+	}
+	oobe_active = 0;
+	ob_step = OB_WELCOME;
+	screen = SCR_HOME;
 	screen = SCR_QUICK; draw_current(0); dump("quick.ppm");
 	screen = SCR_RECENTS; draw_current(0); dump("recents.ppm");
 	screen = SCR_MUSIC; draw_current(0); dump("music.ppm");
@@ -261,6 +388,45 @@ int main(int argc, char **argv)
 		kb_close();
 	}
 	screen = SCR_PLAYER; draw_current(0); dump("player.ppm");
+
+	/* photo library, viewer and the screenshot chip */
+	screen = SCR_GALLERY;
+	for (int i = 0; i < 8 && (i == 0 || gallery_more); i++)
+		draw_current(0);
+	dump("gallery.ppm");
+	gallery_geo();
+	handle_tap(gal_geo.x0 + gal_geo.cw / 2, gal_geo.y0 + gal_geo.th / 2);
+	printf("gallery tap -> screen=%d photo_sel=%d\n", screen, photo_sel);
+	if (nphotos) {
+		photo_sel = 0;
+		photo_unload();
+		screen = SCR_PHOTO; draw_current(0); dump("photo.ppm");
+		photo_zoom = 2.0f;   /* pinch zoom preview */
+		draw_current(0); dump("photo_zoom.ppm");
+		photo_unload();
+		handle_tap(dp(20), sb_h + appbar_h / 2);
+		printf("back icon -> screen=%d\n", screen);
+		handle_tap(dp(20), sb_h + appbar_h / 2);
+		printf("back icon 2 -> screen=%d\n", screen);
+	}
+	if (nphotos) {
+		snprintf(shot_path, sizeof(shot_path), "%s", photos[0].path);
+		shot_until = wall_ms() + 5000;
+		free(shot_px);
+		shot_px = NULL;
+		shot_pw = shot_ph = 0;
+		screen = SCR_HOME;
+		space = 0;
+		draw_current(0); dump("shotchip.ppm");
+		int ccx, ccy, ccw, cch;
+		if (shot_chip_rect(&ccx, &ccy, &ccw, &cch)) {
+			handle_tap(ccx + ccw / 2, ccy + cch / 2);
+			printf("chip tap -> screen=%d photo_sel=%d\n", screen, photo_sel);
+			photo_unload();
+			screen = SCR_HOME;
+		}
+		shot_path[0] = 0;
+	}
 
 	/* wi-fi chooser: connected network, scan list and password sheet */
 	snprintf(wifi_ssid, sizeof(wifi_ssid), "TOTOLINK_A720R");

@@ -33,6 +33,32 @@ void nv_fill(int x, int y, int w, int h, uint32_t rgb)
 			canvas[y + j][x + i] = rgb;
 }
 
+void nv_blit_rgb(int x, int y, int w, int h, const uint8_t *rgb, int sw, int sh,
+		 int cx, int cy, int cw, int ch)
+{
+	if (!rgb || w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
+		return;
+	int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+	if (x0 < cx) x0 = cx;
+	if (y0 < cy) y0 = cy;
+	if (x1 > cx + cw) x1 = cx + cw;
+	if (y1 > cy + ch) y1 = cy + ch;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > PW) x1 = PW;
+	if (y1 > PH) y1 = PH;
+	for (int yy = y0; yy < y1; yy++) {
+		int sy = (int)((long)(yy - y) * sh / h);
+		const uint8_t *srow = rgb + (size_t)sy * sw * 3;
+		for (int xx = x0; xx < x1; xx++) {
+			int sx = (int)((long)(xx - x) * sw / w);
+			const uint8_t *p = srow + (size_t)sx * 3;
+			canvas[yy][xx] = ((uint32_t)p[0] << 16) |
+					 ((uint32_t)p[1] << 8) | p[2];
+		}
+	}
+}
+
 void nv_frame(int x, int y, int w, int h, int t, uint32_t rgb)
 {
 	nv_fill(x, y, w, t, rgb);
@@ -118,15 +144,19 @@ int main(int argc, char **argv)
 	/* optional: render a real HTML file through the JS DOM (or fallback parse) */
 	if (argc > 1) {
 		FILE *f = fopen(argv[1], "rb");
-		static char html[1048576];
+		static char html[2097152];
 		int n = f ? (int)fread(html, 1, sizeof(html) - 1, f) : 0;
 		if (f)
 			fclose(f);
 		html[n] = 0;
+		if (argc > 2)
+			snprintf(img_base, sizeof(img_base), "%s", argv[2]);
+		else
+			snprintf(img_base, sizeof(img_base), "file://%s", argv[1]);
 		if (js_page_load(html, n, "https://preview.test/page.html")) {
 			render_js_dom();
 		} else {
-			static char clean[1048576];
+			static char clean[2097152];
 			int cn = sanitize_html(html, clean, sizeof(clean));
 			parse_page(clean, (size_t)cn);
 		}

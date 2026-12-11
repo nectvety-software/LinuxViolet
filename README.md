@@ -7,7 +7,8 @@ chạy trên runtime QEAF (ABI v6).
 ## Thành phần
 
 - **Launcher** (`tools/launcher`): Home 2 space (dashboard/apps), Control Center,
-  bàn phím ảo, Settings, Files, Music + Player, Recents, kéo-thả dock.
+  bàn phím ảo (Telex tiếng Việt), Settings, Files, Music + Player, Recents,
+  kéo-thả dock.
 - **UI kit** (`tools/ui-kit`): framebuffer DRM/KMS, evdev, nhận diện cử chỉ,
   kéo-thả, capture region cho slider.
 - **QEAF runtime** (`tools/qeaf`): chạy app `.qeapp` / `.vqea` / `.vqea-run`.

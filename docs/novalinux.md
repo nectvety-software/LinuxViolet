@@ -22,7 +22,8 @@ userspace, không LVGL, không X/Wayland.
 Ảnh boot dùng **Android boot header v2** (`tools/mkbootimg.py`), đóng gói:
 
 1. `Image.gz` — kernel (`/root/build/violet-kernel/arch/arm64/boot/Image.gz`).
-2. `initramfs.cpio.gz` — Alpine minirootfs + overlay NovaLinux.
+2. `initramfs.cpio.lzma` — Alpine minirootfs + overlay NovaLinux (nén LZMA;
+   gzip vượt giới hạn ramdisk của bootloader trên violet).
 3. `dtb.img` — device tree lấy từ OTA violet.
 
 Cmdline (giữ nguyên trong `build/build_boot.sh` và `build/make_recovery.sh`):
@@ -135,7 +136,7 @@ Toàn bộ build chạy trong WSL (Ubuntu) với toolchain
 # kernel (chỉ khi đổi config/driver)
 bash build/build_kernel.sh
 
-# initramfs hệ thống thường -> /root/build/initramfs.cpio.gz
+# initramfs hệ thống thường -> /root/build/initramfs.cpio.lzma
 bash build/make_rootfs.sh
 
 # boot image -> /root/build/out/boot-novalinux.img
@@ -204,9 +205,12 @@ python tools/ssh-exec.py run "chmod +x /tmp/nova-launcher; \\
   - Bước tiếp: port WCN3990 (reset GPIO, baud handling, TLV download) từ
     mainline; sau đó thêm BlueZ (dbus) cho ghép đôi/HID; A2DP/HFP còn cần
     audio stack và telephony.
-- **Font**: glyph 8×16 chỉ có ASCII; chuỗi UTF-8 được giải mã theo codepoint và
+- **Font**: bảng 8×16 sinh từ **Roboto** (OFL, wght 400/wdth 75) qua
+  `tools/ui-kit/gen_font_roboto.py`, chỉ có ASCII; **tiếng Việt có dấu được vẽ thật** bằng
+  glyph gốc + ô dấu trong `tools/ui-kit/nova-ui.c` (bảng `vn_lo`/`vn_up`,
+  xem `docs/ui.md` mục 13). UTF-8 còn lại được giải mã theo codepoint và
   chuyển thành ASCII không dấu qua bảng `tools/ui-kit/nova-xlit.h` (sinh bởi
-  `gen_xlit.py`), ví dụ "Hình ảnh" → "Hinh anh"; ký tự không ánh xạ được in `?`.
+  `gen_xlit.py`), ví dụ "München" → "Munchen"; ký tự không ánh xạ được in `?`.
   Áp dụng cho launcher và nova-browser (font 8×8 của QEAF runtime vẫn riêng).
 - **UI store** cần PC chạy HTTP server cổng 8000; không có mạng Internet
   trực tiếp trên máy.

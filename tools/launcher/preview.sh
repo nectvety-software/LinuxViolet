@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 OUT=preview-out
 mkdir -p "$OUT"
-gcc -O1 -I../ui-kit preview.c -o preview
+gcc -O1 -I../ui-kit preview.c -o preview -lm
 ./preview
 for f in ./*.ppm; do
 	base=$(basename "$f" .ppm)

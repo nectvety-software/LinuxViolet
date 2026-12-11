@@ -5,8 +5,16 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 
 | Tài liệu | Nội dung |
 |---|---|
+| [PROJECT_AUDIT.md](PROJECT_AUDIT.md) | Milestone 0: kiểm kê toàn repo, trạng thái từng thành phần, bằng chứng runtime, blocker |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Kiến trúc as-is/to-be, ánh xạ thành phần, quyết định và khoảng trống |
+| [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md) | Bảng tương thích phần cứng với bằng chứng và hạn chế |
+| [DRIVER_STATUS.md](DRIVER_STATUS.md) | Trạng thái driver/subsystem, config, firmware và blocker |
+| [FIRMWARE_INVENTORY.md](FIRMWARE_INVENTORY.md) | Kho firmware, nguồn, SHA-256, phụ thuộc và trạng thái |
+| [BUILD_SYSTEM.md](BUILD_SYSTEM.md) | Quy trình build, artifact/hash, khoảng trống và CLI `nova` đề xuất |
+| [SECURITY_DESIGN.md](SECURITY_DESIGN.md) | Hiện trạng bảo mật và thiết kế đích (quyền, sandbox, chữ ký, OTA) |
+| [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | Lộ trình 7 milestone, điều kiện nghiệm thu và thứ tự công việc |
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |
-| [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy |
+| [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, bàn phím ảo + Telex tiếng Việt, OOBE/PIN, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy |
 | [camera.md](camera.md) | Ứng dụng camera UVC (`nova-camera`): V4L2 trên `/dev/video*`, preview, chụp JPEG, quay AVI MJPG/YUY2, lưu `/opt/state/DCIM`, build/test và giới hạn |
 | [ui-prompt.md](ui-prompt.md) | Prompt spec ngắn gọn cho việc chỉnh UI launcher bằng AI: lưới bắt buộc, quy tắc code, quy trình kiểm chứng |
 | [qeaf.md](qeaf.md) | Runtime QEAF: định dạng `.qeapp` / `.vqea` / `.vqea-run`, module `.qen`, ABI v6, lifecycle, quyền, installer, công cụ build |

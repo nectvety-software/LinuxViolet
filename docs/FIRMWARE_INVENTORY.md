@@ -1,0 +1,74 @@
+# FIRMWARE INVENTORY — NovaLinux (violet)
+
+Nguyên tắc: chỉ liệt kê file lấy từ dump stock hoặc phân vùng firmware có thật
+trên máy. Không tạo file giả, không bịa hash. Giấy phép các blob Qualcomm
+**chưa được xác định** trong repo; không tái phân phối ngoài phạm vi thiết bị
+cá nhân khi chưa kiểm tra quyền.
+
+Nguồn build của initramfs (WLAN + ADSP):
+`/mnt/d/os-system/Homo-OS/out/stock-firmware` — `make_rootfs.sh` cảnh báo và
+bỏ qua nếu thiếu. Nguồn trên máy: phân vùng `modem` (p82, vfat) mount tại
+`/modem`, phân vùng `bluetooth` (p38, vfat) mount tại `/btfw`.
+
+## 1. WLAN / WCSS
+
+| File | Kích thước | SHA-256 | Nguồn | Cài đặt | Phụ thuộc | Trạng thái |
+|---|---|---|---|---|---|---|
+| `wlanmdsp.mbn` | 3.694.580 | `cda09c2a5c0352225505a7b23161c1628b42e98cd4ad4132770a5dc9fe4b700a` | stock-firmware `vendor/firmware_mnt/image` | `/lib/firmware/` | `icnss`, WLFW, qcacld | VERIFIED (Wi-Fi chạy) |
+| `bdwlan.bin` | 26.328 | `38ecb9a2d5ad40c210d5cd1edadb18a0b374fe6cb194c3c8130c3cfe212e9df7` | stock-firmware | `/lib/firmware/` (kèm `bdwlan.b0b…b38`) | WLFW BDF handshake | VERIFIED (BDF tải qua WLFW) |
+| `WCNSS_qcom_cfg.ini` | — | `de1961faac00fc6c004aea21c82f731bd2905c8db3e6026a8d1638d080acb3c9` | stock-firmware `etc/wifi` | `/etc/wifi`, `/vendor/etc/wifi`, `/lib/firmware/wlan/qca_cld` | qcacld | VERIFIED |
+| `regulatory.db`, `regulatory.db.p7s` | — | chưa băm | gói wlan-pkgs | `/lib/firmware/` | wireless-regdb | VERIFIED |
+
+## 2. ADSP (LPASS)
+
+`make_rootfs.sh` copy `adsp.*` từ dump stock vào `/lib/firmware/`. Trên máy
+audit, init còn symlink `modem.*` từ `/modem` và ADSP có thể được PIL boot từ
+đó. **Hai nguồn có hash `adsp.mdt` khác nhau** — cần chọn một nguồn chuẩn.
+
+| File | SHA-256 | Ghi chú |
+|---|---|---|
+| `adsp.mdt` (stock-firmware) | `4d6a530b2fa38564f48960ab7b8b77a26be87b75257f1e25fa26bc0ef1a03e78` | Nguồn build initramfs |
+| `adsp.mdt` (`/modem/image` trên máy) | `cb9ddd2b95c72ca775da4cb69215e7908ad82e2f57f0fdbe210048707f5030ef` | Nguồn trên phân vùng modem |
+| `adsp.b00` (stock-firmware) | `da9b91ec6f072108e86836bebcf58f1196d357dc7b7b380d21514f4a8345deb0` | Segment đầu |
+| `adsp.b01` (stock-firmware) | `25326dd52f95b8dbfd941fbb67cd1ffb5dfcf584f83346c7eaa8e8a42c6d2393` | Segment |
+
+Có 29 segment `adsp.b*` trên máy (b00..b27 + khác). Trạng thái: BLOCKED —
+ADSP PDR "service in use" nhưng không tạo soundcard.
+
+## 3. Modem
+
+| File | SHA-256 | Ghi chú |
+|---|---|---|
+| `/modem/image/modem.mdt` | `b05da05ee56d3b849299e4e569db08b7350fb5e5793ddff393f75f5421edab53` | Manifest modem trên máy |
+| `modem.b*` | chưa băm | Nhiều segment; cần băm khi đóng gói firmware manager |
+
+Trạng thái: PARTIAL — modem PIL-boot phục vụ Wi-Fi/QRTR; chưa có voice/SMS.
+
+## 4. Bluetooth (WCN3990)
+
+Nguồn: phân vùng `bluetooth` p38 (`/btfw/image`). Driver `hci_qca` tìm
+`/lib/firmware/qca/`. `init` symlink `crbtfw*.tlv` và `crnv*.bin`.
+
+| File | Kích thước | SHA-256 | Trạng thái |
+|---|---|---|---|
+| `crbtfw21.tlv` | 225.404 | `4a1998eef76da58e7e981469e1690fca72de1494cc1e07cf528760eb5c3d30af` | Dùng cho WCN3990; BLOCKED |
+| `crnv21.bin` | 4.619 | `d54c691b03b6ffb0e4940300c65504ecf09acdb42af269c388e3875d03c9cab5` | NVM; BLOCKED |
+| `crbtfw20.tlv` | 56.180 | `d9afa5d9facd528f437e83bcc8147681afd432296ebbba5e77904c13fab28209` | Fallback |
+| `crnv20.bin` | 3.936 | `6c96fe067860a79813b466a1d4644dc2748a4191b21a986a44d2cc0fe6ccaca7` | Fallback |
+| `crbtfw11.tlv` | 29.368 | `d6532b99875890fb7969874ff6e904939ca0d6f2d2bd1e1fd3ae86470bebc9f5` | Fallback |
+| `crnv11.bin` | 2.798 | `206deb651dcfd187d1fd39f1f064af20324d1b4e28dcd72f5ed23bb8ef605d00` | Fallback |
+
+Các bộ `apbtfw*`, `cmbtfw*` khác cũng có trên phân vùng; chưa dùng.
+
+Ghi chú quan trọng: `crbtfw21.tlv` (225.404 B) có cùng hash với
+`apbtfw11.tlv` (225.404 B) trong dump — cần xác minh đây là file đúng cho
+WCN3990 trước khi kết luận.
+
+## 5. Quy trình thêm firmware mới
+
+1. Xác định nguồn (dump OTA, phân vùng máy) và ghi đường dẫn.
+2. Băm SHA-256 và ghi kích thước.
+3. Ghi driver phụ thuộc + đường dẫn cài đặt.
+4. Kiểm tra license/quyền phân phối trước khi đưa vào repo.
+5. Thêm bước kiểm tra tồn tại/hash vào `make_rootfs.sh`; không im lặng bỏ qua.
+6. Chỉ đánh VERIFIED sau khi có log driver tải thành công và chức năng chạy.

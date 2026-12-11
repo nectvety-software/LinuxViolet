@@ -20,6 +20,13 @@
 #include "browser.h"
 #include "js.h"
 
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_BMP
+#define STBI_ONLY_GIF
+#include "vendor/stb_image.h"
+
 /* extra palette (the kit only ships the core colours) */
 #define NV_MAGENTA 0xe040fb
 #define NV_PURPLE  0x7c4dff
@@ -133,7 +140,7 @@ static void draw_home_indicator(void)
 /* ---------------- document ---------------- */
 
 static struct Doc doc;
-static char doc_buf[96 * 1024];   /* parser pool: text of the parsed page */
+static char doc_buf[768 * 1024];  /* parser pool: text of the parsed page */
 static char cur_url[192] = "about:home";
 static char page_title_txt[64];
 static char url_edit[128];
@@ -439,12 +446,15 @@ static int sanitize_html(const char *in, char *out, int outlen)
 }
 
 /* the parser writes its text pool into Doc.buf (caller-owned) */
+static void img_load_all(void);
+static int line_h_at(int i);
+
 static void layout_page(void)
 {
 	page_h = 0;
 	for (int i = 0; i < doc.nlines; i++) {
 		line_y[i] = page_h;
-		page_h += line_height(doc.lines[i].style);
+		page_h += line_h_at(i);
 	}
 }
 
@@ -453,6 +463,7 @@ static void parse_page(const char *html, size_t n)
 	doc.buf = doc_buf;
 	doc.cap = sizeof(doc_buf);
 	doc_parse(&doc, html, n);
+	img_load_all();
 	layout_page();
 }
 
@@ -549,7 +560,7 @@ static void resolve_url(const char *base, const char *rel, char *out, int len)
 /* serialized live DOM -> line renderer */
 static void render_js_dom(void)
 {
-	static char out[1048576];
+	static char out[2097152];
 	int on = js_page_serialize(out, sizeof(out));
 	if (on > 0)
 		parse_page(out, (size_t)on);
@@ -656,7 +667,7 @@ static void cache_put(const char *url, const char *data, int n)
 
 static void cache_init(void)
 {
-	(void)system("mkdir -p " CACHE_DIR " 2>/dev/null");
+	(void)system("mkdir -p " CACHE_DIR " " CACHE_DIR "/img 2>/dev/null");
 }
 
 static void cache_clear(void)
@@ -700,6 +711,158 @@ static void vpn_toggle(void)
 	fprintf(f, "%d\n", on);
 	fclose(f);
 	toast(on ? "VPN proxy on" : "VPN proxy off");
+}
+
+/* ---------------- inline images ---------------- */
+
+#define IMG_DIR CACHE_DIR "/img"
+#define IMG_VPAD dp(8)
+#define IMG_FETCH_MAX 24
+#define IMG_MAX_PIXELS (8u * 1000u * 1000u)
+#define IMG_MAX_BYTES (24u * 1024u * 1024u)
+
+static char img_base[192];          /* page address for relative image URLs */
+static unsigned char *img_px[MAX_IMAGES];
+static int img_w[MAX_IMAGES], img_h[MAX_IMAGES], img_ok[MAX_IMAGES];
+static size_t img_bytes;
+
+static void img_reset(void)
+{
+	for (int i = 0; i < MAX_IMAGES; i++) {
+		if (img_px[i])
+			stbi_image_free(img_px[i]);
+		img_px[i] = NULL;
+		img_w[i] = img_h[i] = img_ok[i] = 0;
+	}
+	img_bytes = 0;
+}
+
+/* the URL is quoted for sh single-quotes, so reject that one byte */
+static int img_url_safe(const char *u)
+{
+	for (const unsigned char *p = (const unsigned char *)u; *p; p++)
+		if (*p < 0x21 || *p == 0x7f || *p == '\'')
+			return 0;
+	return 1;
+}
+
+static void img_load_all(void)
+{
+	static int dir_ready;
+	int fetched = 0;
+	img_reset();
+	if (!dir_ready) {
+		(void)system("mkdir -p " IMG_DIR " 2>/dev/null");
+		dir_ready = 1;
+	}
+	char env[160] = "";
+	char proxy[96];
+	if (vpn_enabled() && vpn_config(proxy, sizeof(proxy))) {
+		if (!strstr(proxy, "://"))
+			snprintf(env, sizeof(env),
+				 "http_proxy='http://%s' https_proxy='http://%s' ",
+				 proxy, proxy);
+		else
+			snprintf(env, sizeof(env),
+				 "http_proxy='%s' https_proxy='%s' ", proxy, proxy);
+	}
+	for (int i = 0; i < doc.nimages && i < MAX_IMAGES; i++) {
+		const char *u = doc.images[i].url;
+		if (!u[0] || !strncmp(u, "data:", 5) || !strncmp(u, "javascript:", 11))
+			continue;
+		char absu[512];
+		if (strstr(u, "://"))
+			snprintf(absu, sizeof(absu), "%s", u);
+		else
+			resolve_url(img_base, u, absu, sizeof(absu));
+		if (!img_url_safe(absu))
+			continue;
+
+		char path[192], local[512];
+		const char *loadp;
+		if (!strncmp(absu, "file://", 7)) {
+			snprintf(local, sizeof(local), "%s", absu + 7);
+			loadp = local;
+		} else {
+			snprintf(path, sizeof(path), IMG_DIR "/%016llx",
+				 (unsigned long long)fnv64(absu));
+			loadp = path;
+			if (access(path, R_OK) != 0) {
+				if (fetched >= IMG_FETCH_MAX)
+					continue;
+				fetched++;
+				char cmd[1280];
+				snprintf(cmd, sizeof(cmd),
+					 "%swget -q -T 8 -t 1 -O '%s' '%s' 2>/dev/null",
+					 env, path, absu);
+				if (system(cmd) != 0) {
+					remove(path);
+					continue;
+				}
+			}
+		}
+
+		int w = 0, h = 0, ch = 0;
+		unsigned char *p = stbi_load(loadp, &w, &h, &ch, 3);
+		if (!p) {
+			if (loadp == path)
+				remove(path);
+			continue;
+		}
+		if (w <= 0 || h <= 0 ||
+		    (uint64_t)w * (uint64_t)h > (uint64_t)IMG_MAX_PIXELS) {
+			stbi_image_free(p);
+			continue;
+		}
+		size_t sz = (size_t)w * (size_t)h * 3;
+		if (img_bytes + sz > IMG_MAX_BYTES) {
+			stbi_image_free(p);
+			continue;
+		}
+		img_px[i] = p;
+		img_w[i] = w;
+		img_h[i] = h;
+		img_ok[i] = 1;
+		img_bytes += sz;
+	}
+}
+
+/* size an inline image against the content width; 0 = not drawable */
+static int img_geom(int i, int *dw, int *dh, int *dx)
+{
+	if (i < 0 || i >= doc.nimages || i >= MAX_IMAGES || !img_ok[i])
+		return 0;
+	int aw = W() - 2 * margin;
+	int w = img_w[i], h = img_h[i];
+	if (aw <= 0 || w <= 0 || h <= 0)
+		return 0;
+	int dwid = w, dht = h;
+	if (dwid > aw) {
+		dht = (int)((long)h * aw / w);
+		dwid = aw;
+	}
+	if (dht > dp(400)) {
+		dht = dp(400);
+		dwid = (int)((long)w * dht / h);
+	}
+	if (dwid < 1 || dht < 1)
+		return 0;
+	*dw = dwid;
+	*dh = dht;
+	*dx = margin + (aw - dwid) / 2;
+	return dht + 2 * IMG_VPAD;
+}
+
+static int line_h_at(int i)
+{
+	struct Line *ln = &doc.lines[i];
+	if (ln->image >= 0) {
+		int dw, dh, dx;
+		int h = img_geom(ln->image, &dw, &dh, &dx);
+		if (h > 0)
+			return h;
+	}
+	return line_height(ln->style);
 }
 
 /* ---------------- URL helpers ---------------- */
@@ -856,6 +1019,11 @@ static void tab_close(int i)
 /* fetch with cache; force = ignore a fresh cached copy. 0 = failed. */
 static int fetch_url(const char *url, int force, char *buf, int cap)
 {
+	/* the URL is passed to wget wrapped in single quotes */
+	if (strchr(url, '\'')) {
+		toast("Unsupported URL");
+		return 0;
+	}
 	long when = 0;
 	int cached = cache_read(url, buf, cap, &when);
 	long age = (long)time(NULL) - when;
@@ -946,6 +1114,7 @@ static void navigate(const char *url_in, int how)
 
 	snprintf(t->url, sizeof(t->url), "%s", url);
 	snprintf(cur_url, sizeof(cur_url), "%s", url);
+	snprintf(img_base, sizeof(img_base), "%s", url);
 	js_page_close();
 	view = V_PAGE;
 	menu_open = 0;
@@ -956,7 +1125,7 @@ static void navigate(const char *url_in, int how)
 	scroll = restore_off;
 	draw();                    /* loading frame while wget runs */
 
-	static char html[1048576];
+	static char html[2097152];
 	int n = fetch_url(url, how == NAV_RELOAD, html, sizeof(html));
 	if (n <= 0) {
 		const char *msg =
@@ -967,7 +1136,7 @@ static void navigate(const char *url_in, int how)
 	} else if (js_page_load(html, n, url)) {
 		render_js_dom();
 	} else {
-		static char clean[1048576];
+		static char clean[2097152];
 		int cn = sanitize_html(html, clean, sizeof(clean));
 		parse_page(clean, (size_t)cn);
 		if (doc.title[0])
@@ -1600,10 +1769,20 @@ static void draw_page(void)
 		struct Line *ln = &doc.lines[i];
 		int st = ln->style;
 		int s = style_scale(st);
-		int h = line_height(st);
+		int h = line_h_at(i);
 		int y = base + line_y[i];
 		if (y >= bottom)
 			break;
+		if (ln->image >= 0) {
+			int dw, dh, dx;
+			if (img_geom(ln->image, &dw, &dh, &dx) > 0) {
+				nv_blit_rgb(dx, y + IMG_VPAD, dw, dh,
+					    img_px[ln->image], img_w[ln->image],
+					    img_h[ln->image], margin, top,
+					    W() - 2 * margin, bottom - top);
+				continue;
+			}
+		}
 		if (y + h > bottom)
 			break;
 		char tmp[192];
@@ -1937,7 +2116,7 @@ static void tap(int x, int y)
 		int yy = top - scroll;
 		for (int i = 0; i < doc.nlines; i++) {
 			struct Line *ln = &doc.lines[i];
-			int h = line_height(ln->style);
+			int h = line_h_at(i);
 			int ly = yy + line_y[i];
 			if (y >= ly && y < ly + h) {
 				if (ln->link >= 0 && ln->link < doc.nlinks) {

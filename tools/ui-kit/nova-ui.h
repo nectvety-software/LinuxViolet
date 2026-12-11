@@ -33,6 +33,9 @@ const struct nv_fb *nv_fb(void);
 void nv_present(void);
 
 void nv_fill(int x, int y, int w, int h, uint32_t rgb);
+/* nearest-neighbour RGB (3 bytes/px) blit, clipped to the given rect */
+void nv_blit_rgb(int x, int y, int w, int h, const uint8_t *rgb, int sw, int sh,
+		 int cx, int cy, int cw, int ch);
 void nv_frame(int x, int y, int w, int h, int t, uint32_t rgb);
 void nv_text(int x, int y, int s, uint32_t rgb, const char *str);
 int  nv_textw(int s, const char *str);
@@ -43,8 +46,11 @@ void nv_backlight(int level);
 /* 1 = tap(x,y), 2 = key(code in x), 3 = gesture (see nv_gesture_kind).
  * Holding a finger still starts a drag: 4 = long press(x,y), then
  * 5 = drag move(x,y) while it moves, and 6 = drop(x,y) on release.
- * 7 = three-finger swipe (screenshot; x/y = centroid).  A drag never
- * fires a tap or a navigation gesture; neither does multi-finger contact. */
+ * 7 = three-finger swipe (screenshot; x/y = centroid).  8 = two-finger
+ * pinch (x/y = centroid); the zoom factor is the ratio of the current
+ * finger spread to the spread when the gesture began, see
+ * nv_pinch_scale().  A drag never fires a tap or a navigation gesture;
+ * neither does multi-finger contact. */
 #define NV_EV_TAP         1
 #define NV_EV_KEY         2
 #define NV_EV_GESTURE     3
@@ -52,9 +58,17 @@ void nv_backlight(int level);
 #define NV_EV_DRAG        5
 #define NV_EV_DROP        6
 #define NV_EV_SCREENSHOT  7
+#define NV_EV_PINCH       8
 #define NV_LONG_MS    500  /* hold time before a drag starts */
 #define NV_DRAG_SLOP  60   /* px of movement that cancels the long press */
 int nv_poll(int *x, int *y);
+
+/* Pinch spread for the last NV_EV_PINCH: squared distance between the two
+ * fingers now and when the contact began.  The app multiplies its start
+ * zoom by sqrt(now / base); scaling is absolute so polling cannot lose
+ * intermediate motion. */
+int nv_pinch_dist2(void);
+int nv_pinch_base_dist2(void);
 
 /* Navigation gesture areas in display pixels - the single source of truth
  * for layout that must keep interactive controls out of the system strips

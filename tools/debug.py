@@ -8,6 +8,7 @@ input over the USB link (SSH).
   python tools/debug.py key CODE
   python tools/debug.py space 0|1|2
   python tools/debug.py launch INDEX
+  python tools/debug.py kbtext [out.txt]      composed keyboard text (UTF-8)
 
 The launcher polls /opt/state/debug/cmd (one command per file) and writes
 /opt/state/debug/frame.ppm when /opt/state/debug/want_frame appears.
@@ -63,6 +64,20 @@ def screen(out="out/screen.png"):
                     str(ppm), str(out)], check=False)
 
 
+def kbtext(out="out/kb_text.txt"):
+    send("kbtext")
+    time.sleep(0.3)
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ssh("get", DBG + "/kb_text.txt", str(out))
+    text = out.read_text(encoding="utf-8").splitlines()
+    text = text[0] if text else ""
+    try:
+        print(text)
+    except UnicodeEncodeError:   # consoles that cannot show the marks
+        print(text.encode("utf-8").hex(" "))
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -70,6 +85,8 @@ def main():
     cmd = a[0]
     if cmd == "screen":
         screen(a[1] if len(a) > 1 else "out/screen.png")
+    elif cmd == "kbtext":
+        kbtext(a[1] if len(a) > 1 else "out/kb_text.txt")
     elif cmd == "tap" and len(a) == 3:
         send(f"tap {a[1]} {a[2]}")
     elif cmd == "swipe" and len(a) == 2:

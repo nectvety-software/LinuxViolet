@@ -8,7 +8,8 @@ Prompt ngắn để giao việc chỉnh giao diện launcher cho AI/agent. Chi t
 Bạn đang sửa giao diện launcher của NovaLinux (repo `LinuxViolet`), chạy trực
 tiếp DRM/KMS trên Redmi Note 7 Pro, màn **1080×2340**. Code là C thuần:
 `tools/launcher/launcher.c` + bộ kit `tools/ui-kit/nova-ui.{c,h}`. Không
-LVGL, không libm, không thư viện đồ hoạ, font bitmap 8×16 ASCII.
+LVGL, không libm, không thư viện đồ hoạ, font bitmap 8×16 ASCII sinh từ
+Roboto (`gen_font_roboto.py`; đổi font thì sinh lại bảng, không sửa tay).
 
 ## Lưới bố cục (bắt buộc dùng)
 
@@ -39,15 +40,19 @@ LVGL, không libm, không thư viện đồ hoạ, font bitmap 8×16 ASCII.
   trong một lần kéo.
 - Bàn phím ảo (khi thêm/sửa): dark palette, toolbar icon tròn, phím chữ có
   ký hiệu phụ; dùng `kb_geo()` chung cho vẽ và hit-test; Back đóng bàn phím
-  trước; glyph lấy từ bộ icon VPEPixel. Bàn phím là **IME mặc định của OS**:
-  app khác xin nhập qua `/run/nova-ime.sock` (`TEXT` → `OK <chuỗi>` /
-  `CANCEL`).
+  trước; glyph lấy từ bộ icon VPEPixel. Hàng cuối có phím **VI/EN** bật bộ
+  gõ Telex tiếng Việt (`kb_vi`, lưu `/opt/state/kb_vi`; quy tắc ở mục 13
+  của `ui.md`); Telex chỉ chạy ở chế độ nhập văn bản, không chạy cho mật
+  khẩu Wi-Fi/URL. Bàn phím là **IME mặc định của OS**: app khác xin nhập
+  qua `/run/nova-ime.sock` (`TEXT` → `OK <chuỗi>` / `CANCEL`).
 - Icon ứng dụng vẽ bằng glyph vector trong `app_glyph()` (mượt ở mọi cỡ);
   icon chrome nhỏ lấy từ `icons/nova_icons.h` qua `icon_blit()`/`icon_center()`.
   Glyph pixel mới phải vẽ trong VPEPixel (`tools/make_nova_icons.py`) rồi
   chạy lại `tools/launcher/gen_icons.py`.
-- Chữ dài phải cắt bằng `trunc()` theo bề rộng pixel; ký tự ngoài ASCII in
-  thành `?` (đừng thêm font mới nếu chưa được yêu cầu).
+- Chữ dài phải cắt bằng `trunc()` theo bề rộng pixel; tiếng Việt có dấu vẽ
+  bằng bảng dấu sẵn có trong `nova-ui.c` (đừng quay lại chuyển thành ASCII);
+  ký tự Latin khác không ánh xạ được in thành `?` (đừng thêm font mới nếu
+  chưa được yêu cầu).
 - Giữ bảng màu `NV_*` trong `nova-ui.h`; trạng thái bật dùng `NV_ACCENT`.
 - Không đổi hành vi hệ thống (store, cài app, state file, gesture) trừ khi
   được yêu cầu.

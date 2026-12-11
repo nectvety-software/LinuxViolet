@@ -7,7 +7,7 @@ CMD="console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000 androidboot.hard
 python3 /mnt/d/os-system/LinuxViolet/tools/mkbootimg.py \
     --template /root/build/violet-ota/boot.img \
     --kernel /root/build/violet-kernel/arch/arm64/boot/Image.gz \
-    --ramdisk /root/build/initramfs.cpio.gz \
+    --ramdisk /root/build/initramfs.cpio.lzma \
     --dtb /root/build/violet-ota/dtb.img \
     --cmdline "$CMD" \
     --out "$OUTDIR/boot-novalinux.img"

@@ -12,3 +12,6 @@ tools/launcher/*.ppm
 tools/launcher/preview
 tools/browser/*.ppm
 tools/browser/preview
+
+# preview run log
+tools/launcher/preview.log

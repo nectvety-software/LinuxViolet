@@ -19,10 +19,10 @@
 #define SCR_W 984
 #define SCR_H 2200
 
-#define MAX_LINES 400
-#define MAX_LINKS 96
+#define MAX_LINES 8192
+#define MAX_LINKS 512
 #define MAX_TITLE 96
-#define MAX_IMAGES 48
+#define MAX_IMAGES 128
 
 typedef struct Link Link;
 typedef struct ImageRef ImageRef;
@@ -34,7 +34,7 @@ struct Link {
 };
 
 struct ImageRef {
-	char url[192];
+	char url[512];
 	char alt[96];
 	int16_t line0, line1;
 };

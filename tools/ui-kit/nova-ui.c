@@ -64,6 +64,46 @@ void nv_fill(int x, int y, int w, int h, uint32_t rgb)
 	}
 }
 
+void nv_blit_rgb(int x, int y, int w, int h, const uint8_t *rgb, int sw, int sh,
+		 int cx, int cy, int cw, int ch)
+{
+	if (!rgb || w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
+		return;
+	int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+	if (x0 < cx) x0 = cx;
+	if (y0 < cy) y0 = cy;
+	if (x1 > cx + cw) x1 = cx + cw;
+	if (y1 > cy + ch) y1 = cy + ch;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > fb.w) x1 = fb.w;
+	if (y1 > fb.h) y1 = fb.h;
+	if (x0 >= x1 || y0 >= y1)
+		return;
+	for (int yy = y0; yy < y1; yy++) {
+		int sy = (int)((long)(yy - y) * sh / h);
+		const uint8_t *srow = rgb + (size_t)sy * sw * 3;
+		if (fb.rgb565) {
+			uint16_t *drow = (uint16_t *)(fb.mem + (size_t)yy * fb.stride);
+			for (int xx = x0; xx < x1; xx++) {
+				int sx = (int)((long)(xx - x) * sw / w);
+				const uint8_t *p = srow + (size_t)sx * 3;
+				drow[xx] = (uint16_t)(((p[0] >> 3) << 11) |
+						      ((p[1] >> 2) << 5) |
+						      (p[2] >> 3));
+			}
+		} else {
+			uint32_t *drow = (uint32_t *)(fb.mem + (size_t)yy * fb.stride);
+			for (int xx = x0; xx < x1; xx++) {
+				int sx = (int)((long)(xx - x) * sw / w);
+				const uint8_t *p = srow + (size_t)sx * 3;
+				drow[xx] = ((uint32_t)p[0] << 16) |
+					   ((uint32_t)p[1] << 8) | p[2];
+			}
+		}
+	}
+}
+
 void nv_frame(int x, int y, int w, int h, int t, uint32_t rgb)
 {
 	nv_fill(x, y, w, t, rgb);
@@ -101,12 +141,132 @@ static const char *xlit(int cp)
 	return "?";
 }
 
+/* ---------- Vietnamese glyphs: ASCII base + diacritics ----------
+ * The 8x16 font has no Vietnamese precomposed glyphs, so a letter is drawn
+ * as its base glyph with small mark cells overlaid (tone above, dot below,
+ * breve/circumflex/horn/stroke for the modified vowels and d). */
+static const unsigned short vn_lo[12][6] = {
+	{0x0061,0x00E1,0x00E0,0x1EA3,0x00E3,0x1EA1}, /* a */
+	{0x0103,0x1EAF,0x1EB1,0x1EB3,0x1EB5,0x1EB7}, /* ă */
+	{0x00E2,0x1EA5,0x1EA7,0x1EA9,0x1EAB,0x1EAD}, /* â */
+	{0x0065,0x00E9,0x00E8,0x1EBB,0x1EBD,0x1EB9}, /* e */
+	{0x00EA,0x1EBF,0x1EC1,0x1EC3,0x1EC5,0x1EC7}, /* ê */
+	{0x0069,0x00ED,0x00EC,0x1EC9,0x0129,0x1ECB}, /* i */
+	{0x006F,0x00F3,0x00F2,0x1ECF,0x00F5,0x1ECD}, /* o */
+	{0x00F4,0x1ED1,0x1ED3,0x1ED5,0x1ED7,0x1ED9}, /* ô */
+	{0x01A1,0x1EDB,0x1EDD,0x1EDF,0x1EE1,0x1EE3}, /* ơ */
+	{0x0075,0x00FA,0x00F9,0x1EE7,0x0169,0x1EE5}, /* u */
+	{0x01B0,0x1EE9,0x1EEB,0x1EED,0x1EEF,0x1EF1}, /* ư */
+	{0x0079,0x00FD,0x1EF3,0x1EF5,0x1EF7,0x1EF9}, /* y */
+};
+static const unsigned short vn_up[12][6] = {
+	{0x0041,0x00C1,0x00C0,0x1EA2,0x00C3,0x1EA0},
+	{0x0102,0x1EAE,0x1EB0,0x1EB2,0x1EB4,0x1EB6},
+	{0x00C2,0x1EA4,0x1EA6,0x1EA8,0x1EAA,0x1EAC},
+	{0x0045,0x00C9,0x00C8,0x1EBA,0x1EBC,0x1EB8},
+	{0x00CA,0x1EBE,0x1EC0,0x1EC2,0x1EC4,0x1EC6},
+	{0x0049,0x00CD,0x00CC,0x1EC8,0x0128,0x1ECA},
+	{0x004F,0x00D3,0x00D2,0x1ECE,0x00D5,0x1ECC},
+	{0x00D4,0x1ED0,0x1ED2,0x1ED4,0x1ED6,0x1ED8},
+	{0x01A0,0x1EDA,0x1EDC,0x1EDE,0x1EE0,0x1EE2},
+	{0x0055,0x00DA,0x00D9,0x1EE6,0x0168,0x1EE4},
+	{0x01AF,0x1EE8,0x1EEA,0x1EEC,0x1EEE,0x1EF0},
+	{0x0059,0x00DD,0x1EF2,0x1EF4,0x1EF6,0x1EF8},
+};
+static const unsigned char vn_base_tab[12] =
+	{ 'a','a','a','e','e','i','o','o','o','u','u','y' };
+static const unsigned char vn_mod_tab[12] =
+	{ 0, 1, 2, 0, 2, 0, 0, 2, 3, 0, 3, 0 };
+
+/* returns upper (0/1), sets base/mod/tone; -1 when not Vietnamese */
+static int vn_lookup(int cp, unsigned char *base, unsigned char *mod,
+		     unsigned char *tone)
+{
+	for (int u = 0; u < 2; u++)
+		for (int r = 0; r < 12; r++)
+			for (int t = 0; t < 6; t++)
+				if ((u ? vn_up : vn_lo)[r][t] == cp) {
+					*base = vn_base_tab[r];
+					*mod = vn_mod_tab[r];
+					*tone = (unsigned char)t;
+					return u;
+				}
+	if (cp == 0x0110 || cp == 0x0111) {
+		*base = 'd';
+		*mod = 4;
+		*tone = 0;
+		return cp == 0x0110;
+	}
+	return -1;
+}
+
+static void draw_glyph(int x, int y, int s, uint32_t rgb, unsigned char c)
+{
+	const unsigned char *g = font8x16 + (size_t)c * 16;
+	for (int row = 0; row < 16; row++) {
+		unsigned char bits = g[row];
+		for (int col = 0; col < 8; col++)
+			if (bits & (0x80 >> col))
+				nv_fill(x + col * s, y + row * s, s, s, rgb);
+	}
+}
+
+static void mark_cells(int x, int y, int s, uint32_t rgb,
+		       const signed char *cells, int n)
+{
+	for (int i = 0; i < n; i += 2)
+		nv_fill(x + cells[i] * s, y + cells[i + 1] * s, s, s, rgb);
+}
+
+/* mod: 0 none, 1 breve, 2 circumflex, 3 horn, 4 stroke; tone 0..5 */
+static void vn_marks(int x, int y, int s, uint32_t rgb, int mod, int tone,
+		     int upper)
+{
+	static const signed char acute[] = { 3,0, 4,1, 5,2 };
+	static const signed char acute_s[] = { 3,0, 4,0, 5,1 };
+	static const signed char grave[] = { 5,0, 4,1, 3,2 };
+	static const signed char grave_s[] = { 5,0, 4,0, 3,1 };
+	static const signed char hook[] = { 3,0, 4,0, 5,1, 4,2, 3,2 };
+	static const signed char hook_s[] = { 3,0, 4,0, 5,1, 4,1 };
+	static const signed char tilde[] = { 2,2, 3,1, 4,1, 5,2 };
+	static const signed char tilde_s[] = { 2,1, 3,0, 4,0, 5,1 };
+	static const signed char breve[] = { 3,3, 4,4, 5,3 };
+	static const signed char circ[] = { 4,2, 3,4, 5,4 };
+	static const signed char horn[] = { 5,6, 6,5, 7,4 };
+	if (mod == 1)
+		mark_cells(x, y, s, rgb, breve, 6);
+	else if (mod == 2)
+		mark_cells(x, y, s, rgb, circ, 6);
+	else if (mod == 3)
+		mark_cells(x, y, s, rgb, horn, 6);
+	else if (mod == 4) {
+		/* Roboto puts the bar on the bowl top (đ) or mid-cap (Đ). */
+		int row = upper ? 8 : 6;
+		for (int c = 0; c < 8; c++)
+			nv_fill(x + c * s, y + row * s, s, s, rgb);
+	}
+	int small = mod != 0;   /* both marks must fit above a lowercase x-height */
+	switch (tone) {
+	case 1: mark_cells(x, y, s, rgb, small ? acute_s : acute, small ? 6 : 6); break;
+	case 2: mark_cells(x, y, s, rgb, small ? grave_s : grave, small ? 6 : 6); break;
+	case 3: mark_cells(x, y, s, rgb, small ? hook_s : hook, small ? 8 : 10); break;
+	case 4: mark_cells(x, y, s, rgb, small ? tilde_s : tilde, 8); break;
+	case 5: /* dot below */
+		mark_cells(x, y, s, rgb, (const signed char[]){ 3,13, 4,13, 3,14, 4,14 }, 8);
+		break;
+	}
+}
+
 int nv_textw(int s, const char *str)
 {
 	int n = 0;
 	while (*str) {
 		int cp = utf8_next(&str);
-		n += cp < 128 ? 1 : (int)strlen(xlit(cp));
+		unsigned char b, m, t;
+		if (cp < 128 || vn_lookup(cp, &b, &m, &t) >= 0)
+			n += 1;
+		else
+			n += (int)strlen(xlit(cp));
 	}
 	return n * 8 * s;
 }
@@ -116,26 +276,28 @@ void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
 	char one[2] = { 0, 0 };
 	while (*str) {
 		int cp = utf8_next(&str);
-		const char *out;
 		if (cp < 128) {
-			one[0] = (char)cp;
-			out = one;
-		} else {
-			out = xlit(cp);
+			draw_glyph(x, y, s, rgb, (unsigned char)cp);
+			x += 8 * s;
+			continue;
 		}
+		unsigned char b, m, t;
+		int up = vn_lookup(cp, &b, &m, &t);
+		if (up >= 0) {
+			draw_glyph(x, y, s, rgb, (unsigned char)(up ? b - 32 : b));
+			vn_marks(x, y, s, rgb, m, t, up);
+			x += 8 * s;
+			continue;
+		}
+		const char *out = xlit(cp);
 		for (const char *q = out; *q; q++) {
 			unsigned char c = (unsigned char)*q;
 			if (c < 32 || c > 126) c = '?';
-			const unsigned char *g = font8x16 + (size_t)c * 16;
-			for (int row = 0; row < 16; row++) {
-				unsigned char bits = g[row];
-				for (int col = 0; col < 8; col++)
-					if (bits & (0x80 >> col))
-						nv_fill(x + col * s, y + row * s, s, s, rgb);
-			}
+			draw_glyph(x, y, s, rgb, c);
 			x += 8 * s;
 		}
 	}
+	(void)one;
 }
 
 void nv_text_center(int y, int s, uint32_t rgb, const char *str)
@@ -427,6 +589,9 @@ static int three_track;   /* 3-finger swipe being measured */
 static int three_fired;
 static int three_sx, three_sy;
 
+/* two-finger pinch: absolute spread ratio since the gesture began */
+static int pinch_on, pinch_d2, pinch_d0, pinch_last;
+
 static int active_fingers(void)
 {
 	int n = 0;
@@ -683,8 +848,38 @@ int nv_poll(int *cx, int *cy)
 		}
 	}
 
-	/* a held finger becomes a drag; evaluated even without new events */
-	if (!got && g_down && g_capture) {
+	/* Exactly two fingers is a pinch.  nv_poll returns a single event per
+	 * call, so intermediate motion would be lost; instead report the
+	 * absolute spread ratio against the start of the gesture and let the
+	 * app scale its start zoom. */
+	if (nf == 2) {
+		int a = -1, b = -1;
+		for (int i = 0; i < MAX_SLOTS; i++)
+			if (slot_on[i]) {
+				if (a < 0) a = i;
+				else b = i;
+			}
+		int dx = slot_x[a] - slot_x[b];
+		int dy = slot_y[a] - slot_y[b];
+		pinch_d2 = dx * dx + dy * dy;
+		if (!pinch_on) {
+			pinch_on = 1;
+			pinch_d0 = pinch_d2;
+			pinch_last = pinch_d2;
+		}
+		if (!got && pinch_d2 != pinch_last) {
+			pinch_last = pinch_d2;
+			*cx = (slot_x[a] + slot_x[b]) / 2;
+			*cy = (slot_y[a] + slot_y[b]) / 2;
+			got = NV_EV_PINCH;
+		}
+	} else {
+		pinch_on = 0;
+	}
+
+	/* a held finger becomes a drag; evaluated even without new events.
+	 * Two-finger contact is a pinch, never a long press or drag. */
+	if (!got && g_down && g_capture && !pinch_on) {
 		/* slider: stream every move, no long-press needed */
 		if (tcur_x != g_lastx || tcur_y != g_lasty) {
 			g_lastx = tcur_x;
@@ -695,7 +890,7 @@ int nv_poll(int *cx, int *cy)
 		}
 		return got;
 	}
-	if (!got && g_down) {
+	if (!got && g_down && !pinch_on) {
 		long long now = now_ms();
 		int adx = tcur_x - g_sx, ady = tcur_y - g_sy;
 		if (adx < 0) adx = -adx;
@@ -720,6 +915,11 @@ int nv_poll(int *cx, int *cy)
 	}
 	return got;
 }
+
+/* squared distance between the two fingers at the last pinch report */
+int nv_pinch_dist2(void) { return pinch_d2; }
+/* squared distance when the current two-finger contact began */
+int nv_pinch_base_dist2(void) { return pinch_d0; }
 
 int nv_wait(int ms)
 {

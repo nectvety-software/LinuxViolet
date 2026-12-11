@@ -6,7 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define QEN_MAX_EXPORTS 64
+/* qenlink exports every global code symbol; a multi-file app can easily
+ * pass the old 64-symbol ceiling (code editor: 94). */
+#define QEN_MAX_EXPORTS 256
 #define QEN_NAME_MAX 48
 
 typedef struct {
