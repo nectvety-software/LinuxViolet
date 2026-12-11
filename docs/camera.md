@@ -3,11 +3,12 @@
 NovaLinux có hai đường camera độc lập:
 
 - **Camera trong máy (Qualcomm Spectra)** — userspace Linux native `camctl`
-  nói trực tiếp với kernel `CAM_REQ_MGR` / `cam-sensor` / `cam-csiphy`,
-  không cần HAL Android. Hiện đã: probe cảm biến, cấp nguồn (MCLK/rail/reset),
-  nạp bảng khởi tạo IMX586 4000×3000 10-bit và stream MIPI (sensor + CSIPHY).
-  Tầng CSID/VFE (ISP) để lấy frame vào bộ nhớ còn đang triển khai — xem
-  mục "Pipeline camera native (Qualcomm)".
+  nói trực tiếp với kernel `CAM_REQ_MGR` / `cam-sensor` / `cam-csiphy` /
+  `cam-isp`, không cần HAL Android. Hiện đã: probe cảm biến, cấp nguồn
+  (MCLK/rail/reset), nạp bảng khởi tạo IMX586 4000×3000 10-bit, stream MIPI
+  (sensor + CSIPHY), và pipeline CSID + VFE RDI0 lấy một frame RAW10 qua
+  `camctl capture` (chưa kiểm chứng trên máy) — xem mục
+  "Pipeline camera native (Qualcomm)".
 - **Webcam USB UVC** — app `nova-camera` xem trước, chụp JPEG, quay AVI.
 
 | Thành phần | Vai trò |
@@ -48,6 +49,9 @@ camctl caps                  # CAM_QUERY_CAP từng cam-sensor-driver
 camctl mem                   # cấp phát + mmap thử buffer lệnh
 camctl probe 1 imx586        # power-up tạm + đọc chip id (tự đóng fd -> tắt nguồn)
 camctl bringup 1 imx586      # probe + acquire + init + stream-on + CSIPHY
+camctl capture 1 /opt/state/cap.raw [w] [h]
+                             # pipeline đầy đủ sensor -> CSIPHY -> CSID ->
+                             # VFE RDI0, chờ fence một frame rồi ghi RAW10
 ```
 
 `bringup` giữ **cùng một fd** cho probe/acquire/config/start vì
@@ -74,13 +78,47 @@ Không mở/đóng lại node cảm biến khi đang stream (kể cả để que
 Buffer lệnh cấp qua `CAM_REQ_MGR_ALLOC_BUF` với
 `CMD_BUF_TYPE | KMD_ACCESS | UMD_ACCESS`, mmap để ghi `cam_packet`.
 
-### Còn lại: CSID + VFE
+### Pipeline RDI đầy đủ: `camctl capture`
 
-`cam-isp` gộp CSID/ISPIF/VFE; muốn có frame cần gửi packet
-`CAM_ISP_PACKET_INIT_DEV` với `cam_isp_in_port_info` (CSID: lane, VC/DT, kích
-thước) và `cam_isp_out_port_info` (RDI0, format, width/height), kèm buffer
-IO (`cam_buf_io_cfg`) trỏ tới frame và các blob cấu hình VFE. Đây là phần
-lớn nhất còn lại — hiện chưa có frame đọc ra `/opt`.
+`capture` nối tiếp `bringup` với tầng ISP và trả về một frame thật:
+
+1. Session mới trên `/dev/video0`.
+2. CSIPHY slot 0: acquire + config (chưa start).
+3. Sensor: probe (giữ fd), acquire, `INITIAL_CONFIG` bảng 4000×3000,
+   `STREAMON` (chưa start).
+4. `/dev/v4l-subdev1` (`cam-isp`): `CAM_QUERY_CAP` lấy
+   `device_iommu.non_secure`, `CAM_ACQUIRE_DEV` với `num_resources =
+   CAM_API_COMPAT_CONSTANT` (chỉ tạo handle), rồi `CAM_ACQUIRE_HW`
+   (`cam_acquire_hw_cmd_v1`, blob 152 B).
+5. Buffer frame: `CAM_REQ_MGR_ALLOC_BUF` với
+   `HW_READ_WRITE | UMD_ACCESS | PIXEL_BUF_TYPE`, map vào IOMMU ảnh của
+   IFE; kích thước `align(w*10/8*h, 4K) + 4K`, stride = `w*10/8`.
+6. Sync fence trên `/dev/video1` (`CAM_SYNC_CREATE`).
+7. Gói `CAM_ISP_PACKET_INIT_DEV` (op_code UMD = 0) qua
+   `CAM_CONFIG_DEV`: chỉ có 1 KMD command buffer (length 0) và 1 io config
+   RDI0 trỏ buffer frame, format MIPI RAW10, plane stride `w*10/8`,
+   `fence` = sync obj vừa tạo.
+8. `CAM_REQ_MGR_LINK` (sensor + csiphy + isp) → ISP chuyển ACQUIRED →
+   READY; sau đó start theo thứ tự **ISP → CSIPHY → sensor**.
+9. Chờ `CAM_SYNC_WAIT` (3 s). Khi RDI buf-done, kernel
+   `cam_sync_signal` fence; ghi `w*10/8*h` byte packed RAW10 ra file.
+
+Blob acquire: header 24 byte (`version 0x1000`, `input_info_version
+0x2000`), `cam_isp_in_port_info` 128 byte bắt đầu tại byte 24:
+`res_type = PHY_0 (0x4001)`, DPHY 4 lane, `lane_cfg 0x4321`, `dt 0x2B`,
+format RAW10, `left_stop = w-1`, `line_stop = h-1`, một out port
+`RDI_0 (0x3006)` cùng kích thước.
+
+Teardown: stop sensor / ISP / CSIPHY, unlink, destroy sync obj, release
+dev + buffer, destroy session. Mọi bước in trạng thái ra stdout để đọc
+qua SSH/serial; lỗi giữa chừng vẫn dọn tài nguyên đã cấp.
+
+**Chưa kiểm chứng trên máy**: đường CSID/VFE/TZ (SCM) của SM6150 mới
+được viết theo kernel ABI, chưa chạy `capture` thật; chưa xác nhận
+data rate CSIPHY (1.14 Gbps/lane), packing RAW10 từng dòng, và bảng
+mode IMX586 khi stream qua CSID. Lần chạy đầu nên qua serial/khoá màn
+hình để theo dõi `dmesg`; lỗi camera có thể treo kernel và cần khởi
+động lại máy.
 
 ## Phần cứng và kernel
 
@@ -185,8 +223,9 @@ Lỗi thường gặp:
 
 ## Giới hạn
 
-- App `nova-camera` chỉ dùng UVC; camera trong máy cần tầng CSID/VFE của
-  `camctl` (đang triển khai) trước khi có frame cho app.
+- App `nova-camera` chỉ dùng UVC; camera trong máy dùng `camctl capture`
+  (pipeline CSID/VFE RDI0, chưa kiểm chứng trên máy) trước khi tích hợp
+  được frame RAW vào app.
 - Video không có tiếng (không capture UVC audio).
 - Không flash, không zoom số, không chỉnh phơi sáng; phụ thuộc khả năng
   của webcam.
