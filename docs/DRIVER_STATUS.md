@@ -26,9 +26,12 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 | Techpack audio (ADSP/Bolero/WCD937x/TAS2563) | vendor defconfig (built-in) | `adsp.*`, ACDB | BLOCKED | `No soundcards found`, `tinymix: no card` |
 | Camera CamX/Spectra | vendor defconfig | CamX HAL Android | BLOCKED | Không chạy trên musl; chỉ còn node cam-req-mgr/cam_sync |
 | UVC | `CONFIG_MEDIA_USB_SUPPORT=y`, `CONFIG_USB_VIDEO_CLASS=y` | webcam USB | IMPLEMENTED | App V4L2 có; chưa cắm webcam |
-| KGSL (Adreno 612) | vendor defconfig | `/dev/kgsl-3d0` | PARTIAL | Node + thermal; không có userspace GLES |
+| KGSL (Adreno 612) | vendor defconfig | `/dev/kgsl-3d0` | PARTIAL | Node + thermal + devfreq governor/freq; không có userspace GLES |
 | IIO | — | PMIC VADC | PARTIAL | Chỉ có vadc; không accel/gyro/prox/light |
-| power_supply (battery/charger) | vendor defconfig | qpnp QG | VERIFIED | capacity/status/voltage/temp/health |
+| power_supply (battery/charger) | vendor defconfig | qpnp QG | PARTIAL | capacity/status/voltage/temp/health; QG coi SOC SDAM lúc tắt máy là đúng trong 360 s sau reboot và DT thiếu `qcom,ocv-timer-expiry-min`, nên reboot nhanh giữ SOC cũ (pin đầy vẫn báo 14%). UI dùng `nv_batt_capacity()` ước lượng OCV khi lệch ở hai đầu dải |
+| QPNP vibrator LDO | vendor defconfig | `/sys/class/leds/vibrator` | VERIFIED | `duration` + `activate`; nova-hw `vibrate` |
+| WLED torch/flash | vendor defconfig | `/sys/class/leds/led:torch_*`, `led:flash_*` | VERIFIED | nova-hw `torch`, Control Center |
+| cpufreq | vendor defconfig | `/sys/devices/system/cpu/*/cpufreq` | VERIFIED | nova-hw `cpu`, Settings chọn governor |
 | Thermal | vendor defconfig | nhiều thermal_zone | VERIFIED | Đọc được CPU/GPU/modem/wlan/display |
 | eMMC / ext4 | vendor defconfig | mmcblk0 | VERIFIED | `/opt` p87 ext4 rw |
 | SD/MMC | vendor defconfig | mmcblk1 | PARTIAL | Watcher exFAT/VFAT có; chưa cắm thẻ |
@@ -72,6 +75,27 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 - KGSL node và thermal có, nhưng không có Mesa/GLES cho Adreno 612 trên
   kernel 4.14 trong rootfs.
 - UI hiện render CPU; mọi tuyên bố "tăng tốc GPU" phải kèm phép đo FPS/CPU.
+- Điều khiển được: `devfreq/governor` (`msm-adreno-tz`, `performance`,
+  `simple_ondemand`, `powersave`) và `devfreq/max_freq` (845…290 MHz) qua
+  `nova-hw gpu`.
+
+### 2.5 nova-hw (điều khiển phần cứng native)
+
+`/usr/bin/nova-hw` (nguồn `tools/hw/nova-hw.c`) gom các giao diện sysfs thật:
+
+- `status` — báo cáo tổng hợp (display, input, pin, CPU, GPU, thermal,
+  storage, USB, radio, camera, NFC).
+- `torch on|off|<0..900>`, `vibrate [ms]`.
+- `battery`, `thermal`.
+- `cpu [governor G|max kHz|performance|balanced|powersave]`.
+- `gpu [governor G|max MHz|performance|auto]`.
+- `storage`, `usb`, `sleep [on|off|now]`, `display [brightness N|rotation R]`,
+  `sensor`, `radio`.
+
+nova-shell dùng trực tiếp các node tương tự: Control Center có Wi-Fi,
+Bluetooth, đèn pin, xoay, giao diện, khóa, trợ lý, nguồn; Settings có độ sáng,
+âm lượng, chế độ CPU (cân bằng/tiết kiệm/hiệu năng), rung, ngủ sâu; phím
+POWER tắt/mở màn hình, phím VOLUME chỉnh âm lượng.
 
 ## 3. Quy tắc cập nhật driver
 

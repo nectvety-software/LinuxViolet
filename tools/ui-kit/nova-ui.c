@@ -20,6 +20,15 @@
 #include "font8x16.h"
 #include "nova-xlit.h"
 
+#ifndef NOVA_UI_NO_TTF
+#ifndef NOVA_FONT_FILE
+#define NOVA_FONT_FILE "/usr/share/fonts/Roboto.ttf"
+#endif
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "vendor/stb_truetype.h"
+#endif
+
 static struct nv_fb fb = { .fd = -1 };
 static int use_drm;
 static int g_rot;          /* requested rotation, degrees */
@@ -429,7 +438,7 @@ static void vn_marks(int x, int y, int s, uint32_t rgb, int mod, int tone,
 	}
 }
 
-int nv_textw(int s, const char *str)
+static int bitmap_textw(int s, const char *str)
 {
 	int n = 0;
 	while (*str) {
@@ -443,9 +452,8 @@ int nv_textw(int s, const char *str)
 	return n * 8 * s;
 }
 
-void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
+static void bitmap_text(int x, int y, int s, uint32_t rgb, const char *str)
 {
-	char one[2] = { 0, 0 };
 	while (*str) {
 		int cp = utf8_next(&str);
 		if (cp < 128) {
@@ -469,7 +477,174 @@ void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
 			x += 8 * s;
 		}
 	}
-	(void)one;
+}
+
+/* ---------- Roboto (stb_truetype) ----------
+ * The glyph cache is keyed by (codepoint, em px).  Coverage is blended over
+ * whatever the app already painted, so text works on every surface. */
+#ifndef NOVA_UI_NO_TTF
+typedef struct {
+	int cp, px;
+	int advance, w, h, xoff, yoff;
+	unsigned char *bm;
+} ttf_glyph_t;
+
+#define TTF_GLYPHS 768
+static stbtt_fontinfo ttf;
+static unsigned char *ttf_data;
+static ttf_glyph_t ttf_cache[TTF_GLYPHS];
+static int ttf_nglyph, ttf_next, ttf_state;   /* 0 untried, 1 ok, -1 failed */
+
+static int ttf_load(void)
+{
+	if (ttf_state)
+		return ttf_state > 0;
+	ttf_state = -1;
+	const char *path = getenv("NOVA_FONT_FILE");
+	if (!path || !*path)
+		path = NOVA_FONT_FILE;
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return 0;
+	fseek(f, 0, SEEK_END);
+	long len = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (len <= 0 || len > 8 * 1024 * 1024) {
+		fclose(f);
+		return 0;
+	}
+	ttf_data = (unsigned char *)malloc((size_t)len);
+	if (!ttf_data) {
+		fclose(f);
+		return 0;
+	}
+	if (fread(ttf_data, 1, (size_t)len, f) != (size_t)len ||
+	    !stbtt_InitFont(&ttf, ttf_data, 0)) {
+		free(ttf_data);
+		ttf_data = NULL;
+		fclose(f);
+		return 0;
+	}
+	fclose(f);
+	ttf_state = 1;
+	return 1;
+}
+
+static void ttf_blend(int x, int y, uint32_t rgb, int a)
+{
+	if (a <= 0 || x < 0 || y < 0 || x >= fb.w || y >= fb.h)
+		return;
+	if (a > 255) a = 255;
+	if (fb.rgb565) {
+		uint16_t *p = (uint16_t *)(fb.mem + (size_t)y * fb.stride) + x;
+		uint16_t v = *p;
+		int r = ((v >> 11) & 0x1f) << 3, g = ((v >> 5) & 0x3f) << 2, b = (v & 0x1f) << 3;
+		int cr = (rgb >> 16) & 0xff, cg = (rgb >> 8) & 0xff, cb = rgb & 0xff;
+		r += (cr - r) * a / 255;
+		g += (cg - g) * a / 255;
+		b += (cb - b) * a / 255;
+		*p = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+	} else {
+		uint32_t *p = (uint32_t *)(fb.mem + (size_t)y * fb.stride) + x;
+		*p = nv_mix(*p & 0xffffff, rgb & 0xffffff, a);
+	}
+}
+
+static ttf_glyph_t *ttf_glyph(int cp, int px)
+{
+	for (int i = 0; i < ttf_nglyph; i++) {
+		ttf_glyph_t *g = &ttf_cache[i];
+		if (g->cp == cp && g->px == px)
+			return g;
+	}
+	ttf_glyph_t *g;
+	if (ttf_nglyph < TTF_GLYPHS) {
+		g = &ttf_cache[ttf_nglyph++];
+	} else {
+		g = &ttf_cache[ttf_next++ % TTF_GLYPHS];
+		free(g->bm);
+	}
+	memset(g, 0, sizeof(*g));
+	g->cp = cp;
+	g->px = px;
+
+	float scale = stbtt_ScaleForPixelHeight(&ttf, (float)px);
+	int gi = stbtt_FindGlyphIndex(&ttf, cp);
+	if (!gi)
+		gi = stbtt_FindGlyphIndex(&ttf, '?');
+	if (!gi)
+		gi = stbtt_FindGlyphIndex(&ttf, ' ');
+	int adv = 0, lsb = 0;
+	stbtt_GetGlyphHMetrics(&ttf, gi, &adv, &lsb);
+	g->advance = (int)(adv * scale + 0.5f);
+	unsigned char *bm = stbtt_GetGlyphBitmap(&ttf, 0, scale, gi, &g->w, &g->h,
+						 &g->xoff, &g->yoff);
+	if (bm && g->w > 0 && g->h > 0) {
+		g->bm = (unsigned char *)malloc((size_t)g->w * g->h);
+		if (g->bm)
+			memcpy(g->bm, bm, (size_t)g->w * g->h);
+	}
+	if (bm)
+		stbtt_FreeBitmap(bm, NULL);
+	return g;
+}
+
+static int ttf_textw(int s, const char *str)
+{
+	if (!ttf_load())
+		return bitmap_textw(s, str);
+	int px = 16 * s;
+	int x = 0;
+	while (*str) {
+		int cp = utf8_next(&str);
+		x += ttf_glyph(cp, px)->advance;
+	}
+	return x;
+}
+
+static void ttf_text(int x, int y, int s, uint32_t rgb, const char *str)
+{
+	if (!ttf_load()) {
+		bitmap_text(x, y, s, rgb, str);
+		return;
+	}
+	int px = 16 * s;
+	float scale = stbtt_ScaleForPixelHeight(&ttf, (float)px);
+	int asc = 0, desc = 0, gap = 0;
+	stbtt_GetFontVMetrics(&ttf, &asc, &desc, &gap);
+	int baseline = y + (int)(asc * scale + 0.5f);
+	while (*str) {
+		int cp = utf8_next(&str);
+		ttf_glyph_t *g = ttf_glyph(cp, px);
+		if (g->bm) {
+			for (int j = 0; j < g->h; j++) {
+				const unsigned char *row = g->bm + (size_t)j * g->w;
+				for (int i = 0; i < g->w; i++)
+					if (row[i])
+						ttf_blend(x + g->xoff + i,
+							  baseline + g->yoff + j,
+							  rgb, row[i]);
+			}
+		}
+		x += g->advance;
+	}
+}
+#else
+static int ttf_textw(int s, const char *str) { return bitmap_textw(s, str); }
+static void ttf_text(int x, int y, int s, uint32_t rgb, const char *str)
+{
+	bitmap_text(x, y, s, rgb, str);
+}
+#endif
+
+int nv_textw(int s, const char *str)
+{
+	return ttf_textw(s, str);
+}
+
+void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
+{
+	ttf_text(x, y, s, rgb, str);
 }
 
 void nv_text_center(int y, int s, uint32_t rgb, const char *str)
@@ -801,6 +976,12 @@ static int drm_init(void)
 			goto fail;
 		}
 	}
+
+	/* Pre-fill both pages white: the modeset can show one frame before the
+	 * app has drawn anything. White reads as the launch card, not a black
+	 * gap, and hides the handoff while the first frame is rendered. */
+	memset(mem, 0xFF, cd.size);
+	if (mem2) memset(mem2, 0xFF, cd2.size);
 
 	struct drm_mode_crtc crt;
 	memset(&crt, 0, sizeof(crt));

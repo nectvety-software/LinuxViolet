@@ -74,9 +74,11 @@ status bar 24 px, app bar và bottom nav 56 px):
 
 ## 2. Status bar
 
-Vẽ bởi `status_bar()` trong `launcher.c`, cao `sb_h` = 24 dp, nền trong suốt
-(hiện trên nền của từng màn hình). Kiểu Android: đồng hồ bên trái, cụm
-icon bên phải.
+Vẽ bởi `nv_status_bar()` trong `tools/ui-kit/nova-status.c`, cao 24 dp
+(`nv_status_height()` = 72 px ở 1080), nền trong suốt (hiện trên nền của từng
+màn hình). Launcher, browser và app QEAF đọc cùng `nv_status_collect()` và vẽ
+cùng một hình học; shell VQE vẽ lại đúng bố cục đó trong `shell_screens.c`.
+Kiểu Android: đồng hồ bên trái, cụm icon bên phải.
 
 | Vị trí | Nội dung |
 |---|---|
@@ -91,10 +93,13 @@ icon bên phải.
 - Nhãn pin dùng chung `battery_label()`: `"78% Charging"`, `"14% Low"`,
   `"100% Full"` (hiện ở card System, màn khoá, Control Center); mức thấp kèm
   icon cảnh báo.
-- Wi-Fi vẽ `NV_ACCENT` khi đã vào mạng và có địa chỉ, `NV_TEXT` khi interface
-  bật nhưng chưa kết nối, `NV_FAINT` khi tắt hoặc không có phần cứng.
+- Wi-Fi vẽ `NV_ACCENT` khi một interface `wlan0..3` ở trạng thái `up`,
+  `NV_DIM` khi tắt hoặc không có phần cứng.
 - Số vạch sóng phản ánh USB link: `0` khi interface down, `2` khi có link
   nhưng chưa có IP, `4` khi đã có địa chỉ.
+- App QEAF chừa dải trên `nv_status_height()` (72 px); canvas 720×1560 được
+  letterbox trong phần còn lại, runtime vẽ status bar và nuốt chạm bắt đầu
+  trong dải này.
 - Không đưa Bluetooth/chuông lên status bar. Màn khoá (`LOCK`) ẩn status bar;
   **kéo từ đỉnh xuống lần đầu** sẽ hiện status bar tạm thời (3 giây, chính
   sách PXA "reveal-first"), lần kéo tiếp theo mới mở Control Center.
@@ -126,7 +131,8 @@ lưu `/opt/state/usb_mode`. Chi tiết ở [usb.md](usb.md).
 Chuyển space: vuốt ngang (PAGE) hoặc chạm nửa trái/phải của hàng chấm. Settings
 là **màn hình riêng** (shortcut Settings trong dock/lưới), không nằm trên pager.
 
-**Bàn phím ảo mặc định** (`draw_keyboard()`, `kb_geo()`, `kb_tap()`): thiết kế
+**Bàn phím ảo mặc định** (`kb_draw()`, `kb_layout()`, `kb_hit()` trong
+`tools/ui-kit/nova-kb.c`): launcher và browser dùng chung module này. Thiết kế
 Fluent, cao **264 dp (~792 px, khoảng 34% màn hình)**. Nền `NV_BG`, phím
 `NV_PANEL2` / phím chức năng `NV_PANEL` bo góc có vệt sáng nhẹ ở cạnh trên;
 phím **Enter** tô `NV_ACCENT` với quầng accent và chữ `NV_ON_ACCENT`; phím
@@ -137,7 +143,7 @@ hàng cuối `123 / VI / "," / space (icon mic) / "." / Enter`. Phím chữ in
 **ký hiệu phụ ở trên** (`1…0` trên `Q…P`, `- / : ; ( ) $ & "` trên `A…L`,
 `@ . # ~ ? ! +` trên `Z…M`). Hàng phím rộng 20 đơn vị nửa phím; phím thường
 2, shift/backspace 3, space 8, enter 3. Trang số (`123`) có chữ số, ký hiệu
-và nút `ABC`. Bàn phím dùng chung hình học `kb_geo()` cho cả vẽ lẫn hit-test.
+và nút `ABC`. Hình học và hit-test dùng chung `kb_layout()` / `kb_hit()`.
 
 Phím **VI/EN** (hàng cuối) bật/tắt bộ gõ **Telex** tiếng Việt; trạng thái
 lưu ở `/opt/state/kb_vi` (mặc định tắt, chọn "Tiếng Việt" trong OOBE sẽ
@@ -180,8 +186,8 @@ Enter → trả `OK <chuỗi>\n`; huỷ/Back → `CANCEL\n`. Launcher dùng tr�
 | `LOCK` | Đồng hồ lớn (cỡ 16), ngày, pin, gợi ý "tap to unlock", home indicator | Chạm bất kỳ để mở khoá; phím POWER cũng mở khoá |
 | `QUICK` | Control Center QEAFIVELS Fluent (mục 4) | Chạm tile Fluent/pill, chạm nền trống để đóng |
 | `RECENTS` | Tối đa 6 app gần nhất, thẻ 2 cột (icon + tên + OPEN) | Chạm thẻ để mở lại app; giữ thẻ rồi hất lên để tắt hẳn |
-| `MUSIC` | Thư viện nhạc **quét đệ quy toàn thiết bị** (wav/mp3/ogg/flac; bỏ proc/sys/dev/run/tmp/modem/btfw…), sắp theo đường dẫn, danh sách cuộn được; card Now Playing dùng chung `draw_media()` (art, tên, nghệ sĩ, tiến trình, prev/play/next), mỗi track hiện thời lượng + thư mục; nút Play/Pause và Rescan | Chạm track để phát và mở trình phát, chạm nút media, Rescan quét lại, vuốt dọc để cuộn danh sách |
-| `PLAYER` | Trình phát media toàn màn hình: bìa lớn, tên bài/nghệ sĩ, thanh tiến trình + thời gian, 3 nút tròn prev/play-pause/next; ghi chú "no audio output" khi chưa có soundcard | Chạm nút điều khiển; Back (title bar) về danh sách Music |
+| `MUSIC` | Thư viện nhạc **quét đệ quy toàn thiết bị** (wav/mp3/ogg/flac; bỏ proc/sys/dev/run/tmp/modem/btfw…), sắp theo đường dẫn, danh sách cuộn được; card Now Playing dùng chung `draw_media()` (art, tên, nghệ sĩ, tiến trình, prev/play/next), mỗi track hiện thời lượng + thư mục; nút Play/Pause và Rescan. App công bố một **media session** với daemon `nova-media` (metadata, state, actions, custom `shuffle`) nên widget/Control Center điều khiển được nó | Chạm track để phát và mở trình phát, chạm nút media, Rescan quét lại, vuốt dọc để cuộn danh sách |
+| `PLAYER` | Trình phát media toàn màn hình: bìa lớn, tên bài/nghệ sĩ, thanh tiến trình + thời gian (chạm để seek), 3 nút tròn prev/play-pause/next; ghi chú "no audio output" khi chưa có soundcard | Chạm nút điều khiển, chạm thanh tiến trình để seek; Back (title bar) về danh sách Music |
 
 Hình học chính (1080×2340):
 
@@ -227,12 +233,35 @@ màn hình (`launch_anim()`, 7 khung) trước khi nhường màn hình cho app,
 cho cú nháy đen tức thời.
 
 **Now Playing widget** (card góc phải trên Home, `draw_media()`): nguồn
-dữ liệu là file media session do app Music (hoặc app media khác) ghi vào
-`/opt/state/media`
-(`TITLE=`, `ARTIST=`, `POS=`, `DUR=`, `STATE=play|pause`) và đọc lệnh từ
-`/opt/state/media.ctl` (mỗi dòng `prev`, `toggle` hoặc `next`). Widget hiện
-bìa giả (icon nhạc), tên bài/nghệ sĩ, thanh tiến trình và 3 nút điều khiển;
-không có file trạng thái thì hiện "No media".
+dữ liệu là snapshot chuẩn `/opt/state/media` do daemon media session ghi
+(`TITLE=`, `ARTIST=`, `POS=`, `DUR=`, `STATE=play|pause`). Lệnh điều khiển
+(prev/toggle/next/seek) gửi tới daemon qua socket `/run/nova-media.sock`
+(`nv_media_send_cmd("active", …)`) và daemon định tuyến tới app sở hữu phiên
+đang active — UI không tự chạm vào player. Widget hiện bìa giả (icon nhạc),
+tên bài/nghệ sĩ, thanh tiến trình (chạm để seek) và 3 nút điều khiển; không
+có phiên nào thì hiện "No media". Khi daemon không chạy, launcher rơi về
+đường cũ: app media tự ghi `/opt/state/media` và đọc `/opt/state/media.ctl`.
+
+### Media session (`nova-media`)
+
+Daemon `nova-media` (khởi động từ `/init`, socket `/run/nova-media.sock`)
+tách app phát media khỏi giao diện hệ thống:
+
+- **Producer** (app Music, sau này video app khác) mở phiên bằng
+  `nv_media_open(app)` rồi công bố `META` (title/artist/album/art), `POS`,
+  `STATE play|pause|stop`, `ACTIONS` (play/pause/next/prev/seek/custom) và
+  `CUSTOM <id> <label>`; app poll `nv_media_poll()` để nhận `CMD …` do daemon
+  chuyển về.
+- **Controller** (widget, Control Center, lock screen, `mediactl`) đọc
+  `nv_media_get_snapshot()` / `LIST` / `WATCH` và gửi `CMD <id|active> <verb>
+  [arg]`. Daemon chọn phiên active theo thứ tự: đang phát và mới thay đổi
+  nhất; không có phiên nào đang phát thì phiên mới nhất. Lệnh chỉ được gửi
+  khi phiên khai báo hỗ trợ action đó.
+- API C nằm ở `tools/media/nova-media.h` (biên dịch trực tiếp vào launcher);
+  CLI `mediactl status|list|play|pause|toggle|next|prev|seek <s>|action <id>`;
+  test tích hợp host `tools/media/test-media.sh`.
+- App Music công bố custom action `shuffle`; khi nhận `action shuffle` nó bật
+  chế độ phát ngẫu nhiên và cập nhật nhãn ("Shuffle on/off").
 
 Recent apps được ghi khi app được chạy: `recent_push()` đưa id lên đầu, khử
 trùng, giới hạn `MAX_RECENT = 6`. Thẻ được ánh xạ lại qua `app_index()` để bỏ
@@ -309,7 +338,9 @@ Thông số (tại 1080×2340): lề `margin`, khoảng cách module `gutter`
   được khoá suốt một lần kéo nên rung tay qua rãnh không đổi thanh, và chỉ
   vẽ lại khi giá trị đổi nên kéo không bị nháy.
 - Card media: dùng chung `draw_media()` với widget ở Home; 3 nút
-  prev/toggle/next gửi lệnh tới `/opt/state/media.ctl`.
+  prev/toggle/next gửi lệnh qua media session daemon
+  (`nv_media_send_cmd("active", …)`), fallback `/opt/state/media.ctl`; chạm
+  thanh tiến trình gửi `seek <ms>`.
 - 8 tile: Torch, **Theme** (đổi dark/light và ghi `/opt/state/theme`), Lock,
   Power, Files, Recent, Settings, **Rotate** (mỗi lần chạm xoay 90°:
   0 → 90 → 180 → 270 → 0, xem mục 14).
@@ -572,15 +603,18 @@ trợ vì cần CamX HAL Android. Chi tiết V4L2, AVI, giới hạn và test:
 - Màu dùng chung token `nova-ui.h` (mục 0): `NV_BG/PANEL/PANEL2/PANEL3/
   BORDER/DIVIDER/TEXT/DIM/FAINT/ACCENT/ACCENT2/ACCENT_SOFT/ON_ACCENT/
   DANGER/WARN/DONE/BLUE`, đổi theo theme lúc chạy.
-- Icon ứng dụng vẽ bằng **glyph vector** trong `app_glyph()` (nét mượt ở mọi
-  kích thước); icon chrome nhỏ (search/mic/scan, phím bàn phím, media…) là
-  pixel-art 24×24 RGB565 vẽ trong **VPEPixel**
-  (`D:/desktop-webapps/VPEPixel/tools/make_nova_icons.py`), lưu `.vpe` vào
-  `Documents\VPE Pixel\tile` và nhúng vào launcher qua
-  `tools/launcher/gen_icons.py` → `tools/launcher/icons/nova_icons.h`.
-  Header đã sinh sẵn nên build không cần VPEPixel; khi đổi icon phải chạy lại
-  cả hai script. Mask được tô màu lúc vẽ (`icon_blit()`), key trong suốt là
-  `0xFFFF`.
+- Icon ứng dụng (20 app: phone/messages/camera/…/assistant) là **ảnh bóng
+  glossy 128×128 full-colour** vẽ trong **VPEPixel**
+  (`D:/desktop-webapps/VPEPixel/tools/make_nova_app_icons.py`): nền trong
+  suốt, gradient azure/cyan/mint + điểm nhấn ấm, specular trên-trái, bóng
+  đổ dưới. `.vpe` nằm ở `Documents\VPE Pixel\tile\nova_apps`, xuất bản C
+  bằng `tools/launcher/gen_color_icons.py` → `icons/nova_app_icons.h`
+  (key trong suốt `0xFFFF`). `app_icon()` blit ảnh màu; tên không có art
+  (wifi/battery/…) quay lại tile màu + glyph vector (`app_glyph()`). Icon
+  chrome nhỏ (search/mic/scan, phím, media…) vẫn là pixel-art 24×24 RGB565
+  (`tools/make_nova_icons.py` → `gen_icons.py` → `nova_icons.h`); mask được
+  tô màu lúc vẽ (`icon_blit()`). Header đã sinh sẵn nên build không cần
+  VPEPixel; khi đổi icon phải chạy lại script tương ứng.
 - Hình học mỗi màn hình nằm trong một hàm `*_geo()` và **dùng chung cho cả
   vẽ lẫn hit-test** (`handle_tap()`), không lặp lại toạ độ.
 - Khi thêm màn hình mới: thêm giá trị vào `enum`, một `case` trong
@@ -645,7 +679,7 @@ có; bật bằng phím VI hoặc chọn "Tiếng Việt" ở bước Language c
 Chỉ áp dụng cho các chế độ nhập văn bản (lọc app, AI, IME); mật khẩu Wi-Fi
 và URL luôn gõ thô.
 
-Quy tắc Telex (`tl_step` trong `launcher.c`):
+Quy tắc Telex (`kb_telex_key` / `tl_step` trong `tools/ui-kit/nova-kb.c`):
 
 | Gõ | Ra | Ghi chú |
 |---|---|---|
@@ -671,7 +705,7 @@ khác bảng Việt (ü, ñ…) và emoji vẫn qua bảng chuyển tự `nova-x
 Kiểm thử host: `tools/ui-kit/test-vn-render.c` render từng dấu rồi kiểm tra
 pixel (hàng dấu, độ rộng, chồng dấu); `preview.c` kiểm tra chuỗi Telex
 (`telex ... OK/FAIL`) và xuất `keyboard_vi.ppm`
-(`gcc -O1 -I../ui-kit preview.c -o preview -lm`). Debug command `kbtext`
+(`gcc -O1 -I../ui-kit -I../vqg/engine preview.c ../ui-kit/nova-status.c ../ui-kit/nova-kb.c -o preview -lm`). Debug command `kbtext`
 ghi nội dung ô nhập (UTF-8) ra `/opt/state/debug/kb_text.txt` để kiểm tra
 trên máy thật.
 
@@ -718,3 +752,220 @@ theo chiều dọc — chưa có layout ngang riêng; OOBE chỉ hỗ trợ dọ
 Host preview: `tools/launcher/preview.c` chạy thêm một lượt landscape và xuất
 `preview-out/land_{home,home_apps,settings,setting,quick,lock,lock_pin,recents}.png`
 (nv_set_rotation/nv_rotation/nv_touch_map được mock).
+
+## 15. VQE shell (`nova-shell`)
+
+`tools/shell/` là shell chính mới, dựng **cây node VQE** của thư viện
+VQGraphies (`tools/vqg/`) và chỉ dùng `nova-ui` làm lớp nền tảng (framebuffer,
+input, cử chỉ). **Không dùng LVGL** — renderer, layout và font đều của VQE;
+xem `docs/REMOVAL.md` của repo nguồn VQGraphies. Binary cài tại `/usr/bin/nova-shell`;
+`init` chạy nó trước `nova-launcher` và chỉ rơi về launcher cũ khi shell
+thoát với mã 0 (mục Settings → **Nova launcher**).
+
+| Tệp | Vai trò |
+|---|---|
+| `nova-shell.c` | vòng lặp chính: VQE vẽ thẳng vào `nv_fb()->mem` với `stride` thật (DRM pitch padding), input → `vqe_input_pointer`, timeout/backlight, refresh theo phút/pin, kênh debug `/opt/state/debug` |
+| `shell_internal.h` | kiểu dùng chung: `enum { S_LOCK, S_HOME, S_APPS, S_CONTROL, S_RECENTS, S_SETTINGS }`, palette, model app/recent, API core |
+| `shell_core.c` | palette dark/light, cache font TTF, pin/đồng hồ/ngày (tiếng Việt), quét `/opt/apps/*/app.conf`, dock + recent, brightness/theme/rotate/torch lưu `/opt/state`, toast, fork/exec app |
+| `shell_screens.c` | builder + callback cho sáu màn: lock, home (đồng hồ, lưới 4 cột, dock, chấm trang), app drawer cuộn, Control Center, recents, settings |
+| `shell_icons.c` | icon mask 24×24 RGB565 (phong cách Fluent) từ `tools/launcher/icons/nova_icons.h`, ánh xạ theo tên app; mọi pixel khác khoá 0xFFFF được tô màu tint lúc vẽ |
+
+- Toạ độ theo **dp** (`SDP(n) = 3·n` px trên 1080), gốc 1080×2340; mỗi màn
+  là một cây node được dựng lại bằng `shell_rebuild()` khi đổi theme/trạng
+  thái. Vẽ full-frame mỗi lần present.
+- **Pitch/stride**: DRM dumb buffer có pitch padding (đo trên máy:
+  `stride=1088` px, width 1080 px). `vqe_canvas_t` và `vqe_display_t` mang
+  `stride`; dùng `vqe_display_set_fb_stride(disp, nv_fb()->mem,
+  nv_fb()->stride/4)` trước mỗi `vqe_display_refresh`. Mọi ghi pixel đi qua
+  `y*stride + x`; vẽ thẳng scanout, không copy tự trùng. Nếu bỏ stride, màn
+  hình bị shear/nhiễu màu dù modeset + page flip vẫn báo OK.
+- **Icon Fluent**: hai bộ icon trong VPEPixel. Icon chrome 24×24
+  (`make_nova_icons.py`) vẫn là mask Fluent một màu, nét 2 px, bo góc hình
+  học; `nova_icons.h` sinh bằng `python tools/launcher/gen_icons.py`, shell
+  truyền tint (`P->ink`, `P->ink2`, ...) nên dùng được trên nền tối/sáng.
+  Icon ứng dụng 128×128 (`make_nova_app_icons.py`) là ảnh glossy full-colour
+  nền trong suốt, sinh header bằng `python tools/launcher/gen_color_icons.py`
+  → `icons/nova_app_icons.h`; launcher blit thẳng (`app_color_blit`).
+- **Kênh debug** (chỉ bản không `NOVA_SHELL_HOST`): ghi `/opt/state/debug/cmd`
+  với `tap X Y`, `screen lock|home|apps|control|recents|settings`,
+  `swipe up|down|left|right|back|home|recents|notif`; chạm
+  `/opt/state/debug/want_frame` để shell ghi frame vừa present ra
+  `frame.ppm` (P6 1080×2340, dùng stride thật). Lệnh debug được tính là
+  input nên đánh thức màn đang tắt theo `screentimeout`.
+- Font **TTF runtime**: `vqe_font` dùng `stb_truetype`, glyph nạp lười theo
+  codepoint UTF-8 (`VQE_MAX_GLYPHS 1024`), nên hiển thị đủ dấu tiếng Việt.
+  Font nhúng ở `/usr/share/fonts/Roboto.ttf` (Roboto wd75, giấy phép OFL tại
+  `/usr/share/doc/nova/font-OFL.txt`); override bằng `-DNOVA_FONT_FILE=...`
+  khi build/preview host.
+- Control Center: sheet cao `62% H`, sáu tile bật/tắt (theme, xoay, torch,
+  khoá, brightness cycle, launcher cũ), thanh sáng kéo được
+  (`bright_x/y/w/h`).
+- Màn khoá và Control Center có card **Now Playing** (`media_card()`): đọc
+  snapshot `/opt/state/media`, hiện bìa/tên/nghệ sĩ/tiến trình + thời gian và
+  3 nút prev/play-pause/next; lệnh gửi qua daemon `nova-media`
+  (`nv_media_send_cmd("active", …)`) để định tuyến tới app sở hữu phiên,
+  fallback `/opt/state/media.ctl`.
+- App drawer dùng `vqe_scroll` (SCROLL|SCROLLBAR); cuộn giữ nguyên qua các
+  lần refresh theo phút/pin trong `nova-shell.c`.
+- Host preview không cần DRM: `tools/shell/host_shim.c` giả lập nova-ui
+  (1080×2340) và `nv_present` ghi PPM ra `$NOVA_SHOT`. Chạy
+  `bash tools/shell/preview.sh` (trong WSL) để build host và xuất
+  `out/vqg-demo/shell-{lock,home,apps,control,recents,settings}.ppm`
+  (chọn một màn bằng `SHELL_SCREEN=...`).
+- Build device (aarch64 static) nằm trong `build/make_rootfs.sh` và trong
+  `tools/build-ui.sh` → `out/ui/nova-shell`. `make_rootfs.sh` kiểm tra
+  `usr/bin/nova-shell`, `usr/share/fonts/Roboto.ttf` và
+  `usr/share/wallpapers/nova.jpg` trước khi đóng gói.
+- Phạm vi: sáu màn shell (khoá, home, apps, Control Center, recents,
+  settings cơ bản). Các màn chuyên sâu (Files/Drives, Gallery/Photo, Wi-Fi,
+  OOBE/PIN, trình phát media) vẫn thuộc launcher cũ và mở được qua
+  **Nova launcher**; cần chuyển dần sang cây VQE nếu muốn bỏ launcher cũ.
+
+### 15.1 Bố cục theo Homo-OS (2026-12-11)
+
+Home, khoá, status bar và app drawer dùng lại đúng bộ số của
+`Homo-OS/homo/framework/ui/ios_metrics.c` (canvas tham chiếu **390×844**),
+không dùng LVGL:
+
+```c
+static int hw(int v) { return v * SW() / 390; }  /* theo bề rộng */
+static int hh(int v) { return v * SH() / 844; }  /* theo chiều cao */
+```
+
+| Thành phần | Số tham chiếu | Trên 1080×2340 |
+|---|---|---|
+| Status bar | cao 33, pad trái 20, giờ 16 px | 91 / 55 / 44 px |
+| Wi-Fi / pin | ô vuông 23, pin 32, cách 6 | 63 / 88 / 17 px |
+| Lưới app | 4 cột, icon 60, gap 32, dòng đầu 79, bước dòng 107 | 166 / 88 / 219 / 296 px |
+| Dock | cao 82, cách đáy 20, lề 8, bo 39% cao | 227, mép 2058, lề 22 |
+| Home bar | 134×5, cách đáy 8 | 371×13 |
+| Khoá | đồng hồ 88, trên 150 | 243 px |
+
+- Home không còn đồng hồ lớn/widget: chỉ lưới 4 cột (24 app/trang), chấm
+  trang đều `hw(8)`, dock kính trắng `bg_opa 95` + viền trắng `opa 70`
+  (giống `set_glass_panel(dock, 25, 95)` của Homo), icon dock cùng cỡ
+  icon lưới, dưới cùng là home bar.
+- Tile màu app lấy từ palette launcher Homo (`tint_for_app()`): điện thoại
+  `0x1E8E3E`, tin nhắn/duyệt web/lịch `0x1A73E8`, mail/nhạc `0xD93025`,
+  camera/cài đặt `0x5F6368`, ảnh/thời tiết/ghi chú `0xE37400`, terminal
+  `0x202124`; bo góc 22% cạnh.
+- Wallpaper gradient lấy mẫu từ Homo: `#1F4C92 → #2A70C6 → #3A96EF`
+  (điểm 58% chiều cao chuyển sang màu thứ hai).
+- App drawer dùng cùng lưới (icon `hw(60)`, bước dòng `hh(107)`) trong
+  `vqe_scroll`; Control Center, recents và settings vẫn theo thang dp cũ
+  (`SDP`) cho tới khi chuyển tiếp.
+- Đã đối chiếu host preview (WSL) bằng phân tích pixel PPM: lưới 4×(*),
+  tâm tile đúng màu, dock kính phủ trắng ~37%, home bar ở `y≈2305`,
+  status bar có giờ/wifi/pin, khoá có đồng hồ lớn 243 px.
+- Sau flash bản `1e80134a…` (2026-12-11), ảnh thật lấy từ máy qua
+  `want_frame` (`out/frame-device.ppm`) cho kết quả khớp: dock kính
+  `(128,181,238)`, icon app tint `(183,70,129)`, viền tile bo đối xứng
+  (86–230 / 76–241 / 84–232 ở ba hàng) — stride 1088 px đúng, không shear.
+
+### 15.2 Đồng bộ status bar, bàn phím, font và Control Center (2026-12-12)
+
+- `tools/ui-kit/nova-status.c` là nguồn duy nhất cho dải trạng thái 24 dp:
+  launcher, browser và app QEAF gọi `nv_status_collect()` + `nv_status_bar()`;
+  shell VQE vẽ lại cùng thứ tự (giờ · pin/phần trăm · Wi-Fi · 4 vạch sóng).
+  Chiều cao 72 px thay cho 91 px của bảng 15.1 ở dòng status bar.
+- `tools/ui-kit/nova-kb.c` gom bàn phím Fluent và bộ gõ Telex cho launcher và
+  browser; `draw_keyboard()`/`kb_tap()` chỉ còn là wrapper mỏng.
+- `nova-ui.c` vẽ chữ bằng Roboto TTF qua stb_truetype, cache glyph theo
+  (codepoint, px), blend alpha lên RGB565/XRGB8888; thiếu font thì quay lại
+  font bitmap 8×16. Shell biên dịch với `-DNOVA_UI_NO_TTF` vì VQE đã có
+  stb_truetype riêng.
+- QEAF runtime chừa dải trên `nv_status_height()`, letterbox canvas 720×1560
+  trong phần còn lại, vẽ status bar bằng `nv_status_bar()` và nuốt chạm bắt
+  đầu trong dải đó; vòng lặp vẽ lại mỗi phút để cập nhật giờ.
+- Control Center shell: tile Wi-Fi bật/tắt nhanh qua `IFF_UP` (kèm `udhcpc`
+  khi bật), giữ nhấn mở app Wi-Fi; tile Bluetooth bật/tắt qua rfkill,
+  giữ nhấn hiện trạng thái. Thanh sáng chỉ nhận kéo trong dải slider.
+
+### 15.3 Hình nền và màn hình khoá kiểu Pixel (2026-12-12)
+
+- Ảnh nền dùng chung cho shell VQE và launcher cũ: `shell_wallpaper()`
+  (`shell_core.c`) decode `stb_image` một lần, thử
+  `/opt/state/wallpaper.jpg` trước rồi tới `NOVA_WALLPAPER_FILE`
+  (`/usr/share/wallpapers/nova.jpg`, cài bởi `build/make_rootfs.sh`).
+  Ảnh mặc định là ảnh người dùng cung cấp, đã cover-crop đúng 1080×2340
+  (JPEG, không EXIF xoay). `shell_wallpaper()` trả về **bản đã ghép sẵn**
+  (cover-crop theo kích thước màn hiện tại + phủ theme + dải status) trong
+  cache `wall_fit`, dựng lại khi đổi kích thước/theme; `base_screen()` đặt
+  `vqe_image_rgba_opaque` cover toàn màn và hạ `root->style.bg_opa = 0` để
+  frame clear (`memset`) thay cho việc vẽ nền root hai lần. Gradient Homo cũ
+  giữ làm fallback khi thiếu ảnh.
+- Độ đọc chữ trên ảnh (đã nướng vào cache): shell sáng phủ trắng `0xF4F7FB`
+  opacity 135 toàn màn, dải status 40 dp phủ đen 30 (cả hai theme); launcher
+  tối phủ đen 24 toàn màn + đen 36 dải status, sáng trắng 130 +
+  `0xF4F7FB` 90. Đổi theme qua `shell_set_theme()` làm mất hiệu lực cache.
+- Launcher cũ (`launcher.c`): `wall_load()` + `wallpaper()` giữ cache
+  `wall_cmp` (cover-crop + tint, cùng công thức trên: tối đen 24 + đen 36
+  dải status, sáng trắng 130 + `0xF4F7FB` 90) rồi `memcpy` từng hàng vào
+  framebuffer; chỉ khi thiếu cache mới dùng `nv_blit_rgb` + `tint_rect`.
+  Fallback gradient teal/blue. `draw_lock()` (màn hình chờ/khoá) và
+  `draw_busy()` ("Please wait…") cũng dùng chính ảnh này thay cho nền
+  `NV_BG` đặc; busy phủ thêm đen opacity 80 để log dễ đọc.
+- Màn khoá shell theo ảnh tham chiếu Pixel: status bar **không** có giờ,
+  nhãn "NovaLinux" bên trái; đồng hồ lớn canh trái `80·u` (u = cạnh/360,
+  ~148 px cao trên 1080), ngày `15·u` ngay dưới; hai chip tròn `56·u` ở góc
+  dưới (đèn pin trái → `A_TORCH`, camera phải → `A_CAMERA`), gợi ý
+  "Vuốt lên để mở khóa" và home pill.
+- `nova-shell.c` chuyển tap cho màn khoá (bỏ chặn cũ) để shortcut hoạt động;
+  vuốt lên vẫn mở khoá qua `NV_GESTURE_SCROLL_UP` trong `gesture()`.
+- Dung lượng pin: `nv_batt_capacity()` (`nova-status.c`) dùng chung cho shell,
+  launcher, browser và app; QG trên violet tin bản ghi SDAM lúc tắt máy trong
+  360 s sau reboot nên pin đầy (4.43 V, taper, dòng ~0) có thể hiện 14%.
+  Khi pin "relaxed" (`|I|` < 150 mA) và số của gauge lệch với đường OCV của
+  profile `LC_M6300_ATL4000mAh` (25 °C) ở hai đầu dải (≥95% hoặc ≤15%), UI
+  hiển thị ước lượng từ OCV; giữa dải vẫn theo gauge. Sửa gốc nằm ở driver
+  QG/DT (`qcom,ocv-timer-expiry-min`, sanity check shutdown OCV) — cần build
+  lại kernel nếu muốn bỏ hẳn fallback.
+
+### 15.4 Tốc độ vẽ và mở app (2026-12-12)
+
+- Fast path trong VQE renderer: bỏ frame clear khi root phủ kín màn hình
+  với `bg_opa 255`; màn có ảnh nền hạ `root->style.bg_opa = 0` để clear
+  chạy `memset` (nhanh) thay vì vẽ nền root rồi bị ảnh phủ lên;
+  `vqe__canvas_rect` ghi thẳng hàng trong (kể cả phần giữa của rect bo góc)
+  khi alpha đặc, và blend nội tuyến theo hàng khi alpha < 255 thay vì gọi
+  `vqe__put_px` từng pixel; ảnh 1:1 khai báo `vqe_image_rgba_opaque` được
+  `memcpy` từng hàng.
+- Wallpaper ghép sẵn một lần (15.3): mỗi frame chỉ còn `memset` clear +
+  copy ảnh. Control Center chỉ phủ tối phần wallpaper còn lộ phía trên
+  sheet thay vì cả màn hình.
+- Đo trên host (WSL, 1080×2340, `gcc -O2`): pipeline nền cũ (clear + ảnh
+  scale + blend từng pixel + tint) **37.4 ms/frame** → **1.9 ms/frame**;
+  app drawer **5.5 ms/frame** (cuộn 5.3 ms/frame, chỉ `redraw()` không
+  rebuild cây node), Home 8.9 ms, Control Center 13.2 ms.
+- Hoạt ảnh mở app còn 220 ms (đóng 200 ms) thay vì 320/240 ms; app bàn
+  giao (`nova-launcher`, `nova-browser`) vẫn fork/exec song song với hoạt
+  ảnh nên không cộng dồn thời gian.
+
+### 15.2 Ứng dụng hệ thống trong shell (2026-12-11)
+
+Shell cũ chỉ đọc `/opt/apps` nên các app hệ thống của launcher cũ (Camera,
+Gallery, Files, Music, Assistant, Wi-Fi, Recent, Phone, Messages…) biến
+mất khỏi Home. Nay `shell_scan_apps()` chèn **11 built-in** trước app cài
+thêm (`exec = "@builtin"`), đúng thứ tự launcher cũ:
+
+`Phone, Messages, Camera, Gallery, Browser, Settings, Files, Music,
+Assistant, Wi-Fi, Recent`
+
+- Built-in có sẵn trong launcher (files, gallery, music, assistant, wifi,
+  recents) được **bàn giao** bằng `fork` + `NOVA_START=<id>` →
+  `/usr/bin/nova-launcher`; launcher đọc biến này trong `main()` và mở
+  thẳng `SCR_FILES / SCR_GALLERY / SCR_MUSIC / SCR_ASSIST / SCR_WIFI /
+  SCR_RECENTS / SCR_QUICK` (chỉ khi `/opt/state/oobe_done` đã có).
+- Camera/Browser chạy binary riêng (`/usr/bin/nova-camera`,
+  `/usr/bin/nova-browser`) rồi quay lại shell như app thường.
+- Settings mở màn cài đặt của shell; Recent mở recents; Phone/Messages
+  báo toast "không khả dụng" (chưa có telephony/IM).
+- Để quay lại UI mới sau khi bàn giao, launcher có thêm dòng **Nova shell**
+  trong Settings: `nv_ui_release()` + `execl("/usr/bin/nova-shell")`.
+- Control Center: tile **Wi-Fi** mở màn Wi-Fi thật (thay toast), thêm tile
+  **Trợ lý** mở assistant; hàng Wi-Fi trong Settings cũng mở màn Wi-Fi.
+- Icon/tint bổ sung: assistant → `chip`/`0x7A5BD6`, Wi-Fi → `wifi`/
+  `0x2A8FA8`, Recent → `recents`/`0x8158C8` (khoá `"wi"` khớp cả "Wi-Fi"
+  và "wifi").
+
+

@@ -99,11 +99,35 @@ void nv_rrect(int x, int y, int w, int h, int r, uint32_t rgb);
 void nv_rrect_outline(int x, int y, int w, int h, int r, int t, uint32_t rgb);
 /* Blend a toward b; t is 0..255 (0 = a, 255 = b). */
 uint32_t nv_mix(uint32_t a, uint32_t b, int t);
+/* Text is rendered from the Roboto TrueType face (anti-aliased, real
+ * Vietnamese glyphs) when /usr/share/fonts/Roboto.ttf is available; the
+ * built-in 8x16 bitmap is the fallback.  s keeps the old bitmap scale: the
+ * bitmap cell is 16*s px and TTF is scaled to 16*s px ascent+descent, so
+ * existing layout code keeps working. */
 void nv_text(int x, int y, int s, uint32_t rgb, const char *str);
 int  nv_textw(int s, const char *str);
 void nv_text_center(int y, int s, uint32_t rgb, const char *str);
 void nv_text_right(int xr, int y, int s, uint32_t rgb, const char *str);
 void nv_backlight(int level);
+
+/* ---------- shared system status bar ----------
+ * One implementation for system and developer apps, so clock, signal,
+ * Wi-Fi and battery look the same everywhere (24 dp tall). */
+struct nv_status_info {
+	int cap;        /* battery 0..100, -1 unknown */
+	int charging;
+	int wifi;       /* a wlan0..3 interface is up */
+	int bars;       /* default-route signal 0..4 */
+};
+
+int  nv_status_height(void);
+void nv_status_collect(struct nv_status_info *si);
+/* Battery percent for display. Corrects gross fuel-gauge errors (violet QG
+ * keeps a stale SOC across quick reboots) using the relaxed OCV. */
+int  nv_batt_capacity(void);
+/* Paints the strip at the top of the logical canvas; caller owns the
+ * background it is drawn over. */
+void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
 
 /* 1 = tap(x,y), 2 = key(code in x), 3 = gesture (see nv_gesture_kind).
  * Holding a finger still starts a drag: 4 = long press(x,y), then

@@ -9,6 +9,12 @@ chạy trên runtime QEAF (ABI v6).
 - **Launcher** (`tools/launcher`): Home 2 space (dashboard/apps), Control Center,
   bàn phím ảo (Telex tiếng Việt), Settings, Files, Music + Player, Recents,
   kéo-thả dock.
+- **VQE shell** (`tools/shell`): giao diện chính chạy trên VQE (Home, Apps,
+  Control Center, Recents, Settings tiếng Việt); điều khiển Wi-Fi/BT, đèn pin,
+  xoay, âm lượng, chế độ CPU, rung, ngủ sâu, nguồn.
+- **nova-hw** (`tools/hw`): CLI điều khiển/chẩn đoán phần cứng native
+  (`status`, `torch`, `vibrate`, `battery`, `thermal`, `cpu`, `gpu`,
+  `storage`, `usb`, `sleep`, `display`).
 - **UI kit** (`tools/ui-kit`): framebuffer DRM/KMS, evdev, nhận diện cử chỉ,
   kéo-thả, capture region cho slider.
 - **QEAF runtime** (`tools/qeaf`): chạy app `.qeapp` / `.vqea` / `.vqea-run`.

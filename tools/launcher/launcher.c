@@ -24,7 +24,10 @@
 #include <arpa/inet.h>
 #include <math.h>
 #include "nova-ui.h"
+#include "nova-kb.h"
 #include "icons/nova_icons.h"
+#include "icons/nova_app_icons.h"
+#include "media/nova-media.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "vendor/stb_image_write.h"
@@ -47,6 +50,9 @@
 #define AIR_FILE    STATE_DIR "/airplane"
 #define USB_MODE_FILE STATE_DIR "/usb_mode"
 #define USB_SCRIPT  "/usr/bin/usb-mode"
+#ifndef NOVA_WALLPAPER_FILE
+#define NOVA_WALLPAPER_FILE "/usr/share/wallpapers/nova.jpg"
+#endif
 
 /* USB data modes, in the order shown by the "Use USB for" sheet */
 enum { USB_CHARGE, USB_MTP, USB_TETHER, USB_MODES };
@@ -114,6 +120,8 @@ static char url_text[128] = "about:nova";
 /* assistant input (edited through the on-screen keyboard) */
 static char ai_input[128];
 static int confirm_focus;          /* 0 reboot, 1 poweroff, 2 cancel */
+static int guest_mode;             /* started by nova-shell for one screen */
+static int guest_screen = SCR_HOME; /* screen this handoff opened */
 static int result_ok;
 static char result_msg[256];
 static char task_log[8192];
@@ -289,6 +297,56 @@ static void torch_set(int on)
 	if (!wrote) toast("Torch LED not available");
 }
 
+/* Haptic feedback through qpnp-vibrator-ldo.  The LED "brightness" node of
+ * this driver is a no-op; duration + activate is the real interface. */
+static int haptics = 1;
+static int cpu_mode = -1;   /* -1 leave kernel default, 0 balanced, 1 perf, 2 saver */
+
+static void haptic(int ms)
+{
+	if (!haptics || ms <= 0)
+		return;
+	char b[16];
+	snprintf(b, sizeof(b), "%d", ms);
+	int f = open("/sys/class/leds/vibrator/duration", O_WRONLY);
+	if (f < 0)
+		return;
+	if (write(f, b, strlen(b)) < 0) {
+		close(f);
+		return;
+	}
+	close(f);
+	f = open("/sys/class/leds/vibrator/activate", O_WRONLY);
+	if (f < 0)
+		return;
+	(void)!write(f, "1", 1);
+	close(f);
+}
+
+static void hw_write(const char *path, const char *val)
+{
+	int f = open(path, O_WRONLY);
+	if (f < 0)
+		return;
+	(void)!write(f, val, strlen(val));
+	close(f);
+}
+
+/* Powersave keeps the little cluster low; balanced uses schedutil on both
+ * clusters; performance pins the maximum OPP.  The GPU follows the same
+ * choice through devfreq. */
+static void cpu_mode_set(const char *gov)
+{
+	char p[128];
+	for (int c = 0; c < 8; c++) {
+		snprintf(p, sizeof(p),
+			 "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", c);
+		hw_write(p, gov);
+	}
+	hw_write("/sys/class/kgsl/kgsl-3d0/devfreq/governor",
+		 !strcmp(gov, "performance") ? "performance" : "msm-adreno-tz");
+}
+
 /* ---------- config ---------- */
 static void load_conf(void)
 {
@@ -383,7 +441,7 @@ static void sys_refresh(void)
 {
 	static unsigned long long cpu_total_prev, cpu_idle_prev;
 
-	si.bat_cap = nv_read_int("/sys/class/power_supply/battery/capacity", -1);
+	si.bat_cap = nv_batt_capacity();
 	si.bat_mv = nv_read_int("/sys/class/power_supply/battery/voltage_now", 0) / 1000;
 	si.bat_est = si.bat_mv > 0 ? ocv_percent(si.bat_mv) : -1;
 	si.bat_temp = nv_read_int("/sys/class/power_supply/battery/temp", 0) / 10;
@@ -888,6 +946,14 @@ static const unsigned short *icon_px(const char *name)
 	return ic_apps;
 }
 
+static int icon_find(const char *name)
+{
+	for (size_t i = 0; i < sizeof(nova_icons) / sizeof(nova_icons[0]); i++)
+		if (!strcmp(nova_icons[i].name, name))
+			return 1;
+	return 0;
+}
+
 static void icon_blit(int x, int y, const char *name, int scale, uint32_t col)
 {
 	const unsigned short *px = icon_px(name);
@@ -1099,10 +1165,42 @@ static void app_glyph(const struct vg *g, const char *name)
 	}
 }
 
+/* full-colour glossy icon from the VPEPixel app set (icons/nova_app_icons.h);
+ * nearest scaling keeps the 128 px art crisp at tile sizes */
+static const unsigned short *app_color_px(const char *name)
+{
+	for (size_t i = 0; i < sizeof(nova_app_icons) / sizeof(nova_app_icons[0]); i++)
+		if (!strcmp(nova_app_icons[i].name, name))
+			return nova_app_icons[i].px;
+	return NULL;
+}
+
+static int app_color_blit(int x, int y, int size, const char *name)
+{
+	const unsigned short *px = app_color_px(name);
+	if (!px || size < 8)
+		return 0;
+	for (int j = 0; j < size; j++) {
+		const unsigned short *srow = px + (long)j * NOVA_APP_H / size * NOVA_APP_W;
+		for (int i = 0; i < size; i++) {
+			unsigned short c = srow[(long)i * NOVA_APP_W / size];
+			if (c == NOVA_APP_KEY)
+				continue;
+			uint32_t r = ((c >> 11) & 0x1f) * 255 / 31;
+			uint32_t g = ((c >> 5) & 0x3f) * 255 / 63;
+			uint32_t b = (c & 0x1f) * 255 / 31;
+			nv_fill(x + i, y + j, 1, 1, (r << 16) | (g << 8) | b);
+		}
+	}
+	return 1;
+}
+
 /* rounded app icon: coloured tile with a vertical gradient and a smooth
- * vector glyph */
+ * vector glyph; apps with glossy VPEPixel art use that instead */
 static void app_icon(int x, int y, int size, uint32_t col, const char *name)
 {
+	if (app_color_blit(x, y, size, name))
+		return;
 	int r = size / 5;
 	int lum = (((col >> 16) & 0xff) * 299 + ((col >> 8) & 0xff) * 587 +
 		   (col & 0xff) * 114) / 1000;
@@ -1516,41 +1614,13 @@ static uint32_t battery_label(char *buf, int len)
 	return full ? NV_GREEN : low ? NV_DANGER : is_charging() ? NV_ACCENT : NV_DIM;
 }
 
-/* Status bar (24 dp): time on the left, signal/Wi-Fi/battery on the right */
+/* Status bar (24 dp): time on the left, signal/Wi-Fi/battery on the right.
+ * The strip itself is shared with the browser and QEAF apps. */
 static void status_bar(void)
 {
-	time_t t = time(NULL);
-	struct tm tm;
-	localtime_r(&t, &tm);
-	char clk[16];
-	snprintf(clk, sizeof(clk), "%02d:%02d", tm.tm_hour, tm.tm_min);
-
-	int ts = 3;
-	while (ts > 1 && 16 * ts > sb_h - dp(6))
-		ts--;
-	nv_text(margin, (sb_h - 16 * ts) / 2, ts, NV_TEXT, clk);
-
-	int cy = sb_h / 2;
-	int xr = W() - margin;
-	char pc[8];
-	if (bat_display() >= 0)
-		snprintf(pc, sizeof(pc), "%d%%%s", bat_display(),
-			 bat_estimated() ? "~" : "");
-	else
-		snprintf(pc, sizeof(pc), "--");
-	icon_battery(xr, cy - 21, bat_display(), is_charging());
-	uint32_t bcol = bat_display() >= 0 && bat_display() <= 15 ? NV_DANGER :
-		(bat_display() >= 100 || strstr(si.bat_status, "Full") ? NV_GREEN : NV_TEXT);
-	nv_text_right(xr - 96, cy - 16, 2, bcol, pc);
-
-	int wcx = xr - 96 - 76 - 32;
-	int wifi_on = wifi_avail && st_wifi;
-	icon_wifi(wcx, cy, !wifi_on ? NV_FAINT :
-		  wifi_link && wifi_ip[0] ? NV_ACCENT : NV_TEXT);
-
-	int up = strstr(si.net_state, "up") != NULL;
-	int bars = !up ? 0 : (si.net_ip[0] ? 4 : 2);
-	icon_signal(wcx - 48, cy, bars, NV_TEXT, NV_FAINT);
+	struct nv_status_info si;
+	nv_status_collect(&si);
+	nv_status_bar(&si, NV_TEXT, NV_DIM);
 }
 
 /* ---------- home screen ---------- */
@@ -1594,6 +1664,14 @@ static void media_refresh(void)
 
 static void media_cmd(const char *cmd)
 {
+	if (!cmd || !cmd[0])
+		return;
+	/* the session daemon routes this to whichever app owns the active
+	 * session; fall back to the control file when it is not running */
+	if (nv_media_send_cmd("active", cmd) == 0) {
+		toast("Media command sent");
+		return;
+	}
 	mkdir(STATE_DIR, 0755);
 	FILE *f = fopen(media_ctl_file, "a");
 	if (f) {
@@ -1719,9 +1797,161 @@ static void draw_media(int x, int y, int w, int h)
 	nv_text_right(x + w - dp(8), m.ctrl_y + dp(2), 2, NV_DIM, tm);
 }
 
-/* dark blue-violet wallpaper with two diagonal glow streaks */
+/* Blend a colour over the scanout rect; nv_fill has no alpha channel. */
+static void tint_rect(int x, int y, int w, int h, uint32_t rgb, int a)
+{
+	const struct nv_fb *f = nv_fb();
+	if (!f || !f->mem || a <= 0 || w <= 0 || h <= 0)
+		return;
+	int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+	int x1 = x + w > W() ? W() : x + w;
+	int y1 = y + h > H() ? H() : y + h;
+	if (x0 >= x1 || y0 >= y1)
+		return;
+	int r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+	int ia = 255 - a;
+	for (int yy = y0; yy < y1; yy++) {
+		if (f->rgb565) {
+			uint16_t *row = (uint16_t *)(f->mem + (size_t)yy * f->stride);
+			for (int xx = x0; xx < x1; xx++) {
+				uint16_t v = row[xx];
+				int sr = ((v >> 11) & 31) * 255 / 31;
+				int sg = ((v >> 5) & 63) * 255 / 63;
+				int sb = (v & 31) * 255 / 31;
+				row[xx] = (uint16_t)((((sr * ia + r * a) / 255) >> 3) << 11 |
+						     (((sg * ia + g * a) / 255) >> 2) << 5 |
+						     (((sb * ia + b * a) / 255) >> 3));
+			}
+		} else {
+			uint32_t *row = (uint32_t *)(f->mem + (size_t)yy * f->stride);
+			for (int xx = x0; xx < x1; xx++) {
+				uint32_t v = row[xx];
+				int sr = (v >> 16) & 255, sg = (v >> 8) & 255, sb = v & 255;
+				row[xx] = ((uint32_t)((sr * ia + r * a) / 255) << 16) |
+					  ((uint32_t)((sg * ia + g * a) / 255) << 8) |
+					  (uint32_t)((sb * ia + b * a) / 255);
+			}
+		}
+	}
+}
+
+static uint8_t *wall_rgb;
+static int wall_w, wall_h, wall_tried;
+
+/* /opt/state/wallpaper.jpg overrides the built-in photo wallpaper. */
+static void wall_load(void)
+{
+	if (wall_tried)
+		return;
+	wall_tried = 1;
+	const char *paths[] = { STATE_DIR "/wallpaper.jpg", NOVA_WALLPAPER_FILE };
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		int n = 0;
+		wall_rgb = stbi_load(paths[i], &wall_w, &wall_h, &n, 3);
+		if (wall_rgb && wall_w > 0 && wall_h > 0)
+			return;
+		stbi_image_free(wall_rgb);
+		wall_rgb = NULL;
+	}
+}
+
+/* Photo wallpaper, centre-cropped to cover; the fallback is the procedural
+ * teal/blue gradient used before the wallpaper was available. The composed
+ * (cropped + tinted) image is cached so a redraw is a row copy instead of a
+ * scaled blit followed by two full-frame blends. */
+static uint32_t *wall_cmp;
+static int wall_cmp_w, wall_cmp_h, wall_cmp_dark = -1;
+
+static inline uint32_t mix_px(uint32_t dst, int r, int g, int b, int a)
+{
+	int ia = 255 - a;
+	int dr = (dst >> 16) & 255, dg = (dst >> 8) & 255, db = dst & 255;
+	return ((uint32_t)((r * a + dr * ia) / 255) << 16) |
+	       ((uint32_t)((g * a + dg * ia) / 255) << 8) |
+	       (uint32_t)((b * a + db * ia) / 255);
+}
+
+static void wall_compose(void)
+{
+	int w = W(), h = H(), dark = nv_theme_is_dark();
+	if (wall_cmp && wall_cmp_w == w && wall_cmp_h == h &&
+	    wall_cmp_dark == dark)
+		return;
+
+	uint32_t *buf = (uint32_t *)malloc((size_t)w * h * 4);
+	if (!buf)
+		return;
+
+	int cw = wall_w, ch = wall_h;
+	long sa = (long)wall_w * h, ta = (long)w * wall_h;
+	if (sa > ta)
+		cw = (int)((long)wall_h * w / h);
+	else
+		ch = (int)((long)wall_w * h / w);
+	int cx = (wall_w - cw) / 2, cy = (wall_h - ch) / 2;
+	int strip = nv_status_height() + dp(4);
+
+	for (int y = 0; y < h; y++) {
+		const uint8_t *srow = wall_rgb +
+			(size_t)(cy + (long)y * ch / h) * (size_t)wall_w * 3;
+		uint32_t *orow = buf + (size_t)y * w;
+		int in_strip = y < strip;
+		for (int x = 0; x < w; x++) {
+			const uint8_t *p = srow +
+				(size_t)(cx + (long)x * cw / w) * 3;
+			uint32_t v = ((uint32_t)p[0] << 16) |
+				     ((uint32_t)p[1] << 8) | p[2];
+			if (dark) {
+				v = mix_px(v, 0, 0, 0, 24);
+				if (in_strip) v = mix_px(v, 0, 0, 0, 36);
+			} else {
+				v = mix_px(v, 255, 255, 255, 130);
+				if (in_strip) v = mix_px(v, 0xf4, 0xf7, 0xfb, 90);
+			}
+			orow[x] = v;
+		}
+	}
+
+	free(wall_cmp);
+	wall_cmp = buf;
+	wall_cmp_w = w;
+	wall_cmp_h = h;
+	wall_cmp_dark = dark;
+}
+
 static void wallpaper(void)
 {
+	wall_load();
+	if (wall_rgb) {
+		wall_compose();
+		const struct nv_fb *f = nv_fb();
+		if (wall_cmp && f && f->mem && !f->rgb565) {
+			int w = W(), h = H();
+			for (int y = 0; y < h; y++)
+				memcpy(f->mem + (size_t)y * f->stride,
+				       wall_cmp + (size_t)y * w, (size_t)w * 4);
+			return;
+		}
+
+		int w = W(), h = H();
+		int cw = wall_w, ch = wall_h;
+		long sa = (long)wall_w * h, ta = (long)w * wall_h;
+		if (sa > ta)
+			cw = (int)((long)wall_h * w / h);
+		else
+			ch = (int)((long)wall_w * h / w);
+		int cx = (wall_w - cw) / 2, cy = (wall_h - ch) / 2;
+		nv_blit_rgb(0, 0, w, h, wall_rgb, wall_w, wall_h, cx, cy, cw, ch);
+		if (nv_theme_is_dark()) {
+			tint_rect(0, 0, w, h, 0x000000, 24);
+			tint_rect(0, 0, w, nv_status_height() + dp(4), 0x000000, 36);
+		} else {
+			tint_rect(0, 0, w, h, 0xffffff, 130);
+			tint_rect(0, 0, w, nv_status_height() + dp(4), 0xf4f7fb, 90);
+		}
+		return;
+	}
+
 	int dark = nv_theme_is_dark();
 	uint32_t top = dark ? 0x0c1115 : 0xf8fafb;
 	uint32_t bot = dark ? 0x131b21 : 0xe7edf0;
@@ -2147,6 +2377,7 @@ struct set_item {
 
 static const struct set_item settings_items[] = {
 	{ "about",     "About device",    "chip",      NV_PURPLE },
+	{ "shell",     "Nova shell",      "apps",      NV_CYAN },
 	{ "update",    "Software update", "store",     NV_BLUE },
 	{ "storage",   "Storage",         "files",     NV_ORANGE },
 	{ "language",  "Language",        "browser",   NV_CYAN },
@@ -2157,6 +2388,7 @@ static const struct set_item settings_items[] = {
 	{ "mobile",    "Mobile network",  "signal",    NV_GREEN },
 	{ "hotspot",   "Hotspot",         "hotspot",   NV_CYAN },
 	{ "battery",   "Battery",         "battery",   NV_GREEN },
+	{ "perf",      "Performance",     "bolt",      NV_ORANGE },
 };
 
 static int set_item;
@@ -2180,182 +2412,40 @@ static int kb_shift;
 static int kb_page;      /* 0 letters, 1 numbers */
 static int kb_mode;      /* 0 apps filter, 1 Wi-Fi, 2 URL, 3 clock, 4 AI, 5 IME */
 static int kb_vi;        /* Vietnamese Telex input */
-static int tl_active;    /* composing the last word in Telex */
-static int tl_start;     /* where the composed word starts in kb_text */
-static char tl_raw[48];  /* raw Telex keystrokes of that word */
+static struct kb_telex tl;   /* composing the last word in Telex */
 static int ime_fd = -1;   /* system IME socket (/run/nova-ime.sock) */
 static int ime_client = -1;
 
 static void wifi_commit(void);
 
-enum { K_CHAR, K_SHIFT, K_BACK, K_PAGE, K_GLOBE, K_SPACE, K_ENTER, K_EMOJI, K_LANG };
-
-struct kb_key {
-	const char *label;
-	int halves;      /* width in half-key units (2 = one key) */
-	int code;
-	const char *shift;   /* symbol printed above a letter key */
-};
-
-struct kb_row {
-	const struct kb_key *keys;
-	int n;
-	int indent;      /* half units */
-};
-
-static const struct kb_key kb_abc1[] = {
-	{ "q", 2, K_CHAR, "1" }, { "w", 2, K_CHAR, "2" }, { "e", 2, K_CHAR, "3" },
-	{ "r", 2, K_CHAR, "4" }, { "t", 2, K_CHAR, "5" }, { "y", 2, K_CHAR, "6" },
-	{ "u", 2, K_CHAR, "7" }, { "i", 2, K_CHAR, "8" }, { "o", 2, K_CHAR, "9" },
-	{ "p", 2, K_CHAR, "0" },
-};
-static const struct kb_key kb_abc2[] = {
-	{ "a", 2, K_CHAR, "-" }, { "s", 2, K_CHAR, "/" }, { "d", 2, K_CHAR, ":" },
-	{ "f", 2, K_CHAR, ";" }, { "g", 2, K_CHAR, "(" }, { "h", 2, K_CHAR, ")" },
-	{ "j", 2, K_CHAR, "$" }, { "k", 2, K_CHAR, "&" }, { "l", 2, K_CHAR, "\"" },
-};
-static const struct kb_key kb_abc3[] = {
-	{ "shift", 3, K_SHIFT }, { "z", 2, K_CHAR, "@" }, { "x", 2, K_CHAR, "." },
-	{ "c", 2, K_CHAR, "#" }, { "v", 2, K_CHAR, "~" }, { "b", 2, K_CHAR, "?" },
-	{ "n", 2, K_CHAR, "!" }, { "m", 2, K_CHAR, "+" }, { "backspace", 3, K_BACK },
-};
-static const struct kb_key kb_abc4[] = {
-	{ "123", 3, K_PAGE }, { "VI", 2, K_LANG }, { ",", 2, K_CHAR },
-	{ "", 8, K_SPACE }, { ".", 2, K_CHAR }, { "enter", 3, K_ENTER },
-};
-static const struct kb_row kb_abc[] = {
-	{ kb_abc1, 10, 0 }, { kb_abc2, 9, 1 }, { kb_abc3, 9, 0 }, { kb_abc4, 6, 0 },
-};
-
-static const struct kb_key kb_num1[] = {
-	{ "1", 2, K_CHAR }, { "2", 2, K_CHAR }, { "3", 2, K_CHAR }, { "4", 2, K_CHAR },
-	{ "5", 2, K_CHAR }, { "6", 2, K_CHAR }, { "7", 2, K_CHAR }, { "8", 2, K_CHAR },
-	{ "9", 2, K_CHAR }, { "0", 2, K_CHAR },
-};
-static const struct kb_key kb_num2[] = {
-	{ "-", 2, K_CHAR }, { "/", 2, K_CHAR }, { ":", 2, K_CHAR }, { ";", 2, K_CHAR },
-	{ "(", 2, K_CHAR }, { ")", 2, K_CHAR }, { "$", 2, K_CHAR }, { "&", 2, K_CHAR },
-	{ "@", 2, K_CHAR },
-};
-static const struct kb_key kb_num3[] = {
-	{ "ABC", 3, K_PAGE }, { ".", 2, K_CHAR }, { ",", 2, K_CHAR },
-	{ "?", 2, K_CHAR }, { "!", 2, K_CHAR }, { "'", 2, K_CHAR },
-	{ "\"", 2, K_CHAR }, { "%", 2, K_CHAR }, { "backspace", 3, K_BACK },
-};
-static const struct kb_key kb_num4[] = {
-	{ "ABC", 3, K_PAGE }, { "gallery", 2, K_EMOJI }, { ",", 2, K_CHAR },
-	{ "", 8, K_SPACE }, { ".", 2, K_CHAR }, { "enter", 3, K_ENTER },
-};
-static const struct kb_row kb_num[] = {
-	{ kb_num1, 10, 0 }, { kb_num2, 9, 1 }, { kb_num3, 9, 0 }, { kb_num4, 6, 0 },
-};
-
-struct kb_geo {
-	int y, h;
-	int tool_y, tool_h;
-	int row_y0, key_h, row_gap;
-	int gap, kbm, half;
-};
+/* Key grid and Telex live in nova-kb.c so the browser uses the same keys. */
+static int kb_icon(int x, int y, int w, int h, const char *name, uint32_t fg,
+                   uint32_t bg)
+{
+    (void)bg;
+    if(!icon_find(name)) return 0;
+    icon_center(x, y, w, h, name, fg);
+    return 1;
+}
 
 static void kb_geo(struct kb_geo *g)
 {
-	g->kbm = dp(4);
-	g->gap = dp(3);
-	g->tool_h = dp(36);
-	g->key_h = dp(50);      /* ~792 px total: about 34% of the screen */
-	g->row_gap = dp(4);
-	g->h = dp(4) + g->tool_h + dp(6) + 4 * g->key_h + 3 * g->row_gap + dp(6);
-	g->y = H() - ind_h - g->h;
-	g->tool_y = g->y + dp(4);
-	g->row_y0 = g->tool_y + g->tool_h + dp(6);
-	g->half = (W() - 2 * g->kbm + g->gap) / 20;
+    kb_layout(kb_page, ind_h, 1, g);
 }
 
 static void kb_key_rect(const struct kb_geo *g, int row, int idx,
-			int *x, int *y, int *w, int *h)
+                        int *x, int *y, int *w, int *h)
 {
-	const struct kb_row *rows = kb_page ? kb_num : kb_abc;
-	const struct kb_row *r = &rows[row];
-	int hx = g->kbm + r->indent * g->half;
-	for (int i = 0; i < idx; i++)
-		hx += r->keys[i].halves * g->half;
-	*x = hx;
-	*w = r->keys[idx].halves * g->half - g->gap;
-	*y = g->row_y0 + row * (g->key_h + g->row_gap);
-	*h = g->key_h;
+    kb_key_box(g, kb_page, row, idx, x, y, w, h);
 }
 
 static void draw_keyboard(void)
 {
-	struct kb_geo g;
-	kb_geo(&g);
-	uint32_t kb_key = NV_PANEL2, kb_mod = NV_PANEL;
-	nv_fill(0, g.y, W(), g.h, NV_BG);
-
-	/* toolbar: search, GIF, sticker, emoji, settings, clipboard, mic */
-	static const char *toolicon[7] = { "search", "play", "gallery", "apps",
-					  "settings", "files", "mic" };
-	int slot = (W() - 2 * g.kbm) / 7;
-	int td = dp(28);
-	for (int i = 0; i < 7; i++) {
-		int cx = g.kbm + slot / 2 + i * slot;
-		int cy = g.tool_y + g.tool_h / 2;
-		disc(cx, cy, td / 2, NV_PANEL);
-		icon_center(cx - td / 2, cy - td / 2, td, td, toolicon[i], NV_DIM);
-	}
-
-	const struct kb_row *rows = kb_page ? kb_num : kb_abc;
-	for (int r = 0; r < 4; r++)
-		for (int i = 0; i < rows[r].n; i++) {
-			const struct kb_key *k = &rows[r].keys[i];
-			int x, y, w, h;
-			kb_key_rect(&g, r, i, &x, &y, &w, &h);
-			uint32_t bg = kb_key, fg = NV_TEXT;
-			if (k->code == K_ENTER) {
-				/* accent key with a soft glow */
-				rrect(x - 3, y - 3, w + 6, h + 6, dp(9),
-				      nv_mix(NV_ACCENT, NV_BG, 190));
-				rrect(x - 1, y - 1, w + 2, h + 2, dp(8),
-				      nv_mix(NV_ACCENT, NV_BG, 120));
-				bg = NV_ACCENT;
-				fg = NV_ON_ACCENT;
-			} else if (k->code != K_CHAR) {
-				bg = kb_mod;
-			}
-			if ((k->code == K_SHIFT && kb_shift) ||
-			    (k->code == K_PAGE && kb_page) ||
-			    (k->code == K_LANG && kb_vi)) {
-				bg = NV_ACCENT_SOFT;
-				fg = NV_ACCENT;
-			}
-			rrect(x, y, w, h, dp(7), bg);
-			/* inner glow: slightly lit top edge */
-			nv_fill(x + dp(7), y + 2, w - 2 * dp(7), 2,
-				lerp_color(bg, NV_TEXT, 8, 100));
-			if (k->code == K_CHAR) {
-				char lb[2] = { k->label[0], 0 };
-				if (lb[0] >= 'a' && lb[0] <= 'z' && kb_shift)
-					lb[0] -= 32;
-				if (k->shift) {
-					/* number/symbol above, letter below */
-					nv_text(x + (w - 8) / 2, y + dp(6), 1, NV_DIM, k->shift);
-					nv_text(x + (w - 24) / 2, y + dp(20), 3, fg, lb);
-				} else {
-					nv_text(x + (w - 24) / 2, y + (h - 48) / 2, 3, fg, lb);
-				}
-			} else if (k->code == K_PAGE) {
-				nv_text(x + (w - nv_textw(2, k->label)) / 2,
-					y + (h - 32) / 2, 2, fg, k->label);
-			} else if (k->code == K_LANG) {
-				const char *lbl = kb_vi ? "VI" : "EN";
-				nv_text(x + (w - nv_textw(2, lbl)) / 2,
-					y + (h - 32) / 2, 2, fg, lbl);
-			} else if (k->code == K_SPACE) {
-				icon_center(x, y, w, h, "mic", NV_FAINT);
-			} else {
-				icon_center(x, y, w, h, k->label, fg);
-			}
-		}
+    struct kb_geo g;
+    kb_geo(&g);
+    nv_fill(0, g.y, W(), g.h, NV_BG);
+    kb_draw_toolbar(&g, kb_icon);
+    kb_draw(&g, kb_page, kb_shift, kb_vi, kb_icon);
 }
 
 static void kb_insert(const char *s)
@@ -2368,325 +2458,20 @@ static void kb_insert(const char *s)
 	kb_text[kb_len] = 0;
 }
 
-/* ---------- Vietnamese input: Telex ----------
- * Raw keystrokes of the current word are kept in tl_raw and re-evaluated on
- * every key, so backspace just drops a keystroke and replays. The last word
- * already in the field is seeded so a word can be continued. */
-enum { TL_ACUTE = 1, TL_GRAVE, TL_HOOK, TL_TILDE, TL_DOT };
-enum { VM_NONE, VM_BREVE, VM_CIRC, VM_HORN, VM_STROKE };
-
-struct tl_letter { unsigned char base, mod, tone, upper; };
-
-static const unsigned short vn_lower[12][6] = {
-	{0x0061,0x00E1,0x00E0,0x1EA3,0x00E3,0x1EA1},
-	{0x0103,0x1EAF,0x1EB1,0x1EB3,0x1EB5,0x1EB7},
-	{0x00E2,0x1EA5,0x1EA7,0x1EA9,0x1EAB,0x1EAD},
-	{0x0065,0x00E9,0x00E8,0x1EBB,0x1EBD,0x1EB9},
-	{0x00EA,0x1EBF,0x1EC1,0x1EC3,0x1EC5,0x1EC7},
-	{0x0069,0x00ED,0x00EC,0x1EC9,0x0129,0x1ECB},
-	{0x006F,0x00F3,0x00F2,0x1ECF,0x00F5,0x1ECD},
-	{0x00F4,0x1ED1,0x1ED3,0x1ED5,0x1ED7,0x1ED9},
-	{0x01A1,0x1EDB,0x1EDD,0x1EDF,0x1EE1,0x1EE3},
-	{0x0075,0x00FA,0x00F9,0x1EE7,0x0169,0x1EE5},
-	{0x01B0,0x1EE9,0x1EEB,0x1EED,0x1EEF,0x1EF1},
-	{0x0079,0x00FD,0x1EF3,0x1EF5,0x1EF7,0x1EF9},
-};
-static const unsigned short vn_upper[12][6] = {
-	{0x0041,0x00C1,0x00C0,0x1EA2,0x00C3,0x1EA0},
-	{0x0102,0x1EAE,0x1EB0,0x1EB2,0x1EB4,0x1EB6},
-	{0x00C2,0x1EA4,0x1EA6,0x1EA8,0x1EAA,0x1EAC},
-	{0x0045,0x00C9,0x00C8,0x1EBA,0x1EBC,0x1EB8},
-	{0x00CA,0x1EBE,0x1EC0,0x1EC2,0x1EC4,0x1EC6},
-	{0x0049,0x00CD,0x00CC,0x1EC8,0x0128,0x1ECA},
-	{0x004F,0x00D3,0x00D2,0x1ECE,0x00D5,0x1ECC},
-	{0x00D4,0x1ED0,0x1ED2,0x1ED4,0x1ED6,0x1ED8},
-	{0x01A0,0x1EDA,0x1EDC,0x1EDE,0x1EE0,0x1EE2},
-	{0x0055,0x00DA,0x00D9,0x1EE6,0x0168,0x1EE4},
-	{0x01AF,0x1EE8,0x1EEA,0x1EEC,0x1EEE,0x1EF0},
-	{0x0059,0x00DD,0x1EF2,0x1EF4,0x1EF6,0x1EF8},
-};
-
-static int tl_vowel(char c)
-{
-	return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y';
-}
-
-static int vn_row(int base, int mod)
-{
-	switch (base) {
-	case 'a': return mod == VM_BREVE ? 1 : mod == VM_CIRC ? 2 : 0;
-	case 'e': return mod == VM_CIRC ? 4 : 3;
-	case 'i': return 5;
-	case 'o': return mod == VM_CIRC ? 7 : mod == VM_HORN ? 8 : 6;
-	case 'u': return mod == VM_HORN ? 10 : 9;
-	case 'y': return 11;
-	}
-	return -1;
-}
-
-static int utf8_put(unsigned cp, char *o)
-{
-	if (cp < 0x80) {
-		o[0] = (char)cp;
-		return 1;
-	}
-	if (cp < 0x800) {
-		o[0] = (char)(0xC0 | (cp >> 6));
-		o[1] = (char)(0x80 | (cp & 0x3F));
-		return 2;
-	}
-	o[0] = (char)(0xE0 | (cp >> 12));
-	o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-	o[2] = (char)(0x80 | (cp & 0x3F));
-	return 3;
-}
-
-static int tl_tone_target(const struct tl_letter *L, int n)
-{
-	int start = 0;
-	if (n >= 3 && L[0].base == 'q' && L[0].mod == VM_NONE &&
-	    L[1].base == 'u' && L[1].mod == VM_NONE && tl_vowel((char)L[2].base))
-		start = 2;   /* qu- onset */
-	else if (n >= 3 && L[0].base == 'g' && L[0].mod == VM_NONE &&
-		 L[1].base == 'i' && L[1].mod == VM_NONE &&
-		 tl_vowel((char)L[2].base))
-		start = 2;   /* gi- onset */
-	int last = -1;
-	for (int i = start; i < n; i++)
-		if (tl_vowel((char)L[i].base))
-			last = i;
-	if (last < 0)
-		return -1;
-	int rs = last;
-	while (rs > start && tl_vowel((char)L[rs - 1].base))
-		rs--;
-	for (int i = last; i >= rs; i--)
-		if (L[i].mod == VM_BREVE || L[i].mod == VM_CIRC ||
-		    L[i].mod == VM_HORN)
-			return i;   /* ấ, ề, ướ...: tone on the modified vowel */
-	int len = last - rs + 1;
-	if (len >= 3)
-		return rs + len / 2;                  /* oai -> a */
-	if (len == 2)
-		return (last < n - 1) ? last : rs;    /* hoàn vs hòa */
-	return rs;
-}
-
-static void tl_append(struct tl_letter *L, int *np, char base, int upper)
-{
-	L[*np].base = (unsigned char)base;
-	L[*np].mod = VM_NONE;
-	L[*np].tone = 0;
-	L[*np].upper = (unsigned char)upper;
-	(*np)++;
-}
-
-static void tl_step(struct tl_letter *L, int *np, char rawc, char prev)
-{
-	int key = (rawc >= 'A' && rawc <= 'Z') ? rawc + 32 : rawc;
-	int upper = rawc >= 'A' && rawc <= 'Z';
-	int n = *np;
-
-	if (key == 's' || key == 'f' || key == 'r' || key == 'x' || key == 'j') {
-		int want = key == 's' ? TL_ACUTE : key == 'f' ? TL_GRAVE :
-			   key == 'r' ? TL_HOOK : key == 'x' ? TL_TILDE : TL_DOT;
-		if (prev == key) {
-			/* doubled tone key: drop the tone, type the letter */
-			for (int i = 0; i < n; i++)
-				L[i].tone = 0;
-			tl_append(L, &n, (char)key, upper);
-			*np = n;
-			return;
-		}
-		int has = 0;
-		for (int i = 0; i < n; i++)
-			if (tl_vowel((char)L[i].base))
-				has = 1;
-		if (!has) {
-			tl_append(L, &n, (char)key, upper);
-			*np = n;
-			return;
-		}
-		int t = tl_tone_target(L, n);
-		if (t >= 0)
-			L[t].tone = (unsigned char)want;
-		*np = n;
-		return;
-	}
-	if (key == 'z') {
-		int had = 0;
-		for (int i = 0; i < n; i++)
-			if (L[i].tone) {
-				L[i].tone = 0;
-				had = 1;
-			}
-		if (!had)
-			tl_append(L, &n, 'z', upper);
-		*np = n;
-		return;
-	}
-	if (key == 'w') {
-		if (n > 0) {
-			struct tl_letter *l = &L[n - 1];
-			if (l->base == 'a' && l->mod == VM_NONE) {
-				l->mod = VM_BREVE;
-				return;
-			}
-			if (l->base == 'a' && l->mod == VM_BREVE) {
-				tl_append(L, &n, 'w', upper);
-				*np = n;
-				return;
-			}
-			if (l->base == 'o' && l->mod == VM_NONE) {
-				l->mod = VM_HORN;
-				if (n > 1 && L[n - 2].base == 'u' &&
-				    L[n - 2].mod == VM_NONE)
-					L[n - 2].mod = VM_HORN;  /* uow -> ươ */
-				return;
-			}
-			if (l->base == 'o' && l->mod == VM_HORN) {
-				tl_append(L, &n, 'w', upper);
-				*np = n;
-				return;
-			}
-			if (l->base == 'u' && l->mod == VM_NONE) {
-				l->mod = VM_HORN;
-				return;
-			}
-			if (l->base == 'u' && l->mod == VM_HORN) {
-				tl_append(L, &n, 'w', upper);
-				*np = n;
-				return;
-			}
-		}
-		tl_append(L, &n, 'u', upper);
-		L[n - 1].mod = VM_HORN;      /* w alone -> ư */
-		*np = n;
-		return;
-	}
-	if ((key == 'a' || key == 'e' || key == 'o') && n > 0) {
-		struct tl_letter *l = &L[n - 1];
-		if (l->base == key && l->tone == 0 && l->mod == VM_NONE) {
-			l->mod = VM_CIRC;        /* aa, ee, oo */
-			return;
-		}
-	}
-	if (key == 'd' && n > 0) {
-		struct tl_letter *l = &L[n - 1];
-		if (l->base == 'd' && l->mod == VM_NONE) {
-			l->mod = VM_STROKE;      /* dd */
-			return;
-		}
-	}
-	tl_append(L, &n, (char)key, upper);
-	*np = n;
-}
-
-static void tl_eval(const char *raw, struct tl_letter *L, int *np)
-{
-	int n = 0;
-	char prev = 0;
-	for (const char *p = raw; *p; p++) {
-		tl_step(L, &n, *p, prev);
-		prev = (*p >= 'A' && *p <= 'Z') ? (char)(*p + 32) : *p;
-	}
-	*np = n;
-}
-
-static void tl_render(const struct tl_letter *L, int n, char *out, int cap)
-{
-	int o = 0;
-	for (int i = 0; i < n && o + 4 < cap; i++) {
-		unsigned cp;
-		int r = L[i].base == 'd' && L[i].mod == VM_STROKE ? -2 :
-			vn_row(L[i].base, L[i].mod);
-		if (r == -2) {
-			cp = L[i].upper ? 0x0110 : 0x0111;
-		} else if (r >= 0) {
-			cp = (L[i].upper ? vn_upper : vn_lower)[r][L[i].tone];
-		} else {
-			out[o++] = (char)(L[i].upper ? L[i].base - 32 : L[i].base);
-			continue;
-		}
-		o += utf8_put(cp, out + o);
-	}
-	out[o] = 0;
-}
-
-static void tl_apply(void)
-{
-	struct tl_letter L[48];
-	int n;
-	tl_eval(tl_raw, L, &n);
-	char buf[192];
-	int bl;
-	tl_render(L, n, buf, sizeof(buf));
-	bl = (int)strlen(buf);
-	kb_len = tl_start;
-	if (bl > (int)sizeof(kb_text) - 1 - kb_len)
-		bl = (int)sizeof(kb_text) - 1 - kb_len;
-	if (bl > 0) {
-		memcpy(kb_text + kb_len, buf, (size_t)bl);
-		kb_len += bl;
-	}
-	kb_text[kb_len] = 0;
-}
-
+/* ---------- Vietnamese input: Telex (nova-kb.c) ---------- */
 static void tl_end(void)
 {
-	tl_active = 0;
-	tl_raw[0] = 0;
+    kb_telex_end(&tl);
 }
 
 static void tl_key(char c)
 {
-	if (!tl_active) {
-		tl_active = 1;
-		tl_start = kb_len;
-		tl_raw[0] = 0;
-		int s = kb_len;
-		while (s > 0 && kb_len - s < 31) {
-			unsigned char pc = (unsigned char)kb_text[s - 1] | 32;
-			if (pc < 'a' || pc > 'z')
-				break;
-			s--;
-		}
-		if (s < kb_len) {
-			memcpy(tl_raw, kb_text + s, (size_t)(kb_len - s));
-			tl_raw[kb_len - s] = 0;
-			tl_start = s;
-		}
-	}
-	int rl = (int)strlen(tl_raw);
-	if (rl >= (int)sizeof(tl_raw) - 1)
-		return;
-	tl_raw[rl] = c;
-	tl_raw[rl + 1] = 0;
-	tl_apply();
+    kb_telex_key(&tl, kb_text, &kb_len, (int)sizeof(kb_text), c);
 }
 
 static void tl_backspace(void)
 {
-	if (tl_active) {
-		int rl = (int)strlen(tl_raw);
-		if (rl > 0) {
-			tl_raw[rl - 1] = 0;
-			if (tl_raw[0]) {
-				tl_apply();
-			} else {
-				kb_len = tl_start;
-				kb_text[kb_len] = 0;
-				tl_active = 0;
-			}
-		}
-		return;
-	}
-	if (kb_len > 0) {
-		do {
-			kb_len--;
-		} while (kb_len > 0 && ((unsigned char)kb_text[kb_len] & 0xC0) == 0x80);
-		kb_text[kb_len] = 0;
-	}
+    kb_telex_backspace(&tl, kb_text, &kb_len, (int)sizeof(kb_text));
 }
 
 static void ime_finish(int ok);
@@ -2766,42 +2551,25 @@ static void ime_poll(void)
 
 static void kb_tap(int x, int y)
 {
-	struct kb_geo g;
-	kb_geo(&g);
-	int pw = (W() - 2 * g.kbm) / 7;
-	if (y >= g.tool_y && y < g.tool_y + g.tool_h) {
-		for (int i = 0; i < 7; i++) {
-			int cx = g.kbm + pw / 2 + i * pw;
-			int dx = x - cx, dy = y - (g.tool_y + g.tool_h / 2);
-			if (dx * dx + dy * dy > dp(19) * dp(19))
-				continue;
-			if (i == 0)
-				space = 1;             /* search */
-			else if (i == 1)
-				toast("No GIF support");
-			else if (i == 2)
-				toast("No stickers");
-			else if (i == 3)
-				toast("No emoji font");
-			else if (i == 4)
-				screen = SCR_SETTINGS;  /* settings */
-			else if (i == 5)
-				toast("Clipboard is empty");
-			else
-				toast("No microphone input");
-			need_redraw = 1;
-			return;
-		}
-	}
-	const struct kb_row *rows = kb_page ? kb_num : kb_abc;
-	for (int r = 0; r < 4; r++)
-		for (int i = 0; i < rows[r].n; i++) {
-			const struct kb_key *k = &rows[r].keys[i];
-			int kx, ky, kw, kh;
-			kb_key_rect(&g, r, i, &kx, &ky, &kw, &kh);
-			if (x < kx || x >= kx + kw || y < ky || y >= ky + kh)
-				continue;
-			switch (k->code) {
+    haptic(8);
+    struct kb_geo g;
+    kb_geo(&g);
+    int tool = kb_tool_hit(&g, x, y);
+    if (tool >= 0) {
+        if (tool == 0) space = 1;
+        else if (tool == 1) toast("No GIF support");
+        else if (tool == 2) toast("No stickers");
+        else if (tool == 3) toast("No emoji font");
+        else if (tool == 4) screen = SCR_SETTINGS;
+        else if (tool == 5) toast("Clipboard is empty");
+        else toast("No microphone input");
+        need_redraw = 1;
+        return;
+    }
+    const struct kb_key *k = kb_hit(&g, kb_page, x, y);
+    if (!k)
+        return;
+    switch (k->code) {
 			case K_CHAR: {
 				char lb[2] = { k->label[0], 0 };
 				if (lb[0] >= 'a' && lb[0] <= 'z' && kb_shift) {
@@ -2871,9 +2639,8 @@ static void kb_tap(int x, int y)
 					kb_close();
 				break;
 			}
-			need_redraw = 1;
-			return;
-		}
+	need_redraw = 1;
+	return;
 }
 
 /* ---------- Wi-Fi: network chooser ----------
@@ -3563,7 +3330,8 @@ static void draw_home(void)
 
 static void draw_busy(int tick)
 {
-	nv_fill(0, 0, W(), H(), NV_BG);
+	wallpaper();
+	tint_rect(0, 0, W(), H(), 0x000000, 80);
 	status_bar();
 	const char *t = task_type == TASK_INSTALL ? "Installing app" :
 			task_type == TASK_SCAN ? "Scanning Wi-Fi networks" :
@@ -3802,7 +3570,7 @@ static void draw_result(void)
 
 static void draw_lock(void)
 {
-	nv_fill(0, 0, W(), H(), NV_BG);
+	wallpaper();
 
 	time_t t = time(NULL);
 	struct tm tm;
@@ -5140,6 +4908,10 @@ static int music_pos;
 static int music_base;      /* position when playback (re)started */
 static int music_t0;        /* time when it started */
 static int music_off;
+static int music_shuffle;
+/* nova-media producer: the built-in player owns a media session; system UI
+ * commands arrive through this client and are applied in media_poll(). */
+static struct nv_media *music_sess;
 
 static int wav_duration(const char *path)
 {
@@ -5271,6 +5043,29 @@ static void music_publish(void)
 	if (track_sel < 0 || track_sel >= ntracks)
 		return;
 	struct track *t = &tracks[track_sel];
+	int ok = 0;
+	if (!music_sess)
+		music_sess = nv_media_open("music");
+	if (music_sess) {
+		ok = nv_media_meta(music_sess, "title", t->title) == 0 &&
+		     nv_media_meta(music_sess, "artist", t->artist) == 0 &&
+		     nv_media_num(music_sess, "dur", (long)t->dur * 1000) == 0 &&
+		     nv_media_actions(music_sess,
+				      NV_MEDIA_ACT_PLAY | NV_MEDIA_ACT_PAUSE |
+					      NV_MEDIA_ACT_NEXT | NV_MEDIA_ACT_PREV |
+					      NV_MEDIA_ACT_SEEK | NV_MEDIA_ACT_CUSTOM) == 0 &&
+		     nv_media_custom(music_sess, "shuffle",
+				     music_shuffle ? "Shuffle on" : "Shuffle off") == 0 &&
+		     nv_media_state(music_sess, music_playing,
+				    (long)music_pos * 1000, 0) == 0;
+		if (!ok) {
+			nv_media_close(music_sess);
+			music_sess = NULL;
+		}
+	}
+	if (ok)
+		return;
+	/* daemon absent: keep the legacy state file the widget already reads */
 	mkdir(STATE_DIR, 0755);
 	FILE *f = fopen(STATE_DIR "/media", "w");
 	if (!f)
@@ -5288,6 +5083,28 @@ static void music_pos_now(void)
 	if (tracks[track_sel].dur > 0 && p >= tracks[track_sel].dur)
 		p = tracks[track_sel].dur;
 	music_pos = p;
+}
+
+static void music_seek(int ms)
+{
+	if (track_sel < 0 || track_sel >= ntracks)
+		return;
+	if (ms < 0)
+		ms = 0;
+	if (tracks[track_sel].dur > 0 && ms > tracks[track_sel].dur * 1000)
+		ms = tracks[track_sel].dur * 1000;
+	music_pos = ms / 1000;
+	music_base = music_pos;
+	if (music_playing)
+		music_t0 = (int)time(NULL);
+	music_publish();
+}
+
+static void music_shuffle_toggle(void)
+{
+	music_shuffle = !music_shuffle;
+	toast(music_shuffle ? "Shuffle on" : "Shuffle off");
+	music_publish();
 }
 
 static void music_select(int i)
@@ -5322,6 +5139,15 @@ static void music_next(void)
 {
 	if (ntracks == 0)
 		return;
+	if (music_shuffle && ntracks > 1) {
+		unsigned r = (unsigned)time(NULL) ^
+			     (unsigned)(track_sel + 1) * 2654435761u;
+		int i = (int)(r % (unsigned)ntracks);
+		if (i == track_sel)
+			i = (i + 1) % ntracks;
+		music_select(i);
+		return;
+	}
 	music_select(track_sel < 0 ? 0 : (track_sel + 1) % ntracks);
 }
 
@@ -5332,15 +5158,59 @@ static void music_prev(void)
 	music_select(track_sel <= 0 ? ntracks - 1 : track_sel - 1);
 }
 
-/* commands written by the Control Center / widget */
+/* commands from the system UI: the session daemon routes them to us while
+ * it runs; the legacy control file still works without it */
 static void media_poll(void)
 {
+	/* if the daemon comes up after the player, retry the session */
+	static time_t sess_try;
+	if (!music_sess && track_sel >= 0 && time(NULL) >= sess_try) {
+		music_publish();
+		sess_try = time(NULL) + 2;
+	}
+	if (music_sess) {
+		char cmd[128];
+		int r;
+		while ((r = nv_media_poll(music_sess, cmd, sizeof(cmd))) == 1) {
+			int redraw = 1;
+			if (!strcmp(cmd, "next"))
+				music_next();
+			else if (!strcmp(cmd, "prev"))
+				music_prev();
+			else if (!strcmp(cmd, "toggle"))
+				music_pause_toggle();
+			else if (!strcmp(cmd, "play")) {
+				if (track_sel >= 0 && !music_playing)
+					music_pause_toggle();
+			} else if (!strcmp(cmd, "pause")) {
+				if (music_playing)
+					music_pause_toggle();
+			} else if (!strncmp(cmd, "seek ", 5)) {
+				music_seek(atoi(cmd + 5));
+			} else if (!strcmp(cmd, "action shuffle")) {
+				music_shuffle_toggle();
+			} else {
+				redraw = 0;
+			}
+			if (redraw)
+				need_redraw = 1;
+		}
+		if (r < 0) {
+			nv_media_close(music_sess);
+			music_sess = NULL;
+		}
+	}
+
 	FILE *f = fopen(STATE_DIR "/media.ctl", "r");
 	if (!f)
 		return;
 	char line[64];
 	while (fgets(line, sizeof(line), f)) {
-		if (strstr(line, "next"))
+		if (!strncmp(line, "seek ", 5))
+			music_seek(atoi(line + 5));
+		else if (strstr(line, "action shuffle"))
+			music_shuffle_toggle();
+		else if (strstr(line, "next"))
 			music_next();
 		else if (strstr(line, "prev"))
 			music_prev();
@@ -5934,6 +5804,17 @@ static void draw_setting(void)
 		char hl[32] = "";
 		nv_read_str("/sys/class/power_supply/battery/health", hl, sizeof(hl));
 		kv_line(&y, "Health", hl[0] ? hl : "unknown", NV_TEXT);
+		char ct[32] = "";
+		nv_read_str("/sys/class/power_supply/battery/charge_type", ct, sizeof(ct));
+		kv_line(&y, "Charge type", ct[0] ? ct : "-", NV_TEXT);
+		char cv[32] = "";
+		nv_read_str("/sys/class/power_supply/battery/current_now", cv, sizeof(cv));
+		snprintf(buf, sizeof(buf), "%ld mA", atol(cv) / 1000);
+		kv_line(&y, "Current", buf, NV_TEXT);
+		char uo[16] = "";
+		nv_read_str("/sys/class/power_supply/usb/online", uo, sizeof(uo));
+		kv_line(&y, "Charger", uo[0] && uo[0] != '0' ? "USB online" : "not connected",
+			uo[0] && uo[0] != '0' ? NV_GREEN : NV_DIM);
 		snprintf(buf, sizeof(buf), "%d%% (raw gauge)", si.bat_cap);
 		kv_line(&y, "Coulomb", buf, NV_DIM);
 		snprintf(buf, sizeof(buf), "%d%%", si.bat_est);
@@ -5943,6 +5824,48 @@ static void draw_setting(void)
 		kv_line(&y, "Uptime", buf, NV_TEXT);
 		y += dp(6);
 		draw_bat_graph(x, y, w, dp(64));
+	} else if (!strcmp(it->id, "perf")) {
+		char gov[32] = "";
+		nv_read_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+			    gov, sizeof(gov));
+		const char *mode = !strcmp(gov, "performance") ? "Performance" :
+				   !strcmp(gov, "powersave") ? "Power save" :
+				   !strcmp(gov, "schedutil") ? "Balanced" :
+				   gov[0] ? gov : "-";
+		nv_text(x, y, 5, NV_TEXT, mode);
+		y += dp(38);
+		kv_line(&y, "CPU governor", gov[0] ? gov : "-", NV_ACCENT);
+		char f[32];
+		if (nv_read_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+				f, sizeof(f)) == 0) {
+			snprintf(buf, sizeof(buf), "%ld MHz (little)", atol(f) / 1000);
+			kv_line(&y, "Cluster 0", buf, NV_TEXT);
+		}
+		if (nv_read_str("/sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq",
+				f, sizeof(f)) == 0) {
+			snprintf(buf, sizeof(buf), "%ld MHz (big)", atol(f) / 1000);
+			kv_line(&y, "Cluster 1", buf, NV_TEXT);
+		}
+		char g[64] = "";
+		nv_read_str("/sys/class/kgsl/kgsl-3d0/gpu_model", g, sizeof(g));
+		kv_line(&y, "GPU", g[0] ? g : "-", NV_TEXT);
+		if (nv_read_str("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
+				f, sizeof(f)) == 0) {
+			snprintf(buf, sizeof(buf), "%ld MHz", atol(f) / 1000000);
+			kv_line(&y, "GPU clock", buf, NV_TEXT);
+		}
+		if (nv_read_str("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
+				f, sizeof(f)) == 0) {
+			char *pc = strchr(f, '%');
+			if (pc) *pc = 0;
+			snprintf(buf, sizeof(buf), "%d%%", atoi(f));
+			kv_line(&y, "GPU load", buf, NV_TEXT);
+		}
+		setting_note(y + dp(8),
+			"CPU and GPU frequency policy. Powersave",
+			"keeps the little cluster at its lowest OPP,",
+			"balanced uses schedutil, performance pins",
+			"the maximum clocks (hot, for benchmarks).");
 	} else if (!strcmp(it->id, "sleep")) {
 		nv_text(x, y, 4, NV_TEXT, "Power saving");
 		y += dp(28);
@@ -5956,6 +5879,8 @@ static void draw_setting(void)
 		kv_line(&y, "Screen timeout", tv, NV_TEXT);
 		kv_line(&y, "Deep sleep", deep_sleep ? "on (experimental)" : "off",
 			deep_sleep ? NV_WARN : NV_DIM);
+		kv_line(&y, "Haptics", haptics ? "on" : "off",
+			haptics ? NV_TEXT : NV_DIM);
 		y += dp(6);
 		nv_fill(x, y, w, 2, NV_BORDER);
 		y += dp(12);
@@ -5972,9 +5897,14 @@ static void draw_setting(void)
 	}
 
 	if (!strcmp(it->id, "sleep")) {
-		nav_btn(0, 3, "Timeout", NV_BLUE, 0);
-		nav_btn(1, 3, "Bedtime", NV_PURPLE, 0);
-		nav_btn(2, 3, "Deep", NV_WARN, 0);
+		nav_btn(0, 4, "Timeout", NV_BLUE, 0);
+		nav_btn(1, 4, "Bedtime", NV_PURPLE, 0);
+		nav_btn(2, 4, "Deep", NV_WARN, 0);
+		nav_btn(3, 4, "Haptics", NV_CYAN, haptics);
+	} else if (!strcmp(it->id, "perf")) {
+		nav_btn(0, 3, "Power save", NV_GREEN, cpu_mode == 2);
+		nav_btn(1, 3, "Balanced", NV_BLUE, cpu_mode == 0);
+		nav_btn(2, 3, "Performance", NV_ORANGE, cpu_mode == 1);
 	} else if (!strcmp(it->id, "datetime")) {
 		nav_btn(0, 2, "Timezone", NV_ACCENT, 0);
 		nav_btn(1, 2, "Set clock", NV_BLUE, 0);
@@ -7342,6 +7272,14 @@ static void handle_tap(int x, int y)
 				}
 			}
 		}
+		if (md.dur > 0 && y >= mg.bar_y - dp(6) && y < mg.bar_y + dp(10) &&
+		    x >= mg.art_x && x < mg.art_x + mg.bar_w) {
+			char sc[32];
+			snprintf(sc, sizeof(sc), "seek %d",
+				 md.dur * (x - mg.art_x) * 1000 / mg.bar_w);
+			media_cmd(sc);
+			return;
+		}
 		/* Fluent toggle tiles */
 		for (int i = 0; i < 8; i++) {
 			int cx, cy;
@@ -7349,6 +7287,7 @@ static void handle_tap(int x, int y)
 			if (x < cx - g.cd / 2 || x >= cx + g.cd / 2 ||
 			    y < cy - g.cd / 2 || y >= cy + g.cd / 2)
 				continue;
+			haptic(14);
 			switch (i) {
 			case 0: /* torch */
 				torch_set(!st_torch);
@@ -7448,6 +7387,14 @@ static void handle_tap(int x, int y)
 					}
 				}
 			}
+			if (md.dur > 0 && y >= mg.bar_y - dp(6) && y < mg.bar_y + dp(10) &&
+			    x >= mg.art_x && x < mg.art_x + mg.bar_w) {
+				char sc[32];
+				snprintf(sc, sizeof(sc), "seek %d",
+					 md.dur * (x - mg.art_x) * 1000 / mg.bar_w);
+				media_cmd(sc);
+				return;
+			}
 			/* the artwork opens the media player */
 			if (x >= mg.art_x && x < mg.art_x + mg.art && y >= mg.art_y &&
 			    y < mg.art_y + mg.art) {
@@ -7480,6 +7427,15 @@ static void handle_tap(int x, int y)
 				setting_off = 0;
 				if (!strcmp(settings_items[i].id, "wifi")) {
 					wifi_open();
+					return;
+				}
+				if (!strcmp(settings_items[i].id, "shell")) {
+					nv_ui_release();
+					execl("/usr/bin/nova-shell",
+					      "/usr/bin/nova-shell", (char *)NULL);
+					nv_ui_init();
+					screen = SCR_SETTINGS;
+					need_redraw = 1;
 					return;
 				}
 				screen = SCR_SETTING;
@@ -7690,7 +7646,7 @@ static void handle_tap(int x, int y)
 		}
 		if (!strcmp(settings_items[set_item].id, "sleep") &&
 		    y >= by && y < by + bh) {
-			int bw = (W() - 2 * margin - 2 * gutter) / 3;
+			int bw = (W() - 2 * margin - 3 * gutter) / 4;
 			if (x >= margin && x < margin + bw) {
 				static const int cyc[] = { 30, 60, 120, 300, 0 };
 				int next = 30;
@@ -7703,10 +7659,33 @@ static void handle_tap(int x, int y)
 				state_set(STATE_DIR "/screentimeout", next);
 			} else if (x >= margin + bw + gutter && x < margin + 2 * bw + gutter) {
 				bedtime_set(!bedtime);
-			} else if (x >= margin + 2 * (bw + gutter) && x < W() - margin) {
+			} else if (x >= margin + 2 * (bw + gutter) && x < margin + 3 * (bw + gutter)) {
 				deep_sleep = !deep_sleep;
 				state_set(STATE_DIR "/deepsleep", deep_sleep);
+			} else if (x >= margin + 3 * (bw + gutter) && x < W() - margin) {
+				haptics = !haptics;
+				state_set(STATE_DIR "/haptics", haptics);
+				if (haptics)
+					haptic(30);
 			}
+			need_redraw = 1;
+		}
+		if (!strcmp(settings_items[set_item].id, "perf") &&
+		    y >= by && y < by + bh) {
+			int bw = (W() - 2 * margin - 2 * gutter) / 3;
+			if (x >= margin && x < margin + bw) {
+				cpu_mode = 2;
+				cpu_mode_set("powersave");
+			} else if (x >= margin + bw + gutter &&
+				   x < margin + 2 * bw + gutter) {
+				cpu_mode = 0;
+				cpu_mode_set("schedutil");
+			} else if (x >= margin + 2 * (bw + gutter) && x < W() - margin) {
+				cpu_mode = 1;
+				cpu_mode_set("performance");
+			}
+			state_set(STATE_DIR "/cpumode", cpu_mode);
+			haptic(14);
 			need_redraw = 1;
 		}
 		if (!strcmp(settings_items[set_item].id, "datetime") &&
@@ -7964,6 +7943,13 @@ static void handle_tap(int x, int y)
 		}
 		struct player_geo g;
 		player_geo(&g);
+		int pdur = track_sel >= 0 && track_sel < ntracks ? tracks[track_sel].dur : 0;
+		if (pdur > 0 && y >= g.bar_y - dp(8) && y < g.bar_y + dp(12) &&
+		    x >= margin && x < W() - margin) {
+			music_seek(pdur * (x - margin) * 1000 / (W() - 2 * margin));
+			need_redraw = 1;
+			return;
+		}
 		int dx = x - g.ctrl_cx, dy = y - g.ctrl_y;
 		if (dx * dx + dy * dy <= dp(30) * dp(30)) {
 			music_pause_toggle();
@@ -8062,10 +8048,48 @@ static void handle_back(void)
 	need_redraw = 1;
 }
 
+/* Nova-shell handoff: this process only hosts one built-in screen. Once the
+ * user leaves it, save where to land and exit so the VQE shell takes over
+ * again instead of showing the classic home screen. */
+static void guest_exit(const char *dest)
+{
+	FILE *f = fopen(STATE_DIR "/after_app", "w");
+	if (f) {
+		fputs(dest, f);
+		fclose(f);
+	}
+	sync();
+	if (!getenv("NOVA_SHELL_JOB"))
+		exit(0);
+
+	/* Backgrounded by the shell: hand the display back and stop until the
+	 * recents card resumes this process with SIGCONT. */
+	nv_ui_release();
+	raise(SIGSTOP);
+	nv_ui_init();
+	layout_init();
+	nv_backlight(brightness);
+	/* the launcher can have drifted to its own home before suspending;
+	 * resume on the screen the shell originally opened */
+	if (guest_mode && (screen == SCR_HOME || screen == SCR_LOCK))
+		screen = guest_screen;
+	need_redraw = 1;
+}
+
 static void handle_gesture(int kind)
 {
 	if (kind == NV_GESTURE_NONE)
 		return;
+	if (guest_mode) {
+		if (kind == NV_GESTURE_HOME) {
+			guest_exit("home");
+			return;
+		}
+		if (kind == NV_GESTURE_RECENTS) {
+			guest_exit("recents");
+			return;
+		}
+	}
 	if (usb_sheet) {
 		usb_sheet = 0;
 		usb_pending = 0;
@@ -8464,7 +8488,7 @@ static void debug_poll(void)
 		FILE *kf = fopen(DBG_DIR "/kb_text.txt", "w");
 		if (kf) {
 			fprintf(kf, "%s\nkb_vi=%d tl_active=%d\n",
-				kb_text, kb_vi, tl_active);
+				kb_text, kb_vi, tl.active);
 			fclose(kf);
 		}
 	}
@@ -8518,6 +8542,19 @@ int main(void)
 	dock_load();
 	usb_mode_load();
 
+	/* nova-shell launches job-aware apps with a pipe. Load everything that
+	 * does not need the display first, then wait until the open card has
+	 * covered the screen so the modeset never shows a black gap. */
+	const char *hfd = getenv("NOVA_HANDOFF_FD");
+	if (hfd) {
+		int fd = atoi(hfd);
+		char c;
+		while (read(fd, &c, 1) < 0 && errno == EINTR)
+			;
+		close(fd);
+		unsetenv("NOVA_HANDOFF_FD");
+	}
+
 	if (nv_ui_init() < 0) {
 		fprintf(stderr, "launcher: display init failed\n");
 		return 1;
@@ -8529,6 +8566,14 @@ int main(void)
 	volume = state_get(STATE_DIR "/volume", 50);
 	screen_timeout = state_get(STATE_DIR "/screentimeout", 60);
 	deep_sleep = state_get(STATE_DIR "/deepsleep", 0);
+	haptics = state_get(STATE_DIR "/haptics", 1);
+	cpu_mode = state_get(STATE_DIR "/cpumode", -1);
+	if (cpu_mode == 0)
+		cpu_mode_set("schedutil");
+	else if (cpu_mode == 1)
+		cpu_mode_set("performance");
+	else if (cpu_mode == 2)
+		cpu_mode_set("powersave");
 	bedtime = state_get(STATE_DIR "/bedtime", 0);
 	last_input = time(NULL);
 	if (bedtime) {
@@ -8559,6 +8604,35 @@ int main(void)
 	if (access(STATE_DIR "/oobe_done", F_OK) != 0)
 		oobe_begin();   /* first boot: setup runs before the shell */
 
+	/* nova-shell handoff: open one built-in screen directly. */
+	const char *nova_start = getenv("NOVA_START");
+	if (nova_start) {
+		guest_mode = 1;
+		if (access(STATE_DIR "/oobe_done", F_OK) == 0) {
+			if (!strcmp(nova_start, "wifi")) {
+				wifi_open();
+			} else if (!strcmp(nova_start, "files")) {
+				files_open();
+			} else if (!strcmp(nova_start, "gallery")) {
+				scan_photos();
+				screen = SCR_GALLERY;
+			} else if (!strcmp(nova_start, "music")) {
+				scan_music();
+				screen = SCR_MUSIC;
+			} else if (!strcmp(nova_start, "assistant")) {
+				screen = SCR_ASSIST;
+			} else if (!strcmp(nova_start, "recents")) {
+				screen = SCR_RECENTS;
+			} else if (!strcmp(nova_start, "control")) {
+				refresh_toggles();
+				screen = SCR_QUICK;
+			}
+		}
+		guest_screen = screen;
+		need_redraw = 1;
+	}
+
+	time_t last_media = 0;
 	for (;;) {
 		int x = 0, y = 0;
 		/* slider capture: a touch on the brightness pill streams drags */
@@ -8572,6 +8646,10 @@ int main(void)
 		}
 		int ev = nv_poll(&x, &y);
 		time_t now = time(NULL);
+		if (now != last_media) {
+			media_refresh();
+			last_media = now;
+		}
 		if (ev) {
 			last_input = now;
 			if (screen_off) {
@@ -8622,6 +8700,10 @@ int main(void)
 		if (ev && ev != NV_EV_PINCH)
 			photo_pinch = 0;
 
+		/* handoff screen done: never fall back to the classic home/lock */
+		if (guest_mode && (screen == SCR_HOME || screen == SCR_LOCK))
+			guest_exit("home");
+
 		if (power_wait_until && wall_ms() >= power_wait_until) {
 			power_wait_until = 0;
 			power_toggle();
@@ -8666,6 +8748,7 @@ int main(void)
 		int due = !screen_off && (need_redraw || tm.tm_min != last_min ||
 			  now >= last_draw + 30 || (spin && now != last_draw) ||
 			  (music_playing && (screen == SCR_MUSIC || screen == SCR_PLAYER) && now != last_draw) ||
+			  (md.playing && (screen == SCR_HOME || screen == SCR_QUICK) && now != last_draw) ||
 			  (qmsg[0] && now >= qmsg_until) ||
 			  (shot_path[0] && wall_ms() >= shot_until) ||
 			  (bar_reveal && now >= bar_reveal));

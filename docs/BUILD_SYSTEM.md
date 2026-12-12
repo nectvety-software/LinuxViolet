@@ -22,7 +22,7 @@ dẫn).
 | Script | Đầu vào | Đầu ra | Ghi chú |
 |---|---|---|---|
 | `build/build_kernel.sh` | vendor defconfig + `kernel/novalinux.config` | `/root/build/violet-kernel/arch/arm64/boot/Image.gz` | Không chạy trong audit; artifact sẵn có |
-| `build/make_rootfs.sh` | Alpine 3.25 minirootfs, apk, `rootfs-overlay`, `out/*` | `/root/build/initramfs.cpio.lzma` | Build luôn launcher, browser, camera, qeaf-run; nén LZMA để vừa giới hạn ramdisk |
+| `build/make_rootfs.sh` | Alpine 3.25 minirootfs, apk, `rootfs-overlay`, `out/*` | `/root/build/initramfs.cpio.lzma` | Build luôn VQE shell (`nova-shell`), launcher, browser, camera, qeaf-run; cài font `Roboto.ttf` (nov-shell cần); nén LZMA để vừa giới hạn ramdisk |
 | `build/build_boot.sh` | Image.gz + initramfs + dtb + template | `/root/build/out/boot-novalinux.img` | Android boot header v2 |
 | `build/make_recovery.sh` | Alpine + `rootfs-overlay-recovery` | `/root/build/out/recovery-novalinux.img` | Nhúng SHA boot vào `/etc/recovery.conf` |
 | `tools/build-ui.sh` | mã UI | `out/ui/nova-*` | Build nhanh để test/ deploy qua SSH |
@@ -142,6 +142,316 @@ cũ `3eecadd7…` được giữ ở `out/boot-novalinux.prev.img`. Kế hoạch
 dùng đúng artifact trên (không build lại) theo luồng BCB `misc` →
 recovery `flash-novalinux <sha> -y` → trả `misc` về 0 → reboot
 `violet-linux` → so hash launcher qua SSH.
+
+Build rootfs/boot cho VQE shell `nova-shell` (2026-12-11) và **đã flash**
+qua recovery (máy đã được power-cycle vào recovery):
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` | 43.909.120 B | `7cb3cc926c2bbd866e9c168cd5a4017a6af9f66a6f4c6c332f5db172abf29950` |
+| `/root/build/initramfs.cpio.lzma` | 24.374.204 B | `d9590333527d88d251dea89a71774b776beeddc2bde112088d43651bd5c1885d` |
+| `/root/build/rootfs/usr/bin/nova-shell` | 925.784 B | `6acf31e999c8c1f2f075ce5e86aeca1ee62bec09b449de4dc27de0b33c1bd70b` |
+| `out/ui/nova-shell` | 925.784 B | `6acf31e999c8c1f2f075ce5e86aeca1ee62bec09b449de4dc27de0b33c1bd70b` (khớp rootfs) |
+| `/root/build/rootfs/usr/share/fonts/Roboto.ttf` | 157.232 B | — (nguồn `tools/ui-kit/fonts/Roboto-wd75.ttf`) |
+
+`make_rootfs.sh` giờ build thêm `nova-shell` (VQE + `stb_truetype`, không
+LVGL) và cài `Roboto.ttf` + license OFL; kiểm tra `usr/bin/nova-shell` và
+`usr/share/fonts/Roboto.ttf` trước khi đóng gói. `init` chạy `nova-shell`
+trước, chỉ rơi về `nova-launcher` khi shell thoát mã 0 (Settings →
+**Nova launcher**). Khi build lần đầu phát hiện xung đột tên: `vqe_display.c`
+tự typedef `timer_t`, trùng typedef POSIX của glibc khi compile bằng chuẩn
+GNU mặc định — đã đổi thành `vqe_timer_slot_t`.
+
+Bằng chứng flash (2026-12-11 ~21:20, thiết bị tự vào recovery sau
+power-cycle; không set BCB lần này):
+
+- Phục vụ `out/` tại `192.168.42.2:8000`, recovery tải
+  `/boot-novalinux.img` (41,9 MiB) rồi kiểm SHA trước khi `dd`.
+- Recovery in `VERIFIED: boot (/dev/mmcblk0p76) written and read back byte
+  for byte` + `sha256 7cb3cc92…abf29950`, khớp artifact build.
+- `misc` (mmcblk0p50) zeroed; reboot → SSH trả `violet-linux`.
+- Đọc lại trên máy: `/usr/bin/nova-shell` `6acf31e9…c1bd70b` và
+  `/usr/bin/nova-launcher` `84e97df2…d6065041`, khớp `/root/build/rootfs`.
+  Font `/usr/share/fonts/Roboto.ttf` 157.232 B có mặt.
+- `pgrep -a nova-shell` → `/usr/bin/nova-shell` (PID 677);
+  `/tmp/shell.log` = `drm: conn=28 crtc=108 mode=1080x2340x60x183257` +
+  `flip: ok`. `nova-launcher` không chạy (fallback không kích hoạt).
+  Chưa có ảnh chụp màn hình thật của VQE shell (shell chưa có kênh debug
+  `frame.ppm`); bằng chứng hiển thị là modeset + page flip OK.
+- Ảnh cũ trước flash giữ ở `out/boot-novalinux.prev.img`
+  (`0c187369…94bede`, bản đã flash 11:15) để rollback.
+
+### 3.1. Bản build sửa stride (2026-12-11, chưa flash)
+
+Sau lần flash trên, màn hình vẫn bị nhiễu dù modeset/flip OK: DRM dumb buffer
+có **pitch được padding** — đo trên máy `stride=1088` px trong khi rộng
+1080 px. VQE giả định pitch = width nên ghi lệch từng hàng; `present()` lại
+copy từng hàng vào `nv_fb()->mem` nên càng lệch. Đã sửa tận gốc:
+
+- `vqe_canvas_t` thêm `stride`; `vqe__canvas_set_stride()`; mọi ghi pixel
+  (`put_px`, `canvas_fill`) dùng `y * stride + x`.
+- `vqe_display_t` thêm `stride`; `vqe_display_set_fb_stride()`; shell gọi
+  `vqe_display_set_fb_stride(disp, nv_fb()->mem, nv_fb()->stride/4)` và VQE
+  vẽ thẳng vào scanout (bỏ copy tự trùng khi `fb == mem`).
+- `nova-shell` thêm kênh debug `/opt/state/debug`: `cmd` (`tap X Y`,
+  `screen lock|home|apps|control|recents|settings`, `swipe up|down|...`) và
+  `want_frame` → `frame.ppm` (P6 1080×2340) đọc từ frame vừa present;
+  lệnh debug được tính là input (đánh thức màn đang tắt theo timeout).
+- Đồng bộ ngược engine đã sửa (kèm UTF-8 glyph cache, image node) vào thư
+  viện gốc `LibraryS/VQGraphies/engine`; thư viện build lại và
+  `./build.sh check` qua **317/317** kiểm tra. Sửa thêm lỗi build sẵn có của
+  qeaf (`qeaf_slider_t.min/max`, `stdio.h` cho `snprintf`, chữ ký
+  `vqe_checkbox` 4 tham số).
+
+Artifact build lại (staged, **chưa flash**):
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` | 43.909.120 B | `97335ea195f42aedc984dddbcc213428a6bf3bb9efe629a0c4b972992291280b` |
+| `out/boot-novalinux.prev.img` (bản đã flash ở trên) | 43.909.120 B | `7cb3cc926c2bbd866e9c168cd5a4017a6af9f66a6f4c6c332f5db172abf29950` |
+| `/root/build/rootfs/usr/bin/nova-shell` | 925.784 B | `db9640b8fb0169ca032479f9e692cd08d3355b78534ee38ccb21a71965717da5` |
+| `out/ui/nova-shell` | 925.784 B | `db9640b8fb0169ca032479f9e692cd08d3355b78534ee38ccb21a71965717da5` (khớp rootfs) |
+| `/root/build/initramfs.cpio.lzma` | 24.373.619 B | `c3f2681c8b87e389d7164497df4805718332c81193967b19a0721780407ec3aa` |
+
+Bằng chứng sửa lỗi (chạy binary mới tạm thời trong RAM qua SSH, chưa ghi
+partition): `frame.ppm` của lock/home/control/settings khớp host — lock
+các dải sáng 1000–1100/1100–1200 px lần lượt 2218/4799 (host 2541/4285),
+Home dock `#80b8f8`, Control `#252a32` 58,74% + accent `#4c8dff`, log
+`stride=1088`. Flash bản này cần xác nhận của người dùng; nếu không, reboot
+sẽ quay lại ảnh cũ `7cb3cc92…`.
+
+### 3.2. Bản build UI Homo-OS (2026-12-11, **đã flash**)
+
+Shell dựng lại Home/khoá/status bar/app drawer theo số đo
+`Homo-OS/homo/framework/ui/ios_metrics.c` (canvas 390×844 → `hw()/hh()`),
+vẫn render bằng VQGraphies, **không LVGL** (chi tiết `docs/ui.md` §15.1).
+Bản `97335ea1…` (3.1) và bản icon `29d9853a…` chưa từng flash; bản dưới
+đây thay thế:
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 43.913.216 B | `1e80134a2678a7d68486f16c92866220347e58f57fec431baed7dbd1d949bf92` |
+| `out/boot-novalinux.prev.img` (bản đang chạy trước flash) | 43.909.120 B | `7cb3cc926c2bbd866e9c168cd5a4017a6af9f66a6f4c6c332f5db172abf29950` |
+| `/root/build/initramfs.cpio.lzma` | 24.375.905 B | `985546d04d718c3293077befe5139dfc6cdcdae933dca653a44b9891cb34f40e` |
+| `/root/build/rootfs/usr/bin/nova-shell` | 925.784 B | `a2d82e99fabf0f8b3848e69d864a5e2e0b9f59a55e843cb31e8930f025f42105` |
+| `out/ui/nova-shell` | 925.784 B | `a2d82e99…25f42105` (khớp rootfs và máy) |
+| `/root/build/rootfs/usr/bin/nova-launcher` | — | `a11517d98ed5c17658834984cf595fa617380c91951165fab142cd22068f671c` (khớp `out/ui` và máy) |
+
+Quy trình thực hiện (thủ công, không dùng `auto.ps1 -Flash` để khỏi ghi đè
+`prev` đang giữ ảnh chạy):
+
+1. Build `tools/build-ui.sh` + `build/make_rootfs.sh` + `build/build_boot.sh`
+   (exit 0).
+2. Sao `out/boot-novalinux.img` = ảnh build `1e80134a…`; `prev` giữ nguyên
+   `7cb3cc92…`; `out/ui/nova-shell` = binary trong rootfs.
+3. BCB: backup `misc` (p50, 2 KiB) → ghi `boot-recovery` → đọc lại đúng
+   13 byte → `reboot -f`; máy lên `violet-recovery`.
+4. Phục vụ `out/` tại `192.168.42.2:8000`, chạy
+   `flash-novalinux 1e80134a… -y`: recovery in `VERIFIED: boot
+   (/dev/mmcblk0p76) written and read back byte for byte` +
+   `sha256 1e80134a…d949bf92`.
+5. Zero `misc`, `reboot -f`; SSH trả `violet-linux`.
+6. Kiểm trên máy: `/usr/bin/nova-shell` `a2d82e99…`,
+   `/usr/bin/nova-launcher` `a11517d9…`; `pgrep` → PID 681; `/tmp/shell.log`
+   `drm: conn=28 crtc=108 mode=1080x2340x60` + `flip: ok`.
+7. Ảnh thật qua kênh debug: `echo "screen home" > /opt/state/debug/cmd` rồi
+   `touch want_frame` → `out/frame-device.ppm` (1080×2340). Đo: dock kính
+   `(128,181,238)` ≈ trắng 37% trên wallpaper; icon app duy nhất
+   (`org.vqeaf.codeeditor`) tint hồng `(183,70,129)` ở lưới và dock; status
+   bar có giờ/wifi/pin (ink 353/1639/1225 px); home bar `(212,231,251)` tại
+   y≈2305; viền tile bo đều (row 230: 86–230, row 300: 76–241, row 370:
+   84–232) — không shear, stride đúng.
+
+Rollback: flash lại `out/boot-novalinux.prev.img` (`7cb3cc92…`) theo cùng
+luồng recovery nếu bản mới có lỗi; `restore-lineage` vẫn giữ nguyên.
+
+### 3.3. Bản build trả lại app hệ thống (2026-12-11, **đã flash**)
+
+Sau 3.2, Home chỉ còn app trong `/opt/apps` vì shell không biết các app
+hệ thống của launcher cũ. Đã chèn 11 built-in (Phone, Messages, Camera,
+Gallery, Browser, Settings, Files, Music, Assistant, Wi-Fi, Recent), bàn
+giao qua `NOVA_START` cho launcher, thêm dòng **Nova shell** trong
+Settings launcher (chi tiết `docs/ui.md` §15.2).
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 43.913.216 B | `f9e3008400da5b7c197e8c1c8ec0929e1bf8de0038b541800b50838951c27509` |
+| `out/boot-novalinux.prev.img` (rollback) | 43.909.120 B | `7cb3cc926c2bbd866e9c168cd5a4017a6af9f66a6f4c6c332f5db172abf29950` |
+| `/root/build/initramfs.cpio.lzma` | 24.376.331 B | `1f4f9512699cd690f68bf17dd749a62660cbbdb27a22470c23a92e60f4095603` |
+| `/root/build/rootfs/usr/bin/nova-shell` = `out/ui` | 925.784 B | `34fd83482627a105150556a45770d129f2f2c0d97bc3650678da7f46894734ba` |
+| `/root/build/rootfs/usr/bin/nova-launcher` = `out/ui` | 1.057.648 B | `49751367121f31dd6e818528d35d96482e3a4445ae4bfc7e2beb37872649b323` |
+
+Flash: backup `misc` (p50) → BCB `boot-recovery` (đọc lại đúng) → reboot →
+`flash-novalinux f9e30084… -y` → recovery `VERIFIED: boot
+(/dev/mmcblk0p76) written and read back byte for byte` + sha `f9e30084…` →
+zero `misc` → reboot.
+
+Kiểm trên máy: `/usr/bin/nova-shell` `34fd8348…` (PID 684),
+`/usr/bin/nova-launcher` `49751367…`; log `drm…1080x2340x60` + `flip: ok`.
+Ảnh Home thật (`out/frame-device.ppm`): 12 tile = 11 built-in + app cài —
+phone `(30,137,69)`, messages `(26,112,226)`, camera `(90,97,108)`,
+gallery/browser glyph trắng, settings `(90,98,109)`, files `(24,104,219)`,
+music `(202,51,47)`, assistant `(121,88,198)`/glyph trắng, wifi
+`(41,139,168)`, recents `(121,88,198)`, codeeditor `(183,71,131)`; dock
+browser/camera/files/settings đủ, kính `(128,181,238)`, home bar
+`(212,231,251)`, status bar giờ/pin có ink.
+
+### 3.4. Bản build sửa kẹt giao diện cũ + phím nguồn (2026-12-11, **đã flash**)
+
+Lỗi: mở Wi-Fi/Files/Gallery/Music/Trợ lý từ shell Fluent sẽ `exec`
+`nova-launcher` với `NOVA_START=<id>`; launcher cũ mở đúng màn hình nhưng
+không bao giờ thoát, nên `nova-launcher` giữ DRM và người dùng kẹt ở giao
+diện cũ (`nova-shell` chỉ ngồi chờ trong `waitpid`).
+
+Sửa:
+- `launcher.c`: khi có `NOVA_START` → `guest_mode=1`; gesture Home/Recents
+  (và mọi chuyển về `SCR_HOME`/`SCR_LOCK` sau Back) ghi `after_app` rồi
+  `exit(0)`, trả DRM cho shell. Chế độ launcher bình thường không đổi.
+- `nova-shell.c`: xử lý `NV_EV_KEY` code 116 (KEY_POWER) → tắt backlight,
+  `sync()`, `nv_ui_release()`, `reboot(RB_POWER_OFF)` — tắt nguồn thật,
+  không quay lại launcher/khởi động lại. Phím vẫn được chuyển qua bước
+  đánh thức màn hình trước khi xử lý.
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 43.913.216 B | `4cfd5d8297390313a162006d3470efab867aeed6f6d5b75d61e6e89f69d1724a` |
+| `out/boot-novalinux.f9e30084.img` (rollback gần nhất) | 43.913.216 B | `f9e30084…51c27509` |
+| `/root/build/initramfs.cpio.lzma` | 24.378.971 B | `4cf78a6baab2523de33b0c3fba69c8f9f1250465df8e326157552a5863ab52ab` |
+| `rootfs/usr/bin/nova-shell` = `out/ui` | 925.784 B | `5da63ca9b20706d64236dfa4dae6202b1d2dff76d77c59a41aedd17d02be620e` |
+| `rootfs/usr/bin/nova-launcher` = `out/ui` | 1.057.648 B | `053f1ac5e34d48c727395c34ce12db8748d9dc6860c7cbfb495e507b54959dba` |
+
+Flash: backup `misc` (p50) → BCB `boot-recovery` (đọc lại đúng 13 byte) →
+reboot → `flash-novalinux 4cfd5d82… -y` → recovery `VERIFIED: boot
+(/dev/mmcblk0p76) written and read back byte for byte` + sha `4cfd5d82…` →
+zero `misc` → reboot.
+
+Kiểm trên máy (`violet-linux`): hai binary khớp hash mới; chỉ còn
+`nova-shell` (PID 680, không còn `nova-launcher`); log `drm…1080x2340x60` +
+`flip: ok`. Test vòng bàn giao qua kênh debug: `tap 413 894` (tile Wi-Fi)
+→ `nova-launcher` PID 897 với `NOVA_START=wifi`; `swipe home` → launcher
+thoát, shell `nv_ui_init` lại (thêm cặp `drm`/`flip` trong `/tmp/shell.log`),
+`after_app` được shell đọc và xoá; ảnh chụp `out/frame-device2.ppm`:
+kính dock `(129,182,239)`, home bar `(212,231,251)`, tile phone
+`(30,137,69)` — đúng Home Fluent.
+
+### 3.5. Icon Material Icons + căn giữa quang học (2026-12-11/12, **đã flash**)
+
+Icon pixel-art cũ của shell (vẽ từ `shell_icons.c` bằng các nét thủ công)
+được thay bằng glyph font **Material Icons** của Google Fonts
+(<https://fonts.google.com/icons>), giấy phép Apache 2.0.
+
+Font:
+- `tools/ui-kit/fonts/MaterialIcons-Regular.ttf` (356.840 B,
+  SHA-256 `ef149f08bdd2ff09a4e2c8573476b7b0f3fbb15b623954ade59899e7175bedda`)
+  + `MaterialIcons-LICENSE.txt`; cài vào rootfs
+  `usr/share/fonts/MaterialIcons.ttf` + `usr/share/doc/nova/`.
+- Metrics: upem 512, ascent 512, descent 0; glyph đã được font đặt quang
+  học quanh y=256, nên chỉ cần căn theo hộp mực (ink box) của glyph.
+
+Code:
+- `vqe_font_glyph_box()` / `vqe_font_ascent()` mở public API trong
+  `vqe.h`/`vqe_font.c` để đọc `xoff/yoff/w/h` của glyph sau khi load.
+- `shell_icons.c`: bảng tên → codepoint PUA (files `e2c7`, camera `e412`,
+  gallery `e413`, music `e405`, terminal `eb8e`, settings `e8b8`, weather
+  `e430`, apps `e5c3`, store `ea12`, lock `e897`, power `e8ac`, wifi
+  `e63e`, bluetooth `e1a7`, assistant `f06c`, …); `shell_icon_cp()` +
+  `shell_icon_cp_for_app()` (khớp mờ theo tên app, mặc định `e5c3`).
+- `shell_core.c`: cache font icon riêng (`shell_icon_font(px)`, tối đa 8
+  cỡ) từ `NOVA_ICON_FONT_FILE`, khai báo macro trong `build-ui.sh`,
+  `make_rootfs.sh`, `preview.sh`.
+- `shell_screens.c`: `icon_at()` tính pen theo tâm hộp mực:
+  `penx = x + size/2 - xoff - gw/2`, `baseline = y + size/2 - yoff - gh/2`,
+  rồi đặt label đúng `gw×gh`; dùng cho status bar, lock, app tile, dock,
+  quick tile, độ sáng, recents.
+- Quick tile dùng đúng ngữ nghĩa wifi/bluetooth/flashlight/rotate/theme/
+  assistant (trước đó có tile lấy nhầm icon); recents: đĩa SDP(38) bo
+  SDP(11), glyph 5/8 đĩa, căn giữa cả hai trục.
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 44.064.768 B | `044e9649b6b07ea09e326b7a9b34d506013764e1b173464f226b08096cb3200e` |
+| `out/boot-novalinux.4cfd5d82.img` (rollback gần nhất) | 43.913.216 B | `4cfd5d82…f69d1724a` |
+| `/root/build/initramfs.cpio.lzma` | 24.530.784 B | `3329675e214cb185dee0a162195f28f9e018e0e785d93986f2eca839abccaf9d` |
+| `rootfs/usr/bin/nova-shell` = `out/ui` | 925.784 B | `d2aa840c0a30751b3c06a133d05edec24dd403f32fb931be0081141aa109e83e` |
+| `rootfs/usr/bin/nova-launcher` = `out/ui` | 1.057.648 B | `053f1ac5e34d48c727395c34ce12db8748d9dc6860c7cbfb495e507b54959dba` |
+| `rootfs/usr/share/fonts/MaterialIcons.ttf` | 356.840 B | `ef149f08bdd2ff09a4e2c8573476b7b0f3fbb15b623954ade59899e7175bedda` |
+
+Flash: backup `misc` (p50) → BCB `boot-recovery` → reboot → recovery
+`flash-novalinux 044e9649… -y` → `VERIFIED: boot (/dev/mmcblk0p76)
+written and read back byte for byte` + sha `044e9649…` → zero `misc` →
+reboot.
+
+Kiểm trên máy: `nova-shell` `d2aa840c…`, `MaterialIcons.ttf`
+`ef149f08…`; chỉ còn `nova-shell` (PID 682). Ảnh chụp qua kênh debug
+`out/frame-material.ppm` (Home) và `out/frame-material-control.ppm`
+(Control): tâm hộp mực của từng glyph nằm trong ±1 px so với tâm ô/đĩa;
+4 tile Control có tâm 155/412/667/924 px, glyph căn giữa cả hai trục;
+dock/recents đĩa tròn giữ nguyên, icon trắng 5/8 đường kính.
+
+Rollback: `out/boot-novalinux.4cfd5d82.img` (bản 3.4).
+
+### 3.6. Đa nhiệm thật + hiệu ứng mở/đóng app kiểu Homo-OS (2026-12-12, **đã flash**)
+
+Lỗi: đóng/mở app bị tối ~1 giây vì shell nhả DRM rồi chờ, trong khi app
+con khởi tạo nguội (libc, font, launcher) và tự bật DRM/modeset ra khung
+đen trước khi vẽ khung đầu tiên.
+
+Sửa:
+- Chuyển cảnh do shell vẽ thẳng vào back buffer scanout (`nova-shell.c`):
+  `shell_anim_open()` chụp màn hình đóng băng (`tsnap`), rồi thẻ trắng bo
+  góc mọc từ tâm icon được chạm ra toàn màn hình 320 ms ease-out-cubic
+  (`fill_card` + `anim_run`); `shell_anim_close()` co ngược 240 ms.
+- `drm_init` (`nova-ui.c`) `memset(mem, 0xFF)` cả hai dumb buffer trước
+  `SETCRTC`, nên modeset của bất kỳ tiến trình nào cũng phát khung trắng
+  thay vì đen.
+- Gate pipe: shell fork app job-aware trước, app đọc 1 byte từ
+  `NOVA_HANDOFF_FD` trước `nv_ui_init`; shell vẽ animation, `nv_ui_release`
+  rồi ghi pipe — app khởi tạo chồng lấp thời gian animation và không tranh
+  DRM với shell.
+- Đa nhiệm: `shell_jobs[MAX_JOBS=4]` (`shell_internal.h`); app job-aware
+  (`nova-launcher`, `nova-browser`) khi nhận Home/Recents ghi `after_app`,
+  `nv_ui_release`, `raise(SIGSTOP)`. Shell `waitpid(..., WUNTRACED)` phân
+  biệt treo (giữ job) với thoát (gỡ job). Recents hiện job trước, phụ đề
+  "Đang chạy"; chạm thẻ → `shell_anim_open` + release + `SIGCONT`; nút × →
+  `SIGKILL` + reap; quá 4 job → kill job cũ nhất. Camera vẫn exit-only để
+  tránh treo cảm biến.
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 44.142.592 B | `33118304df99784386801b7b2b27b400b9209ec58592861f47e37f05c47a37d5` |
+| `out/boot-novalinux.live.efc77777.img` (dump toàn bộ boot trước flash) | 67.108.864 B | `efc77777008ff34b2f70a219fdb06d7a4e3ae30e6f8b97610cc9d92aa42c8ae5` |
+| `out/boot-novalinux.044e9649.img` (rollback, bản 3.5) | 44.064.768 B | `044e9649b6b07ea09e326b7a9b34d506013764e1b173464f226b08096cb3200e` |
+| `/root/build/initramfs.cpio.lzma` | 24.604.975 B | `74b175f6b03eabccd49cfab154ebcfe65ce68fe70b15bf9ddfbcb3d4e348be26` |
+| `rootfs/usr/bin/nova-shell` = `out/ui` | 925.800 B | `0034f2abe2b826514f753889abb5164931fde1b8919ea74ff2d50a390c1962c7` |
+| `rootfs/usr/bin/nova-launcher` = `out/ui` | 992.128 B | `8fd3017a55b8d96b748264c496513feabeefa214e7ef40d87eeb667636c7238c` |
+| `rootfs/usr/bin/nova-browser` = `out/ui` | 1.712.440 B | `72c7dc4b07c140b6e13ba7c96cb17d4a6d41e367a53b0cad09d9c8dd47a5e1db` |
+
+Flash: backup `misc` (p50, 2 KiB) + dump toàn bộ `boot`; BCB
+`boot-recovery`; reboot; recovery `flash-novalinux 33118304… -y` →
+`VERIFIED: boot (/dev/mmcblk0p76) written and read back byte for byte` +
+sha `33118304…`; zero `misc`; reboot.
+
+Kiểm trên máy:
+- `nova-shell` `0034f2ab…` (PID 682), `nova-launcher` `8fd3017a…`,
+  `nova-browser` `72c7dc4b…`.
+- Mở app → job với `NOVA_SHELL_JOB=1`, `NOVA_START=wifi`; Home → launcher
+  `State: T (stopped)`, shell đọc `after_app`, `drm:` init lại. Chạm thẻ
+  Recents → launcher `State: S`, log có `drm:` init (resume). Home lại →
+  `T`. Chạm × → tiến trình job biến mất (SIGKILL + reap).
+- Ảnh qua kênh debug: `out/frame-recents.ppm` (Recents, 2 job): thẻ đầu
+  đĩa teal (42,134,157) + glyph trắng, phụ đề "Đang chạy" đúng màu
+  `P->good` (83,214,146) 614 px; thẻ gallery đĩa (31,133,62) cũng "Đang
+  chạy"; recent thường đĩa (184,81,61) không có phụ đề xanh.
+  `out/frame-recents2.ppm` (sau khi × thẻ wifi): thẻ đầu là gallery, không
+  còn đĩa teal.
+- Lưu ý khi test: kênh `/opt/state/debug/cmd` dùng chung cho shell và app
+  đang foreground; panel tắt sau 60 s thì lệnh đầu tiên chỉ đánh thức,
+  nên gửi lệnh đánh thức trước lệnh cần kiểm. Ảnh `frame.ppm` lấy từ
+  buffer shell trình bày lần cuối, chỉ đáng tin khi shell đang foreground
+  (app đang treo).
+
+Rollback: `out/boot-novalinux.044e9649.img` (bản 3.5) hoặc
+`out/boot-novalinux.live.efc77777.img` (dump trước flash).
 
 ## 4. Khoảng trống so với yêu cầu
 

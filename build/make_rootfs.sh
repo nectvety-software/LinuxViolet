@@ -131,10 +131,60 @@ fi
 # graphical launcher (direct DRM/KMS) + GPT helper for the userdata store
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
+    -I/mnt/d/os-system/LinuxViolet/tools \
     -o "$RF/usr/bin/nova-launcher" \
     /mnt/d/os-system/LinuxViolet/tools/launcher/launcher.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c -lm
+    /mnt/d/os-system/LinuxViolet/tools/media/nova-media.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c -lm
 install -m 0755 /root/build/gptnames-aarch64 "$RF/usr/bin/gptnames"
+
+# media session daemon + CLI controller (system Now Playing arbitration)
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -o "$RF/usr/bin/nova-media" \
+    /mnt/d/os-system/LinuxViolet/tools/media/nova-media-daemon.c
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I/mnt/d/os-system/LinuxViolet/tools \
+    -o "$RF/usr/bin/mediactl" \
+    /mnt/d/os-system/LinuxViolet/tools/media/mediactl.c \
+    /mnt/d/os-system/LinuxViolet/tools/media/nova-media.c
+
+# VQE shell: the primary launcher UI (VQGraphies engine, no LVGL).
+# nova-launcher stays installed and is started from Settings > "Cài đặt đầy đủ".
+mkdir -p "$RF/usr/share/fonts" "$RF/usr/share/doc/nova"
+cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/Roboto-wd75.ttf \
+    "$RF/usr/share/fonts/Roboto.ttf"
+cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-Regular.ttf \
+    "$RF/usr/share/fonts/MaterialIcons.ttf"
+mkdir -p "$RF/usr/share/wallpapers"
+cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/wallpapers/nova.jpg \
+    "$RF/usr/share/wallpapers/nova.jpg"
+cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/OFL.txt \
+    "$RF/usr/share/doc/nova/font-OFL.txt"
+[ -f /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-LICENSE.txt ] && \
+    cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-LICENSE.txt \
+        "$RF/usr/share/doc/nova/font-MaterialIcons-LICENSE.txt"
+VQGDIR=/mnt/d/os-system/LinuxViolet/tools/vqg
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
+    -I/mnt/d/os-system/LinuxViolet/tools/shell \
+    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit -I/mnt/d/os-system/LinuxViolet/tools/launcher/icons \
+    -I/mnt/d/os-system/LinuxViolet/tools \
+    -DNOVA_UI_NO_TTF \
+    -DNOVA_FONT_FILE='"/usr/share/fonts/Roboto.ttf"' \
+    -DNOVA_ICON_FONT_FILE='"/usr/share/fonts/MaterialIcons.ttf"' \
+    -o "$RF/usr/bin/nova-shell" \
+    /mnt/d/os-system/LinuxViolet/tools/shell/nova-shell.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell/shell_core.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell/shell_screens.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell/shell_icons.c \
+    /mnt/d/os-system/LinuxViolet/tools/media/nova-media.c \
+    "$VQGDIR/engine/vqe.c" "$VQGDIR/engine/vqe_draw.c" \
+    "$VQGDIR/engine/vqe_font.c" "$VQGDIR/engine/vqe_display.c" \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
 
 # local AI runtime: aarch64 static llama-server built from
 # /root/llama-preui with -march=armv8.2-a+dotprod+fp16 (see BUILD_SYSTEM.md)
@@ -168,6 +218,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 # web browser app (Qeafbrowser engine port + nova-ui front-end + QuickJS)
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
     -I/mnt/d/os-system/LinuxViolet/tools/browser/vendor \
     -o "$RF/usr/bin/nova-browser" \
     /mnt/d/os-system/LinuxViolet/tools/browser/main.c \
@@ -177,11 +228,14 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/dtoa.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libregexp.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libunicode.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c -lm
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c -lm
 
 # USB camera app (UVC): preview, JPEG photos, MJPEG/YUY2 AVI recording
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
     -I/mnt/d/os-system/LinuxViolet/tools/camera \
     -o "$RF/usr/bin/nova-camera" \
     /mnt/d/os-system/LinuxViolet/tools/camera/main.c \
@@ -192,6 +246,12 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/camctl" \
     /mnt/d/os-system/LinuxViolet/tools/camera/camctl.c
+
+# Hardware control + diagnostics: torch, haptics, battery, cpufreq, kgsl,
+# thermal, storage, USB, suspend, sensors, radios.
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -o "$RF/usr/bin/nova-hw" \
+    /mnt/d/os-system/LinuxViolet/tools/hw/nova-hw.c
 
 # Wi-Fi userland: QRTR stack, WLFW BDF/cal client, wpa_supplicant + iw
 for b in qrtr-ns rmtfs tqftpserv pd-mapper wlfwprobe; do
@@ -212,8 +272,11 @@ cp -L "$WPKG/wproot/lib/firmware/regulatory.db.p7s" "$RF/lib/firmware/"
 chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join"
 
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
-for t in init usr/bin/nova-launcher usr/bin/gptnames usr/bin/qeaf-run usr/bin/qeaf-install \
+for t in init usr/bin/nova-launcher usr/bin/nova-shell usr/bin/gptnames \
+         usr/bin/nova-media usr/bin/mediactl \
+         usr/bin/qeaf-run usr/bin/qeaf-install \
          usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-camera usr/bin/camctl \
+         usr/bin/nova-hw \
          usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
          usr/bin/dbus-daemon usr/bin/dbus-uuidgen \
@@ -223,6 +286,9 @@ for t in init usr/bin/nova-launcher usr/bin/gptnames usr/bin/qeaf-run usr/bin/qe
          usr/bin/wifi-up.sh usr/bin/wifi-join usr/bin/usb-mode \
          usr/bin/wlfwprobe sbin/wpa_supplicant usr/sbin/iw; do
     [ -x "$RF/$t" ] || { echo "missing: $t"; exit 1; }
+done
+for f in usr/share/fonts/Roboto.ttf usr/share/wallpapers/nova.jpg; do
+    [ -s "$RF/$f" ] || { echo "missing: $f"; exit 1; }
 done
 HASH=$(openssl passwd -6 novalinux)
 sed -i "s|^root:[^:]*:|root:$HASH:|" "$RF/etc/shadow"

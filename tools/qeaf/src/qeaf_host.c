@@ -309,12 +309,19 @@ const qeaf_app_api_v6 *qeaf_host_api(void)
 
 /* ---------- presentation ---------- */
 
-/* The 720x1560 canvas keeps its aspect ratio; a landscape display (or any
- * other size) gets it letterboxed and centred. */
+/* The 720x1560 canvas keeps its aspect ratio inside the area below the shared
+ * system status bar; a landscape display (or any other size) gets it
+ * letterboxed and centred in that area. */
 static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
 {
-    *vh = fh;
-    *vw = (int)((int64_t)QEAF_CANVAS_W * fh / QEAF_CANVAS_H);
+    int top = nv_status_height();
+    int ah = fh - top;
+    if (ah < 1) {
+        top = 0;
+        ah = fh;
+    }
+    *vh = ah;
+    *vw = (int)((int64_t)QEAF_CANVAS_W * ah / QEAF_CANVAS_H);
     if (*vw > fw) {
         *vw = fw;
         *vh = (int)((int64_t)QEAF_CANVAS_H * fw / QEAF_CANVAS_W);
@@ -322,7 +329,7 @@ static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
     if (*vw < 1) *vw = 1;
     if (*vh < 1) *vh = 1;
     *ox = (fw - *vw) / 2;
-    *oy = (fh - *vh) / 2;
+    *oy = top + (ah - *vh) / 2;
 }
 
 void qeaf_host_present(void)
@@ -360,6 +367,15 @@ void qeaf_host_present(void)
             }
         }
     }
+
+    /* System status bar lives in the reserved top band, above the app. */
+    int top = nv_status_height();
+    if (top > fb->h) top = fb->h;
+    nv_fill(0, 0, fb->w, top, NV_BG);
+    struct nv_status_info si;
+    nv_status_collect(&si);
+    nv_status_bar(&si, NV_TEXT, NV_DIM);
+
     nv_present();
 }
 

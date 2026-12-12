@@ -7,9 +7,9 @@ CC=${CC:-aarch64-linux-gnu-gcc-12}
 OUT=${1:-$HERE/qeaf-run}
 
 $CC -static -Os -s -std=gnu11 -Wall -Wextra \
-    -I"$HERE/include" -I"$HERE/../ui-kit" \
+    -I"$HERE/include" -I"$HERE/../ui-kit" -I"$HERE/../vqg/engine" \
     -o "$OUT" \
     "$HERE/src/qeaf-run.c" "$HERE/src/qeaf_host.c" "$HERE/src/qen_loader.c" \
-    "$HERE/../ui-kit/nova-ui.c"
+    "$HERE/../ui-kit/nova-ui.c" "$HERE/../ui-kit/nova-status.c" -lm
 
 ls -l "$OUT"

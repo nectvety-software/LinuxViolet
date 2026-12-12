@@ -1,0 +1,119 @@
+#define _DEFAULT_SOURCE 1
+#include "host_shim.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static uint32_t *pixels;
+static struct nv_fb FB;
+static int rotation_deg;
+
+int nv_ui_init(void)
+{
+    if(!pixels) {
+        FB.w = 1080;
+        FB.h = 2340;
+        FB.bpp = 32;
+        FB.stride = FB.w * 4;
+        FB.len = (size_t)FB.stride * (size_t)FB.h;
+        pixels = (uint32_t *)calloc(1, FB.len);
+        if(!pixels) return -1;
+    }
+    FB.mem = (uint8_t *)pixels;
+    return 0;
+}
+
+void nv_ui_release(void) { }
+
+const struct nv_fb *nv_fb(void) { return &FB; }
+
+void nv_present(void)
+{
+    const char *shot = getenv("NOVA_SHOT");
+    if(!shot) return;
+
+    FILE *f = fopen(shot, "wb");
+    if(!f) return;
+    fprintf(f, "P6\n%d %d\n255\n", FB.w, FB.h);
+    for(int y = 0; y < FB.h; y++) {
+        const uint32_t *row = (const uint32_t *)(FB.mem + (size_t)y * (size_t)FB.stride);
+        for(int x = 0; x < FB.w; x++) {
+            uint32_t v = row[x];
+            unsigned char rgb[3] = {
+                (unsigned char)((v >> 16) & 0xFF),
+                (unsigned char)((v >> 8) & 0xFF),
+                (unsigned char)(v & 0xFF)
+            };
+            fwrite(rgb, 1, 3, f);
+        }
+    }
+    fclose(f);
+    exit(0);
+}
+
+void nv_backlight(int level) { (void)level; }
+
+int nv_poll(int *x, int *y) { (void)x; (void)y; return 0; }
+
+int nv_wait(int ms)
+{
+    usleep((useconds_t)ms * 1000);
+    return 0;
+}
+
+int nv_gesture_kind(void) { return NV_GESTURE_NONE; }
+
+void nv_capture_region(int x, int y, int w, int h)
+{
+    (void)x; (void)y; (void)w; (void)h;
+}
+
+int nv_read_int(const char *path, int def)
+{
+    FILE *f = fopen(path, "r");
+    if(!f) return def;
+    int v = def;
+    if(fscanf(f, "%d", &v) != 1) v = def;
+    fclose(f);
+    return v;
+}
+
+int nv_read_str(const char *path, char *buf, int len)
+{
+    if(!buf || len <= 0) return 0;
+    buf[0] = 0;
+    FILE *f = fopen(path, "r");
+    if(!f) return 0;
+    if(!fgets(buf, len, f)) buf[0] = 0;
+    fclose(f);
+    char *nl = strchr(buf, '\n');
+    if(nl) *nl = 0;
+    return (int)strlen(buf);
+}
+
+void nv_set_rotation(int deg) { rotation_deg = deg % 360; }
+int nv_rotation(void) { return rotation_deg; }
+
+/* nova-status.c links against these; the shell renders through VQE, so the
+ * shared drawing entry points are never called on the host preview. */
+void nv_fill(int x, int y, int w, int h, uint32_t rgb)
+{
+    (void)x; (void)y; (void)w; (void)h; (void)rgb;
+}
+
+void nv_rrect_outline(int x, int y, int w, int h, int r, int t, uint32_t rgb)
+{
+    (void)x; (void)y; (void)w; (void)h; (void)r; (void)t; (void)rgb;
+}
+
+void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
+{
+    (void)x; (void)y; (void)s; (void)rgb; (void)str;
+}
+
+void nv_text_right(int xr, int y, int s, uint32_t rgb, const char *str)
+{
+    (void)xr; (void)y; (void)s; (void)rgb; (void)str;
+}

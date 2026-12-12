@@ -130,7 +130,23 @@ int nv_ui_init(void) { return 0; }
 void nv_ui_release(void) {}
 int nv_read_int(const char *path, int def) { (void)path; return def; }
 int nv_read_str(const char *path, char *buf, int len)
-{ (void)path; if (len) buf[0] = 0; return -1; }
+{
+	/* Plausible host values so settings pages render like the device. */
+	const char *v = NULL;
+	if (strstr(path, "cpufreq/scaling_governor")) v = "schedutil";
+	else if (strstr(path, "cpu0/cpufreq/scaling_cur_freq")) v = "748800";
+	else if (strstr(path, "cpu6/cpufreq/scaling_cur_freq")) v = "1209600";
+	else if (strstr(path, "kgsl") && strstr(path, "gpu_model")) v = "Adreno612v1";
+	else if (strstr(path, "devfreq/cur_freq")) v = "290000000";
+	else if (strstr(path, "gpu_busy_percentage")) v = "12 %";
+	else if (strstr(path, "battery/health")) v = "Good";
+	else if (strstr(path, "battery/charge_type")) v = "Fast";
+	else if (strstr(path, "battery/current_now")) v = "1220000";
+	else if (strstr(path, "usb/online")) v = "1";
+	if (!v) { if (len) buf[0] = 0; return -1; }
+	snprintf(buf, len, "%s", v);
+	return 0;
+}
 
 /* Theme tokens mirror tools/ui-kit/nova-ui.c so the preview can render both
  * themes; NOVA_THEME=light switches the host canvas. */
@@ -613,14 +629,16 @@ int main(int argc, char **argv)
 	browser_open();
 	draw_current(0); dump("browser.ppm");
 
-	set_item = 10;  /* Battery */
+	set_item = 11;  /* Battery */
 	screen = SCR_SETTING; draw_current(0); dump("setting_battery.ppm");
-	set_item = 9;   /* Hotspot: entry point to the USB chooser */
+	set_item = 10;  /* Hotspot: entry point to the USB chooser */
 	screen = SCR_SETTING; draw_current(0); dump("setting_hotspot.ppm");
-	set_item = 6;   /* Wi-Fi */
+	set_item = 7;   /* Wi-Fi */
 	screen = SCR_SETTING; draw_current(0); dump("setting_wifi.ppm");
-	set_item = 5;   /* Sleep & display */
+	set_item = 6;   /* Sleep & display */
 	screen = SCR_SETTING; draw_current(0); dump("setting_sleep.ppm");
+	set_item = 12;  /* Performance */
+	screen = SCR_SETTING; draw_current(0); dump("setting_perf.ppm");
 
 	/* battery states on the home screen */
 	si.bat_cap = 14;

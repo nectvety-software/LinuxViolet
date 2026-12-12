@@ -6,7 +6,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 OUT=preview-out
 mkdir -p "$OUT"
-gcc -O1 -I../ui-kit preview.c -o preview -lm
+WALL="-DNOVA_WALLPAPER_FILE=\"$PWD/../ui-kit/wallpapers/nova.jpg\""
+gcc -O1 -I../ui-kit -I../vqg/engine -I.. $WALL preview.c ../media/nova-media.c \
+	../ui-kit/nova-status.c ../ui-kit/nova-kb.c -o preview -lm
 ./preview
 for f in ./*.ppm; do
 	base=$(basename "$f" .ppm)

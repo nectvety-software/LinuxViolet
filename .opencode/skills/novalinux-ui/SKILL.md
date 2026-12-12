@@ -63,11 +63,16 @@ short constraint list before editing.
 1. Edit `launcher.c` (or `nova-ui.c` for the input/gesture layer, or the
    browser app under `tools/browser/`).
 1. Regenerate icons only if the icon set changed:
-   - `python tools\make_nova_icons.py` in `D:\desktop-webapps\VPEPixel`
-   - `python tools\launcher\gen_icons.py` here
+   - app icons (glossy 128 px): `python tools\make_nova_app_icons.py` in
+     `D:\desktop-webapps\VPEPixel`, then `python tools\launcher\gen_color_icons.py`
+     here
+   - chrome/status icons (24 px masks): `python tools\make_nova_icons.py` in
+     `D:\desktop-webapps\VPEPixel`, then `python tools\launcher\gen_icons.py` here
 1. Verify:
    - `bash tools/launcher/preview.sh` then inspect `tools/launcher/preview-out/*.png`
      (or `python3 tools/launcher/ascii.py file.ppm` in WSL for a text view);
+   - `bash tools/shell/preview.sh` for the VQE lock/home/control screens;
+   - `bash tools/media/test-media.sh` for the media session daemon;
    - `bash tools/build-ui.sh` for a clean aarch64 build.
 1. Update `docs/ui.md` when geometry, screens or behaviour change.
 
@@ -96,6 +101,10 @@ combo; recovery re-creates the USB gadget from scratch.
 
 ## Utilities
 
+- `tools/media/` - `nova-media` session daemon (socket `/run/nova-media.sock`,
+  snapshot `/opt/state/media`), client API `nova-media.h`, `mediactl` CLI and
+  the host test. Producers publish metadata/state/actions; system UI sends
+  commands back through the daemon instead of touching the player.
 - `tools/debug.py` - USB debugging: `screen`, `tap`, `swipe`, `text`, `key`,
   `space`, `launch`, `kbtext` (dump the Telex-composed input) through
   `/opt/state/debug/`.

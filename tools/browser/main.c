@@ -14,9 +14,12 @@
 #include <strings.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <signal.h>
+#include <errno.h>
 #include <time.h>
 
 #include "nova-ui.h"
+#include "nova-kb.h"
 #include "browser.h"
 #include "js.h"
 
@@ -104,27 +107,9 @@ static void txtc(int x, int y, int w, int h, int s, uint32_t col, const char *t)
  * like Android - only a "hide status bar" mode would drop it) */
 static void draw_status_bar(void)
 {
-	time_t now = time(NULL);
-	struct tm tm;
-	localtime_r(&now, &tm);
-	char clk[16];
-	snprintf(clk, sizeof(clk), "%02d:%02d", tm.tm_hour, tm.tm_min);
-	nv_text(margin, (sbh - 48) / 2, 3, NV_TEXT, clk);
-
-	int cap = nv_read_int("/sys/class/power_supply/battery/capacity", -1);
-	char b[16];
-	if (cap >= 0)
-		snprintf(b, sizeof(b), "%d%%", cap);
-	else
-		snprintf(b, sizeof(b), "--");
-	int bx = W() - margin - nv_textw(2, b) - dp(26);
-	int by = sbh / 2 - dp(7);
-	nv_frame(bx, by, dp(18), dp(14), 2, NV_TEXT);
-	nv_fill(bx + dp(18), by + dp(4), 2, dp(6), NV_TEXT);
-	if (cap > 0)
-		nv_fill(bx + 3, by + 3, (dp(18) - 6) * cap / 100, dp(14) - 6,
-			cap <= 15 ? NV_DANGER : NV_GREEN);
-	nv_text_right(W() - margin, (sbh - 32) / 2, 2, NV_DIM, b);
+	struct nv_status_info si;
+	nv_status_collect(&si);
+	nv_status_bar(&si, NV_TEXT, NV_DIM);
 }
 
 /* gesture pill at the bottom edge */
@@ -147,6 +132,9 @@ static char url_edit[128];
 static int url_len;
 static int editing;          /* keyboard visible */
 static int kb_page;          /* 0 letters, 1 numbers */
+static int kb_shift;
+static int kb_vi;            /* Vietnamese Telex, shared with the launcher */
+static struct kb_telex tl;
 static int scroll;           /* page scroll offset in pixels */
 static int line_y[MAX_LINES];    /* top of each parsed line, in doc pixels */
 static int page_h;               /* total height of the parsed page */
@@ -1158,51 +1146,11 @@ static void load_url(const char *url_in)
 
 /* ---------------- keyboard ---------------- */
 
-static const char *kb_letters[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
-static const char *kb_digits[2] = { "1234567890", "-_/:.?&@+" };
-
-struct kb_geo {
-	int y, h, key_h, gap, kbm, half, row_y0;
-};
-
+/* Keyboard geometry and Telex come from nova-kb.c, so the browser types
+ * with exactly the same key grid as the launcher. */
 static void kb_geo(struct kb_geo *g)
 {
-	g->kbm = dp(4);
-	g->gap = dp(3);
-	g->key_h = dp(36);
-	g->half = (W() - 2 * g->kbm + g->gap) / 20;
-	g->h = dp(6) + 4 * g->key_h + 3 * dp(4) + dp(8);
-	g->y = H() - g->h;
-	g->row_y0 = g->y + dp(6);
-}
-
-static void key_rect(const struct kb_geo *g, int row, int pos, int halves,
-		     int *x, int *y, int *w, int *h)
-{
-	*x = g->kbm + pos * g->half;
-	*w = halves * g->half - g->gap;
-	*y = g->row_y0 + row * (g->key_h + dp(4));
-	*h = g->key_h;
-}
-
-static void draw_kb_key(const struct kb_geo *g, int row, int pos, int halves,
-			const char *lbl, int code)
-{
-	int x, y, w, h;
-	key_rect(g, row, pos, halves, &x, &y, &w, &h);
-	uint32_t bg = NV_PANEL2, fg = NV_TEXT;
-	if (code == 3) {          /* GO */
-		bg = NV_BLUE;
-		fg = NV_ON_ACCENT;
-	} else if (code != 0) {    /* special */
-		bg = NV_PANEL;
-	}
-	rrect(x, y, w, h, dp(5), bg);
-	if (code == 1) {          /* space */
-		nv_fill(x + w / 2 - dp(12), y + h / 2 - 1, dp(24), 2, NV_BORDER);
-		return;
-	}
-	txtc(x, y, w, h, code == 0 ? 3 : 2, fg, lbl);
+	kb_layout(kb_page, dp(24), 0, g);
 }
 
 static void draw_keyboard(void)
@@ -1210,27 +1158,7 @@ static void draw_keyboard(void)
 	struct kb_geo g;
 	kb_geo(&g);
 	nv_fill(0, g.y, W(), g.h, NV_BG);
-	const char *row0 = kb_page ? kb_digits[0] : kb_letters[0];
-	const char *row1 = kb_page ? kb_digits[1] : kb_letters[1];
-	for (int i = 0; row0[i]; i++) {
-		char k[2] = { row0[i], 0 };
-		draw_kb_key(&g, 0, i * 2, 2, k, 0);
-	}
-	for (int i = 0; row1[i]; i++) {
-		char k[2] = { row1[i], 0 };
-		draw_kb_key(&g, 1, 1 + i * 2, 2, k, 0);
-	}
-	for (int i = 0; i < 7; i++) {
-		char k[2] = { kb_letters[2][i], 0 };
-		draw_kb_key(&g, 2, i * 2, 2, k, 0);
-	}
-	draw_kb_key(&g, 2, 14, 2, ".", 0);
-	draw_kb_key(&g, 2, 16, 2, "/", 0);
-	draw_kb_key(&g, 2, 18, 2, ":", 0);
-	draw_kb_key(&g, 3, 0, 3, kb_page ? "ABC" : "123", 2);
-	draw_kb_key(&g, 3, 3, 9, "", 1);
-	draw_kb_key(&g, 3, 12, 3, "DEL", 2);
-	draw_kb_key(&g, 3, 15, 5, "GO", 3);
+	kb_draw(&g, kb_page, kb_shift, kb_vi, NULL);
 }
 
 static void text_add(char c)
@@ -1241,48 +1169,65 @@ static void text_add(char c)
 	}
 }
 
+static void kb_save_vi(void)
+{
+	FILE *f = fopen("/opt/state/kb_vi", "w");
+	if (!f)
+		return;
+	fprintf(f, "%d\n", kb_vi);
+	fclose(f);
+}
+
 static void kb_tap(int x, int y)
 {
 	struct kb_geo g;
 	kb_geo(&g);
-	if (y < g.y)
+	const struct kb_key *k = kb_hit(&g, kb_page, x, y);
+	if (!k)
 		return;
-	const char *row0 = kb_page ? kb_digits[0] : kb_letters[0];
-	const char *row1 = kb_page ? kb_digits[1] : kb_letters[1];
-	for (int row = 0; row < 3; row++) {
-		const char *src = row == 0 ? row0 : row == 1 ? row1 : kb_letters[2];
-		int indent = row == 1 ? 1 : 0;
-		int n = row == 2 ? 7 : (int)strlen(src);
-		for (int i = 0; i < n; i++) {
-			int kx, ky, kw, kh;
-			key_rect(&g, row, indent + i * 2, 2, &kx, &ky, &kw, &kh);
-			if (x >= kx && x < kx + kw && y >= ky && y < ky + kh) {
-				text_add(src[i]);
-				return;
-			}
+	switch (k->code) {
+	case K_CHAR: {
+		char lb[2] = { k->label[0], 0 };
+		if (lb[0] >= 'a' && lb[0] <= 'z' && kb_shift) {
+			lb[0] -= 32;
+			kb_shift = 0;
 		}
+		/* The address bar is typed raw: Telex would mangle URLs.  The VI
+		 * key still toggles the shared state used by text fields. */
+		kb_telex_end(&tl);
+		text_add(lb[0]);
+		break;
 	}
-	int kx, ky, kw, kh;
-	key_rect(&g, 2, 14, 2, &kx, &ky, &kw, &kh);
-	if (x >= kx && x < kx + kw && y >= ky && y < ky + kh) { text_add('.'); return; }
-	key_rect(&g, 2, 16, 2, &kx, &ky, &kw, &kh);
-	if (x >= kx && x < kx + kw && y >= ky && y < ky + kh) { text_add('/'); return; }
-	key_rect(&g, 2, 18, 2, &kx, &ky, &kw, &kh);
-	if (x >= kx && x < kx + kw && y >= ky && y < ky + kh) { text_add(':'); return; }
-	key_rect(&g, 3, 0, 3, &kx, &ky, &kw, &kh);
-	if (x >= kx && x < kx + kw && y >= ky && y < ky + kh) { kb_page = !kb_page; return; }
-	key_rect(&g, 3, 3, 9, &kx, &ky, &kw, &kh);
-	if (x >= kx && x < kx + kw && y >= ky && y < ky + kh) { text_add(' '); return; }
-	key_rect(&g, 3, 12, 3, &kx, &ky, &kw, &kh);
-	if (x >= kx && x < kx + kw && y >= ky && y < ky + kh) {
-		if (url_len > 0)
-			url_edit[--url_len] = 0;
-		return;
-	}
-	key_rect(&g, 3, 15, 5, &kx, &ky, &kw, &kh);
-	if (x >= kx && x < kx + kw && y >= ky && y < ky + kh) {
+	case K_SHIFT:
+		kb_shift = !kb_shift;
+		break;
+	case K_BACK:
+		kb_telex_backspace(&tl, url_edit, &url_len, (int)sizeof(url_edit));
+		break;
+	case K_PAGE:
+		kb_page = !kb_page;
+		break;
+	case K_LANG:
+		kb_vi = !kb_vi;
+		kb_save_vi();
+		kb_telex_end(&tl);
+		toast(kb_vi ? "Telex: Vietnamese on" : "Telex: Vietnamese off");
+		break;
+	case K_SPACE:
+		kb_telex_end(&tl);
+		text_add(' ');
+		break;
+	case K_ENTER:
+		kb_telex_end(&tl);
 		editing = 0;
 		load_url(url_edit);
+		break;
+	case K_GLOBE:
+		toast("Only English is available");
+		break;
+	case K_EMOJI:
+		toast("No emoji font");
+		break;
 	}
 }
 
@@ -2262,6 +2207,21 @@ static void tap(int x, int y)
 	}
 }
 
+static void shell_suspend(const char *dest)
+{
+	FILE *f = fopen("/opt/state/after_app", "w");
+	if (f) {
+		fputs(dest, f);
+		fclose(f);
+	}
+	sync();
+	nv_ui_release();
+	raise(SIGSTOP);
+	/* resumed by nova-shell: take the display back and repaint */
+	nv_ui_init();
+	draw();
+}
+
 static void gesture(int kind)
 {
 	if (view == V_LIST &&
@@ -2281,10 +2241,17 @@ static void gesture(int kind)
 	switch (kind) {
 	case NV_GESTURE_HOME:
 		/* swipe up from the gesture pill: background the app */
-		running = 0;
+		if (getenv("NOVA_SHELL_JOB"))
+			shell_suspend("home");
+		else
+			running = 0;
 		break;
 	case NV_GESTURE_RECENTS: {
 		/* swipe up and hold: land on the task switcher */
+		if (getenv("NOVA_SHELL_JOB")) {
+			shell_suspend("recents");
+			break;
+		}
 		FILE *f = fopen("/opt/state/after_app", "w");
 		if (f) {
 			fprintf(f, "recents\n");
@@ -2424,12 +2391,25 @@ static double dabs(double v) { return v < 0 ? -v : v; }
 
 int main(void)
 {
+	/* The shell launches this app with a pipe: wait until its white card
+	 * covers the display before taking DRM master. */
+	const char *hfd = getenv("NOVA_HANDOFF_FD");
+	if (hfd) {
+		int fd = atoi(hfd);
+		char c;
+		while (read(fd, &c, 1) < 0 && errno == EINTR)
+			;
+		close(fd);
+		unsetenv("NOVA_HANDOFF_FD");
+	}
+
 	if (nv_ui_init() < 0)
 		return 1;
 	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
 	if (ui_u < 1) ui_u = 1;
 	margin = dp(16);
 	sbh = dp(24);
+	kb_vi = nv_read_int("/opt/state/kb_vi", 0);
 	int lvl = nv_read_int("/opt/state/brightness", 0);
 	if (lvl >= 256)
 		nv_backlight(lvl);

@@ -33,7 +33,9 @@ Mã nguồn chính:
 - `build/` — script build kernel, initramfs, recovery, boot image.
 - `rootfs-overlay/` — overlay của hệ thống thường (init PID 1, `qeaf-install`).
 - `rootfs-overlay-recovery/` — overlay recovery (UI cảm ứng, `flash-image`, `flash-novalinux`, `restore-lineage`).
-- `tools/launcher/` — launcher trực tiếp DRM/KMS.
+- `tools/shell/` — shell chính `nova-shell`: UI trên cây node VQE (VQGraphies, TTF tiếng Việt), nền tảng DRM/KMS qua `nova-ui`.
+- `tools/vqg/` — engine đồ hoạ VQE nhúng (renderer, layout, font `stb_truetype`; không LVGL).
+- `tools/launcher/` — launcher cũ trực tiếp DRM/KMS (fallback từ Settings).
 - `tools/ui-kit/` — framebuffer + evdev + nhận diện cử chỉ (`nova-ui.c/h`).
 - `tools/browser/` — trình duyệt `nova-browser` (WML/HTML + QuickJS).
 - `tools/camera/` — camera UVC `nova-camera` (V4L2 + chụp/quay).

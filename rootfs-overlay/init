@@ -213,10 +213,32 @@ if [ -x /usr/bin/llama-server ] && [ -n "$AI_MODEL" ]; then
     done ) </dev/null >/tmp/llama-server.log 2>&1 &
 fi
 
-# touch launcher (direct DRM/KMS); restart it if it ever dies
+# System media session daemon: tracks the active Now Playing session and
+# routes system-UI commands back to the owning app. The launcher degrades to
+# the legacy /opt/state/media files when this is not running.
+if [ -x /usr/bin/nova-media ]; then
+    ( while true; do
+        /usr/bin/nova-media --state /opt/state --quiet
+        sleep 2
+    done ) </dev/null >/tmp/nova-media.log 2>&1 &
+fi
+
+# Touch UI (direct DRM/KMS): the VQE shell is primary; Settings > "Nova
+# launcher" exits it with status 0 to fall back to the classic launcher.
+# The launcher restarts itself if it ever dies.
 [ -e /sys/class/backlight/panel0-backlight/brightness ] && \
     echo 3200 > /sys/class/backlight/panel0-backlight/brightness
-( while true; do /usr/bin/nova-launcher >/tmp/launcher.log 2>&1; sleep 3; done ) &
+(
+    if [ -x /usr/bin/nova-shell ]; then
+        while true; do
+            /usr/bin/nova-shell >>/tmp/shell.log 2>&1
+            rc=$?
+            [ $rc -eq 0 ] && break
+            sleep 3
+        done
+    fi
+    while true; do /usr/bin/nova-launcher >/tmp/launcher.log 2>&1; sleep 3; done
+) &
 
 echo "NovaLinux booted: ssh root@192.168.42.1 (password: novalinux)" > /dev/console
 

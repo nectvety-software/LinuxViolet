@@ -504,6 +504,7 @@ static int g_rx, g_ry;       /* raw panel position */
 static int g_tx0, g_ty0;     /* touch down position, for system gestures */
 static int g_touch_active;
 static int g_sent_down;
+static int g_swallow;        /* touch began in the shared status band */
 
 typedef void (*input_cb_fn)(void *handle, const qeaf_input_event_t *event);
 
@@ -528,13 +529,19 @@ static void input_close(void)
     g_ndev = 0;
 }
 
-/* same letterbox as qeaf_host_present() */
+/* same letterbox as qeaf_host_present(): below the reserved status band */
 static void view_rect(int *ox, int *oy, int *vw, int *vh)
 {
     const struct nv_fb *fb = nv_fb();
     int fw = fb->w > 0 ? fb->w : 1080, fh = fb->h > 0 ? fb->h : 2340;
-    *vh = fh;
-    *vw = (int)((int64_t)QEAF_CANVAS_W * fh / QEAF_CANVAS_H);
+    int top = nv_status_height();
+    int ah = fh - top;
+    if (ah < 1) {
+        top = 0;
+        ah = fh;
+    }
+    *vh = ah;
+    *vw = (int)((int64_t)QEAF_CANVAS_W * ah / QEAF_CANVAS_H);
     if (*vw > fw) {
         *vw = fw;
         *vh = (int)((int64_t)QEAF_CANVAS_H * fw / QEAF_CANVAS_W);
@@ -542,7 +549,7 @@ static void view_rect(int *ox, int *oy, int *vw, int *vh)
     if (*vw < 1) *vw = 1;
     if (*vh < 1) *vh = 1;
     *ox = (fw - *vw) / 2;
-    *oy = (fh - *vh) / 2;
+    *oy = top + (ah - *vh) / 2;
 }
 
 static int to_canvas_x(int lx)
@@ -623,9 +630,14 @@ static void handle_events(struct input_ctx *ctx, int fd)
             if (g_touch_active && !g_sent_down) {
                 g_tx0 = g_tx;
                 g_ty0 = g_ty;
-                emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
-                           to_canvas_y(g_ty), 1u);
-                g_sent_down = 1;
+                /* The status band belongs to the system, not the app. */
+                if (g_ty < nv_status_height())
+                    g_swallow = 1;
+                if (!g_swallow) {
+                    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
+                               to_canvas_y(g_ty), 1u);
+                    g_sent_down = 1;
+                }
             } else if (!g_touch_active && g_sent_down) {
                 /* Report the release first: a gesture must never leave the app
                  * holding a finger that is already gone. */
@@ -651,6 +663,8 @@ static void handle_events(struct input_ctx *ctx, int fd)
                     emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 0u);
                     fprintf(stderr, "qeaf-run: back gesture\n");
                 }
+            } else if (!g_touch_active) {
+                g_swallow = 0;
             }
         }
     }
@@ -718,6 +732,7 @@ static int run_app(const char *dir)
         usleep(200 * 1000);
     } else {
         struct input_ctx ctx = { handle, on_input, 0 };
+        int last_min = -1;
         input_open();
         while (!g_exit) {
             fd_set rf;
@@ -732,7 +747,14 @@ static int run_app(const char *dir)
             if (rc > 0) {
                 for (int i = 0; i < g_ndev; i++)
                     if (FD_ISSET(g_fd[i], &rf)) handle_events(&ctx, g_fd[i]);
-                if (ctx.dirty) qeaf_host_present();
+            }
+            time_t now = time(NULL);
+            struct tm tm;
+            localtime_r(&now, &tm);
+            if (ctx.dirty || tm.tm_min != last_min) {
+                ctx.dirty = 0;
+                last_min = tm.tm_min;
+                qeaf_host_present();
             }
         }
         input_close();
