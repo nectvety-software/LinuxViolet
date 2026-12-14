@@ -1,0 +1,8 @@
+cargo:rerun-if-changed=/mnt/d/os-system/LinuxViolet/tools/browser-rs/native/vui.c
+cargo:rerun-if-changed=/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c
+cargo:rerun-if-changed=/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c
+cargo:rerun-if-changed=/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c
+cargo:rerun-if-changed=/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.h
+cargo:rustc-link-search=native=/mnt/d/os-system/LinuxViolet/tools/browser-rs/target/aarch64-unknown-linux-gnu/release/build/browser-ui/948826d3047d6165/out
+cargo:rustc-link-lib=static=vui
+cargo:rustc-link-lib=m
