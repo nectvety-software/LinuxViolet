@@ -25,6 +25,22 @@ Redmi Note 7 Pro (violet, Snapdragon 675 / SM6150) và nhiều máy Snapdragon
 
 ## 3. Trạng thái thực tế trên máy (đã đo)
 
+- **Đo lại 2026-12-14**: sau reboot, chip luôn trả lời ở 115200 (`HCI_Reset` +
+  `0xfc00` → `qca_ver=0x40020140000a0201`) - reboot đưa chip về trạng thái
+  sạch dù không có reset GPIO.
+- `qca_setup` chỉ đọc được version nếu có `HCI_Reset` ngay trước khi gắn
+  line-discipline (lệnh đầu tiên của driver là `0xfc00`, chip không trả lời
+  khi chưa "đánh thức"). `btattach wake` làm việc này; sau đó driver đọc được
+  version và bắt đầu nạp `qca/crbtfw21.tlv`.
+- **Nạp firmware vẫn hỏng**: sender TLV của CAF gửi cả file như một chuỗi
+  byte (không parse header TLV), còn `crbtfw21.tlv` là TLV thật
+  (`type_len=0x03707801`, patch header 24 byte, payload 225120 byte,
+  chữ ký 256 byte). Đo bằng `btattach tlvstream` (gửi 927 segment 243 byte):
+  chip trả ~926 ACK, 124 ACK có `result=0x10`; gửi có nhịp (chờ ACK từng
+  segment) thì chip không trả ACK nào → ACK được sinh theo lô, cần hiểu
+  giao thức trước khi sửa driver.
+- `tools/bt/btattach.c` có thêm `probe [raw]`, `wake`, `tlv <file> <off> <len>`
+  và `tlvstream <file>` để tiếp tục thí nghiệm từ userspace, không cần flash.
 - `bt_power soc:bt_wcn3990` probe OK nhưng thiếu regulator (`qca,bt-vdd-*`
   không có trong DT) và **không có reset GPIO**; các regulator thực tế của BT
   (`pm6150l_l1/l2/l10`) đều **đang bật**.

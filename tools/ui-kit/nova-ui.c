@@ -18,6 +18,7 @@
 #include <drm/drm_fourcc.h>
 #include "nova-ui.h"
 #include "font8x16.h"
+#include "nova-gesture.h"
 #include "nova-xlit.h"
 
 #ifndef NOVA_UI_NO_TTF
@@ -1225,6 +1226,18 @@ static int active_fingers(void)
 	return n;
 }
 
+/* NovaGesture Core is optional: binaries that link nova-gesture.c get the
+ * full engine, the rest keep the built-in classifier below. */
+__attribute__((weak)) void ng_begin(int x, int y, long long t, int fingers)
+{ (void)x; (void)y; (void)t; (void)fingers; }
+__attribute__((weak)) void ng_move(int x, int y, long long t)
+{ (void)x; (void)y; (void)t; }
+__attribute__((weak)) int ng_end(int x, int y, long long t)
+{ (void)x; (void)y; (void)t; return 0; }
+__attribute__((weak)) int ng_zone(void) { return 0; }
+__attribute__((weak)) void ng_set_multitouch(int m) { (void)m; }
+__attribute__((weak)) void ng_set_screen(int w, int h) { (void)w; (void)h; }
+
 /* gesture state: start point captured on the first SYN of a touch, classified
  * on release so taps and drags never fire a navigation gesture by accident */
 static int g_down;
@@ -1347,6 +1360,7 @@ static void gesture_begin(void)
 	g_lastx = tcur_x;
 	g_lasty = tcur_y;
 	vel_reset();
+	ng_begin(g_sx, g_sy, g_t0, 1);
 }
 
 int nv_gesture_strip_height(void) { return 170; }
@@ -1357,6 +1371,17 @@ static int gesture_classify(int x, int y)
 {
 	if (!g_down)
 		return NV_GESTURE_NONE;
+	/* NovaGesture Core owns touches that start in its activation zones. */
+	if (ng_zone() != 0) {
+		switch (ng_end(x, y, now_ms())) {
+		case NG_HOME: return NV_GESTURE_HOME;
+		case NG_RECENTS: return NV_GESTURE_RECENTS;
+		case NG_BACK: return NV_GESTURE_BACK;
+		case NG_NOTIF: return NV_GESTURE_NOTIF;
+		case NG_APP_SWITCH: return NV_GESTURE_APP_SWITCH;
+		default: return NV_GESTURE_NONE;
+		}
+	}
 	int w = fb.w > 0 ? fb.w : 1080;
 	int h = fb.h > 0 ? fb.h : 2340;
 	int dx = x - g_sx, dy = y - g_sy;
@@ -1405,6 +1430,7 @@ static int finish_touch(void)
 		g_long = 0;
 		g_capture = 0;
 		tactive = 0;
+		ng_set_multitouch(1);
 		return 0;
 	}
 	if (g_capture) {       /* scroll/slider: drags stream, still tap if still */
@@ -1476,6 +1502,8 @@ int nv_poll(int *cx, int *cy)
 						if (g_sy >= h - nv_gesture_strip_height() && tcur_y <= g_sy - 260)
 							g_cross = now_ms();
 					}
+					if (g_down)
+						ng_move(tcur_x, tcur_y, now_ms());
 				}
 			} else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
 				if (tactive && !g_down && active_fingers() < 2 &&
@@ -1493,8 +1521,9 @@ int nv_poll(int *cx, int *cy)
 							got = finish_touch();
 						}
 					} else if (ev.value == 1) tactive = 1;
-				} else if (ev.value == 1) {
-					*cx = ev.code; got = 2;
+				} else if (ev.value == 1 || ev.value == 0) {
+					*cx = ev.code;
+					got = ev.value == 1 ? NV_EV_KEY : NV_EV_KEYUP;
 				}
 			}
 		}
@@ -1589,7 +1618,8 @@ int nv_poll(int *cx, int *cy)
 		if (adx < 0) adx = -adx;
 		if (ady < 0) ady = -ady;
 		if (!g_long) {
-			if (now - g_t0 >= NV_LONG_MS && adx < NV_DRAG_SLOP &&
+			int lp = nv_read_int("/opt/state/long_press_ms", NV_LONG_MS);
+			if (now - g_t0 >= lp && adx < NV_DRAG_SLOP &&
 			    ady < NV_DRAG_SLOP) {
 				g_long = 1;
 				g_lastx = tcur_x;
@@ -1641,6 +1671,7 @@ int nv_ui_init(void)
 	g_rot = rot_norm(nv_read_int(ROT_FILE, 0));
 	if (fbdev_init() < 0 && drm_init() < 0)
 		return -1;
+	ng_set_screen(fb.w, fb.h);
 	input_scan();
 	return 0;
 }
@@ -1701,4 +1732,133 @@ int nv_read_str(const char *path, char *buf, int len)
 	int n = strlen(buf);
 	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
 	return 0;
+}
+
+/* ---------------- system volume overlay ----------------
+ * One implementation for every app: volume keys call nv_volume_key(), the
+ * loop calls nv_volume_tick(), and the overlay is painted last with
+ * nv_volume_draw(). The level itself lives in /opt/state/volume and is
+ * applied by /usr/bin/volume-set (softvol master + codec gains). */
+
+static int vol_level = -1;
+static long long vol_until;
+static int vol_hold;
+static long long vol_next;
+
+static int vol_unit(void)
+{
+	int s = fb.w < fb.h ? fb.w : fb.h;
+	int u = s / 360;
+	return u < 1 ? 1 : u;
+}
+
+int nv_volume_level(void)
+{
+	return vol_level < 0 ? nv_read_int("/opt/state/volume", 50) : vol_level;
+}
+
+/* Persist the level; applying it to the hardware is slow (mixer helper), so
+ * hold repeats only persist and the final value is applied on release. */
+static int vol_store(int v)
+{
+	FILE *f = fopen("/opt/state/volume", "w");
+	if (!f)
+		return 0;
+	fprintf(f, "%d\n", v);
+	fclose(f);
+	return 1;
+}
+
+static void vol_apply(int v)
+{
+	char cmd[96];
+	snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set %d", v);
+	if (system(cmd) != 0) { }
+}
+
+static int vol_move(int delta, int apply)
+{
+	int v = nv_volume_level() + delta;
+	if (v < 0) v = 0;
+	if (v > 100) v = 100;
+	vol_level = v;
+	vol_until = now_ms() + 1600;
+	vol_store(v);
+	if (apply)
+		vol_apply(v);
+	return v;
+}
+
+int nv_volume_step(int delta)
+{
+	return vol_move(delta, 1);
+}
+
+void nv_volume_key(int code, int down)
+{
+	if (code != 114 && code != 115)
+		return;
+	if (down) {
+		nv_volume_step(code == 115 ? 10 : -10);
+		vol_hold = code;
+		vol_next = now_ms() + 400;
+	} else {
+		if (vol_hold)
+			vol_apply(nv_volume_level());
+		vol_hold = 0;
+	}
+}
+
+int nv_volume_tick(void)
+{
+	if (vol_hold && now_ms() >= vol_next) {
+		vol_move(vol_hold == 115 ? 10 : -10, 0);
+		vol_next = now_ms() + 80;
+		return 1;
+	}
+	return 0;
+}
+
+int nv_volume_holding(void) { return vol_hold != 0; }
+
+int nv_volume_active(void)
+{
+	return vol_level >= 0 && now_ms() <= vol_until;
+}
+
+void nv_volume_draw(void)
+{
+	if (!nv_volume_active())
+		return;
+	int u = vol_unit();
+	int cw = 72 * u, ch = 300 * u;
+	int x = fb.w - cw - 16 * u;
+	int y = (fb.h - ch - 80 * u) / 2;
+	if (y < 0) y = 0;
+	int cx = x + cw / 2;
+	int s = u;                 /* font size unit */
+	int r = 26 * u;
+	int lvl = nv_volume_level();
+
+	nv_rrect(x, y, cw, ch, cw / 2, NV_PANEL);
+	nv_rrect_outline(x, y, cw, ch, cw / 2, 1, NV_PANEL2);
+
+	nv_rrect(cx - r, y + 34 * u - r, 2 * r, 2 * r, r, NV_ACCENT);
+	char num[8];
+	snprintf(num, sizeof(num), "%d", lvl);
+	nv_text(cx - nv_textw(s, num) / 2, y + 34 * u - 8 * s, s, NV_ON_ACCENT, num);
+
+	int tw = 24 * u;
+	int ty0 = y + 76 * u, ty1 = y + ch - 64 * u;
+	nv_rrect(cx - tw / 2, ty0, tw, ty1 - ty0, tw / 2, NV_PANEL2);
+	int fh = (ty1 - ty0) * lvl / 100;
+	if (fh > 8 * u)
+		nv_rrect(cx - tw / 2, ty1 - fh, tw, fh, tw / 2, NV_ACCENT);
+
+	int ds = u > 1 ? u - 1 : 1;
+	nv_text(cx - nv_textw(ds, "...") / 2, y + ch - 44 * u, ds, NV_DIM, "...");
+
+	int my = y + ch + 38 * u;
+	nv_rrect(cx - r, my - r, 2 * r, 2 * r, r, NV_PANEL);
+	nv_text(cx - nv_textw(s, "x") / 2, my - 8 * s, s, NV_TEXT, "x");
 }

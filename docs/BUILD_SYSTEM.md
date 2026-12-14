@@ -453,6 +453,129 @@ Kiểm trên máy:
 Rollback: `out/boot-novalinux.044e9649.img` (bản 3.5) hoặc
 `out/boot-novalinux.live.efc77777.img` (dump trước flash).
 
+### 3.7. Browser: Chrome UI, download, volume HUD; sound card tự nạp ADSP (2026-12-14, **đã flash**)
+
+- `rootfs-overlay/init` nạp ADSP qua `/sys/kernel/boot_adsp/boot` trước
+  `audio-probe` → soundcard `0 [sm6150idpsndcar]` tự đăng ký mỗi lần boot;
+  `/usr/bin/audio-route` áp route tai nghe WCD937x (PCM `RUNNING`).
+- `volume-set` (mới): softvol `SoftMaster` trên PCM mặc định
+  (`/etc/asound.conf`) + gain PA tai nghe; shell/browser/launcher dùng chung.
+  Shell đọc lại `/opt/state/volume` trước mỗi lần tăng/giảm
+  (`shell_volume_step`) vì browser/launcher cũng ghi file này.
+- Browser: volume HUD kiểu Android khi bấm phím cứng, context menu nhấn giữ
+  (QEAF-style card), favicon thật cho thẻ tab, download (menu "Tải xuống",
+  lưu `/opt/state/Downloads`), pinch zoom, viewport mobile 360×700 CSS.
+- Shell: `after_app=control` → `S_CONTROL`; `last_input` được đặt lại sau khi
+  app trả quyền về shell để idle timer không tắt màn hình ngay sau gesture
+  HOME/RECENTS.
+- Hiệu năng cuộn: blit tách 2 chiều + bảng cột, input không chờ CDP ack,
+  chỉ decode frame mới nhất (`docs/browser.md`, `docs/audio.md`).
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 44.855.296 B | `0edeacba1322091dee2e94aceb8e5a94d64a458b70765078521885227a2230c7` |
+| `out/boot-novalinux.prev.img` (bản 3.6.1 đã flash trước đó) | 44.855.296 B | `2336135e89f6d5ea0101c01b33234f45826d114f5c88b5e14fdb3b8638ee30fd` |
+| `/root/build/initramfs.cpio.lzma` | 25.319.016 B | `baefbe99a371dca47f9a1871c0d17ea683af2c4bec26283cff3069e998d572dd` |
+| `rootfs/usr/bin/nova-shell` | 1.057.616 B | `674a258b253069d7b75ec38be0d69de813f7b20529e2e2b213784968c48493f5` |
+| `rootfs/usr/bin/nova-browser` | 1.584.112 B | `4c5e25a6bd0c6942df8ae552b723ce877c9ae56ba549aec7204130d177d84330` |
+| `rootfs/usr/bin/volume-set` | 737 B | `80e5f6da8b97e3074b597fe809b425b047ca1e6efc739e6479bbf5cb88061395` |
+
+Flash: BCB `boot-recovery` ở `misc` (p50) → reboot → recovery
+`flash-novalinux 0edeacba… -y` → `VERIFIED: boot (/dev/mmcblk0p76) written
+and read back byte for byte` + sha khớp → zero `misc` → reboot.
+
+Kiểm trên máy: hash `nova-shell`/`nova-browser`/`volume-set` khớp bản build;
+`/proc/asound/cards` có card 0 ngay sau boot; phím cứng đổi `SoftMaster` +
+`HPHL Volume` và hiện HUD dọc; kéo cạnh trên trong browser → shell
+`screen=3`; vuốt cạnh đáy (touch thật qua `/dev/uinput`) → browser `T`,
+shell Home/Recents; sau gesture và 2 phút duyệt web, backlight vẫn 3999
+(không tắt màn hình).
+
+### 3.8. Âm lượng hệ điều hành dùng chung, cài `.qeapp`, Tệp ghim Downloads (2026-12-14, **đã flash**)
+
+- `nova-ui` có overlay âm lượng chung (`nv_volume_key/tick/draw/level`): browser
+  và shell cùng vẽ một thanh dọc; nhấn giữ phím cứng tự trượt (bước đầu 400 ms,
+  sau 80 ms), nhả phím mới áp mixer để không nghẽn vì spawn tiến trình.
+- `volume-set` áp thêm gain `Voice Rx Gain`/`Voip Rx Gain` (nghe gọi) và dùng
+  `tinymix SoftMaster` vì `amixer` không mở được mixer trên máy này.
+- Ứng dụng Tệp ghim `/opt/state/nova-browser/Downloads` và
+  `/opt/state/Downloads` vào Yêu thích (`seed_download_fav`), chạm tệp
+  `.qeapp`/`.vqea` mở hộp thoại cài đặt (`qeaf-install`); danh sách Tải xuống
+  của browser cũng cài khi chạm.
+- Tài liệu: `docs/downloads.md` (hướng dẫn app có download + cài gói).
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 44.855.296 B | `67bdf5b9aa74b6fffb8a63c5e81eb71da30eb1445e680e763920849af997a6d3` |
+| `out/boot-novalinux.prev.img` (bản 3.7) | 44.855.296 B | `32c6998d27bb30c8ca0e73087acb05a184c23805dc94ab94323e39411662eb41` |
+| `/root/build/initramfs.cpio.lzma` | 25.330.175 B | `aa3f7da45cf3828e5043fd450b980f9ea387d8fe93b843b6b5e88577a1c9dd41` |
+| `rootfs/usr/bin/nova-shell` | 1.057.616 B | `350d21a494a3c7db787f98016a286b3c42c7fd77773067e30aa2a4577de6cc7a` |
+| `rootfs/usr/bin/nova-browser` | 1.584.128 B | `d5a602faef9c24ad2c58a4bfaa6b5f43e9508f4f334be5464973752129517bc0` |
+| `rootfs/usr/bin/nova-files` | 860.256 B | `db5380bfdfcebcca3d218737ce379e64966967d22f361049b116d777b02eed25` |
+| `rootfs/usr/bin/volume-set` | 1.136 B | `6afa266a55aab20a04a7d1edca539e6223de643d2d06f9fadead0ef165a45183` |
+
+Flash qua recovery: `VERIFIED: boot (/dev/mmcblk0p76) written and read back
+byte for byte` + sha `67bdf5b9…`; `misc` trả 0; máy về `violet-linux`; hash
+shell/browser/files/volume-set trên máy khớp bản build. Trên máy:
+`qeaf-install …/neon-files.qeapp` → `INSTALL-OK org.vqeaf.neon-files`; Yêu
+thích của Tệp chứa 2 thư mục Downloads.
+
+### 3.9. Tệp: tab Tải xuống, cuộn có animation, màn hình cài `.qeapp` (2026-12-14, **đã flash**)
+
+- `nova-files`: thanh điều hướng 5 mục thêm **Tải xuống** (đọc thư mục lưu từ
+  `settings` của browser, fallback `/opt/state/Downloads`); vuốt nửa trang
+  được animate ease-out 220 ms và kéo 1:1 sau khi giữ (`NV_EV_DRAG`).
+- Trình cài đặt trong Tệp (`M_INSTALL`): icon, tên gói, phiên bản, dung lượng,
+  loại gói, thanh tiến trình, checklist 5 bước, nút Huỷ (SIGTERM) / Cài đặt;
+  tiến trình đọc trực tiếp pipe của `qeaf-install`.
+- `qeaf-install`: in `META version=… size=… type=…` và
+  `STAGE verify|structure|extract|register|finalize`; `app.conf` có thêm
+  `VERSION=`.
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 44.855.296 B | `ae7ff3f1e9429d9d0d7246175daad0c53c88b04ba5497a33bf3d3c3a2a937c0b` |
+| `out/boot-novalinux.prev.img` (bản 3.8) | 44.855.296 B | `67bdf5b9aa74b6fffb8a63c5e81eb71da30eb1445e680e763920849af997a6d3` |
+| `/root/build/initramfs.cpio.lzma` | 25.333.741 B | `43b6c38aa62f2959833c9832828f504a6d88b099409d844741806fe2656562f7` |
+| `rootfs/usr/bin/nova-files` | 892.016 B | `e8129752d46ddc8922586a1f711822ecb6bfd9d58a4e0b2722f0443970e7e1c1` |
+| `rootfs/usr/bin/qeaf-install` | 2.507 B | `43a5f22cdf29d46a4743ecbdf376a403d8eb6b87a1e83454a82fee6103295266` |
+
+Kiểm trên máy: tab Tải xuống active (pill accent ở ô 1), chạm tệp
+`neon-files.qeapp` → màn hình cài đặt → "Cài đặt" → `INSTALL-OK`, app.conf có
+`VERSION=1.0.0`.
+
+### 3.10. Tệp: menu nhấn giữ QEAF; trình duyệt: vuốt xuống làm mới (2026-12-14, **đã flash**)
+
+- `nova-files`: nhấn giữ một mục mở context menu QEAF nổi tại điểm chạm
+  (Di chuyển / Đổi tên / Xoá / Sao chép-Dán / Yêu thích / Nén tệp / Chi tiết).
+  Đổi tên và Di chuyển dùng màn hình nhập liệu với bàn phím hệ điều hành
+  (`nova-kb`); Xoá có hộp xác nhận; Nén chạy `tar czf` qua `execlp`.
+- `nova-browser`: vuốt xuống khi trang ở đầu → `Page.reload` (pull-to-refresh).
+- Kiểm chứng trên máy: chạm thật qua `/dev/uinput`, giữ 800 ms trên tệp
+  `neon-files.qeapp` → menu hiện, chọn "Yêu thích" → `/opt/state/files_favorites`
+  thêm đường dẫn tệp; chọn "Đổi tên" → màn hình nhập + bàn phím OS vẽ đúng.
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 44.855.296 B | `8e949853af3678fca9b9867d4b9c5a69ccbc1c1e0457093e0aabe884c0b65dbd` |
+| `out/boot-novalinux.prev.img` (bản 3.9) | 44.855.296 B | `ae7ff3f1e9429d9d0d7246175daad0c53c88b04ba5497a33bf3d3c3a2a937c0b` |
+| `/root/build/initramfs.cpio.lzma` | 25.342.765 B | `83a0929878c6006b9cd033f6766c2a9b284cde82f4c18dea7445e2e613f4ed50` |
+| `rootfs/usr/bin/nova-files` | 860.320 B | `c425006e87f69ce236b2c196f824f58f63a375880885b9d8e9b07aeb91a5e522` |
+| `rootfs/usr/bin/nova-browser` | 1.584.128 B | `d3386d3b23e08319a66a0167c69c2325631aa38d5ad0762d02ef1c86447b4a15` |
+
+### 3.11. Tệp: status bar luôn trên cùng; nhãn icon màn hình chính lớn hơn (2026-12-14, **đã flash**)
+
+- `nova-files`: app bar vẽ từ y=0 nên che status bar; `draw()` vẽ
+  `draw_status()` sau cùng. Kiểm chứng: dải 0..72px có 2535 điểm "ink"
+  (đồng hồ, pin, wifi, sóng) so với 143 ở dải app bar.
+- `nova-shell-vq`: nhãn icon ở lưới màn hình chính tăng 12 → 14 đơn vị thiết kế
+  (33 → 38 px).
+
+| Artifact | Kích thước | SHA-256 |
+|---|---|---|
+| `out/boot-novalinux.img` (đã flash, đọc lại khớp) | 44.855.296 B | `cea17ac1bb27d34c159125bf644af99c3842af7c61dd26ffaf0f9dd9869af5f7` |
+| `out/boot-novalinux.prev.img` (bản 3.10) | 44.863.488 B | `7ac74a6291989b84ed71fc2005ba0f9c742a0e02e66ade495a4293ab741ecf52` |
+
 ## 4. Khoảng trống so với yêu cầu
 
 | Yêu cầu master plan | Hiện trạng |

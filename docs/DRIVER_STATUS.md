@@ -23,7 +23,7 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 | BT patch baud | — | `kernel/qca-bt-init-speed.patch` | IMPLEMENTED | `init_speed = 0`, btattach tự dò 115200/3M; cần đo lại qca_setup |
 | BlueZ | userspace | dbus + bluetoothd | PARTIAL | Daemon chạy, không có controller |
 | BlueALSA A2DP | userspace | bluealsad | IMPLEMENTED | Chạy nền; chưa kiểm chứng vì BT |
-| Techpack audio (ADSP/Bolero/WCD937x/TAS2563) | vendor defconfig (built-in) | `adsp.*`, ACDB | BLOCKED | `No soundcards found`, `tinymix: no card` |
+| Techpack audio (ADSP/Bolero/WCD937x/TAS2563) | vendor defconfig (built-in) | `adsp.*`, ACDB | PARTIAL | Card 0 `sm6150idpsndcar` đăng ký sau khi nạp ADSP; route tai nghe WCD937x chạy (PCM `RUNNING`); còn ACDB cal + route loa TAS2563 |
 | Camera CamX/Spectra | vendor defconfig | CamX HAL Android | BLOCKED | Không chạy trên musl; chỉ còn node cam-req-mgr/cam_sync |
 | UVC | `CONFIG_MEDIA_USB_SUPPORT=y`, `CONFIG_USB_VIDEO_CLASS=y` | webcam USB | IMPLEMENTED | App V4L2 có; chưa cắm webcam |
 | KGSL (Adreno 612) | vendor defconfig | `/dev/kgsl-3d0` | PARTIAL | Node + thermal + devfreq governor/freq; không có userspace GLES |
@@ -36,7 +36,7 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 | eMMC / ext4 | vendor defconfig | mmcblk0 | VERIFIED | `/opt` p87 ext4 rw |
 | SD/MMC | vendor defconfig | mmcblk1 | PARTIAL | Watcher exFAT/VFAT có; chưa cắm thẻ |
 | MTP FunctionFS | `CONFIG_USB_CONFIGFS_F_FS=y` | — | IMPLEMENTED | `tools/mtp` + `usb-mode` (charge/mtp/tether); test host PASS, chưa đo truyền trên máy |
-| PIL (modem/adsp/cdsp/venus) | vendor defconfig | `/dev/subsys_*` | PARTIAL | Modem boot OK; ADSP "service in use"; Venus chưa dùng |
+| PIL (modem/adsp/cdsp/venus) | vendor defconfig | `/dev/subsys_*` | PARTIAL | Modem boot OK; ADSP nạp qua `/sys/kernel/boot_adsp/boot` → `ONLINE`; Venus chưa dùng |
 | IPA | vendor defconfig | — | PARTIAL | Phục vụ modem/Wi-Fi path; chưa có data cellular |
 | GNSS | — | — | MISSING | Không có driver userspace/daemon |
 
@@ -56,11 +56,14 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 
 ### 2.2 Audio nội bộ
 
-- Kernel có techpack; ADSP firmware có mặt.
-- `/tmp/audio-boot.log`: `audio_notifer_reg_service: service PDR_ADSP is in
-  use` nhưng `No soundcards found`, `tinymix: no card`.
-- Cần: đảm bảo ADSP PIL + APR service, kiểm tra machine driver
-  `sm6150-asoc-snd`, WCD937x SoundWire, TAS2563 I2C, ACDB load.
+- Card `0 [sm6150idpsndcar]` đăng ký khi ADSP được nạp (init ghi
+  `/sys/kernel/boot_adsp/boot = 1`; ADSP `ONLINE`). Trước đó ADSP kẹt
+  `OFFLINING` và không có card.
+- Route tai nghe WCD937x (`/usr/bin/audio-route`, chuỗi mixer của
+  `mixer_paths_idp.xml`): `speaker-test -D hw:0,0` rc=0, PCM `state: RUNNING`;
+  Chromium cũng mở được PCM này.
+- Còn thiếu: ACDB calibration (`cal_block is NULL`) và route loa ngoài
+  (DT IDP khai báo WSA, violet dùng TAS2563 trên MI2S). Xem `docs/audio.md` §3.
 - Chưa được phép tuyên bố loa/mic hoạt động.
 
 ### 2.3 Camera

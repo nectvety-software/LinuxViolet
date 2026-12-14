@@ -97,11 +97,11 @@ if ($Flash) {
     try { $null = Phone 'sync; reboot -f' $false } catch { }
     WaitPhone 'violet-linux'
 
-    Step 'verify the launcher hash'
-    $dev = (Phone 'sha256sum /usr/bin/nova-launcher').Split(' ')[0]
-    $loc = (InvokeWsl "sha256sum /root/build/rootfs/usr/bin/nova-launcher" $false).Split(' ')[0]
-    if ($dev -ne $loc) { throw "launcher hash mismatch: $dev != $loc" }
-    Write-Host "launcher verified: $dev"
+    Step 'verify the shell hash'
+    $dev = (Phone 'sha256sum /usr/bin/nova-shell').Split(' ')[0]
+    $loc = (InvokeWsl "sha256sum /root/build/rootfs/usr/bin/nova-shell" $false).Split(' ')[0]
+    if ($dev -ne $loc) { throw "shell hash mismatch: $dev != $loc" }
+    Write-Host "shell verified: $dev"
 }
 
 Step 'done'

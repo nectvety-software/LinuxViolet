@@ -3,7 +3,9 @@
 # qcacld load, then wpa_supplicant on wlan0.
 LOG=/tmp/wifi-up.log
 exec >>$LOG 2>&1
-echo "== wifi-up start $(date 2>/dev/null)"
+T0=$(date +%s 2>/dev/null || echo 0)
+step() { echo "[$(( $(date +%s 2>/dev/null || echo 0) - T0 ))s] $*"; }
+step "wifi-up start"
 
 mkdir -p /dev/disk/by-partlabel
 ln -sf /dev/mmcblk0p64 /dev/disk/by-partlabel/modemst1
@@ -42,6 +44,7 @@ while [ $i -lt 120 ]; do
 	i=$((i+1))
 done
 echo "wlfw port: ${PORT:-none}"
+step "wlfw port ${PORT:-none}"
 
 # separate WLFW client: BDF download + calibration report unblocks WCSS
 if [ -n "$PORT" ]; then
@@ -58,6 +61,20 @@ while [ ! -e /sys/class/net/wlan0 ] && [ $i -lt 120 ]; do
 	sleep 1
 	i=$((i+1))
 done
+if [ ! -e /sys/class/net/wlan0 ]; then
+	# The qcacld load can fail with EINVAL when FW_READY races; retry the
+	# trigger instead of staying offline until the user opens Wi-Fi.
+	for r in 1 2 3; do
+		echo ON > /dev/wlan 2>/dev/null
+		j=0
+		while [ ! -e /sys/class/net/wlan0 ] && [ $j -lt 20 ]; do
+			sleep 1
+			j=$((j+1))
+		done
+		[ -e /sys/class/net/wlan0 ] && break
+	done
+fi
+step "wlan0 present after ${i}s"
 ip link set wlan0 up
 echo "wlan0 up rc=$?"
 
@@ -76,17 +93,24 @@ if [ -e "$CONF" ]; then
 	echo "wpa_supplicant rc=$? conf=$CONF"
 fi
 
-# saved networks reconnect on their own: wait, then renew the lease
+# Saved networks reconnect on their own. Keep retrying: association can take
+# longer than the old 20 s and a failed dhcp must not leave the phone
+# unconnected until the user opens the Wi-Fi screen.
 i=0
 S=""
-while [ $i -lt 20 ]; do
+while [ $i -lt 90 ]; do
 	S=$(wpa_cli -i wlan0 status 2>/dev/null | sed -n 's/^wpa_state=//p')
-	[ "$S" = COMPLETED ] && break
+	if [ "$S" = COMPLETED ]; then
+		if udhcpc -i wlan0 -n -q -t 5 -T 1; then
+			echo "udhcpc ok"
+			# network time once the link has an address
+			[ -x /usr/bin/time-sync ] && sh /usr/bin/time-sync >/dev/null 2>&1 &
+			break
+		fi
+		echo "udhcpc retry"
+	fi
 	sleep 1
 	i=$((i+1))
 done
-if [ "$S" = COMPLETED ]; then
-	udhcpc -i wlan0 -n -q -t 12 -T 1
-	echo "udhcpc rc=$?"
-fi
+step "wifi state ${S:-none} after ${i}s"
 echo "== wifi-up done"

@@ -244,7 +244,7 @@ static void action_tap(vqe_node_t *n, void *u)
         shell_dirty = 1;
         break;
     case A_VOLUME:
-        shell_set_volume(shell_volume >= 100 ? 0 : shell_volume + 10);
+        shell_volume_step(10);
         shell_toast("Âm lượng %d%%", shell_volume);
         shell_dirty = 1;
         break;

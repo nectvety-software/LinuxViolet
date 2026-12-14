@@ -16,12 +16,16 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |
 | [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, bàn phím ảo + Telex tiếng Việt, OOBE/PIN, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy |
 | [camera.md](camera.md) | Ứng dụng camera UVC (`nova-camera`): V4L2 trên `/dev/video*`, preview, chụp JPEG, quay AVI MJPG/YUY2, lưu `/opt/state/DCIM`, build/test và giới hạn |
+| [browser.md](browser.md) | Trình duyệt Rust `nova-browser`: Chromium trong `/opt/chromeroot` + CDP, UI nova-ui, NTP/omnibox/tab/overlay, store bền vững, build/deploy, debug channel và giới hạn |
+| [BROWSER_AUDIT.md](BROWSER_AUDIT.md) | Milestone 0 của trình duyệt: kiểm kê chức năng với nhãn Implemented/Partially/Blocked/Not Implemented, bằng chứng đo trên máy 2026-12-13 và khoảng trống |
 | [ui-prompt.md](ui-prompt.md) | Prompt spec ngắn gọn cho việc chỉnh UI launcher bằng AI: lưới bắt buộc, quy tắc code, quy trình kiểm chứng |
 | [qeaf.md](qeaf.md) | Runtime QEAF: định dạng `.qeapp` / `.vqea` / `.vqea-run`, module `.qen`, ABI v6, lifecycle, quyền, installer, công cụ build |
 | [rust-qeapp-prompt.md](rust-qeapp-prompt.md) | Prompt spec tự chứa để tích hợp Rust vào đường build QEAPP: khoảng trống đã đo, ràng buộc ABI v6, bẫy linker/libc, tiêu chí nghiệm thu |
 | [bluetooth.md](bluetooth.md) | Kiến trúc WCN3990 (Wi-Fi + BT), HSUART/regulator/Device Tree, khác biệt mainline vs downstream CAF, BlueZ userspace, trạng thái bring-up thực tế và hướng port |
 | [telephony.md](telephony.md) | SIM/telephony trên SM6150: UIM trong modem baseband, QRTR/QMI, trạng thái đo được trên NovaLinux và hướng hoàn thiện |
 | [audio.md](audio.md) | Âm thanh: ADSP/Bolero/WCD937x/TAS2563, BlueALSA A2DP (nhạc qua Bluetooth), soundcard nội bộ, chẩn đoán và giới hạn ACDB |
+| [downloads.md](downloads.md) | Hướng dẫn cho app có tính năng tải xuống: vị trí lưu trên userdata, CDP download behavior, phát hiện tệp mới, UI danh sách, bảo mật và overlay âm lượng dùng chung |
+| [gesture.md](gesture.md) | NovaGesture Core: kiến trúc nhận diện cử chỉ điều hướng, state machine, phân xử xung đột, cấu hình và kiểm thử |
 | [http-server.md](http-server.md) | HTTP server `tools/serve.py` phục vụ `out/` (ảnh boot/recovery, store) qua RNDIS: cách chạy, kiểm tra, lỗi thường gặp, prompt mẫu |
 | [http-server-prompt.md](http-server-prompt.md) | Prompt spec ngắn gọn để AI/agent bật và kiểm chứng HTTP server: ràng buộc, tích hợp, định nghĩa hoàn thành |
 | [usb.md](usb.md) | "Use USB for": nhận diện cắm cáp, 3 chế độ charge/MTP/tether, đổi gadget configfs, MTP qua FunctionFS (cây thư mục ảo, không UMS), kiểm chứng và hạn chế |
@@ -37,7 +41,10 @@ Mã nguồn chính:
 - `tools/vqg/` — engine đồ hoạ VQE nhúng (renderer, layout, font `stb_truetype`; không LVGL).
 - `tools/launcher/` — launcher cũ trực tiếp DRM/KMS (fallback từ Settings).
 - `tools/ui-kit/` — framebuffer + evdev + nhận diện cử chỉ (`nova-ui.c/h`).
-- `tools/browser/` — trình duyệt `nova-browser` (WML/HTML + QuickJS).
+- `tools/browser-rs/` — trình duyệt Rust `nova-browser` (UI nova-ui + Chromium
+  qua CDP trong `/opt/chromeroot`); build/deploy trong `scripts/`.
+- `tools/browser/` — trình duyệt C cũ (WML/HTML + QuickJS), giữ làm fallback;
+  `/opt/test/nova-browser.c` trên máy là bản dự phòng.
 - `tools/camera/` — camera UVC `nova-camera` (V4L2 + chụp/quay).
 - `tools/qeaf/` — runtime QEAF (`qeaf-run`), loader `.qen`, công cụ đóng gói.
 - `out/` — ảnh boot/recovery và repo ứng dụng tĩnh (`out/apps`).

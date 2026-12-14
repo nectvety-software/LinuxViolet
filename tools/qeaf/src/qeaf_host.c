@@ -8,7 +8,9 @@
 #include "qeaf_host.h"
 #include "font8x8.h"
 
-static uint16_t g_canvas[QEAF_CANVAS_W * QEAF_CANVAS_H];
+static uint16_t g_canvas[720 * 1560];
+static int g_canvas_w = 720;
+static int g_canvas_h = 1560;
 static uint32_t g_granted;
 static char g_dir[512];
 
@@ -18,12 +20,12 @@ static void cfill(int x, int y, int w, int h, uint16_t color)
 {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
-    if (x >= QEAF_CANVAS_W || y >= QEAF_CANVAS_H) return;
-    if (x + w > QEAF_CANVAS_W) w = QEAF_CANVAS_W - x;
-    if (y + h > QEAF_CANVAS_H) h = QEAF_CANVAS_H - y;
+    if (x >= g_canvas_w || y >= g_canvas_h) return;
+    if (x + w > g_canvas_w) w = g_canvas_w - x;
+    if (y + h > g_canvas_h) h = g_canvas_h - y;
     if (w <= 0 || h <= 0) return;
     for (int j = 0; j < h; j++) {
-        uint16_t *row = g_canvas + (size_t)(y + j) * QEAF_CANVAS_W + x;
+        uint16_t *row = g_canvas + (size_t)(y + j) * g_canvas_w + x;
         for (int i = 0; i < w; i++) row[i] = color;
     }
 }
@@ -139,8 +141,23 @@ void qeaf_host_init(const char *app_dir, uint32_t granted)
 {
     snprintf(g_dir, sizeof(g_dir), "%s", app_dir ? app_dir : ".");
     g_granted = granted;
+    g_canvas_w = QEAF_CANVAS_W;
+    g_canvas_h = QEAF_CANVAS_H;
     qeaf_host_clear();
 }
+
+void qeaf_host_set_canvas(int width, int height)
+{
+    if (width <= 0 || height <= 0) return;
+    if ((int64_t)width * height > (int64_t)QEAF_CANVAS_W * QEAF_CANVAS_H)
+        return;
+    g_canvas_w = width;
+    g_canvas_h = height;
+    qeaf_host_clear();
+}
+
+int qeaf_host_canvas_w(void) { return g_canvas_w; }
+int qeaf_host_canvas_h(void) { return g_canvas_h; }
 
 /* ---------- v6 function table ---------- */
 
@@ -205,11 +222,11 @@ static int QEAF_APP_CALL api_blit_pixels(int x, int y, int w, int h, int stride,
     int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
-    if (x1 > QEAF_CANVAS_W) x1 = QEAF_CANVAS_W;
-    if (y1 > QEAF_CANVAS_H) y1 = QEAF_CANVAS_H;
+    if (x1 > g_canvas_w) x1 = g_canvas_w;
+    if (y1 > g_canvas_h) y1 = g_canvas_h;
     for (int j = y0; j < y1; j++) {
         const uint16_t *src = rgb565 + (size_t)(j - y) * (size_t)stride + (x0 - x);
-        uint16_t *dst = g_canvas + (size_t)j * QEAF_CANVAS_W + x0;
+        uint16_t *dst = g_canvas + (size_t)j * g_canvas_w + x0;
         memcpy(dst, src, (size_t)(x1 - x0) * sizeof(uint16_t));
     }
     return 0;
@@ -321,10 +338,10 @@ static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
         ah = fh;
     }
     *vh = ah;
-    *vw = (int)((int64_t)QEAF_CANVAS_W * ah / QEAF_CANVAS_H);
+    *vw = (int)((int64_t)g_canvas_w * ah / g_canvas_h);
     if (*vw > fw) {
         *vw = fw;
-        *vh = (int)((int64_t)QEAF_CANVAS_H * fw / QEAF_CANVAS_W);
+        *vh = (int)((int64_t)g_canvas_h * fw / g_canvas_w);
     }
     if (*vw < 1) *vw = 1;
     if (*vh < 1) *vh = 1;
@@ -342,22 +359,22 @@ void qeaf_host_present(void)
         memset(fb->mem + (size_t)dy * fb->stride, 0,
                (size_t)fb->w * (fb->rgb565 ? 2 : 4));
     for (int dy = 0; dy < vh; dy++) {
-        int sy = (int)((int64_t)dy * QEAF_CANVAS_H / vh);
-        if (sy >= QEAF_CANVAS_H) sy = QEAF_CANVAS_H - 1;
-        const uint16_t *src = g_canvas + (size_t)sy * QEAF_CANVAS_W;
+        int sy = (int)((int64_t)dy * g_canvas_h / vh);
+        if (sy >= g_canvas_h) sy = g_canvas_h - 1;
+        const uint16_t *src = g_canvas + (size_t)sy * g_canvas_w;
         uint8_t *row = fb->mem + (size_t)(oy + dy) * fb->stride;
         if (fb->rgb565) {
             uint16_t *dst = (uint16_t *)row;
             for (int dx = 0; dx < vw; dx++) {
-                int sx = (int)((int64_t)dx * QEAF_CANVAS_W / vw);
-                if (sx >= QEAF_CANVAS_W) sx = QEAF_CANVAS_W - 1;
+                int sx = (int)((int64_t)dx * g_canvas_w / vw);
+                if (sx >= g_canvas_w) sx = g_canvas_w - 1;
                 dst[ox + dx] = src[sx];
             }
         } else {
             uint32_t *dst = (uint32_t *)row;
             for (int dx = 0; dx < vw; dx++) {
-                int sx = (int)((int64_t)dx * QEAF_CANVAS_W / vw);
-                if (sx >= QEAF_CANVAS_W) sx = QEAF_CANVAS_W - 1;
+                int sx = (int)((int64_t)dx * g_canvas_w / vw);
+                if (sx >= g_canvas_w) sx = g_canvas_w - 1;
                 uint16_t v = src[sx];
                 uint32_t r5 = (v >> 11) & 0x1F, g6 = (v >> 5) & 0x3F, b5 = v & 0x1F;
                 uint32_t r8 = (r5 << 3) | (r5 >> 2);
@@ -383,11 +400,11 @@ int qeaf_host_snapshot(const char *path)
 {
     FILE *f = fopen(path, "wb");
     if (f == NULL) return -1;
-    fprintf(f, "P6\n%d %d\n255\n", QEAF_CANVAS_W, QEAF_CANVAS_H);
-    uint8_t row[QEAF_CANVAS_W * 3];
-    for (int y = 0; y < QEAF_CANVAS_H; y++) {
-        const uint16_t *src = g_canvas + (size_t)y * QEAF_CANVAS_W;
-        for (int x = 0; x < QEAF_CANVAS_W; x++) {
+    fprintf(f, "P6\n%d %d\n255\n", g_canvas_w, g_canvas_h);
+    uint8_t row[g_canvas_w * 3];
+    for (int y = 0; y < g_canvas_h; y++) {
+        const uint16_t *src = g_canvas + (size_t)y * g_canvas_w;
+        for (int x = 0; x < g_canvas_w; x++) {
             uint16_t v = src[x];
             uint32_t r5 = (v >> 11) & 0x1F, g6 = (v >> 5) & 0x3F, b5 = v & 0x1F;
             row[x * 3 + 0] = (uint8_t)(((r5 << 3) | (r5 >> 2)) & 0xFF);

@@ -153,7 +153,9 @@ typedef struct {
 Canvas và font:
 
 - Canvas logic **720×1560**, RGB565; runtime phóng 1.5× ra 1080×2340
-  XRGB8888 khi present. Khi màn hình xoay ngang, canvas vẫn 720×1560 và được
+  XRGB8888 khi present. Manifest có thể đặt `"orientation": "landscape"`:
+  `qeaf-run` xoay display và cấp canvas logic **1560×720**; API v6 không đổi.
+  Khi màn hình xoay ngang, canvas mặc định (không opt-in) vẫn 720×1560 và được
   **letterbox** giữa màn 2340×1080; `qeaf-run` đổi toạ độ chạm qua
   `nv_touch_map()` rồi trừ offset thư viện trước khi gửi `QEAF_INPUT_TOUCH`.
 - `qeaf_host_present()` xoá nền đen và blit canvas vào đúng khung

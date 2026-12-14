@@ -12,7 +12,12 @@ mkdir -p "$DL"
 
 cd "$DL"
 APK=$(curl -s "$BASE/" | grep -oE 'dropbear-[0-9][^"<]*\.apk' \
-    | grep -vE 'convert|dbclient|doc|nftrules' | sort -u | head -1)
+    | grep -vE 'convert|dbclient|doc|nftrules' | sort -u | sed -n 1p || true)
+if [ -z "$APK" ]; then
+    # offline: fall back to a previously downloaded package
+    APK=$(ls dropbear-*.apk 2>/dev/null | grep -vE 'convert|dbclient|doc|nftrules' \
+        | sort -u | sed -n 1p || true)
+fi
 [ -n "$APK" ] || { echo "dropbear apk not found"; exit 1; }
 PKGS=("$APK" zlib-1.4-r0.apk utmps-libs-0.1.3.4-r1.apk skalibs-libs-2.16.0.0-r0.apk busybox-extras-1.38.0-r9.apk)
 for f in "${PKGS[@]}"; do
@@ -96,7 +101,7 @@ sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" "$RF/etc/motd" "$RF/etc/nova-u
     "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio" \
     "$RF/usr/bin/usb-mode" \
     "$RF/etc/wpa_supplicant.conf" 2>/dev/null || true
-chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio" \
+chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/audio-route" "$RF/usr/bin/bt-audio" \
     "$RF/usr/bin/usb-mode"
 
 # dbus-daemon drops to the messagebus user; BlueZ policy uses group bluetooth
@@ -128,17 +133,7 @@ else
     echo "warning: stock firmware dump not found, WLAN will not start"
 fi
 
-# graphical launcher (direct DRM/KMS) + GPT helper for the userdata store
-aarch64-linux-gnu-gcc-12 -static -Os -s \
-    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
-    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
-    -I/mnt/d/os-system/LinuxViolet/tools \
-    -o "$RF/usr/bin/nova-launcher" \
-    /mnt/d/os-system/LinuxViolet/tools/launcher/launcher.c \
-    /mnt/d/os-system/LinuxViolet/tools/media/nova-media.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c -lm
+# GPT helper for the userdata store
 install -m 0755 /root/build/gptnames-aarch64 "$RF/usr/bin/gptnames"
 
 # media session daemon + CLI controller (system Now Playing arbitration)
@@ -151,13 +146,17 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/media/mediactl.c \
     /mnt/d/os-system/LinuxViolet/tools/media/nova-media.c
 
-# VQE shell: the primary launcher UI (VQGraphies engine, no LVGL).
-# nova-launcher stays installed and is started from Settings > "Cài đặt đầy đủ".
+# VQE shell: the only launcher UI (VQGraphies engine, no LVGL).
 mkdir -p "$RF/usr/share/fonts" "$RF/usr/share/doc/nova"
 cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/Roboto-wd75.ttf \
     "$RF/usr/share/fonts/Roboto.ttf"
 cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-Regular.ttf \
     "$RF/usr/share/fonts/MaterialIcons.ttf"
+# The bundled Montserrat is a Latin subset without Vietnamese precomposed
+# glyphs, which shows as tofu in the VQE shell labels. Keep the file name the
+# QEAF components expect but ship the Vietnamese-capable Roboto.
+cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/Roboto-wd75.ttf \
+    "$RF/usr/share/fonts/Montserrat-Medium.ttf"
 mkdir -p "$RF/usr/share/wallpapers"
 cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/wallpapers/nova.jpg \
     "$RF/usr/share/wallpapers/nova.jpg"
@@ -166,24 +165,33 @@ cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/OFL.txt \
 [ -f /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-LICENSE.txt ] && \
     cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-LICENSE.txt \
         "$RF/usr/share/doc/nova/font-MaterialIcons-LICENSE.txt"
-VQGDIR=/mnt/d/os-system/LinuxViolet/tools/vqg
+VQGDIR=/mnt/d/os-system/LinuxViolet/tools/vqgraphies
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
     -I/mnt/d/os-system/LinuxViolet/tools/shell \
+    -I/mnt/d/os-system/LinuxViolet/tools/shell-vq \
     -I/mnt/d/os-system/LinuxViolet/tools/ui-kit -I/mnt/d/os-system/LinuxViolet/tools/launcher/icons \
     -I/mnt/d/os-system/LinuxViolet/tools \
     -DNOVA_UI_NO_TTF \
     -DNOVA_FONT_FILE='"/usr/share/fonts/Roboto.ttf"' \
     -DNOVA_ICON_FONT_FILE='"/usr/share/fonts/MaterialIcons.ttf"' \
     -o "$RF/usr/bin/nova-shell" \
-    /mnt/d/os-system/LinuxViolet/tools/shell/nova-shell.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/nova-shell-vq.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_home.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_system.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_chrome.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_wifi.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_oobe.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/folders.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_core.c \
-    /mnt/d/os-system/LinuxViolet/tools/shell/shell_screens.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_icons.c \
-    /mnt/d/os-system/LinuxViolet/tools/media/nova-media.c \
+    "$VQGDIR"/src/*.c \
     "$VQGDIR/engine/vqe.c" "$VQGDIR/engine/vqe_draw.c" \
     "$VQGDIR/engine/vqe_font.c" "$VQGDIR/engine/vqe_display.c" \
+    "$VQGDIR/engine/vqe_path.c" \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
 
 # local AI runtime: aarch64 static llama-server built from
@@ -216,11 +224,12 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/bt/hal/qeaf_bt_hal.c
 
 # web browser app (Qeafbrowser engine port + nova-ui front-end + QuickJS)
+# Kept as the C fallback; the Rust browser below is installed as nova-browser.
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
     -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
     -I/mnt/d/os-system/LinuxViolet/tools/browser/vendor \
-    -o "$RF/usr/bin/nova-browser" \
+    -o "$RF/usr/bin/nova-browser-c" \
     /mnt/d/os-system/LinuxViolet/tools/browser/main.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/wml.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/js.c \
@@ -229,8 +238,18 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libregexp.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libunicode.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c -lm
+
+# Rust browser (tools/browser-rs) is the default nova-browser. It renders
+# through the Chromium chroot on /opt/chromeroot; nova-browser-c stays as a
+# dependency-free fallback.
+( cd /mnt/d/os-system/LinuxViolet/tools/browser-rs && \
+  cargo build --release --target aarch64-unknown-linux-gnu )
+install -m 0755 \
+    /mnt/d/os-system/LinuxViolet/tools/browser-rs/target/aarch64-unknown-linux-gnu/release/nova-browser \
+    "$RF/usr/bin/nova-browser"
 
 # USB camera app (UVC): preview, JPEG photos, MJPEG/YUY2 AVI recording
 aarch64-linux-gnu-gcc-12 -static -Os -s \
@@ -240,7 +259,23 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/nova-camera" \
     /mnt/d/os-system/LinuxViolet/tools/camera/main.c \
     /mnt/d/os-system/LinuxViolet/tools/camera/cam.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c -lm
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
+
+# Files / Gallery / Music apps (UI kit front-ends, standalone binaries)
+for app in files gallery music; do
+    aarch64-linux-gnu-gcc-12 -static -Os -s \
+        -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+        -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
+        -I/mnt/d/os-system/LinuxViolet/tools/camera \
+        -o "$RF/usr/bin/nova-$app" \
+        "/mnt/d/os-system/LinuxViolet/tools/$app/main.c" \
+        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
+        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
+        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
+        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
+done
 
 # Native Qualcomm camera control (CAM_REQ_MGR / cam-sensor / cam-csiphy)
 aarch64-linux-gnu-gcc-12 -static -Os -s \
@@ -272,10 +307,11 @@ cp -L "$WPKG/wproot/lib/firmware/regulatory.db.p7s" "$RF/lib/firmware/"
 chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join"
 
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
-for t in init usr/bin/nova-launcher usr/bin/nova-shell usr/bin/gptnames \
+for t in init usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/nova-media usr/bin/mediactl \
          usr/bin/qeaf-run usr/bin/qeaf-install \
-         usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-camera usr/bin/camctl \
+         usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
+         usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music \
          usr/bin/nova-hw \
          usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
@@ -287,7 +323,8 @@ for t in init usr/bin/nova-launcher usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/wlfwprobe sbin/wpa_supplicant usr/sbin/iw; do
     [ -x "$RF/$t" ] || { echo "missing: $t"; exit 1; }
 done
-for f in usr/share/fonts/Roboto.ttf usr/share/wallpapers/nova.jpg; do
+for f in usr/share/fonts/Roboto.ttf usr/share/fonts/Montserrat-Medium.ttf \
+         usr/share/wallpapers/nova.jpg; do
     [ -s "$RF/$f" ] || { echo "missing: $f"; exit 1; }
 done
 HASH=$(openssl passwd -6 novalinux)

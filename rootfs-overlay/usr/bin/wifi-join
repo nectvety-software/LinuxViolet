@@ -93,6 +93,8 @@ fi
 if ! ip -4 addr show "$IF" 2>/dev/null | grep -q 'inet '; then
 	/sbin/udhcpc -i "$IF" -n -q -t 12 -T 1 >/dev/null 2>&1
 fi
+# network time once there is an address
+[ -x /usr/bin/time-sync ] && sh /usr/bin/time-sync >/dev/null 2>&1 &
 $W save_config >/dev/null 2>&1
 IP=$(ip -4 addr show "$IF" 2>/dev/null |
 	sed -n 's/^[[:space:]]*inet \([0-9.]*\).*/\1/p' | head -1)

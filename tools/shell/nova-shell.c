@@ -20,6 +20,9 @@ static vqe_display_t *disp;
 static int screen_off;
 static time_t last_input;
 static int drag_last = -1;
+static int vol_hold;        /* held volume key code, 0 = none */
+static long long vol_next;  /* mono ms of the next repeat */
+static int64_t mono_ms(void);
 
 int shell_tap_x = -1, shell_tap_y = -1;
 
@@ -46,6 +49,7 @@ static void present(void *user, const vqe_area_t *area, const uint32_t *fb)
                    fb + (size_t)y * (size_t)w + (size_t)x1, row);
     }
 
+    nv_volume_draw();
     nv_present();
 }
 
@@ -142,9 +146,14 @@ static void gesture(int g)
  * back|home|recents|notif", "screen lock|home|apps|control|recents|settings";
  * touching "want_frame" dumps the current shadow frame to frame.ppm. */
 static void debug_poll(void);
+static void debug_perf(void);
 
 static void debug_cmd(const char *cmd)
 {
+    if(!strncmp(cmd, "perf", 4)) {
+        debug_perf();
+        return;
+    }
     if(!strncmp(cmd, "tap ", 4)) {
         int x = 0, y = 0;
         if(sscanf(cmd + 4, "%d %d", &x, &y) == 2)
@@ -308,12 +317,15 @@ static void handle_event(int ev, int x, int y)
             }
             shell_dirty = 1;
         } else if(x == 115 || x == 114) {
-            /* KEY_VOLUMEUP / KEY_VOLUMEDOWN */
-            shell_set_volume(shell_volume + (x == 115 ? 10 : -10));
+            /* KEY_VOLUMEUP / KEY_VOLUMEDOWN: shared OS volume overlay */
+            nv_volume_key(x, 1);
             shell_vibrate(8);
-            shell_toast("Âm lượng %d%%", shell_volume);
-            shell_dirty = 1;
+            nv_volume_draw();
+            nv_present();
         }
+    }
+    else if(ev == NV_EV_KEYUP) {
+        if(x == 114 || x == 115) nv_volume_key(x, 0);
     }
 }
 
@@ -331,6 +343,49 @@ static int64_t mono_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+
+#ifndef NOVA_SHELL_HOST
+/* Rebuild + refresh each screen N times and write timings to
+ * /opt/state/debug/perf.txt; the host benchmark cannot measure the real
+ * device, so this is how frame cost is validated after flashing. */
+static void debug_perf(void)
+{
+    static const int screens[] = { S_HOME, S_APPS, S_CONTROL, S_RECENTS };
+    static const char *names[] = { "home", "apps", "control", "recents" };
+    enum { N = 30 };
+    FILE *o = fopen("/opt/state/debug/perf.txt", "w");
+    if(!o) return;
+    int saved = shell_screen;
+
+    for(int s = 0; s < 4; s++) {
+        shell_screen = screens[s];
+        shell_rebuild();
+        if(apps_view) apps_view->scroll_y = 0;
+        redraw();
+        int64_t t0 = mono_ms();
+        for(int i = 0; i < N; i++) redraw();
+        int64_t dt = mono_ms() - t0;
+        fprintf(o, "%s %.2f\n", names[s], (double)dt / N);
+    }
+
+    shell_screen = S_APPS;
+    shell_rebuild();
+    if(apps_view) apps_view->scroll_y = 0;
+    redraw();
+    int64_t t0 = mono_ms();
+    for(int i = 0; i < N; i++) scroll_apps(i & 1 ? -24 : 24);
+    int64_t dt = mono_ms() - t0;
+    fprintf(o, "apps-scroll %.2f\n", (double)dt / N);
+
+    if(apps_view) apps_view->scroll_y = 0;
+    shell_screen = saved;
+    shell_dirty = 1;
+    fflush(o);
+    fclose(o);
+}
+#else
+static void debug_perf(void) { }
+#endif
 
 static uint32_t *front_buffer(size_t *stride)
 {
@@ -537,11 +592,21 @@ int main(void)
             (void)i;
 #else
             shell_launch(i);
+            /* The app may have run for a long time; without this the idle
+             * timer fires on the next tick and blanks the panel right after
+             * the user comes back from the app. */
+            last_input = time(NULL);
             shell_dirty = 1;
 #endif
         }
 
         now = time(NULL);
+        /* Held volume key: slide after the initial delay, then repeat fast. */
+        if(nv_volume_tick()) {
+            nv_volume_draw();
+            nv_present();
+            last_input = now;
+        }
         int timeout_s = nv_read_int("/opt/state/screentimeout", 60);
         if(!screen_off && timeout_s > 0 && now - last_input >= timeout_s) {
             screen_off = 1;
@@ -568,7 +633,7 @@ int main(void)
         (void)last_draw;
 
         if(shell_quit) break;
-        nv_wait(screen_off ? 300 : 120);
+        nv_wait(screen_off ? 300 : ((nv_volume_holding() || nv_volume_active()) ? 40 : 120));
     }
 
     shell_job_cleanup();

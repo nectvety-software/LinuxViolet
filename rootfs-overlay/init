@@ -76,7 +76,10 @@ if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
     if mount -t ext4 -o rw "/dev/mmcblk0p$UPN" /opt 2>/dev/null; then
         mkdir -p /opt/apps
         # the RTC reads 1970; restore the last known wall clock so TLS works
-        [ -f /opt/state/time ] && date -u -s "$(cat /opt/state/time)" 2>/dev/null
+        # (skipped when the user turned off automatic date & time)
+        if [ "$(cat /opt/state/time_auto 2>/dev/null || echo 1)" != "0" ]; then
+            [ -f /opt/state/time ] && date -u -s "$(cat /opt/state/time)" 2>/dev/null
+        fi
         # timezone for every process (POSIX TZ string; default GMT+7)
         export TZ="$(cat /opt/state/tz 2>/dev/null || echo ICT-7)"
     fi
@@ -190,6 +193,17 @@ fi
 
 # Audio bring-up diagnostics: card/mixer state on userdata, for debugging
 # the ADSP/WCD937x path without a serial console.
+# The audio Q6 (ADSP) image is loaded on demand; Android's init triggers it
+# through this sysfs node, and without it the ASoC sound card never registers
+# (APR only populates the audio devices once the ADSP is up).
+if [ -e /sys/kernel/boot_adsp/boot ]; then
+    echo 1 > /sys/kernel/boot_adsp/boot 2>/dev/null
+fi
+# Mixer route for the WCD937x headphone path once the card appears; without
+# it the AFE port is rejected and every player is silent.
+if [ -x /usr/bin/audio-route ]; then
+    /usr/bin/audio-route >/tmp/audio-route.log 2>&1 &
+fi
 (
     sleep 3
     /usr/bin/audio-probe >/tmp/audio-boot.log 2>&1
@@ -223,21 +237,21 @@ if [ -x /usr/bin/nova-media ]; then
     done ) </dev/null >/tmp/nova-media.log 2>&1 &
 fi
 
-# Touch UI (direct DRM/KMS): the VQE shell is primary; Settings > "Nova
-# launcher" exits it with status 0 to fall back to the classic launcher.
-# The launcher restarts itself if it ever dies.
+# Touch UI (direct DRM/KMS). The VQE shell is the only launcher; it is
+# restarted if it ever dies.
+# The stock powersave policy never leaves 300 MHz even at full load, which
+# turns every software-rendered frame into a slideshow. schedutil tracks load.
+for c in /sys/devices/system/cpu/cpu[0-7]; do
+    [ -d "$c/cpufreq" ] && \
+        echo schedutil > "$c/cpufreq/scaling_governor" 2>/dev/null
+done
 [ -e /sys/class/backlight/panel0-backlight/brightness ] && \
     echo 3200 > /sys/class/backlight/panel0-backlight/brightness
 (
-    if [ -x /usr/bin/nova-shell ]; then
-        while true; do
-            /usr/bin/nova-shell >>/tmp/shell.log 2>&1
-            rc=$?
-            [ $rc -eq 0 ] && break
-            sleep 3
-        done
-    fi
-    while true; do /usr/bin/nova-launcher >/tmp/launcher.log 2>&1; sleep 3; done
+    while true; do
+        /usr/bin/nova-shell >>/tmp/shell.log 2>&1
+        sleep 3
+    done
 ) &
 
 echo "NovaLinux booted: ssh root@192.168.42.1 (password: novalinux)" > /dev/console

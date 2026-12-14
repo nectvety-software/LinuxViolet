@@ -37,11 +37,15 @@ qeaf-install /tmp/Hello.vqea       # install into /opt/apps/<id> (launcher entry
 
 Environment: `QEAF_SNAPSHOT=/tmp/frame.ppm` dumps the first canvas frame;
 `QEAF_HEADLESS=1` skips DRM/fbdev (works over SSH while the launcher owns the
-display master).
+display master). A manifest may set `"orientation": "landscape"`; `qeaf-run`
+then uses a 1560x720 logical canvas and rotates the display. `QEAF_TEST_TOUCHES`
+is a test-only input injector used by the sample tests.
 
 Before a `.vqea` runs, `qeaf-run` checks `manifest.vqea.json`: `format` must be
 `vqea`, `format_version` must be 1, the payload path must equal `entry`, and the
-payload size and SHA-256 must match `package`. A missing or malformed
+payload size and SHA-256 must match the `package` object. The parser reads
+`package.size` / `package.sha256` directly, so `asset_library.size` and
+`fonts[].size` cannot be mistaken for the payload values. A missing or malformed
 `SIGNATURE` entry also stops the run. The device reports the reason, for example
 `qeaf-run: .vqea rejected: payload sha256 does not match manifest`. The HMAC
 key stays in the SDK, so the signature value itself is checked by

@@ -204,7 +204,14 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
 	struct tm tm;
 	localtime_r(&now, &tm);
 	char clk[16];
-	snprintf(clk, sizeof(clk), "%02d:%02d", tm.tm_hour, tm.tm_min);
+	if (nv_read_int("/opt/state/time24", 1)) {
+		snprintf(clk, sizeof(clk), "%02d:%02d", tm.tm_hour, tm.tm_min);
+	} else {
+		int hh = tm.tm_hour % 12;
+		if (hh == 0) hh = 12;
+		snprintf(clk, sizeof(clk), "%d:%02d %s", hh, tm.tm_min,
+			 tm.tm_hour < 12 ? "SA" : "CH");
+	}
 	nv_text(16 * u, (h - 16 * u) / 2, u, fg, clk);
 
 	int xr = f->w - 16 * u;

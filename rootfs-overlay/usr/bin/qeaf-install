@@ -1,18 +1,40 @@
 #!/bin/sh
 # qeaf-install: install a QEAF package (.qeapp or .vqea) into /opt/apps/<id>.
 # Runs on the device with busybox unzip; the launcher calls it for store apps
-# that are not plain .tgz bundles.
+# that are not plain .tgz bundles. The UI reads the META/STAGE lines to show
+# progress, and INSTALL-OK <id> marks success.
 set -e
 
 pkg="$1"
 [ -n "$pkg" ] || { echo "qeaf-install: usage: qeaf-install <package>"; exit 1; }
 [ -f "$pkg" ] || { echo "qeaf-install: no such package"; exit 1; }
 
+# Sideloaded packages honour the "unknown sources" switch (Settings).
+case "$pkg" in
+    */Downloads/*)
+        if [ "$(cat /opt/state/unknown_sources 2>/dev/null || echo 1)" = "0" ]; then
+            echo "qeaf-install: nguồn không xác định đang tắt"
+            exit 1
+        fi
+        ;;
+esac
+
 tmp="/tmp/qeaf-inst.$$"
 rm -rf "$tmp"
 mkdir -p "$tmp/unpack"
+
+case "$pkg" in
+    *.vqea) ptype="VQEA" ;;
+    *.qeapp) ptype="QEAPP" ;;
+    *) ptype="QEAF" ;;
+esac
+psize=$(wc -c < "$pkg")
+echo "META name=$(basename "$pkg") version=? size=$psize type=$ptype"
+
+echo "STAGE verify"
 unzip -q -o "$pkg" -d "$tmp/unpack"
 
+echo "STAGE structure"
 if [ -f "$tmp/unpack/manifest.json" ]; then
     app="$tmp/unpack"
 else
@@ -29,6 +51,7 @@ man="$app/manifest.json"
 
 id=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
 name=$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
+ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
 entry=$(sed -n 's/.*"entry"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
 [ -n "$id" ] || { echo "qeaf-install: manifest has no id"; rm -rf "$tmp"; exit 1; }
 [ -n "$entry" ] || entry="native/arm64/app.qen"
@@ -39,11 +62,13 @@ case "$id" in
     */*|*..*|.*) echo "qeaf-install: unsafe app id"; rm -rf "$tmp"; exit 1 ;;
 esac
 
+echo "STAGE extract"
 dest="/opt/apps/$id"
 rm -rf "$dest"
 mkdir -p "$dest"
 cp -a "$app"/. "$dest"/
 
+echo "STAGE register"
 # fonts/ and advanced/ live in the .vqea container, not in the payload
 if [ -d "$tmp/unpack/fonts" ]; then cp -a "$tmp/unpack/fonts" "$dest"/; fi
 if [ -d "$tmp/unpack/advanced" ]; then cp -a "$tmp/unpack/advanced" "$dest"/; fi
@@ -52,7 +77,8 @@ printf '#!/bin/sh\nexec /usr/bin/qeaf-run "$(cd "$(dirname "$0")" && pwd)"\n' > 
 chmod +x "$dest/run.sh"
 
 [ -n "$name" ] || name="$id"
-printf 'NAME=%s\nEXEC=run.sh\nICON=%s\n' "$name" "$(printf %s "$name" | cut -c1)" > "$dest/app.conf"
+printf 'NAME=%s\nEXEC=run.sh\nICON=%s\nVERSION=%s\n' "$name" "$(printf %s "$name" | cut -c1)" "$ver" > "$dest/app.conf"
 
+echo "STAGE finalize"
 rm -rf "$tmp"
 echo "INSTALL-OK $id"

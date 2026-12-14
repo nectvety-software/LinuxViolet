@@ -227,6 +227,9 @@ static void draw(void)
 	/* top bar */
 	nv_fill(0, 0, W(), top_h(), NV_BG);
 	nv_fill(0, top_h() - dp(1), W(), dp(1), NV_DIVIDER);
+	struct nv_status_info si;
+	nv_status_collect(&si);
+	nv_status_bar(&si, NV_TEXT, NV_DIM);
 	nv_text(margin, sbh + dp(12), 3, NV_TEXT, "<");
 	nv_text_center(sbh + dp(12) + dp(16), 2, NV_TEXT, "Camera");
 	if (cam_is_open()) {

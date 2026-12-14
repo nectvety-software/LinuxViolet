@@ -15,6 +15,8 @@
 
 #define QEAF_CANVAS_W 720
 #define QEAF_CANVAS_H 1560
+#define QEAF_LANDSCAPE_W 1560
+#define QEAF_LANDSCAPE_H 720
 
 /* Loads manifest.json permissions from app_dir and returns the granted mask.
  * A manifest without a permissions array gets ui.display + input.receive. */
@@ -23,6 +25,13 @@ uint32_t qeaf_host_permissions(const char *app_dir);
 /* Prepares the canvas and fills the v6 table. Must be called once before
  * create(); the module only stores the table pointer. */
 void qeaf_host_init(const char *app_dir, uint32_t granted);
+
+/* Selects the logical canvas. The module draws in these coordinates; the
+ * host scales the selected rectangle at present time. The maximum storage is
+ * QEAF_CANVAS_W * QEAF_CANVAS_H. */
+void qeaf_host_set_canvas(int width, int height);
+int qeaf_host_canvas_w(void);
+int qeaf_host_canvas_h(void);
 
 const qeaf_app_api_v6 *qeaf_host_api(void);
 

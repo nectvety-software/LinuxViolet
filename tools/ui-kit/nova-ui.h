@@ -135,7 +135,8 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
  * 7 = three-finger swipe (screenshot; x/y = centroid).  8 = two-finger
  * pinch (x/y = centroid); the zoom factor is the ratio of the current
  * finger spread to the spread when the gesture began, see
- * nv_pinch_scale().  A drag never fires a tap or a navigation gesture;
+ * nv_pinch_scale().  9 = key release (code in x) so apps can implement
+ * hold-to-repeat.  A drag never fires a tap or a navigation gesture;
  * neither does multi-finger contact. */
 #define NV_EV_TAP         1
 #define NV_EV_KEY         2
@@ -145,9 +146,22 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
 #define NV_EV_DROP        6
 #define NV_EV_SCREENSHOT  7
 #define NV_EV_PINCH       8
+#define NV_EV_KEYUP       9
 #define NV_LONG_MS    500  /* hold time before a drag starts */
 #define NV_DRAG_SLOP  60   /* px of movement that cancels the long press */
 int nv_poll(int *x, int *y);
+
+/* System volume overlay. Feed the volume keys to nv_volume_key() (NV_EV_KEY
+ * and NV_EV_KEYUP), call nv_volume_tick() every loop for hold-to-slide, and
+ * paint nv_volume_draw() last before presenting. The level lives in
+ * /opt/state/volume and /usr/bin/volume-set applies it to the hardware. */
+int  nv_volume_level(void);
+int  nv_volume_step(int delta);
+void nv_volume_key(int code, int down);
+int  nv_volume_tick(void);
+int  nv_volume_holding(void);
+int  nv_volume_active(void);
+void nv_volume_draw(void);
 
 /* Pinch spread for the last NV_EV_PINCH: squared distance between the two
  * fingers now and when the contact began.  The app multiplies its start
@@ -169,6 +183,13 @@ int nv_status_strip_height(void);   /* top shade pull-down strip */
  * for finger-follow page scrolling. w <= 0 clears the region. */
 void nv_capture_region(int x, int y, int w, int h);
 
+/* Origin (down point) and release velocity of the current/last drag, in
+ * display pixels and pixels per second (positive = right/down). The
+ * velocity is measured over the last ~120 ms of movement up to the drop,
+ * so it stays valid while NV_EV_DROP is being handled. */
+void nv_drag_origin(int *x, int *y);
+void nv_drag_velocity(int *x, int *y);
+
 /* Gesture navigation. nv_poll returns 3 when a swipe crossed a threshold; the
  * completed gesture is then read here. Recognition is done on the touch
  * release, using the down point, the swipe direction/distance and, for the
@@ -182,7 +203,8 @@ enum {
 	NV_GESTURE_PAGE_NEXT,  /* horizontal swipe left, mid screen */
 	NV_GESTURE_PAGE_PREV,  /* horizontal swipe right, mid screen */
 	NV_GESTURE_SCROLL_UP,  /* vertical swipe up, mid screen */
-	NV_GESTURE_SCROLL_DOWN /* vertical swipe down, mid screen */
+	NV_GESTURE_SCROLL_DOWN, /* vertical swipe down, mid screen */
+	NV_GESTURE_APP_SWITCH  /* side edge swipe inward, held */
 };
 int nv_gesture_kind(void);
 /* Wait up to ms for an event (select on input fds before polling). */

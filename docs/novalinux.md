@@ -235,3 +235,17 @@ LinuxViolet/
 │   └── make-repo.sh       # dựng out/apps
 └── out/                   # boot/recovery images + apps repo
 ```
+
+## 10. Đồng bộ giờ
+
+- Khi khởi động, `/init` khôi phục giờ từ `/opt/state/time` (định dạng
+  `YYYY-MM-DD HH:MM:SS` UTC) nếu "Tự động" (`/opt/state/time_auto`) đang bật;
+  shell lưu lại mỗi phút trong lúc chạy.
+- Khi Wi-Fi có địa chỉ (`wifi-up.sh` sau DHCP, hoặc `wifi-join` khi kết nối từ
+  giao diện), `/usr/bin/time-sync` chạy `busybox ntpd -q` với
+  pool.ntp.org / time.google.com / time.cloudflare.com rồi ghi lại
+  `/opt/state/time`.
+- Múi giờ: `/opt/state/tz` (chuỗi POSIX, mặc định `ICT-7`); Cài đặt → Ngày &
+  giờ có danh sách 12 múi giờ, định dạng 12/24 giờ (`/opt/state/time24`),
+  đồng hồ kép UTC ở màn hình khóa (`/opt/state/dual_clock`) và chỉnh tay
+  khi tắt tự động.

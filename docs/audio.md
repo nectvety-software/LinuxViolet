@@ -72,13 +72,52 @@ mixer (`tinymix`).
   - `dmesg | grep -i adsp`: lỗi PIL/firmware (`adsp.mdt` thiếu, sai vùng nhớ).
   - `dmesg | grep -i swr`: SoundWire master/slave không lên.
   - `dmesg | grep -i wcd`: codec WCD937x probe lỗi regulator/clock.
-- **Chặn còn lại cho phát loa/tai nghe**: ACDB calibration và routing mixer.
-  Android dùng HAL (`/vendor/etc/acdbdata/*.acdb` + `mixer_paths.xml`) để nạp
-  cal qua `/dev/msm_audio_cal` và chọn đường ra; OS này chưa có loader/UCM
-  tương đương. Vì vậy card có thể tồn tại nhưng `aplay`/`speaker-test` chưa
-  chắc ra tiếng.
-- Hướng tiếp: port audcal/ACDB loader + UCM cho SM6150, hoặc chuyển sang
-  driver qdsp6 mainline (q6afe/q6apm) vốn không cần ACDB cho PCM cơ bản.
+- **ADSP chỉ được nạp khi có ai đó yêu cầu** (`subsystem_get("adsp")`).
+  Android init ghi `/sys/kernel/boot_adsp/boot = 1`; NovaLinux thiếu bước này
+  nên ADSP ở trạng thái `OFFLINING`, APR không tạo các thiết bị con
+  (`q6core-audio/sound`, bolero...) và **không có soundcard**. `rootfs-overlay/init`
+  giờ ghi giá trị đó trước khi chạy `audio-probe`. Sau khi nạp tay:
+  `cat /sys/bus/msm_subsys/devices/subsys0/state` → `ONLINE` và
+  `/proc/asound/cards` có `0 [sm6150idpsndcar]` (`sm6150-idp-snd-card`).
+  Card đăng ký kèm cảnh báo route WSA (`no sink widget found for WSA_SPK2 OUT`)
+  vì violet không dùng WSA.
+- **Route tai nghe (WCD937x) đã chạy**: `/usr/bin/audio-route` (gọi từ
+  `/init` sau khi nạp ADSP) áp đúng chuỗi mixer của Android
+  (`mixer_paths_idp.xml`, path `headphones`): `RX_MACRO RX0/RX1 MUX = AIF1_PB`,
+  `RX_CDC_DMA_RX_0 Channels = Two`, `RX INT0_1/INT1_1 MIX1 INP0 = RX0/RX1`,
+  `RX INT0/INT1 DEM MUX = CLSH_DSM_OUT`, `RX_COMP1/2 = 0`,
+  `HPHL/HPHR_COMP = 1`, `HPHL/HPHR_RDAC = 1`, và nối
+  `RX_CDC_DMA_RX_0 Audio Mixer MultiMedia1 = 1` +
+  `PRI_MI2S_RX Audio Mixer MultiMedia1 = 1` (đường MI2S của amp loa TAS2563).
+  Bằng chứng: `speaker-test -D hw:0,0` trả rc=0, `/proc/asound/card0/pcm0p/sub0/status`
+  → `state: RUNNING`; Chromium (YouTube) cũng mở đúng PCM này
+  (`owner_pid` = tiến trình audio service).
+- **Volume hệ thống**: `/usr/bin/volume-set N` (persist `/opt/state/volume`)
+  áp đồng thời softvol master của PCM mặc định (`/etc/asound.conf`,
+  control `SoftMaster`) và gain PA tai nghe WCD937x (`HPHL/HPHR Volume`).
+  Shell, launcher và browser đều gọi helper này; `audio-route` khôi phục mức
+  đã lưu sau khi card lên.
+- Không có route đầy đủ thì `afe_port_start` bị ADSP trả `ADSP_EBADPARAM`
+  (`afe_get_cal_topology_id: cal_type 8/9 not initialized for this port`)
+  và mọi trình phát im lặng.
+- **Chặn còn lại**: ACDB calibration (`q6asm_send_cal: cal_block is NULL`)
+  chỉ là cảnh báo cho các port này - PCM vẫn chạy - nhưng vẫn cần cho topology
+  đầy đủ. Route loa ngoài: DT đang dùng bản IDP nên đường loa khai báo WSA
+  (`WSA_CDC_DMA_RX_0`, `WSA_SPK1/2 OUT`) trong khi violet không có WSA; loa
+  ngoài thật là TAS2563 (I2C `3-004c`, driver probe OK) nhưng amp này không
+  nằm trong `qcom,codec-aux-devs` của card nên không có widget/kcontrol riêng
+  và có thể bị mute. Đường `PRI_MI2S_RX` mở được stream (DRAINING/RUNNING)
+  nhưng chưa xác minh được là loa kêu.
+- Dữ liệu tham khảo có sẵn trên máy build (không chép vào repo vì là blob
+  độc quyền): `/root/lineageos-src/vendor/xiaomi/violet/proprietary/vendor/etc/acdbdata`
+  (1.7 MB), `/root/lineageos-src/device/xiaomi/violet/configs/audio/mixer_paths_idp.xml`
+  và `audio_platform_info_intcodec.xml`. Cây nguồn tương ứng cũng có ở
+  `D:\os-system\lineageos-src` (chỉ gồm device/hardware/vendor, không có
+  kernel hay audio HAL).
+- Hướng tiếp: port audcal/ACDB loader cho SM6150 (parse `.acdb` + ioctl
+  `/dev/msm_audio_cal`, struct trong `techpack/audio/dsp/audio_cal_utils.h`),
+  hoặc chuyển sang driver qdsp6 mainline (q6afe/q6apm) vốn không cần ACDB cho
+  PCM cơ bản.
 
 ## 4. Lệnh nhanh
 

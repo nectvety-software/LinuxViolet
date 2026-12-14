@@ -1,0 +1,30 @@
+#!/bin/sh
+# Apply the system volume (0..100) to every output stage that exists.
+#   volume-set [N]    set to N; without an argument use /opt/state/volume
+# The value is persisted in /opt/state/volume for the shell, launcher and
+# browser, which all call this helper.
+v="$1"
+[ -n "$v" ] || v=$(cat /opt/state/volume 2>/dev/null)
+[ -n "$v" ] || v=50
+[ "$v" -lt 0 ] 2>/dev/null && v=0
+[ "$v" -gt 100 ] 2>/dev/null && v=100
+echo "$v" > /opt/state/volume
+
+# Software master on the default PCM (works for every playback path).
+# amixer cannot open the card mixer here, so drive the control via tinymix.
+sv=$v
+[ "$sv" -gt 99 ] && sv=99
+tinymix set "SoftMaster" "$sv" "$sv" >/dev/null 2>&1
+
+# WCD937x headphone PA (0..24 steps).
+pa=$((v * 24 / 100))
+tinymix set "HPHL Volume" "$pa" >/dev/null 2>&1
+tinymix set "HPHR Volume" "$pa" >/dev/null 2>&1
+
+# Voice call / VoIP gains so the same volume control applies while calling
+# (the voice path only exists during a call; errors are ignored otherwise).
+vg=$((v * 13 / 100))
+tinymix set "Voice Rx Gain" "$vg" "$vg" "$vg" >/dev/null 2>&1
+tinymix set "Voip Rx Gain" "$vg" "$vg" >/dev/null 2>&1
+
+exit 0

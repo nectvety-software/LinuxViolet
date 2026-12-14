@@ -107,6 +107,71 @@ def build_vqea(package, output):
     return Path(output)
 
 
+def build_vqea_decorated(package, output):
+    """Build the same payload with font and asset metadata before `package`.
+
+    `json.dumps(sort_keys=True)` puts `asset_library.size` and `fonts[].size`
+    ahead of `package.size`; this is the fixture that used to make
+    `qeaf-run` reject a valid bundle with "payload size does not match
+    manifest". Keep it in the host test so the scoped parser cannot regress.
+    """
+    vqea = load_vqea()
+    payload_name = "payload/" + package.name
+    payload = package.read_bytes()
+    font = b"PROBE-FONT"
+    asset = b"PROBE-ASSET"
+    font_name = "fonts/Probe.ttf"
+    font_license = "fonts/licenses/OFL.txt"
+    asset_name = "assets/probe/logo.bin"
+    manifest = dict(CONTAINER)
+    manifest.update({
+        "entry": payload_name,
+        "package": {
+            "path": payload_name,
+            "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        },
+        "fonts": [{
+            "name": "Probe",
+            "path": font_name,
+            "size": len(font),
+            "sha256": hashlib.sha256(font).hexdigest(),
+            "license": font_license,
+        }],
+        "advanced": {
+            "features": ["embedded-fonts", "advanced-assets", "asset-library"],
+            "asset_count": 1,
+            "asset_bytes": len(asset),
+            "source_manifest": "manifest.json",
+            "config": "release",
+        },
+        "asset_library": {
+            "path": "assets",
+            "file_count": 1,
+            "size": len(asset),
+            "roots": ["probe"],
+            "skipped": [],
+        },
+    })
+    entries = {
+        "manifest.vqea.json": (json.dumps(manifest, indent=2, sort_keys=True)
+                               + chr(10)).encode("utf-8"),
+        payload_name: payload,
+        font_name: font,
+        font_license: b"OFL probe",
+        asset_name: asset,
+    }
+    # This fixture is only useful if sorted JSON puts asset_library before
+    # package; fail loudly if that ordering ever changes.
+    manifest_bytes = entries["manifest.vqea.json"]
+    if manifest_bytes.find(b'"asset_library"') >= manifest_bytes.find(b'"package"'):
+        raise SystemExit("decorated fixture no longer reproduces the ordering bug")
+    entries["SIGNATURE"] = vqea.sign_entries(entries).encode("ascii")
+    vqea.write_bundle(entries, Path(output))
+    vqea.validate_bundle(Path(output))
+    return Path(output)
+
+
 def zip_tree(root, output, stored=()):
     with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as zf:
         for path in sorted(Path(root).rglob("*")):

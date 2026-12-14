@@ -15,6 +15,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/time.h>
 #include <net/if.h>
 
 #ifndef NOVA_FONT_FILE
@@ -60,7 +61,12 @@ static int st_torch;
 
 int SW(void) { return nv_fb()->w; }
 int SH(void) { return nv_fb()->h; }
-int SDP(int dp) { return dp * SW() / 360; }
+/* Density follows the short edge so a rotation keeps physical sizes. */
+int SDP(int dp)
+{
+    int a = SW(), b = SH();
+    return dp * (a < b ? a : b) / 360;
+}
 
 /* Wallpaper is decoded once and kept as 0xAARRGGBB so VQE can own it in an
  * image node without another copy per screen rebuild. */
@@ -88,9 +94,19 @@ static inline uint32_t blend_px(uint32_t dst, unsigned rgb, int a)
            (uint32_t)((b * a + db * ia) / 255);
 }
 
-const uint32_t *shell_wallpaper(int *w, int *h)
+/* Drop the decoded wallpaper so a new file applies without a restart. */
+void shell_wallpaper_reload(void)
 {
-    if(!wall_tried) {
+    free(wall_px);
+    wall_px = NULL;
+    wall_tried = 0;
+    free(wall_fit);
+    wall_fit = NULL;
+    wall_fit_dark = -1;
+}
+
+const uint32_t *shell_wallpaper(int *w, int *h)
+{    if(!wall_tried) {
         wall_tried = 1;
         const char *paths[] = { STATE_DIR "/wallpaper.jpg", NOVA_WALLPAPER_FILE };
         for(size_t p = 0; p < sizeof(paths) / sizeof(paths[0]); p++) {
@@ -167,6 +183,53 @@ const uint32_t *shell_wallpaper(int *w, int *h)
     return wall_fit;
 }
 
+/* Wallpaper pre-blended with a black scrim, cached per slot. Two slots keep
+ * the control (150) and recents (170) backgrounds alive across screen
+ * switches so dimming costs one bake, not one blend per frame. */
+static uint32_t *wall_dim[2];
+static int wall_dim_opa[2] = { -1, -1 };
+static int wall_dim_dark[2];
+static size_t wall_dim_cap[2];
+
+const uint32_t *shell_wallpaper_dim(int opa, int *w, int *h)
+{
+    int ww = 0, wh = 0;
+    const uint32_t *src = shell_wallpaper(&ww, &wh);
+    if(!src) return NULL;
+    *w = ww;
+    *h = wh;
+
+    for(int i = 0; i < 2; i++)
+        if(wall_dim[i] && wall_dim_opa[i] == opa &&
+           wall_dim_dark[i] == shell_theme_dark)
+            return wall_dim[i];
+
+    static int next;
+    int slot = next;
+    next ^= 1;
+    size_t need = (size_t)ww * (size_t)wh * 4;
+    if(wall_dim_cap[slot] < need) {
+        uint32_t *buf = (uint32_t *)realloc(wall_dim[slot], need);
+        if(!buf) return src;
+        wall_dim[slot] = buf;
+        wall_dim_cap[slot] = need;
+    }
+
+    int ia = 255 - (opa & 0xFF);
+    uint32_t *dst = wall_dim[slot];
+    for(size_t i = 0; i < (size_t)ww * (size_t)wh; i++) {
+        uint32_t v = src[i];
+        int r = (int)((v >> 16) & 0xFF) * ia / 255;
+        int g = (int)((v >> 8) & 0xFF) * ia / 255;
+        int b = (int)(v & 0xFF) * ia / 255;
+        dst[i] = 0xFF000000u | ((uint32_t)r << 16) |
+                 ((uint32_t)g << 8) | (uint32_t)b;
+    }
+    wall_dim_opa[slot] = opa;
+    wall_dim_dark[slot] = shell_theme_dark;
+    return dst;
+}
+
 vqe_color_t C(unsigned rgb)
 {
     vqe_color_t c;
@@ -197,8 +260,8 @@ static const shell_pal_t LIGHT = {
 const shell_pal_t *pal(void) { return shell_theme_dark ? &DARK : &LIGHT; }
 
 /* ---------- fonts ---------- */
-static vqe_font_t *fonts[8];
-static int font_px[8];
+static vqe_font_t *fonts[24];
+static int font_px[24];
 static int nfonts;
 
 vqe_font_t *shell_font(int px)
@@ -209,7 +272,7 @@ vqe_font_t *shell_font(int px)
     vqe_font_t *f = vqe_font_open(NOVA_FONT_FILE, px);
     if(!f) return NULL;
 
-    if(nfonts < 8) {
+    if(nfonts < 24) {
         fonts[nfonts] = f;
         font_px[nfonts] = px;
         nfonts++;
@@ -218,8 +281,8 @@ vqe_font_t *shell_font(int px)
 }
 
 /* Icon font sizes are few (48/72/96...), keep their own cache. */
-static vqe_font_t *ifonts[8];
-static int ifont_px[8];
+static vqe_font_t *ifonts[16];
+static int ifont_px[16];
 static int nifonts;
 
 vqe_font_t *shell_icon_font(int px)
@@ -230,7 +293,7 @@ vqe_font_t *shell_icon_font(int px)
     vqe_font_t *f = vqe_font_open(NOVA_ICON_FONT_FILE, px);
     if(!f) return NULL;
 
-    if(nifonts < 8) {
+    if(nifonts < 16) {
         ifonts[nifonts] = f;
         ifont_px[nifonts] = px;
         nifonts++;
@@ -267,7 +330,15 @@ void shell_clock_str(char *buf, int len)
     time_t t = time(NULL);
     struct tm tm;
     localtime_r(&t, &tm);
-    strftime(buf, len, "%H:%M", &tm);
+    /* 24h by default; Settings > Ngày & giờ can switch to 12h. */
+    if(nv_read_int("/opt/state/time24", 1)) {
+        strftime(buf, len, "%H:%M", &tm);
+    } else {
+        int h = tm.tm_hour % 12;
+        if(h == 0) h = 12;
+        snprintf(buf, len, "%d:%02d %s", h, tm.tm_min,
+                 tm.tm_hour < 12 ? "SA" : "CH");
+    }
 }
 
 void shell_date_str(char *buf, int len)
@@ -283,9 +354,9 @@ void shell_date_str(char *buf, int len)
 }
 
 /* ---------- apps ---------- */
-/* System apps of nova-launcher. They are not installed under /opt/apps:
- * the shell shows their tiles and hands the feature over to the launcher
- * screens (NOVA_START=<id>) or to a standalone binary. */
+/* Built-in apps exposed by the shell. They are not installed under
+ * /opt/apps: the shell shows their tiles and hands the feature to a
+ * standalone binary when one exists. */
 static const struct { const char *id, *name; } BUILTINS[] = {
     { "phone",     "Phone"     },
     { "messages",  "Messages"  },
@@ -295,8 +366,6 @@ static const struct { const char *id, *name; } BUILTINS[] = {
     { "settings",  "Settings"  },
     { "files",     "Files"     },
     { "music",     "Music"     },
-    { "assistant", "Assistant" },
-    { "wifi",      "Wi-Fi"     },
     { "recents",   "Recent"    },
 };
 #define NBUILTIN ((int)(sizeof(BUILTINS) / sizeof(BUILTINS[0])))
@@ -341,6 +410,36 @@ void shell_scan_apps(void)
                 else if(!strcmp(line, "EXEC")) snprintf(a->exec, sizeof(a->exec), "%s", eq);
             }
             fclose(f);
+            /* Metadata icon from the package (raw RGBA, square). */
+            {
+                char ip[600];
+                snprintf(ip, sizeof(ip), "%s/%s/assets/icon.rgba", APPS_DIR, de->d_name);
+                FILE *ic = fopen(ip, "rb");
+                if(ic) {
+                    fseek(ic, 0, SEEK_END);
+                    long sz = ftell(ic);
+                    fseek(ic, 0, SEEK_SET);
+                    long np = sz / 4;
+                    int side = 0;
+                    for(int s2 = 8; s2 < 512; s2++)
+                        if((long)s2 * s2 == np) side = s2;
+                    unsigned char *raw = side ? malloc((size_t)sz) : NULL;
+                    uint32_t *pix = side ? malloc((size_t)np * 4) : NULL;
+                    if(raw && pix && fread(raw, 1, (size_t)sz, ic) == (size_t)sz) {
+                        for(long k = 0; k < np; k++) {
+                            unsigned r = raw[4 * k], g = raw[4 * k + 1];
+                            unsigned b = raw[4 * k + 2], al = raw[4 * k + 3];
+                            pix[k] = (al << 24) | (r << 16) | (g << 8) | b;
+                        }
+                        a->icon_px = pix;
+                        a->icon_w = a->icon_h = side;
+                    } else {
+                        free(pix);
+                    }
+                    free(raw);
+                    fclose(ic);
+                }
+            }
             napps++;
         }
         closedir(d);
@@ -357,6 +456,39 @@ void shell_scan_apps(void)
         snprintf(apps[i].exec, sizeof(apps[i].exec), "@builtin");
     }
     napps += nb;
+
+    /* User arrangement saved by home-screen drag and drop. */
+    {
+        FILE *f = fopen(STATE_DIR "/home_order", "r");
+        if(f) {
+            static struct sapp tmp[MAX_APPS];
+            char line[64];
+            int nt = 0;
+            while(nt < napps && fgets(line, sizeof(line), f)) {
+                char *nl = strchr(line, '\n');
+                if(nl) *nl = 0;
+                if(!line[0]) continue;
+                for(int i = 0; i < napps; i++) {
+                    if(!strcmp(apps[i].id, line)) {
+                        int dup = 0;
+                        for(int k = 0; k < nt; k++)
+                            if(!strcmp(tmp[k].id, apps[i].id)) dup = 1;
+                        if(!dup) tmp[nt++] = apps[i];
+                        break;
+                    }
+                }
+            }
+            fclose(f);
+            for(int i = 0; i < napps; i++) {
+                int seen = 0;
+                for(int k = 0; k < nt; k++)
+                    if(!strcmp(tmp[k].id, apps[i].id)) seen = 1;
+                if(!seen && nt < napps) tmp[nt++] = apps[i];
+            }
+            if(nt == napps)
+                memcpy(apps, tmp, sizeof(apps[0]) * (size_t)napps);
+        }
+    }
 
     for(int i = 0; i < 4; i++) dock_idx[i] = -1;
     static const char *want[] = { "browser", "camera", "files", "settings" };
@@ -611,14 +743,56 @@ void shell_set_deepsleep(int on)
     state_write(STATE_DIR "/deepsleep", on ? "1\n" : "0\n");
 }
 
+/* Persist the wall clock so the next boot starts near the real time. */
+void shell_time_save(void)
+{
+    if(nv_read_int(STATE_DIR "/time_auto", 1) == 0)
+        return;
+    time_t t = time(NULL);
+    struct tm g;
+    gmtime_r(&t, &g);
+    char b[40];
+    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S\n", &g);
+    state_write(STATE_DIR "/time", b);
+}
+
+/* Adjust the wall clock and persist it in the format /init expects. */
+void shell_clock_adjust(int secs)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    tv.tv_sec += secs;
+    settimeofday(&tv, NULL);
+    time_t t = tv.tv_sec;
+    struct tm g;
+    gmtime_r(&t, &g);
+    char b[40];
+    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S\n", &g);
+    state_write(STATE_DIR "/time", b);
+}
+
 void shell_set_volume(int v)
 {
     if(v < 0) v = 0;
     if(v > 100) v = 100;
     shell_volume = v;
-    char b[16];
-    snprintf(b, sizeof(b), "%d\n", v);
-    state_write(STATE_DIR "/volume", b);
+    /* One helper owns persistence and every output stage (softvol master,
+     * headphone PA), shared with the browser and launcher. */
+    char cmd[96];
+    snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set %d", v);
+    if(system(cmd) != 0) {
+        char b[16];
+        snprintf(b, sizeof(b), "%d\n", v);
+        state_write(STATE_DIR "/volume", b);
+    }
+}
+
+/* Adjust from the value on disk: the browser and launcher also write it, so
+ * the shell's in-memory copy can be stale. */
+void shell_volume_step(int delta)
+{
+    int v = nv_read_int(STATE_DIR "/volume", shell_volume) + delta;
+    shell_set_volume(v);
 }
 
 #ifndef NOVA_SHELL_HOST
@@ -726,8 +900,7 @@ static int wait_foreground(pid_t p)
 /* Apps that can release the display and stop themselves on Home. */
 static int job_aware(const char *path)
 {
-    return !strcmp(path, "/usr/bin/nova-launcher") ||
-           !strcmp(path, "/usr/bin/nova-browser");
+    return !strcmp(path, "/usr/bin/nova-browser");
 }
 
 static pid_t spawn_app(const char *path, const char *dir, const char *env_start,
@@ -764,6 +937,9 @@ void shell_launch(int i)
     if(bi >= 0) {
         const char *id = BUILTINS[bi].id;
         if(!strcmp(id, "settings")) {
+            extern int vq_settings_sub, vq_settings_from;
+            if(shell_screen != S_SETTINGS) vq_settings_from = shell_screen;
+            vq_settings_sub = 0;
             recent_push(id);
             shell_screen = S_SETTINGS;
             shell_dirty = 1;
@@ -792,9 +968,15 @@ void shell_launch(int i)
             snprintf(path, sizeof(path), "/usr/bin/nova-camera");
         else if(!strcmp(id, "browser"))
             snprintf(path, sizeof(path), "/usr/bin/nova-browser");
+        else if(!strcmp(id, "files"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-files");
+        else if(!strcmp(id, "gallery"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-gallery");
+        else if(!strcmp(id, "music"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-music");
         else {
-            snprintf(path, sizeof(path), "/usr/bin/nova-launcher");
-            env_start = id;
+            shell_toast("%s: chưa hỗ trợ", a->name);
+            return;
         }
     } else {
         snprintf(dir, sizeof(dir), "%s/%s", APPS_DIR, a->id);
@@ -873,7 +1055,8 @@ void shell_launch(int i)
     nv_ui_init();
     shell_anim_close(cxp, cyp);
     shell_scan_apps();
-    shell_screen = !strcmp(nx, "recents") ? S_RECENTS : S_HOME;
+    shell_screen = !strcmp(nx, "recents") ? S_RECENTS :
+                   !strcmp(nx, "control") ? S_CONTROL : S_HOME;
     shell_dirty = 1;
 #endif
 }

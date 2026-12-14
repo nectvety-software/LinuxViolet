@@ -15,7 +15,7 @@
 
 #include "vqe.h"
 
-enum { S_LOCK, S_HOME, S_APPS, S_CONTROL, S_RECENTS, S_SETTINGS };
+enum { S_LOCK, S_HOME, S_APPS, S_CONTROL, S_RECENTS, S_SETTINGS, S_OOBE, S_APPINFO, S_FOLDER };
 
 #define MAX_APPS   64
 #define MAX_RECENT 8
@@ -36,6 +36,9 @@ struct sapp {
     char id[32];
     char name[64];
     char exec[192];
+    /* Metadata icon (assets/icon.rgba) as 0xAARRGGBB, 0 = none. */
+    uint32_t *icon_px;
+    int icon_w, icon_h;
 };
 
 typedef struct {
@@ -76,6 +79,9 @@ int  SDP(int dp);
 /* Decoded wallpaper as 0xAARRGGBB, loaded once from /opt/state/wallpaper.jpg
  * or the built-in /usr/share/wallpapers/nova.jpg. NULL when unavailable. */
 const uint32_t *shell_wallpaper(int *w, int *h);
+void shell_wallpaper_reload(void);
+/* wallpaper pre-blended with a black scrim of the given 0..255 opacity */
+const uint32_t *shell_wallpaper_dim(int opa, int *w, int *h);
 vqe_color_t C(unsigned rgb);
 const shell_pal_t *pal(void);
 vqe_font_t *shell_font(int px);
@@ -121,6 +127,9 @@ void shell_set_haptics(int on);
 void shell_cycle_cpu(void);
 void shell_set_deepsleep(int on);
 void shell_set_volume(int v);
+void shell_volume_step(int delta);
+void shell_clock_adjust(int secs);
+void shell_time_save(void);
 void shell_poweroff(void);
 void shell_toast(const char *fmt, ...);
 const char *shell_toast_msg(void);

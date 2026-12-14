@@ -20,6 +20,9 @@ static const struct {
     { "mail",      0xE158 },   /* mail */
     { "calc",      0xEA5F },   /* calculate */
     { "weather",   0xE430 },   /* wb_sunny */
+    { "sun",       0xE430 },   /* wb_sunny */
+    { "volume",    0xE050 },   /* volume_up */
+    { "cast",      0xE307 },   /* cast */
     { "apps",      0xE5C3 },   /* apps */
     { "phone",     0xE0CD },   /* phone */
     { "messages",  0xE0C9 },   /* message */
@@ -41,11 +44,24 @@ static const struct {
     { "calendar",  0xE935 },   /* calendar_today */
     { "contacts",  0xE0BA },   /* contacts */
     { "video",     0xE02C },   /* movie */
-    { "game",      0xE021 },   /* games */
+    { "game",      0xEA28 },   /* sports_esports */
     { "book",      0xEA19 },   /* menu_book */
     { "download",  0xF090 },   /* download */
     { "security",  0xE32A },   /* security */
     { "wallpaper", 0xE1BC },   /* wallpaper */
+    { "keyboard",  0xE312 },   /* keyboard */
+    { "home",      0xE88A },   /* home */
+    { "chat",      0xE0B7 },   /* chat */
+    { "search",    0xE8B6 },   /* search */
+    { "chevron_right", 0xE5CC },
+    { "refresh",   0xE5D5 },
+    { "backspace", 0xE14A },
+    { "shift",     0xE5D8 },   /* arrow_upward */
+    { "eye",       0xE8F4 },   /* visibility */
+    { "check",     0xE5CA },
+    { "back",      0xE5C4 },   /* arrow_back */
+    { "vibration", 0xE62D },   /* vibration */
+    { "info",      0xE88E },   /* info */
 };
 
 uint32_t shell_icon_cp(const char *name)
@@ -64,24 +80,54 @@ uint32_t shell_icon_cp_for_app(const char *name)
     for(; name[i] && i < 63; i++) low[i] = (char)tolower((unsigned char)name[i]);
     low[i] = 0;
 
-    /* First match wins, so specific keys come before generic ones. */
+    /* First match wins, so specific keys come before generic ones.
+     * Names follow Material Icons v4 (fonts.google.com/icons). */
     static const struct { const char *key, *icon; } map[] = {
-        { "file", "files" }, { "camera", "camera" }, { "gallery", "gallery" },
-        { "photo", "gallery" }, { "image", "image" }, { "music", "music" },
-        { "player", "music" }, { "headphone", "music" },
-        { "terminal", "terminal" }, { "shell", "terminal" },
-        { "code", "code" }, { "editor", "code" },
-        { "setting", "settings" }, { "clock", "clock" }, { "note", "notes" },
-        { "map", "maps" }, { "mail", "mail" }, { "email", "mail" },
-        { "calc", "calc" }, { "calendar", "calendar" }, { "event", "calendar" },
-        { "weather", "weather" }, { "store", "store" }, { "browser", "browser" },
-        { "web", "browser" }, { "phone", "phone" }, { "call", "phone" },
-        { "message", "messages" }, { "chat", "messages" }, { "sms", "messages" },
-        { "contact", "contacts" }, { "video", "video" }, { "movie", "video" },
-        { "game", "game" }, { "book", "book" }, { "download", "download" },
-        { "security", "security" }, { "wallpaper", "wallpaper" },
-        { "assistant", "assistant" }, { "chip", "chip" }, { "wi", "wifi" },
-        { "recent", "recents" },
+        { "keyboard", "keyboard" }, { "board", "keyboard" },
+        { "launcher", "home" }, { "homescreen", "home" }, { "home", "home" },
+        { "file", "files" }, { "folder", "files" }, { "manager", "files" },
+        { "camera", "camera" },
+        { "gallery", "gallery" }, { "photo", "gallery" },
+        { "image", "image" }, { "picture", "image" },
+        { "video", "video" }, { "movie", "video" }, { "film", "video" },
+        { "youtube", "video" },
+        { "player", "music" }, { "music", "music" }, { "audio", "music" },
+        { "sound", "music" }, { "headphone", "music" }, { "podcast", "music" },
+        { "terminal", "terminal" }, { "console", "terminal" },
+        { "shell", "terminal" }, { "term", "terminal" },
+        { "develop", "code" }, { "editor", "code" }, { "code", "code" },
+        { "settings", "settings" }, { "setting", "settings" },
+        { "gear", "settings" }, { "preference", "settings" }, { "config", "settings" },
+        { "clock", "clock" }, { "alarm", "clock" }, { "time", "clock" }, { "watch", "clock" },
+        { "note", "notes" },
+        { "map", "maps" }, { "location", "maps" },
+        { "mail", "mail" }, { "email", "mail" }, { "gmail", "mail" },
+        { "calc", "calc" },
+        { "calendar", "calendar" }, { "event", "calendar" }, { "agenda", "calendar" },
+        { "weather", "weather" }, { "forecast", "weather" },
+        { "store", "store" }, { "shop", "store" },
+        { "browser", "browser" }, { "web", "browser" }, { "internet", "browser" },
+        { "phone", "phone" }, { "call", "phone" }, { "dialer", "phone" },
+        { "message", "messages" }, { "messenger", "messages" },
+        { "sms", "messages" }, { "chat", "chat" },
+        { "contact", "contacts" }, { "people", "contacts" },
+        { "game", "game" }, { "arcade", "game" }, { "emulator", "game" },
+        { "retro", "game" },
+        { "book", "book" }, { "reader", "book" }, { "library", "book" },
+        { "download", "download" }, { "update", "download" },
+        { "security", "security" }, { "shield", "security" }, { "vpn", "security" },
+        { "wallpaper", "wallpaper" }, { "background", "wallpaper" },
+        { "theme", "theme" }, { "night", "theme" }, { "light", "theme" },
+        { "assistant", "assistant" }, { "smart", "assistant" }, { "bot", "assistant" },
+        { "chip", "chip" }, { "cpu", "chip" }, { "performance", "chip" },
+        { "battery", "bolt" }, { "charge", "bolt" },
+        { "torch", "flashlight" }, { "flashlight", "flashlight" },
+        { "rotate", "rotate" }, { "rotation", "rotate" },
+        { "cast", "cast" }, { "mirror", "cast" },
+        { "lock", "lock" }, { "power", "power" }, { "shutdown", "power" },
+        { "reboot", "power" },
+        { "wi", "wifi" }, { "network", "wifi" },
+        { "recent", "recents" }, { "history", "recents" },
     };
     for(unsigned k = 0; k < sizeof(map) / sizeof(map[0]); k++)
         if(strstr(low, map[k].key)) return shell_icon_cp(map[k].icon);

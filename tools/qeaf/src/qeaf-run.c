@@ -108,6 +108,22 @@ static int resolve_entry(const char *dir, char *out, size_t out_len)
     return -1;
 }
 
+/* A manifest may opt into the 1560x720 landscape canvas. The API table stays
+ * the same; only the logical canvas and the display rotation change. */
+static int manifest_landscape(const char *dir)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/manifest.json", dir);
+    char *json = read_whole_text(path, NULL);
+    if (json == NULL) return 0;
+    char orientation[32] = "";
+    int landscape = json_string(json, "orientation", orientation,
+                                sizeof(orientation)) == 0 &&
+                    strcmp(orientation, "landscape") == 0;
+    free(json);
+    return landscape;
+}
+
 /* ---------- package extraction (busybox unzip/tar) ---------- */
 
 static int run_shell(const char *cmd)
@@ -327,7 +343,144 @@ static int sha256_file_hex(const char *path, char out[65])
 }
 
 /* The SDK writes manifest.vqea.json with a fixed shape, so a field search is
- * enough here; the device never has to parse arbitrary JSON. */
+ * enough here; the device never has to parse arbitrary JSON. The search must
+ * stay scoped: `asset_library.size` and `fonts[].size` are not the payload's
+ * size, and `json_value()` used to pick whichever `"size"` came first. */
+static const char *json_skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static const char *json_skip_string(const char *p)
+{
+    if (p == NULL || *p != '"') return NULL;
+    for (p++; *p; p++) {
+        if (*p == '\\') {
+            if (p[1] == 0) return NULL;
+            p++;
+        } else if (*p == '"') {
+            return p + 1;
+        }
+    }
+    return NULL;
+}
+
+static const char *json_matching_brace(const char *open)
+{
+    if (open == NULL || *open != '{') return NULL;
+    int depth = 0;
+    for (const char *p = open; *p; ) {
+        if (*p == '"') {
+            p = json_skip_string(p);
+            if (p == NULL) return NULL;
+            continue;
+        }
+        if (*p == '{') depth++;
+        else if (*p == '}') {
+            depth--;
+            if (depth == 0) return p + 1;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static int json_key_is(const char *start, const char *end, const char *key)
+{
+    size_t n = (size_t)(end - start);
+    return n == strlen(key) && memcmp(start, key, n) == 0;
+}
+
+/* Finds a direct child object of the root, e.g. "package". Strings are skipped
+ * so a key name inside a font path cannot be mistaken for a manifest key. */
+static int json_child_object(const char *json, const char *key,
+                             const char **start, const char **end)
+{
+    int depth = 0;
+    for (const char *p = json; *p; ) {
+        if (*p == '"') {
+            const char *q = json_skip_string(p);
+            if (q == NULL) return -1;
+            if (depth == 1 && json_key_is(p + 1, q - 1, key)) {
+                const char *v = json_skip_ws(q);
+                if (*v != ':') return -1;
+                v = json_skip_ws(v + 1);
+                if (*v != '{') return -1;
+                const char *close = json_matching_brace(v);
+                if (close == NULL) return -1;
+                *start = v;
+                *end = close;
+                return 0;
+            }
+            p = q;
+            continue;
+        }
+        if (*p == '{') depth++;
+        else if (*p == '}') {
+            depth--;
+            if (depth < 0) return -1;
+        }
+        p++;
+    }
+    return -1;
+}
+
+/* Value of a direct key inside one object; nested `asset_library`/font values
+ * are ignored because only depth 1 is considered. */
+static const char *json_value_in(const char *start, const char *end,
+                                 const char *key)
+{
+    int depth = 0;
+    for (const char *p = start; p < end; ) {
+        if (*p == '"') {
+            const char *q = json_skip_string(p);
+            if (q == NULL || q > end) return NULL;
+            if (depth == 1 && json_key_is(p + 1, q - 1, key)) {
+                const char *v = json_skip_ws(q);
+                if (v >= end || *v != ':') return NULL;
+                v = json_skip_ws(v + 1);
+                return v < end ? v : NULL;
+            }
+            p = q;
+            continue;
+        }
+        if (*p == '{') depth++;
+        else if (*p == '}') depth--;
+        p++;
+    }
+    return NULL;
+}
+
+static int json_string_in(const char *start, const char *end, const char *key,
+                          char *out, size_t out_len)
+{
+    const char *v = json_value_in(start, end, key);
+    if (v == NULL || *v != '"') return -1;
+    const char *q = v + 1;
+    size_t n = 0;
+    while (q < end && *q != '"') {
+        if (*q == '\\' && q + 1 < end) q++;
+        if (n + 1 < out_len) out[n++] = *q;
+        q++;
+    }
+    if (q >= end) return -1;
+    out[n] = 0;
+    return 0;
+}
+
+static int json_root_object(const char *json, const char **start,
+                            const char **end)
+{
+    const char *p = json_skip_ws(json);
+    if (*p != '{') return -1;
+    const char *close = json_matching_brace(p);
+    if (close == NULL) return -1;
+    *start = p;
+    *end = close;
+    return 0;
+}
+
 static const char *json_value(const char *json, const char *key)
 {
     char needle[64];
@@ -401,11 +554,40 @@ static int verify_vqea(const char *unpack, const char *payload,
         snprintf(err, errlen, "payload does not match manifest entry");
         goto done;
     }
-    const char *size_field = json_value(json, "size");
-    const char *sha_field = json_value(json, "sha256");
-    if (size_field == NULL || sha_field == NULL) {
-        snprintf(err, errlen, "manifest has no package size/hash");
-        goto done;
+    const char *scope_start = NULL;
+    const char *scope_end = NULL;
+    const char *size_field = NULL;
+    char want_sha[80];
+    memset(want_sha, 0, sizeof(want_sha));
+    if (json_child_object(json, "package", &scope_start, &scope_end) == 0) {
+        char pkg_path[400];
+        if (json_string_in(scope_start, scope_end, "path", pkg_path,
+                           sizeof(pkg_path)) == 0 &&
+            strcmp(pkg_path, entry) != 0) {
+            snprintf(err, errlen, "manifest package path does not match entry");
+            goto done;
+        }
+        size_field = json_value_in(scope_start, scope_end, "size");
+        if (size_field == NULL ||
+            json_string_in(scope_start, scope_end, "sha256", want_sha,
+                           sizeof(want_sha)) != 0) {
+            snprintf(err, errlen, "manifest package has no size/hash");
+            goto done;
+        }
+    } else {
+        /* Older bundles put size/sha256 at top level. Scope the fallback to the
+         * root object so a nested font/asset value is never selected. */
+        if (json_root_object(json, &scope_start, &scope_end) != 0) {
+            snprintf(err, errlen, "manifest is not a JSON object");
+            goto done;
+        }
+        size_field = json_value_in(scope_start, scope_end, "size");
+        if (size_field == NULL ||
+            json_string_in(scope_start, scope_end, "sha256", want_sha,
+                           sizeof(want_sha)) != 0) {
+            snprintf(err, errlen, "manifest has no package size/hash");
+            goto done;
+        }
     }
     struct stat st;
     if (stat(payload, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -416,9 +598,7 @@ static int verify_vqea(const char *unpack, const char *payload,
         snprintf(err, errlen, "payload size does not match manifest");
         goto done;
     }
-    char want_sha[80];
-    if (json_string(json, "sha256", want_sha, sizeof(want_sha)) != 0 ||
-        !is_hex64(want_sha)) {
+    if (!is_hex64(want_sha)) {
         snprintf(err, errlen, "manifest package sha256 is malformed");
         goto done;
     }
@@ -504,6 +684,7 @@ static int g_rx, g_ry;       /* raw panel position */
 static int g_tx0, g_ty0;     /* touch down position, for system gestures */
 static int g_touch_active;
 static int g_sent_down;
+static int g_last_tx, g_last_ty; /* last canvas point delivered while held */
 static int g_swallow;        /* touch began in the shared status band */
 
 typedef void (*input_cb_fn)(void *handle, const qeaf_input_event_t *event);
@@ -540,11 +721,13 @@ static void view_rect(int *ox, int *oy, int *vw, int *vh)
         top = 0;
         ah = fh;
     }
+    int cw = qeaf_host_canvas_w();
+    int ch = qeaf_host_canvas_h();
     *vh = ah;
-    *vw = (int)((int64_t)QEAF_CANVAS_W * ah / QEAF_CANVAS_H);
+    *vw = (int)((int64_t)cw * ah / ch);
     if (*vw > fw) {
         *vw = fw;
-        *vh = (int)((int64_t)QEAF_CANVAS_H * fw / QEAF_CANVAS_W);
+        *vh = (int)((int64_t)ch * fw / cw);
     }
     if (*vw < 1) *vw = 1;
     if (*vh < 1) *vh = 1;
@@ -556,9 +739,10 @@ static int to_canvas_x(int lx)
 {
     int ox, oy, vw, vh;
     view_rect(&ox, &oy, &vw, &vh);
-    int v = (lx - ox) * QEAF_CANVAS_W / vw;
+    int cw = qeaf_host_canvas_w();
+    int v = (lx - ox) * cw / vw;
     if (v < 0) v = 0;
-    if (v >= QEAF_CANVAS_W) v = QEAF_CANVAS_W - 1;
+    if (v >= cw) v = cw - 1;
     return v;
 }
 
@@ -566,9 +750,10 @@ static int to_canvas_y(int ly)
 {
     int ox, oy, vw, vh;
     view_rect(&ox, &oy, &vw, &vh);
-    int v = (ly - oy) * QEAF_CANVAS_H / vh;
+    int ch = qeaf_host_canvas_h();
+    int v = (ly - oy) * ch / vh;
     if (v < 0) v = 0;
-    if (v >= QEAF_CANVAS_H) v = QEAF_CANVAS_H - 1;
+    if (v >= ch) v = ch - 1;
     return v;
 }
 
@@ -637,6 +822,17 @@ static void handle_events(struct input_ctx *ctx, int fd)
                     emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
                                to_canvas_y(g_ty), 1u);
                     g_sent_down = 1;
+                    g_last_tx = g_tx;
+                    g_last_ty = g_ty;
+                }
+            } else if (g_touch_active && g_sent_down) {
+                /* A finger that moves while held is a pointer move, not a new
+                 * press: the joystick needs this to follow a drag. */
+                if (g_tx != g_last_tx || g_ty != g_last_ty) {
+                    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
+                               to_canvas_y(g_ty), 1u);
+                    g_last_tx = g_tx;
+                    g_last_ty = g_ty;
                 }
             } else if (!g_touch_active && g_sent_down) {
                 /* Report the release first: a gesture must never leave the app
@@ -670,6 +866,24 @@ static void handle_events(struct input_ctx *ctx, int fd)
     }
 }
 
+/* Test-only input injection: `QEAF_TEST_TOUCHES=x,y,down;...` sends canvas
+ * touch events after start(), before the snapshot. It lets the host/device
+ * tests exercise joystick movement without a physical finger or uinput. */
+static void inject_test_touches(void *handle, input_cb_fn on_input)
+{
+    const char *script = getenv("QEAF_TEST_TOUCHES");
+    if (script == NULL || script[0] == 0 || on_input == NULL) return;
+    struct input_ctx ctx = { handle, on_input, 0 };
+    const char *p = script;
+    while (*p != 0) {
+        int x = 0, y = 0, down = 0, used = 0;
+        if (sscanf(p, "%d,%d,%d%n", &x, &y, &down, &used) != 3) break;
+        emit_event(&ctx, QEAF_INPUT_TOUCH, 0, x, y, down ? 1u : 0u);
+        p += used;
+        while (*p == ';' || *p == ' ' || *p == '\t') p++;
+    }
+}
+
 static int run_app(const char *dir)
 {
     char entry[700];
@@ -678,8 +892,12 @@ static int run_app(const char *dir)
         return 3;
     }
     uint32_t granted = qeaf_host_permissions(dir);
+    int landscape = manifest_landscape(dir);
     qeaf_host_init(dir, granted);
-    fprintf(stderr, "qeaf-run: dir=%s perms=0x%x entry=%s\n", dir, granted, entry);
+    if (landscape) qeaf_host_set_canvas(QEAF_LANDSCAPE_W, QEAF_LANDSCAPE_H);
+    fprintf(stderr, "qeaf-run: dir=%s perms=0x%x entry=%s canvas=%dx%d%s\n",
+            dir, granted, entry, qeaf_host_canvas_w(), qeaf_host_canvas_h(),
+            landscape ? " landscape" : "");
 
     qen_module_t mod;
     char err[160];
@@ -702,22 +920,36 @@ static int run_app(const char *dir)
     }
 
     int headless = getenv("QEAF_HEADLESS") != NULL;
-    if (!headless && nv_ui_init() != 0) {
-        fprintf(stderr, "qeaf-run: no DRM/fbdev display (set QEAF_HEADLESS=1)\n");
-        qen_unload(&mod);
-        return 4;
+    int previous_rotation = 0;
+    int rotated = 0;
+    if (!headless) {
+        previous_rotation = nv_read_int("/opt/state/rotation", 0);
+        if (nv_ui_init() != 0) {
+            fprintf(stderr, "qeaf-run: no DRM/fbdev display (set QEAF_HEADLESS=1)\n");
+            qen_unload(&mod);
+            return 4;
+        }
+        if (landscape) {
+            /* nv_ui_init() has the display open; reinitialise it rotated. */
+            nv_set_rotation(90);
+            rotated = 1;
+        }
     }
 
     const qeaf_app_api_v6 *api = qeaf_host_api();
     void *handle = create((const qeaf_app_api_v2 *)api);
     if (handle == NULL) {
         fprintf(stderr, "qeaf-run: create() returned NULL\n");
-        if (!headless) nv_ui_release();
+        if (!headless) {
+            nv_ui_release();
+            if (rotated) nv_set_rotation(previous_rotation);
+        }
         qen_unload(&mod);
         return 5;
     }
     int started = start(handle);
     fprintf(stderr, "qeaf-run: start() = %d\n", started);
+    inject_test_touches(handle, on_input);
     qeaf_host_present();
 
     const char *snap = getenv("QEAF_SNAPSHOT");
@@ -763,7 +995,10 @@ static int run_app(const char *dir)
     if (stop != NULL) stop(handle);
     destroy(handle);
     qen_unload(&mod);
-    if (!headless) nv_ui_release();
+    if (!headless) {
+        nv_ui_release();
+        if (rotated) nv_set_rotation(previous_rotation);
+    }
     fprintf(stderr, "qeaf-run: exit\n");
     return 0;
 }

@@ -65,9 +65,25 @@ int nv_wait(int ms)
 
 int nv_gesture_kind(void) { return NV_GESTURE_NONE; }
 
+int nv_gesture_strip_height(void) { return 170; }
+int nv_back_strip_width(void) { return 90; }
+int nv_status_strip_height(void) { return 150; }
+
 void nv_capture_region(int x, int y, int w, int h)
 {
     (void)x; (void)y; (void)w; (void)h;
+}
+
+void nv_drag_origin(int *x, int *y)
+{
+    if(x) *x = 0;
+    if(y) *y = 0;
+}
+
+void nv_drag_velocity(int *x, int *y)
+{
+    if(x) *x = 0;
+    if(y) *y = 0;
 }
 
 int nv_read_int(const char *path, int def)

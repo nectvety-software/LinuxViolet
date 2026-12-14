@@ -1,0 +1,29 @@
+#!/bin/sh
+# Apply the WCD937x headphone playback route (mixer_paths_idp.xml) once the
+# ADSP sound card is up. Without the RX macro/DEM MUX path the AFE port is
+# rejected and every player stays silent.
+CARD=/proc/asound/cards
+for i in $(seq 1 30); do
+    grep -q 'sm6150' "$CARD" 2>/dev/null && break
+    sleep 1
+done
+grep -q 'sm6150' "$CARD" 2>/dev/null || exit 0
+tinymix set "RX_CDC_DMA_RX_0 Audio Mixer MultiMedia1" 1 1
+tinymix set "PRI_MI2S_RX Audio Mixer MultiMedia1" 1 1
+tinymix set "RX_MACRO RX0 MUX" AIF1_PB
+tinymix set "RX_MACRO RX1 MUX" AIF1_PB
+tinymix set "RX_CDC_DMA_RX_0 Channels" Two
+tinymix set "RX INT0_1 MIX1 INP0" RX0
+tinymix set "RX INT1_1 MIX1 INP0" RX1
+tinymix set "RX INT0 DEM MUX" CLSH_DSM_OUT
+tinymix set "RX INT1 DEM MUX" CLSH_DSM_OUT
+tinymix set "RX_COMP1 Switch" 0
+tinymix set "RX_COMP2 Switch" 0
+tinymix set "HPHL_COMP Switch" 1
+tinymix set "HPHR_COMP Switch" 1
+tinymix set "HPHL_RDAC Switch" 1
+tinymix set "HPHR_RDAC Switch" 1
+tinymix set "HPHL Volume" 16
+tinymix set "HPHR Volume" 16
+# restore the saved system volume on top of the route
+[ -x /usr/bin/volume-set ] && /usr/bin/volume-set >/dev/null 2>&1
