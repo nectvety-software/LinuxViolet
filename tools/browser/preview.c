@@ -67,24 +67,23 @@ void nv_frame(int x, int y, int w, int h, int t, uint32_t rgb)
 	nv_fill(x + w - t, y, t, h, rgb);
 }
 
-#include "../ui-kit/font8x16.h"
+/* Real Roboto, the same face the device blits, so a preview measures the
+ * way the layout does. The old 8x16 bitmap font was monospace and mapped
+ * every diacritic to '?', which made every width in the preview a lie. */
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "../ui-kit/preview-ttf.h"
 
-int nv_textw(int s, const char *str) { return (int)strlen(str) * 8 * s; }
-
-void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
+void pv_blend(int x, int y, uint32_t rgb, int a)
 {
-	for (const char *p = str; *p; p++) {
-		unsigned char c = (unsigned char)*p;
-		if (c < 32 || c > 126) c = '?';
-		const unsigned char *g = font8x16 + (size_t)c * 16;
-		for (int row = 0; row < 16; row++) {
-			unsigned char bits = g[row];
-			for (int col = 0; col < 8; col++)
-				if (bits & (0x80 >> col))
-					nv_fill(x + col * s, y + row * s, s, s, rgb);
-		}
-		x += 8 * s;
-	}
+	if (x < 0 || y < 0 || x >= PW || y >= PH)
+		return;
+	uint32_t bg = canvas[y][x];
+	int r = (bg >> 16) & 255, g = (bg >> 8) & 255, b = bg & 255;
+	int fr = (rgb >> 16) & 255, fg = (rgb >> 8) & 255, fb = rgb & 255;
+	r += (fr - r) * a / 255;
+	g += (fg - g) * a / 255;
+	b += (fb - b) * a / 255;
+	canvas[y][x] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
 void nv_text_center(int y, int s, uint32_t rgb, const char *str)
@@ -283,6 +282,18 @@ int main(int argc, char **argv)
 	menu_open = 1;
 	scroll = 0;
 	draw(); dump("menu.ppm");
+	menu_open = 0;
+
+	/* light-theme pass: every role must still separate the same way */
+	nv_theme_set_dark(0);
+	view = V_HOME;
+	draw(); dump("home-light.ppm");
+	list_kind = 0;
+	view = V_LIST;
+	draw(); dump("list-light.ppm");
+	view = V_PAGE;
+	draw(); dump("page-light.ppm");
+	nv_theme_set_dark(1);
 
 	return 0;
 }

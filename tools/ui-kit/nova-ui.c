@@ -122,28 +122,146 @@ void nv_blit_rgb(int x, int y, int w, int h, const uint8_t *rgb, int sw, int sh,
 	if (y1 > fb.h) y1 = fb.h;
 	if (x0 >= x1 || y0 >= y1)
 		return;
+	int up = w > sw || h > sh;
+	/* Precomputed column table for the scaled path: source byte offsets
+	 * and horizontal weights. This removes two 32-bit divisions per
+	 * output pixel, which dominated the cost on ARM. */
+	int ncols = x1 - x0;
+	int *ctab = NULL;
+	if (up) {
+		ctab = (int *)malloc((size_t)ncols * 4 * sizeof(int));
+		if (!ctab)
+			up = 0;
+	}
+	if (up) {
+		for (int i = 0; i < ncols; i++) {
+			int fp = (int)(((long)(x0 + i - x) * sw << 8) / w);
+			int sx = fp >> 8, fx = fp & 255;
+			int sx2 = sx + 1 < sw ? sx + 1 : sx;
+			ctab[i * 4 + 0] = sx * 3;
+			ctab[i * 4 + 1] = sx2 * 3;
+			ctab[i * 4 + 2] = 256 - fx;
+			ctab[i * 4 + 3] = fx;
+		}
+	}
+	/* Separable scaling for the 32bpp path: horizontally scale each needed
+	 * source row once into a scratch line and blend vertically. Source rows
+	 * are reused by ~3 destination rows, so this cuts the work by 3x. */
+	uint8_t *ha = NULL, *hb = NULL;
+	int ka = -1, kb = -1;
+	if (up && !fb.rgb565) {
+		ha = (uint8_t *)malloc((size_t)ncols * 3);
+		hb = (uint8_t *)malloc((size_t)ncols * 3);
+		if (!ha || !hb) {
+			free(ha); free(hb);
+			ha = hb = NULL;
+		}
+	}
 	for (int yy = y0; yy < y1; yy++) {
 		int sy = (int)((long)(yy - y) * sh / h);
+		int sy2 = sy;
+		int fy = 0;
+		if (up) {
+			int fp = (int)(((long)(yy - y) * sh << 8) / h);
+			sy = fp >> 8;
+			fy = fp & 255;
+			sy2 = sy + 1 < sh ? sy + 1 : sy;
+		}
+		int wy0 = 256 - fy, wy1 = fy;
 		const uint8_t *srow = rgb + (size_t)sy * sw * 3;
+		const uint8_t *srow2 = rgb + (size_t)sy2 * sw * 3;
 		if (fb.rgb565) {
 			uint16_t *drow = (uint16_t *)(fb.mem + (size_t)yy * fb.stride);
-			for (int xx = x0; xx < x1; xx++) {
-				int sx = (int)((long)(xx - x) * sw / w);
+			for (int i = 0; i < ncols; i++) {
+				int r, g, b;
+				if (!up) {
+					int sx = (int)((long)(x0 + i - x) * sw / w);
+					const uint8_t *p = srow + (size_t)sx * 3;
+					r = p[0]; g = p[1]; b = p[2];
+				} else {
+					const uint8_t *p00 = srow + ctab[i * 4];
+					const uint8_t *p10 = srow + ctab[i * 4 + 1];
+					const uint8_t *p01 = srow2 + ctab[i * 4];
+					const uint8_t *p11 = srow2 + ctab[i * 4 + 1];
+					int w00 = ctab[i * 4 + 2] * wy0, w10 = ctab[i * 4 + 3] * wy0;
+					int w01 = ctab[i * 4 + 2] * wy1, w11 = ctab[i * 4 + 3] * wy1;
+					r = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) >> 16;
+					g = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) >> 16;
+					b = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) >> 16;
+				}
+				drow[x0 + i] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+			}
+		} else if (!up) {
+			uint32_t *drow = (uint32_t *)(fb.mem + (size_t)yy * fb.stride);
+			for (int i = 0; i < ncols; i++) {
+				int sx = (int)((long)(x0 + i - x) * sw / w);
 				const uint8_t *p = srow + (size_t)sx * 3;
-				drow[xx] = (uint16_t)(((p[0] >> 3) << 11) |
-						      ((p[1] >> 2) << 5) |
-						      (p[2] >> 3));
+				drow[x0 + i] = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+			}
+		} else if (!ha) {
+			uint32_t *drow = (uint32_t *)(fb.mem + (size_t)yy * fb.stride);
+			for (int i = 0; i < ncols; i++) {
+				const uint8_t *p00 = srow + ctab[i * 4];
+				const uint8_t *p10 = srow + ctab[i * 4 + 1];
+				const uint8_t *p01 = srow2 + ctab[i * 4];
+				const uint8_t *p11 = srow2 + ctab[i * 4 + 1];
+				int w00 = ctab[i * 4 + 2] * wy0, w10 = ctab[i * 4 + 3] * wy0;
+				int w01 = ctab[i * 4 + 2] * wy1, w11 = ctab[i * 4 + 3] * wy1;
+				int r = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) >> 16;
+				int g = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) >> 16;
+				int b = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) >> 16;
+				drow[x0 + i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 			}
 		} else {
-			uint32_t *drow = (uint32_t *)(fb.mem + (size_t)yy * fb.stride);
-			for (int xx = x0; xx < x1; xx++) {
-				int sx = (int)((long)(xx - x) * sw / w);
-				const uint8_t *p = srow + (size_t)sx * 3;
-				drow[xx] = ((uint32_t)p[0] << 16) |
-					   ((uint32_t)p[1] << 8) | p[2];
+			/* Refresh the cached horizontal lines for sy / sy2. */
+			if (ka != sy) {
+				if (kb == sy) {
+					uint8_t *tp = ha; ha = hb; hb = tp;
+					int tk = ka; ka = kb; kb = tk;
+				} else {
+					const uint8_t *src = rgb + (size_t)sy * sw * 3;
+					for (int i = 0; i < ncols; i++) {
+						const uint8_t *p0 = src + ctab[i * 4];
+						const uint8_t *p1 = src + ctab[i * 4 + 1];
+						int wx0 = ctab[i * 4 + 2], wx1 = ctab[i * 4 + 3];
+						ha[i * 3 + 0] = (uint8_t)((p0[0] * wx0 + p1[0] * wx1) >> 8);
+						ha[i * 3 + 1] = (uint8_t)((p0[1] * wx0 + p1[1] * wx1) >> 8);
+						ha[i * 3 + 2] = (uint8_t)((p0[2] * wx0 + p1[2] * wx1) >> 8);
+					}
+					ka = sy;
+				}
+			}
+			if (sy2 != sy && kb != sy2) {
+				if (ka == sy2) {
+					uint8_t *tp = ha; ha = hb; hb = tp;
+					int tk = ka; ka = kb; kb = tk;
+				} else {
+					const uint8_t *src = rgb + (size_t)sy2 * sw * 3;
+					for (int i = 0; i < ncols; i++) {
+						const uint8_t *p0 = src + ctab[i * 4];
+						const uint8_t *p1 = src + ctab[i * 4 + 1];
+						int wx0 = ctab[i * 4 + 2], wx1 = ctab[i * 4 + 3];
+						hb[i * 3 + 0] = (uint8_t)((p0[0] * wx0 + p1[0] * wx1) >> 8);
+						hb[i * 3 + 1] = (uint8_t)((p0[1] * wx0 + p1[1] * wx1) >> 8);
+						hb[i * 3 + 2] = (uint8_t)((p0[2] * wx0 + p1[2] * wx1) >> 8);
+					}
+					kb = sy2;
+				}
+			}
+			const uint8_t *top = ha;
+			const uint8_t *bot = (sy2 == sy) ? ha : hb;
+			uint32_t *drow = (uint32_t *)(fb.mem + (size_t)yy * fb.stride) + x0;
+			for (int i = 0; i < ncols; i++) {
+				int r = (top[i * 3 + 0] * wy0 + bot[i * 3 + 0] * wy1) >> 8;
+				int g = (top[i * 3 + 1] * wy0 + bot[i * 3 + 1] * wy1) >> 8;
+				int b = (top[i * 3 + 2] * wy0 + bot[i * 3 + 2] * wy1) >> 8;
+				*drow++ = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 			}
 		}
 	}
+	free(ctab);
+	free(ha);
+	free(hb);
 }
 
 void nv_frame(int x, int y, int w, int h, int t, uint32_t rgb)
@@ -172,7 +290,7 @@ static const struct nv_theme_t theme_dark = {
 
 static const struct nv_theme_t theme_light = {
 	.bg = 0xf4f6f7, .surface = 0xffffff, .surface_hi = 0xeef2f4,
-	.surface_lo = 0xe6ebee, .border = 0xd9e1e7, .divider = 0xe7edf1,
+	.surface_lo = 0xe6ebee, .border = 0xcfd9e0, .divider = 0xdae2e8,
 	.text = 0x151f29, .text2 = 0x53626e, .text3 = 0x83919c,
 	.accent = 0x128f79, .accent_hi = 0x2bb095, .accent_soft = 0xd8efe9,
 	.on_accent = 0xffffff, .danger = 0xd64040, .warn = 0xa87312,
@@ -808,10 +926,16 @@ void nv_present(void)
 /* Direct KMS setup on /dev/dri/card0: connector -> mode -> dumb fb -> crtc. */
 static int drm_init(void)
 {
+	int stage = 0;
 	int fd = open("/dev/dri/card0", O_RDWR);
-	if (fd < 0)
+	if (fd < 0) {
+		fprintf(stderr, "drm: open fail errno=%d\n", errno);
 		return -1;
-	ioctl(fd, DRM_IOCTL_SET_MASTER, 0);
+	}
+	stage = 1;
+	if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0)
+		fprintf(stderr, "drm: set_master errno=%d\n", errno);
+	stage = 2;
 
 	struct drm_mode_card_res res;
 	memset(&res, 0, sizeof(res));
@@ -898,6 +1022,7 @@ static int drm_init(void)
 		lh = mode.hdisplay;
 	}
 
+	stage = 3;
 	struct drm_mode_create_dumb cd;
 	memset(&cd, 0, sizeof(cd));
 	cd.width = mode.hdisplay;
@@ -906,15 +1031,18 @@ static int drm_init(void)
 	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0)
 		goto fail;
 
+	stage = 4;
 	struct drm_mode_map_dumb md;
 	memset(&md, 0, sizeof(md));
 	md.handle = cd.handle;
 	if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0)
 		goto fail;
+	stage = 5;
 	uint8_t *mem = mmap(NULL, cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, md.offset);
 	if (mem == MAP_FAILED)
 		goto fail;
 
+	stage = 6;
 	struct drm_mode_fb_cmd2 f;
 	memset(&f, 0, sizeof(f));
 	f.width = cd.width;
@@ -983,6 +1111,7 @@ static int drm_init(void)
 	memset(mem, 0xFF, cd.size);
 	if (mem2) memset(mem2, 0xFF, cd2.size);
 
+	stage = 7;
 	struct drm_mode_crtc crt;
 	memset(&crt, 0, sizeof(crt));
 	crt.crtc_id = crtc_id;
@@ -1037,6 +1166,8 @@ static int drm_init(void)
 	use_drm = 1;
 	return 0;
 fail:
+	fprintf(stderr, "drm: init fail stage=%d errno=%d (%s)\n", stage, errno,
+		strerror(errno));
 	close(fd);
 	return -2;
 }
@@ -1106,6 +1237,60 @@ static int g_long;
 static long long g_t0;
 static int g_lastx, g_lasty;
 
+/* Release velocity: the last few pointer samples give the finger speed at
+ * the moment it lifts, used by kinetic scrolling and sheet settling. */
+static long long now_ms(void);
+static int g_vel_x, g_vel_y;
+static struct { int x, y; long long t; } g_hist[8];
+static int g_hist_n, g_hist_i;
+
+static void vel_reset(void)
+{
+	g_hist_n = 0;
+	g_hist_i = 0;
+	g_vel_x = g_vel_y = 0;
+}
+
+static void vel_push(int x, int y)
+{
+	long long t = now_ms();
+	int last = (g_hist_i + 7) % 8;
+	if (g_hist_n > 0 && g_hist[last].x == x && g_hist[last].y == y)
+		return;
+
+	g_hist[g_hist_i].x = x;
+	g_hist[g_hist_i].y = y;
+	g_hist[g_hist_i].t = t;
+	g_hist_i = (g_hist_i + 1) % 8;
+	if (g_hist_n < 8) g_hist_n++;
+
+	int newest = (g_hist_i + 7) % 8;
+	int idx = newest, n = 0;
+	while (n < g_hist_n - 1 && g_hist[newest].t - g_hist[idx].t < 120) {
+		idx = (idx + 7) % 8;
+		n++;
+	}
+	long long dt = g_hist[newest].t - g_hist[idx].t;
+	if (dt > 0) {
+		g_vel_x = (int)((long long)(g_hist[newest].x - g_hist[idx].x) * 1000 / dt);
+		g_vel_y = (int)((long long)(g_hist[newest].y - g_hist[idx].y) * 1000 / dt);
+	} else {
+		g_vel_x = g_vel_y = 0;
+	}
+}
+
+void nv_drag_origin(int *x, int *y)
+{
+	if (x) *x = g_sx;
+	if (y) *y = g_sy;
+}
+
+void nv_drag_velocity(int *x, int *y)
+{
+	if (x) *x = g_vel_x;
+	if (y) *y = g_vel_y;
+}
+
 static long long now_ms(void)
 {
 	struct timespec ts;
@@ -1161,6 +1346,7 @@ static void gesture_begin(void)
 	g_t0 = now_ms();
 	g_lastx = tcur_x;
 	g_lasty = tcur_y;
+	vel_reset();
 }
 
 int nv_gesture_strip_height(void) { return 170; }
@@ -1206,6 +1392,11 @@ int nv_gesture_kind(void)
 
 static int finish_touch(void)
 {
+	if (g_hist_n > 0) {
+		int newest = (g_hist_i + 7) % 8;
+		if (now_ms() - g_hist[newest].t > 100)
+			g_vel_x = g_vel_y = 0;
+	}
 	if (multi_touch) {     /* multi-finger contact never presses anything */
 		multi_touch = 0;
 		three_track = 0;
@@ -1312,6 +1503,7 @@ int nv_poll(int *cx, int *cy)
 	 * works whatever way the user flicks).  Any multi-finger contact also
 	 * suppresses taps: a second fingertip landing mid-press must not
 	 * activate the control under the first one. */
+	if (tactive) vel_push(tcur_x, tcur_y);
 	int nf = active_fingers();
 	if (nf == 0) {
 		multi_touch = 0;

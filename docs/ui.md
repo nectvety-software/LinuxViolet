@@ -17,7 +17,7 @@ cần sửa từng chỗ; màu hue của icon/app vẫn là hằng compile-time.
 | Token | Dark (charcoal) | Light (neutral) |
 |---|---|---|
 | `bg` / `surface` / `surface_hi` | `#0f1317` / `#171c22` / `#20262e` | `#f4f6f7` / `#ffffff` / `#eef2f4` |
-| `border` / `divider` | `#2c353f` / `#232b34` | `#d9e1e7` / `#e7edf1` |
+| `border` / `divider` | `#2c353f` / `#232b34` | `#cfd9e0` / `#dae2e8` |
 | `text` / `text2` / `text3` | `#f2f5f7` / `#a7b3be` / `#71808c` | `#151f29` / `#53626e` / `#83919c` |
 | `accent` / `accent_hi` / soft | `#2bb095` / `#43cfb2` / `#14352f` | `#128f79` / `#2bb095` / `#d8efe9` |
 | `on_accent` | `#032019` | `#ffffff` |
@@ -26,8 +26,18 @@ cần sửa từng chỗ; màu hue của icon/app vẫn là hằng compile-time.
   `/opt/state/theme` (`dark`/`light`), gọi trong `nv_ui_init()`.
 - `nv_theme_set_dark()` đổi palette và ghi `/opt/state/theme`; tile **Theme**
   trong Control Center gọi hàm này. Không cần khởi động lại app.
+- **Chọn đúng hàm viền**: `nv_frame()` vẽ hộp **góc vuông** (chỉ nhận độ
+  dày `t`), nên không dùng cho field bo góc — viền vuông sẽ lòi ra ngoài
+  góc bo. Dùng `nv_rrect_outline(x, y, w, h, r, t, rgb)` cho field/card bo
+  góc; hàm chỉ vẽ vành, không tô lại ruột nên chữ bên trong còn nguyên.
 - Hình khối Fluent: `nv_rrect()` / `nv_rrect_outline()` (bo góc theo inset
-  từng dòng) và `nv_mix()` (trộn màu 0..255) trong ui-kit. Panel chuẩn =
+  từng dòng) và `nv_mix()` (trộn màu 0..255) trong ui-kit.
+- Hairline phải đọc được: đo bằng WCAG thì dark có `divider` 1.20:1 và
+  `border` 1.38:1 trên surface; light ban đầu chỉ 1.18:1 / 1.32:1 nên
+  hairline gần như mất. Đã nâng light thành `border #cfd9e0` (1.43:1) và
+  `divider #dae2e8` (1.31:1) để hai theme có cùng độ tương phản. Đây là
+  ngưỡng **trang trí** (đường phân cách), không phải ngưỡng chữ; chữ vẫn
+  giữ ≥ 3:1 (`text3` 3.23:1 trên surface trắng). Panel chuẩn =
   hairline `NV_BORDER` + surface `NV_PANEL` (`panel()`), card = surface
   `NV_PANEL` bo 20 dp (`card()`), input = `NV_PANEL2`.
 - Wallpaper Home: gradient charcoal→teal (dark) hoặc trắng→xanh nhạt
@@ -488,6 +498,35 @@ python3 tools/launcher/ascii.py tools/launcher/preview-out/home.ppm 96
 `ascii.py` in bản đồ sáng thô của ảnh PPM ra terminal để soát bố cục khi không
 xem được ảnh.
 
+**Preview app Files và Browser** (cùng harness, nhưng đọc `main.c` của app):
+
+```sh
+# Files: 7 cảnh, gồm cả bản light
+cd tools/files && gcc ... preview.c ../../.hostbuild/shim.c && ../../.hostbuild/files-bin
+
+# Browser: 10 cảnh (home, list, history, tabs, page, page-scrolled, menu,
+# home-light, list-light, page-light)
+cd tools/browser && PATH=/c/msys64/ucrt64/bin:$PATH gcc -O1 -w -D_GNU_SOURCE \
+  -include ../../.hostbuild/hostcompat.h -I../ui-kit -Ivendor -I. \
+  -o ../../.hostbuild/browser-bin preview.c js.c wml.c ../ui-kit/nova-kb.c \
+  ../../.hostbuild/hostcompat.c ../../.hostbuild/browser-support.c \
+  vendor/quickjs.c vendor/dtoa.c vendor/libregexp.c vendor/libunicode.c -lm
+../../.hostbuild/browser-bin
+python .hostbuild/ppm2png.py tools/browser/*.ppm
+```
+
+Host preview dùng font Roboto thật qua `tools/ui-kit/preview-ttf.h`
+(`STB_TRUETYPE_IMPLEMENTATION`, blend qua `pv_blend()`), nên số đo khớp máy:
+`nv_text(x, y, s, …)` đặt **mép trên của em box**, tâm dọc là
+`y + (band_h - 16*s)/2`. `preview-ttf.h` tìm font theo nhiều đường dẫn
+(`PV_FONT_PATH`, `../ui-kit/fonts/…`, `/usr/share/fonts/…`) vì mỗi app chạy
+preview ở cwd khác nhau.
+
+Script soát ảnh (trong `.hostbuild/`, chỉ dùng trên host): `ppmcheck.py` liệt
+kê band nội dung; `ppmband.py` in run màu từng dòng quét; `ppmcolor.py` gom
+màu theo bbox; `ppmcontrast.py` tính tỉ lệ tương phản WCAG của token;
+`ppmascii.py` in bản đồ ASCII để đọc bố cục.
+
 Sau khi sửa UI: chạy `bash build/make_rootfs.sh` rồi `bash build/build_boot.sh`
 để có ảnh boot mới; ghi sha256 để flash qua recovery.
 
@@ -518,15 +557,40 @@ của hệ), lịch sử trang giữ trong RAM. App được build cùng rootfs 
 `/usr/bin/nova-browser`; shortcut Browser của launcher chạy app này, trình
 duyệt tích hợp chỉ còn là fallback.
 
-- **Trang chủ**: search pill, chips (Explore/News/Saved/Tabs), lời chào theo
-  giờ, pill ngày, ô nhập kiểu AI viền gradient, lưới shortcut 4×2 (bookmark +
-  "More +"), card Nova Assistant (Home/Saved/Exit), Recent pages, thẻ
-  Suggested (VnExpress) và bottom nav 5 mục (Home / Saved / + tab mới /
-  Tabs có badge / Menu).
-- **Thanh công cụ kiểu Chrome** khi mở trang: back, forward (mờ khi hết
-  stack), pill địa chỉ có ổ khóa (xanh = HTTPS) và nút reload, số tab, menu
-  ⋮. Chạm pill để sửa URL bằng bàn phím trong app; nhập chuỗi không phải URL
-  (có dấu cách, không có dấu chấm) sẽ tìm trên DuckDuckGo HTML.
+- **Lưới bố cục**: cùng hệ với app Files (mục 1). Mọi band của trang chủ
+  suy ra từ band phía trên trong `home_geo()`, không có offset chỉnh tay:
+  `search_y = sbh + 8`, `search_h = 48`, `chips_y = search_y + 48 + 12`,
+  `chip_h = 34`, `greet_y = chips_y + 34 + 20`, `grid_y = greet_y + 4·16 +
+  12 + 16 + 28 + 4`, `recent_y = grid_y + 2·row_pitch + 16 + 32`. Nhờ vậy
+  đổi một hằng là cả trang reflow. `ui_u = min(w,h)/360` nên `dp()` co theo
+  màn hình; ở 1080×2340 thì `ui_u = 3`, margin 48 px, tile 219 px.
+- **Trang chủ**: **một** ô tìm kiếm (radius 12, `NV_PANEL` + viền
+  `NV_BORDER` bo tròn), hàng chip phân đoạn 4 mục (Explore/News/Saved/Tabs)
+  trên track `NV_PANEL3` với pill đang chọn ở `NV_PANEL`, lời chào `s=4` và
+  dòng ngày `NovaLinux DD Mon` ở `s=2`/`NV_FAINT`, lưới "Frequently visited"
+  4×2 (ô 56 dp squircle màu thương hiệu + nhãn `s=2`; ô thứ 8 là "More"),
+  "Recent pages" là **một** panel liền 3 dòng 56 dp có hairline, và bottom
+  nav 5 mục. Phiên bản trước xếp hai ô nhập chồng nhau (search pill + ô
+  "Ask AI" viền gradient) cùng mở một bàn phím, cùng một hàng chip viền
+  xanh, lời chào `s=5` kèm pill ngày trông như filter, lưới shortcut chữ
+  cái, card "Nova Assistant" 3 nút rỗng và recent pages dạng card ngang bị
+  cắt mất thẻ thứ ba.
+- **Danh sách** (Saved / History / Tabs) dùng chung một hình thức với app
+  Files: một `panel_fill()` liền sau cả danh sách, dòng 64 dp, tile 36 dp
+  (màu thương hiệu cho bookmark, `NV_PANEL2` + icon cho history/tab,
+  `NV_ACCENT_SOFT` cho tab đang mở), hairline inset theo cột chữ. Bo góc
+  trên/dưới về 0 khi mép của nhóm đã cuộn khỏi màn hình nên không có góc bo
+  nào lơ lửng giữa danh sách.
+- **Thanh công cụ kiểu Chrome** khi mở trang (`TB_H = 56`): back, forward
+  (mờ khi hết stack, chevron có hướng), ô địa chỉ cao 40 dp radius 12 có
+  ổ khóa (`NV_DONE` = HTTPS, `NV_WARN` = HTTP) và nút reload, số tab ở
+  `NV_ACCENT`, menu ⋮. Ô địa chỉ có viền `NV_BORDER`, chuyển `NV_ACCENT`
+  khi đang sửa. Chạm ô để sửa URL bằng bàn phím trong app; nhập chuỗi không
+  phải URL (có dấu cách, không có dấu chấm) sẽ tìm trên DuckDuckGo HTML.
+- **Theme**: mọi màu UI lấy từ role `NV_*`, không còn hằng màu cố định
+  (`NV_MAGENTA`/`NV_PURPLE`/`NV_CYAN` đã bỏ; chỉ hue thương hiệu của
+  bookmark giữ nguyên). Chạy đúng ở cả `theme_dark` và `theme_light`; đổi
+  theme bằng `/opt/state/theme` hoặc biến `NOVA_THEME`.
 - **Tab**: tối đa 8 tab, mỗi tab giữ stack back/forward riêng và vị trí
   cuộn; danh sách tab (nút số tab hoặc Menu / bottom nav) cho chuyển, đóng
   tab, "+ New". Trạng thái tab nằm trong RAM (mất khi thoát app).

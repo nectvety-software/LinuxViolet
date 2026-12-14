@@ -152,7 +152,7 @@ static const struct nv_theme_t preview_theme_dark = {
 };
 static const struct nv_theme_t preview_theme_light = {
 	.bg = 0xf4f6f7, .surface = 0xffffff, .surface_hi = 0xeef2f4,
-	.surface_lo = 0xe6ebee, .border = 0xd9e1e7, .divider = 0xe7edf1,
+	.surface_lo = 0xe6ebee, .border = 0xcfd9e0, .divider = 0xdae2e8,
 	.text = 0x151f29, .text2 = 0x53626e, .text3 = 0x83919c,
 	.accent = 0x128f79, .accent_hi = 0x2bb095, .accent_soft = 0xd8efe9,
 	.on_accent = 0xffffff, .danger = 0xd64040, .warn = 0xa87312,
