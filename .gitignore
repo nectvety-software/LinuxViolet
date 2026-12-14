@@ -15,3 +15,6 @@ tools/browser/preview
 
 # preview run log
 tools/launcher/preview.log
+
+# host build scratch
+.hostbuild/
