@@ -928,7 +928,8 @@ static int wait_foreground(pid_t p)
 /* Apps that can release the display and stop themselves on Home. */
 static int job_aware(const char *path)
 {
-    return !strcmp(path, "/usr/bin/nova-browser");
+    return !strcmp(path, "/usr/bin/nova-browser")
+        || !strcmp(path, "/usr/bin/nova-youtube");
 }
 
 static pid_t spawn_app(const char *path, const char *dir, const char *env_start,
