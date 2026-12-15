@@ -129,7 +129,8 @@ static void home_items_build(void)
 typedef struct {
     int icon, gap, margin, pitch, first, dock_h, dock_top;
     int cols, rows, per_page, pages;
-    int rows0, per_page0, first0, wid_stack, wid_kind, wid_folder;
+    int rows0, per_page0, first0, wid_stack;
+    int wid_weather, wid_calendar, wid_clock, wid_folder, wid_count;
 } home_grid_t;
 
 #define WID_H_DP 118
@@ -185,18 +186,16 @@ static void home_grid(home_grid_t *g)
     }
 
     /* Widgets span the top of page 0 only (medium-size cards, like the
-     * reference): weather + calendar stacked, or the single clock card. */
-    if(nv_read_int("/opt/state/home_widgets", 1))
-        g->wid_kind = 2;
-    else if(nv_read_int("/opt/state/home_widget", 0))
-        g->wid_kind = 1;
-    if(g->wid_kind == 2)
-        g->wid_stack = SDP(2 * (WID_H_DP + WID_CAP_DP));
-    else if(g->wid_kind == 1)
-        g->wid_stack = SDP(WID_H_DP + WID_CAP_DP);
-    g->wid_folder = nv_read_int("/opt/state/home_widget_folder", 0) != 0;
-    if(g->wid_folder)
-        g->wid_stack += SDP(WID_H_DP + WID_CAP_DP);
+     * reference). Each kind toggles independently in the widget picker;
+     * weather/calendar fall back to the legacy combined switch. */
+    int wid_legacy = nv_read_int("/opt/state/home_widgets", 1);
+    g->wid_weather = nv_read_int("/opt/state/home_w_weather", wid_legacy);
+    g->wid_calendar = nv_read_int("/opt/state/home_w_calendar", wid_legacy);
+    g->wid_clock = nv_read_int("/opt/state/home_widget", 0);
+    g->wid_folder = nv_read_int("/opt/state/home_widget_folder", 0);
+    g->wid_count = (g->wid_weather != 0) + (g->wid_calendar != 0) +
+                   (g->wid_clock != 0) + (g->wid_folder != 0);
+    g->wid_stack = SDP(g->wid_count * (WID_H_DP + WID_CAP_DP));
     g->first0 = g->first + g->wid_stack;
     g->rows0 = (g->dock_top - g->first0) / g->pitch;
     if(g->rows0 < 1) g->rows0 = 1;
@@ -208,7 +207,7 @@ static void home_grid(home_grid_t *g)
     for(int i = 0; i < napps; i++)
         if(vq_app_in_folder(i) < 0) nitems++;
     nitems += vq_folder_count();
-    if(g->wid_kind && nitems > g->per_page0)
+    if(g->wid_count && nitems > g->per_page0)
         g->pages = 1 + (nitems - g->per_page0 + g->per_page - 1) / g->per_page;
     else if(g->per_page > 0)
         g->pages = (nitems + g->per_page - 1) / g->per_page;
@@ -777,17 +776,20 @@ vqe_node_t *vq_build_home(vqe_node_t *root)
     }
 
     /* Medium widgets across the top of the first page only. */
-    if(home_page == 0 && (g.wid_kind || g.wid_folder)) {
+    if(home_page == 0 && g.wid_count) {
         int wx = g.margin, ww = SW() - 2 * g.margin, wy = g.first;
         int whh = SDP(WID_H_DP);
-        if(g.wid_kind == 2) {
+        if(g.wid_weather) {
             draw_weather_widget(root, wx, wy, ww, whh);
             wid_caption(root, "Thời tiết", wx, wy + whh + SDP(2), ww);
             wy += SDP(WID_H_DP + WID_CAP_DP);
+        }
+        if(g.wid_calendar) {
             draw_calendar_widget(root, wx, wy, ww, whh);
             wid_caption(root, "Lịch", wx, wy + whh + SDP(2), ww);
             wy += SDP(WID_H_DP + WID_CAP_DP);
-        } else if(g.wid_kind == 1) {
+        }
+        if(g.wid_clock) {
             draw_clock_widget(root, wx, wy, ww, whh);
             wid_caption(root, "Đồng hồ", wx, wy + whh + SDP(2), ww);
             wy += SDP(WID_H_DP + WID_CAP_DP);

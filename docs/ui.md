@@ -1181,3 +1181,24 @@ Assistant, Wi-Fi, Recent`
 - Tên ứng dụng dài ở màn hình chính, ngăn ứng dụng và lưới app trong
   thư mục đều qua `vq_short_label` với ngân sách 12 ký tự tính cả dấu
   `...` (9 ký tự + …), đếm theo ký tự UTF-8 không cắt giữa ký tự.
+
+### 15.11 Cân đối UI Tệp + chọn thư mục đích khi Di chuyển/Dán + toggle widget độc lập (2026-12-15)
+
+- NovaFiles: hàng tệp 64dp → 56dp, tên tệp cỡ 3 → 4, meta cỡ 2 → 3,
+  glyph trong ô tăng lên 2/3 ô; menu ngữ cảnh và menu ⋮ hàng
+  48dp → 44dp với chữ cỡ 3 canh giữa; các nút bấm, segmented, breadcrumb,
+  điều hướng đáy, toast, trạng thái trống và trình đọc văn bản
+  (dòng giãn dp(20)) đều tăng cỡ chữ tương ứng để cân đối với diện tích
+  nút nhấn.
+- Di chuyển/Dán không còn nhập đường dẫn thủ công: menu ngữ cảnh mở bộ
+  chọn thư mục dạng cây (chỉ liệt kê thư mục, hàng `..` lên thư mục cha,
+  nút Huỷ/Chọn thư mục này ở chân màn hình, cuộn được, tôn trọng tuỳ
+  chọn hiện tệp ẩn). Di chuyển chặn đích trùng thư mục nguồn và đích
+  nằm trong chính thư mục nguồn.
+- Widget trang đầu giờ bật/tắt độc lập từng loại trong Cài đặt → Tiện
+  ích: Đồng hồ (`home_widget`), Thời tiết (`home_w_weather`), Lịch
+  (`home_w_calendar`), Thùng chứa (`home_widget_folder`); Thời tiết/Lịch
+  mặc định theo công tắc cũ `home_widgets`. Lỗi gốc: các mốc action
+  A_DEV_BASE/A_BTDEV_BASE/A_TZ_BASE/A_WIDGET_BASE chỉ cách nhau 1 số
+  nên action widget rơi vào khoảng múi giờ và bị xử lý thành đổi múi
+  giờ; đã đặt khoảng cách 16/16/32 cho từng nhóm.

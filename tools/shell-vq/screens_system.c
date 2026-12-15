@@ -657,23 +657,26 @@ void vq_tz_pick(int i)
 
 void vq_widget_toggle(int i)
 {
-    const char *path = i == 0 ? "/opt/state/home_widget" :
-                       i == 1 ? "/opt/state/home_widgets" :
-                       i == 2 ? "/opt/state/home_widget_folder" : NULL;
-    if(!path)
+    static const char *paths[4] = {
+        "/opt/state/home_widget", "/opt/state/home_w_weather",
+        "/opt/state/home_w_calendar", "/opt/state/home_widget_folder"
+    };
+    if(i < 0 || i > 3)
         return;
-    int on = nv_read_int(path, 0) != 0;
+    const char *path = paths[i];
+    int def = (i == 1 || i == 2) ? nv_read_int("/opt/state/home_widgets", 1) : 0;
+    int on = nv_read_int(path, def) != 0;
     FILE *f = fopen(path, "w");
     if(f) {
         fprintf(f, "%d\n", on ? 0 : 1);
         fclose(f);
     }
     shell_toast("%s", on ? (i == 0 ? "Đã tắt đồng hồ" :
-                            i == 1 ? "Đã tắt lịch & thời tiết" :
-                                     "Đã tắt thùng chứa")
+                            i == 1 ? "Đã tắt thời tiết" :
+                            i == 2 ? "Đã tắt lịch" : "Đã tắt thùng chứa")
                          : (i == 0 ? "Đã thêm đồng hồ" :
-                            i == 1 ? "Đã thêm lịch & thời tiết" :
-                                     "Đã thêm thùng chứa"));
+                            i == 1 ? "Đã thêm thời tiết" :
+                            i == 2 ? "Đã thêm lịch" : "Đã thêm thùng chứa"));
     shell_dirty = 1;
 }
 
@@ -737,20 +740,25 @@ vqe_node_t *vq_build_widget_picker(vqe_node_t *root)
     vqe_node_t *sl = sub_screen(root, "Tiện ích");
     const shell_pal_t *P = pal();
     int cw = SW() - SDP(32), x = SDP(16), y = SDP(8), rh = SET_ROW_H;
-    vq_fill(sl, x, y, cw, 3 * rh, shell_theme_dark ? C(0x1C1C1E) : P->card,
+    int legacy = nv_read_int("/opt/state/home_widgets", 1);
+    vq_fill(sl, x, y, cw, 4 * rh, shell_theme_dark ? C(0x1C1C1E) : P->card,
             255, SDP(18));
     int ry = y;
     ry = set_row(sl, x, ry, cw, rh, "clock", 0xE37400, "Đồng hồ",
                  "Giờ và ngày ở đầu trang chính", NULL, 1,
                  nv_read_int("/opt/state/home_widget", 0), 0, A_WIDGET_BASE, 0);
-    ry = set_row(sl, x, ry, cw, rh, "calendar", 0x1A73E8, "Lịch & Thời tiết",
-                 "Thời tiết và Lịch ở đầu trang chính", NULL, 1,
-                 nv_read_int("/opt/state/home_widgets", 1), 0,
+    ry = set_row(sl, x, ry, cw, rh, "weather", 0xE37400, "Thời tiết",
+                 "Thời tiết ở đầu trang chính", NULL, 1,
+                 nv_read_int("/opt/state/home_w_weather", legacy), 0,
                  A_WIDGET_BASE + 1, 0);
+    ry = set_row(sl, x, ry, cw, rh, "calendar", 0x1A73E8, "Lịch",
+                 "Ngày tháng ở đầu trang chính", NULL, 1,
+                 nv_read_int("/opt/state/home_w_calendar", legacy), 0,
+                 A_WIDGET_BASE + 2, 0);
     set_row(sl, x, ry, cw, rh, "files", 0x2A8FA8, "Thùng chứa",
             "Một thùng chứa ở đầu trang chính", NULL, 1,
             nv_read_int("/opt/state/home_widget_folder", 0), 0,
-            A_WIDGET_BASE + 2, 1);
+            A_WIDGET_BASE + 3, 1);
     vq_toast(root);
     return root;
 }

@@ -18,8 +18,14 @@ enum {
      * otherwise hijack them (they previously landed inside the timezone
      * range, so tapping a widget changed the timezone instead). */
     A_WEATHER_REFRESH, A_CALENDAR_OPEN, A_FOLDER_WIDGET,
+    /* Strided bases: the range checks in vq_action() dispatch by range, so
+     * each group needs as many slots as it has rows (dev options, BT
+     * devices, timezones, widget toggles). Without the strides the widget
+     * actions landed inside the timezone range and toggled the TZ. */
     A_DEV_BASE,
-    A_BTDEV_BASE, A_TZ_BASE, A_WIDGET_BASE
+    A_BTDEV_BASE = A_DEV_BASE + 16,
+    A_TZ_BASE = A_BTDEV_BASE + 16,
+    A_WIDGET_BASE = A_TZ_BASE + 32
 };
 
 /* Settings sub-page: 0 = list root, 1 = Wi-Fi details */

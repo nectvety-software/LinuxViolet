@@ -47,7 +47,7 @@ static int H(void) { return nv_fb()->h; }
 
 #define BAR_TOP   56          /* top app bar, below the status bar  */
 #define BAR_NAV   64          /* bottom nav bar                     */
-#define ROW_H     64          /* file row: 40 dp tile + 2 x 12      */
+#define ROW_H     56          /* file row: 40 dp tile + 2 x 8       */
 #define SET_ROW   56          /* settings row                       */
 #define TILE      40          /* leading type tile                  */
 #define PAD_ROW   16          /* row horizontal padding             */
@@ -142,7 +142,7 @@ static int vis[MAX_ENT];      /* indices surviving the filter */
 static int nvis;
 static int scroll_px;
 static int drag_last = -1;
-enum { M_LIST, M_TEXT, M_IMAGE, M_INFO, M_INSTALL, M_CTX, M_INPUT, M_CONFIRM, M_MENU };
+enum { M_LIST, M_TEXT, M_IMAGE, M_INFO, M_INSTALL, M_CTX, M_INPUT, M_CONFIRM, M_MENU, M_PICK };
 static int mode = M_LIST;
 
 static char *txt;
@@ -764,7 +764,7 @@ static void type_tile(int kind, int x, int y, int sz)
 	uint32_t tone = kind == 0 ? TONE_DIR : kind == 1 ? TONE_IMG :
 			kind == 2 ? TONE_TXT : NV_FAINT;
 	nv_rrect(x, y, sz, sz, dp(4), mix(NV_PANEL, tone, 42));
-	int g = sz / 2;
+	int g = sz * 2 / 3;
 	int gx = x + (sz - g) / 2, gy = y + (sz - g) / 2;
 	int t = dp(1) > 0 ? dp(1) : 1;
 	if (kind == 0) {
@@ -843,7 +843,7 @@ static void breadcrumb(void)
 		chevron(x + dp(12), y + (h - dp(16)) / 2, dp(9), dp(16), dp(2), -1, NV_DIM);
 	int lx = x + btn + dp(4);
 	int maxw = x + w - lx - btn - dp(8);
-	nv_text(lx, vtext(y, h, 2), 2, NV_DIM, trunc_name(cwd, maxw, 2));
+	nv_text(lx, vtext(y, h, 3), 3, NV_DIM, trunc_name(cwd, maxw, 3));
 	int fav = path_index(fav_paths, nfav, cwd) >= 0;
 	star_glyph(x + w - btn + btn / 2, y + h / 2, dp(18),
 		   fav ? NV_ACCENT : NV_FAINT);
@@ -863,8 +863,8 @@ static void segmented(void)
 		int sx = x + dp(2) + i * sw;
 		if (i == filter)
 			nv_rrect(sx, y + dp(2), sw, h - dp(4), dp(8), NV_PANEL);
-		int tw = nv_textw(2, FILTER_LABEL[i]);
-		nv_text(sx + (sw - tw) / 2, vtext(y, h, 2), 2,
+		int tw = nv_textw(3, FILTER_LABEL[i]);
+		nv_text(sx + (sw - tw) / 2, vtext(y, h, 3), 3,
 			i == filter ? NV_TEXT : NV_DIM, FILTER_LABEL[i]);
 	}
 }
@@ -886,9 +886,9 @@ static void section_header(void)
 		snprintf(buf, sizeof(buf), "%d mục yêu thích", n);
 	else
 		snprintf(buf, sizeof(buf), "%d mục gần đây", n);
-	nv_text(margin, vtext(y, h, 2), 2, NV_FAINT, buf);
+	nv_text(margin, vtext(y, h, 3), 3, NV_FAINT, buf);
 	if (tab == TAB_FILES)
-		nv_text_right(W() - margin, vtext(y, h, 2), 2, NV_ACCENT, sort_label());
+		nv_text_right(W() - margin, vtext(y, h, 3), 3, NV_ACCENT, sort_label());
 }
 
 static void bottom_nav(void)
@@ -918,8 +918,8 @@ static void bottom_nav(void)
 			clock_glyph(cx, iy + isz / 2, isz, col);
 		else
 			gear_glyph(cx, iy + isz / 2, isz, col);
-		int tw = nv_textw(2, labels[i]);
-		nv_text(cx - tw / 2, y + dp(38), 2, col, labels[i]);
+		int tw = nv_textw(3, labels[i]);
+		nv_text(cx - tw / 2, y + dp(36), 3, col, labels[i]);
 	}
 }
 
@@ -954,11 +954,11 @@ static void draw_file_row(int i, int y)
 	type_tile(kind, tx, ty, ts);
 	int lx = tx + ts + dp(PAD_ROW);
 	int rw = x + w - dp(PAD_ROW) - (e->isdir ? dp(18) : 0) - lx;
-	int ny = y + (h - (16 * 3 + dp(4) + 16 * 2)) / 2;
-	nv_text(lx, ny, 3, NV_TEXT, trunc_name(e->name, rw, 3));
+	int ny = y + (h - (16 * 4 + dp(4) + 16 * 3)) / 2;
+	nv_text(lx, ny, 4, NV_TEXT, trunc_name(e->name, rw, 4));
 	char meta[96];
 	row_meta(e, meta, sizeof(meta));
-	nv_text(lx, ny + 16 * 3 + dp(4), 2, NV_DIM, meta);
+	nv_text(lx, ny + 16 * 4 + dp(4), 3, NV_DIM, meta);
 	if (e->isdir)
 		chevron(x + w - dp(PAD_ROW) - dp(7), y + h / 2 - dp(6),
 			dp(7), dp(12), dp(2), 1, NV_FAINT);
@@ -976,9 +976,9 @@ static void draw_path_row(int i, int y, const char *path)
 	type_tile(kind, tx, ty, ts);
 	int lx = tx + ts + dp(PAD_ROW);
 	int rw = x + w - dp(PAD_ROW) - dp(18) - lx;
-	int ny = y + (h - (16 * 3 + dp(4) + 16 * 2)) / 2;
-	nv_text(lx, ny, 3, NV_TEXT, trunc_name(base_name(path), rw, 3));
-	nv_text(lx, ny + 16 * 3 + dp(4), 2, NV_DIM, trunc_name(path, rw, 2));
+	int ny = y + (h - (16 * 4 + dp(4) + 16 * 3)) / 2;
+	nv_text(lx, ny, 4, NV_TEXT, trunc_name(base_name(path), rw, 4));
+	nv_text(lx, ny + 16 * 4 + dp(4), 3, NV_DIM, trunc_name(path, rw, 3));
 	chevron(x + w - dp(PAD_ROW) - dp(7), y + h / 2 - dp(6),
 		dp(7), dp(12), dp(2), 1, NV_FAINT);
 	(void)i;
@@ -988,9 +988,9 @@ static void empty_state(const char *msg, const char *hint)
 {
 	int top = list_top(), bot = list_bottom();
 	int cy = top + (bot - top) / 2;
-	nv_text_center(cy - 16 * 2 - dp(4), 2, NV_DIM, msg);
+	nv_text_center(cy - 16 * 3 - dp(6), 3, NV_DIM, msg);
 	if (hint)
-		nv_text_center(cy + dp(8), 2, NV_FAINT, hint);
+		nv_text_center(cy + dp(12), 2, NV_FAINT, hint);
 }
 
 static void draw_rows(void)
@@ -1173,7 +1173,7 @@ static void draw_settings(void)
 			break;
 		}
 		nv_text(margin + dp(16), vtext(y, h, 3), 3, NV_TEXT, label);
-		nv_text_right(W() - margin - dp(16), vtext(y, h, 2), 2,
+		nv_text_right(W() - margin - dp(16), vtext(y, h, 3), 3,
 			      acc ? NV_ACCENT : NV_DIM, val);
 		if (i + 1 < n) {
 			int hx = margin + dp(16);
@@ -1211,7 +1211,7 @@ static void draw_text(void)
 
 	int ty = top_h() + dp(8);
 	int th = H() - ty - dp(12);
-	int lh = dp(15);
+	int lh = dp(20);
 	int maxs = nlines * lh - th;
 	if (maxs < 0)
 		maxs = 0;
@@ -1227,7 +1227,7 @@ static void draw_text(void)
 			break;
 		if (y < ty - lh)
 			continue;
-		nv_text(margin, y, 2, NV_TEXT, trunc_name(lines[i], maxw, 2));
+		nv_text(margin, y, 3, NV_TEXT, trunc_name(lines[i], maxw, 3));
 	}
 	if (!nlines)
 		nv_text_center(H() / 2, 2, NV_FAINT, "Tệp trống");
@@ -1311,8 +1311,8 @@ static void draw_info(void)
 	int bxx = cx + (cw - bw) / 2;
 	int byy = cy + ch - bh - dp(16);
 	nv_rrect(bxx, byy, bw, bh, bh / 2, NV_ACCENT);
-	int tw = nv_textw(2, "Đóng");
-	nv_text(bxx + (bw - tw) / 2, vtext(byy, bh, 2), 2, NV_ON_ACCENT, "Đóng");
+	int tw = nv_textw(3, "Đóng");
+	nv_text(bxx + (bw - tw) / 2, vtext(byy, bh, 3), 3, NV_ON_ACCENT, "Đóng");
 }
 
 static void draw_toast(void)
@@ -1323,7 +1323,7 @@ static void draw_toast(void)
 	int y = nav_y() - h - dp(12);
 	int w = W() - 2 * margin;
 	nv_rrect(margin, y, w, h, dp(RAD_CARD), NV_PANEL2);
-	nv_text_center(vtext(y, h, 2), 2, NV_TEXT, toast_msg);
+	nv_text_center(vtext(y, h, 3), 3, NV_TEXT, toast_msg);
 }
 
 static void debug_frame(void)
@@ -1368,6 +1368,8 @@ static void debug_frame(void)
 
 static void draw(void);
 static void draw_menu_more(void);
+static void draw_pick(void);
+static void pick_open(int action, const char *dir);
 
 static const char *INST_STEPS[5] = {
 	"Kiểm tra gói",
@@ -1528,14 +1530,14 @@ static void draw_install(void)
 	char meta[128], sz[32];
 	human_size((size_t)inst_bytes, sz, sizeof(sz));
 	snprintf(meta, sizeof(meta), "Phiên bản %s", inst_ver);
-	int mw = nv_textw(2, meta);
-	nv_text((W() - mw) / 2, ty + dp(32), 2, NV_DIM, meta);
+	int mw = nv_textw(3, meta);
+	nv_text((W() - mw) / 2, ty + dp(32), 3, NV_DIM, meta);
 	snprintf(meta, sizeof(meta), "Dung lượng: %s", sz);
-	mw = nv_textw(2, meta);
-	nv_text((W() - mw) / 2, ty + dp(58), 2, NV_DIM, meta);
+	mw = nv_textw(3, meta);
+	nv_text((W() - mw) / 2, ty + dp(58), 3, NV_DIM, meta);
 	snprintf(meta, sizeof(meta), "Loại: %s Package", inst_type);
-	mw = nv_textw(2, meta);
-	nv_text((W() - mw) / 2, ty + dp(84), 2, NV_DIM, meta);
+	mw = nv_textw(3, meta);
+	nv_text((W() - mw) / 2, ty + dp(84), 3, NV_DIM, meta);
 
 	/* progress bar */
 	int py = ty + dp(118);
@@ -1547,8 +1549,8 @@ static void draw_install(void)
 	char ptxt[48];
 	snprintf(ptxt, sizeof(ptxt), "%s... %d%%",
 		 inst_busy ? "Đang cài đặt" : "Sẵn sàng", inst_progress);
-	mw = nv_textw(2, ptxt);
-	nv_text((W() - mw) / 2, py + dp(18), 2, NV_TEXT, ptxt);
+	mw = nv_textw(3, ptxt);
+	nv_text((W() - mw) / 2, py + dp(18), 3, NV_TEXT, ptxt);
 
 	/* checklist */
 	int ly = py + dp(52);
@@ -1559,19 +1561,19 @@ static void draw_install(void)
 			       i == inst_step && inst_busy ? NV_ACCENT : NV_FAINT;
 		char row[160];
 		snprintf(row, sizeof(row), "%s %s", mark, INST_STEPS[i]);
-		nv_text(x + dp(28), ly + i * dp(26), 2, col, row);
+		nv_text(x + dp(28), ly + i * dp(26), 3, col, row);
 	}
 
 	/* buttons */
 	nv_rrect(x + dp(16), by, bw, bh, bh / 2, NV_PANEL2);
 	const char *cl = "Huỷ";
-	int cw2 = nv_textw(2, cl);
-	nv_text(x + dp(16) + (bw - cw2) / 2, by + (bh - dp(28)) / 2, 2, NV_TEXT, cl);
+	int cw2 = nv_textw(3, cl);
+	nv_text(x + dp(16) + (bw - cw2) / 2, by + dp(15), 3, NV_TEXT, cl);
 	int rx = x + dp(28) + bw;
 	nv_rrect(rx, by, bw, bh, bh / 2, inst_busy ? NV_PANEL3 : NV_ACCENT);
 	const char *rl = inst_busy ? "Đang cài..." : "Cài đặt";
-	int rw = nv_textw(2, rl);
-	nv_text(rx + (bw - rw) / 2, by + (bh - dp(28)) / 2, 2,
+	int rw = nv_textw(3, rl);
+	nv_text(rx + (bw - rw) / 2, by + dp(15), 3,
 		 inst_busy ? NV_DIM : NV_ON_ACCENT, rl);
 }
 
@@ -1670,7 +1672,7 @@ static void ctx_rect(int *x, int *y, int *w, int *h)
 {
 	int ids[8];
 	int n = ctx_ids(ids);
-	int cw = dp(250), row = dp(48);
+	int cw = dp(250), row = dp(44);
 	int ch = n * row + 2 * dp(8);
 	int px = ctx_ax - cw / 2;
 	if (px < dp(8)) px = dp(8);
@@ -1691,12 +1693,12 @@ static void draw_ctx(void)
 	nv_rrect(x, y, w, h, dp(14), NV_PANEL);
 	nv_rrect_outline(x, y, w, h, dp(14), 1, NV_PANEL2);
 	for (int i = 0; i < n; i++) {
-		int ry = y + dp(8) + i * dp(48);
+		int ry = y + dp(8) + i * dp(44);
 		if (i)
 			nv_fill(x + dp(14), ry, w - dp(28), 1, NV_PANEL2);
 		char lb[80];
-		ctx_glyph(ids[i], x + dp(26), ry + dp(24), dp(20), NV_DIM);
-		nv_text(x + dp(56), ry + dp(14), 2, NV_TEXT,
+		ctx_glyph(ids[i], x + dp(26), ry + dp(22), dp(22), NV_DIM);
+		nv_text(x + dp(56), ry + dp(14), 3, NV_TEXT,
 			ctx_label(ids[i], lb, sizeof(lb)));
 	}
 }
@@ -1777,10 +1779,7 @@ static void ctx_action(int id)
 	mode = M_LIST;
 	switch (id) {
 	case CTX_MOVE:
-		snprintf(inp_title, sizeof(inp_title), "Chuyển tới thư mục");
-		snprintf(inp_text, sizeof(inp_text), "%s", cwd);
-		inp_action = CTX_MOVE;
-		mode = M_INPUT;
+		pick_open(CTX_MOVE, cwd);
 		break;
 	case CTX_RENAME:
 		if (ctx_sel >= 0)
@@ -1797,17 +1796,9 @@ static void ctx_action(int id)
 		snprintf(copy_src, sizeof(copy_src), "%s", path);
 		toast("Đã sao chép %s", base_name(copy_src));
 		break;
-	case CTX_PASTE: {
-		char dst[700];
-		path_join(dst, sizeof(dst), cwd, base_name(copy_src));
-		if (copy_path(copy_src, dst) == 0)
-			toast("Đã dán %s", base_name(dst));
-		else
-			toast("Dán thất bại");
-		copy_src[0] = 0;
-		load_dir();
+	case CTX_PASTE:
+		pick_open(CTX_PASTE, cwd);
 		break;
-	}
 	case CTX_FAV:
 		favorite_toggle(path);
 		toast("Đã cập nhật yêu thích");
@@ -1850,9 +1841,6 @@ static void input_confirm(void)
 		char newp[700];
 		path_join(newp, sizeof(newp), cwd, inp_text);
 		toast(rename(path, newp) == 0 ? "Đã đổi tên" : "Đổi tên thất bại");
-	} else if (inp_action == CTX_MOVE) {
-		path_join(dst, sizeof(dst), inp_text, base_name(path));
-		toast(rename(path, dst) == 0 ? "Đã di chuyển" : "Di chuyển thất bại");
 	} else if (inp_action == CTX_NEWDIR) {
 		if (!inp_text[0] || strchr(inp_text, '/')) {
 			toast("Tên thư mục không hợp lệ");
@@ -1926,21 +1914,21 @@ static void draw_input(void)
 	nv_text(x, y, 3, NV_TEXT, inp_title);
 	y += dp(44);
 	nv_rrect(x, y, w, dp(52), dp(12), NV_PANEL);
-	int tw = nv_textw(2, inp_text);
+	int tw = nv_textw(3, inp_text);
 	while (tw > w - dp(40) && strlen(inp_text) > 1) {
 		memmove(inp_text, inp_text + 1, strlen(inp_text));
 		tw = nv_textw(2, inp_text);
 	}
-	nv_text(x + dp(14), y + dp(12), 2, NV_TEXT, inp_text);
-	nv_fill(x + dp(14) + tw + dp(2), y + dp(10), dp(2), dp(30), NV_ACCENT);
+	nv_text(x + dp(14), y + dp(18), 3, NV_TEXT, inp_text);
+	nv_fill(x + dp(14) + tw + dp(2), y + dp(18), dp(2), dp(16), NV_ACCENT);
 	int by = y + dp(64);
 	int bw = (w - dp(12)) / 2;
 	nv_rrect(x, by, bw, dp(46), dp(23), NV_PANEL2);
-	int lw = nv_textw(2, "Huỷ");
-	nv_text(x + (bw - lw) / 2, by + dp(9), 2, NV_TEXT, "Huỷ");
+	int lw = nv_textw(3, "Huỷ");
+	nv_text(x + (bw - lw) / 2, by + dp(15), 3, NV_TEXT, "Huỷ");
 	nv_rrect(x + bw + dp(12), by, bw, dp(46), dp(23), NV_ACCENT);
-	lw = nv_textw(2, "Đồng ý");
-	nv_text(x + bw + dp(12) + (bw - lw) / 2, by + dp(9), 2, NV_ON_ACCENT, "Đồng ý");
+	lw = nv_textw(3, "Đồng ý");
+	nv_text(x + bw + dp(12) + (bw - lw) / 2, by + dp(15), 3, NV_ON_ACCENT, "Đồng ý");
 
 	kb_layout(kb_page, dp(24), 0, &kb_g);
 	nv_fill(0, kb_g.y, W(), kb_g.h, NV_BG);
@@ -1962,11 +1950,11 @@ static void draw_confirm(void)
 	nv_text(x + dp(20), y + dp(66), 1, NV_FAINT, "Không thể hoàn tác");
 	int bw = (w - dp(52)) / 2, bh = dp(46), by = y + h - bh - dp(18);
 	nv_rrect(x + dp(18), by, bw, bh, bh / 2, NV_PANEL2);
-	int lw = nv_textw(2, "Huỷ");
-	nv_text(x + dp(18) + (bw - lw) / 2, by + dp(9), 2, NV_TEXT, "Huỷ");
+	int lw = nv_textw(3, "Huỷ");
+	nv_text(x + dp(18) + (bw - lw) / 2, by + dp(15), 3, NV_TEXT, "Huỷ");
 	nv_rrect(x + dp(34) + bw, by, bw, bh, bh / 2, NV_DANGER);
-	lw = nv_textw(2, "Xoá");
-	nv_text(x + dp(34) + bw + (bw - lw) / 2, by + dp(9), 2, NV_ON_ACCENT, "Xoá");
+	lw = nv_textw(3, "Xoá");
+	nv_text(x + dp(34) + bw + (bw - lw) / 2, by + dp(15), 3, NV_ON_ACCENT, "Xoá");
 }
 
 static void draw(void)
@@ -1978,6 +1966,7 @@ static void draw(void)
 	case M_INSTALL: draw_install(); break;
 	case M_CTX: draw_ctx(); break;
 	case M_MENU: draw_menu_more(); break;
+	case M_PICK: draw_pick(); break;
 	case M_INPUT: draw_input(); break;
 	case M_CONFIRM: draw_confirm(); break;
 	default: draw_list(); break;
@@ -2028,7 +2017,7 @@ static int sort_hit(int x, int y)
 	int y0 = sect_y(), h = sect_h();
 	if (tab != TAB_FILES || y < y0 || y >= y0 + h)
 		return 0;
-	int tw = nv_textw(2, sort_label());
+	int tw = nv_textw(3, sort_label());
 	return x >= W() - margin - tw - dp(8);
 }
 
@@ -2210,7 +2199,7 @@ static void ftp_toggle(void)
 
 static void menu_rect(int *x, int *y, int *w, int *h)
 {
-	int cw = dp(272), row = dp(48);
+	int cw = dp(272), row = dp(44);
 	*x = W() - margin - cw;
 	*y = top_h() + dp(6);
 	*w = cw;
@@ -2222,7 +2211,7 @@ static void toggle_pill(int cx, int cy, int on)
 	int w = dp(52), hh = dp(28), r = dp(10);
 	nv_rrect(cx - w / 2, cy - hh / 2, w, hh, hh / 2, on ? NV_ACCENT : NV_PANEL3);
 	circle(on ? cx + w / 2 - r - dp(3) : cx - w / 2 + r + dp(3), cy, r,
-	       on ? NV_ON_ACCENT : NV_FAINT);
+	       on ? 0xFFFFFF : NV_FAINT);
 }
 
 static void sort_glyph(int cx, int cy, int sz, uint32_t col)
@@ -2270,10 +2259,10 @@ static void draw_menu_more(void)
 			"Tạo thư mục", "Sắp xếp theo", "Hiện tệp ẩn", "FTP"
 		};
 		for (int i = 0; i < 4; i++) {
-			int ry = y + dp(8) + i * dp(48);
+			int ry = y + dp(8) + i * dp(44);
 			if (i)
 				nv_fill(x + dp(14), ry, w - dp(28), 1, NV_PANEL2);
-			int cy = ry + dp(24);
+			int cy = ry + dp(22);
 			if (i == 0)
 				folder_glyph(gx - dp(12), cy - dp(12), dp(24),
 					     NV_ACCENT, NV_DIM);
@@ -2285,9 +2274,9 @@ static void draw_menu_more(void)
 			else
 				ftp_glyph(gx, cy, dp(20),
 					  ftp_pid > 0 ? NV_ACCENT : NV_DIM);
-			nv_text(x + dp(56), ry + dp(14), 2, NV_TEXT, labels[i]);
+			nv_text(x + dp(56), ry + dp(14), 3, NV_TEXT, labels[i]);
 			if (i == 1) {
-				nv_text_right(x + w - dp(48), ry + dp(14), 2,
+				nv_text_right(x + w - dp(48), ry + dp(14), 3,
 					      NV_DIM, sort_label());
 				chevron(x + w - dp(30), cy - dp(7), dp(7), dp(14),
 					dp(2), 1, NV_DIM);
@@ -2300,17 +2289,17 @@ static void draw_menu_more(void)
 	} else {
 		static const char *labels[3] = { "Tên", "Ngày sửa", "Kích cỡ" };
 		for (int i = 0; i < 4; i++) {
-			int ry = y + dp(8) + i * dp(48);
+			int ry = y + dp(8) + i * dp(44);
 			if (i)
 				nv_fill(x + dp(14), ry, w - dp(28), 1, NV_PANEL2);
-			int cy = ry + dp(24);
+			int cy = ry + dp(22);
 			if (i == 0) {
 				chevron(gx - dp(5), cy - dp(7), dp(7), dp(14),
 					dp(2), -1, NV_TEXT);
-				nv_text(x + dp(56), ry + dp(14), 2, NV_TEXT,
+				nv_text(x + dp(56), ry + dp(14), 3, NV_TEXT,
 					"Sắp xếp theo");
 			} else {
-				nv_text(x + dp(56), ry + dp(14), 2,
+				nv_text(x + dp(56), ry + dp(14), 3,
 					sort_mode == i - 1 ? NV_ACCENT : NV_TEXT,
 					labels[i - 1]);
 				if (sort_mode == i - 1)
@@ -2320,8 +2309,269 @@ static void draw_menu_more(void)
 	}
 }
 
+/* ---------------- destination folder picker (move / paste) ------------- */
+
+/* Move and Paste used to ask for a typed destination path. Instead the
+ * user browses a folders-only tree (starting in the current directory)
+ * and confirms with the footer button. The picker's own scroll state is
+ * kept apart from the file list's so returning restores the list. */
+struct pick_ent {
+	char name[256];
+	time_t mtime;
+	int children;
+};
+
+static struct pick_ent pick_list[512];
+static int npick;
+static char pick_path[512];
+static int pick_action;
+static int pick_scroll;
+
+static int pick_cmp(const void *pa, const void *pb)
+{
+	return ci_cmp(((const struct pick_ent *)pa)->name,
+		      ((const struct pick_ent *)pb)->name);
+}
+
+static void pick_load(void)
+{
+	DIR *d = opendir(pick_path);
+	npick = 0;
+	pick_scroll = 0;
+	if (!d)
+		return;
+	struct dirent *de;
+	while ((de = readdir(d)) && npick < 512) {
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		if (de->d_name[0] == '.' && !show_hidden)
+			continue;
+		char p[768];
+		path_join(p, sizeof(p), pick_path, de->d_name);
+		struct stat st;
+		if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode))
+			continue;
+		struct pick_ent *e = &pick_list[npick++];
+		snprintf(e->name, sizeof(e->name), "%s", de->d_name);
+		e->mtime = st.st_mtime;
+		e->children = count_children(p);
+	}
+	closedir(d);
+	qsort(pick_list, npick, sizeof(pick_list[0]), pick_cmp);
+}
+
+static void pick_open(int action, const char *dir)
+{
+	pick_action = action;
+	snprintf(pick_path, sizeof(pick_path), "%s", dir);
+	pick_load();
+	mode = M_PICK;
+}
+
+static int pick_has_up(void) { return strcmp(pick_path, "/") != 0; }
+
+static void pick_parent(char *out, size_t n)
+{
+	snprintf(out, n, "%s", pick_path);
+	char *sl = strrchr(out, '/');
+	if (sl == out)
+		out[1] = 0;
+	else if (sl)
+		*sl = 0;
+}
+
+static void pick_layout(int *list_top, int *list_bottom, int *by, int *bw,
+			int *bh)
+{
+	int fy = H() - dp(76);
+	if (list_top)
+		*list_top = body_top() + crumb_h() + dp(12);
+	if (list_bottom)
+		*list_bottom = fy - dp(12);
+	if (by)
+		*by = fy;
+	if (bh)
+		*bh = dp(46);
+	if (bw)
+		*bw = (W() - 2 * margin - dp(12)) / 2;
+}
+
+static int pick_path_inside(const char *dir, const char *target)
+{
+	size_t n = strlen(dir);
+	return !strncmp(target, dir, n) && (target[n] == '/' || target[n] == 0);
+}
+
+static void pick_confirm(void)
+{
+	char path[640], dst[700];
+	ent_full(ctx_sel, path, sizeof(path));
+	if (!path[0]) {
+		mode = M_LIST;
+		return;
+	}
+	path_join(dst, sizeof(dst), pick_path, base_name(path));
+	if (pick_action == CTX_MOVE) {
+		struct stat st;
+		if (!strcmp(pick_path, cwd)) {
+			toast("Đã ở trong thư mục này");
+			mode = M_LIST;
+			return;
+		}
+		if (stat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+		    pick_path_inside(path, pick_path)) {
+			toast("Không thể di chuyển vào chính nó");
+			mode = M_LIST;
+			return;
+		}
+		toast(rename(path, dst) == 0 ? "Đã di chuyển" : "Di chuyển thất bại");
+	} else {
+		if (copy_path(path, dst) == 0) {
+			toast("Đã dán %s", base_name(dst));
+			copy_src[0] = 0;
+		} else {
+			toast("Dán thất bại");
+		}
+	}
+	mode = M_LIST;
+	load_dir();
+}
+
+static void draw_pick(void)
+{
+	nv_fill(0, 0, W(), H(), NV_BG);
+	draw_status();
+	app_bar(pick_action == CTX_MOVE ? "Di chuyển tới" : "Dán vào", 1);
+	int lt, lb, by, bw, bh;
+	pick_layout(&lt, &lb, &by, &bw, &bh);
+
+	int py = body_top();
+	folder_glyph(margin + dp(2), py + (crumb_h() - dp(20)) / 2, dp(20),
+		     NV_ACCENT, NV_DIM);
+	nv_text(margin + dp(32), vtext(py, crumb_h(), 3), 3, NV_DIM,
+		trunc_name(pick_path, W() - 2 * margin - dp(40), 3));
+
+	int has_up = pick_has_up();
+	int n = npick + (has_up ? 1 : 0);
+	int view = lb - lt;
+	int maxs = n * row_pitch() - view;
+	if (maxs < 0)
+		maxs = 0;
+	if (pick_scroll > maxs)
+		pick_scroll = maxs;
+	if (pick_scroll < 0)
+		pick_scroll = 0;
+
+	if (n == 0) {
+		nv_text_center(lt + view / 2, 3, NV_FAINT, "Thư mục trống");
+	} else {
+		int gy0 = lt - pick_scroll;
+		int gy1 = gy0 + n * row_h();
+		panel_fill(margin, W() - 2 * margin,
+			   gy0 > lt ? gy0 : lt, gy1 < lb ? gy1 : lb,
+			   gy0 >= lt ? dp(RAD_CARD) : 0,
+			   gy1 <= lb ? dp(RAD_CARD) : 0, NV_PANEL);
+		int first = pick_scroll / row_pitch();
+		for (int i = first; i < n; i++) {
+			int y = lt + i * row_pitch() - pick_scroll;
+			if (y >= lb)
+				break;
+			if (y + row_h() <= lt)
+				continue;
+			int x = margin, w = W() - 2 * margin, h = row_h();
+			int ts = dp(TILE);
+			int tx = x + dp(PAD_ROW);
+			int ty = y + (h - ts) / 2;
+			type_tile(0, tx, ty, ts);
+			int lx = tx + ts + dp(PAD_ROW);
+			int rw = x + w - dp(PAD_ROW) - dp(18) - lx;
+			int ny = y + (h - (16 * 4 + dp(4) + 16 * 3)) / 2;
+			if (i == 0 && has_up) {
+				char par[512];
+				pick_parent(par, sizeof(par));
+				nv_text(lx, ny, 4, NV_TEXT, "..");
+				nv_text(lx, ny + 16 * 4 + dp(4), 3, NV_DIM,
+					trunc_name(par, rw, 3));
+			} else {
+				struct pick_ent *e =
+					&pick_list[i - (has_up ? 1 : 0)];
+				char ts2[48], meta[96];
+				fmt_when(e->mtime, ts2, sizeof(ts2));
+				snprintf(meta, sizeof(meta), "%d mục · %s",
+					 e->children, ts2);
+				nv_text(lx, ny, 4, NV_TEXT,
+					trunc_name(e->name, rw, 4));
+				nv_text(lx, ny + 16 * 4 + dp(4), 3, NV_DIM, meta);
+			}
+			chevron(x + w - dp(PAD_ROW) - dp(7), y + h / 2 - dp(6),
+				dp(7), dp(12), dp(2), 1, NV_FAINT);
+			if (i + 1 < n) {
+				int hx = margin + dp(PAD_ROW) + dp(TILE) + dp(PAD_ROW);
+				int hw = W() - margin - dp(PAD_ROW) - hx;
+				int hy = y + row_h() - dp(1);
+				if (hy > lt && hy < lb && hw > 0)
+					nv_fill(hx, hy, hw, dp(1), NV_DIVIDER);
+			}
+		}
+		if (maxs > 0) {
+			int sb_h = view * view / (n * row_pitch());
+			if (sb_h < dp(30))
+				sb_h = dp(30);
+			int sb_y = lt + pick_scroll * (view - sb_h) / maxs;
+			nv_rrect(W() - dp(4), sb_y, dp(3), sb_h, dp(2), NV_ACCENT);
+		}
+	}
+
+	nv_rrect(margin, by, bw, bh, bh / 2, NV_PANEL2);
+	int lw = nv_textw(3, "Huỷ");
+	nv_text(margin + (bw - lw) / 2, vtext(by, bh, 3), 3, NV_TEXT, "Huỷ");
+	int rx = margin + bw + dp(12);
+	nv_rrect(rx, by, bw, bh, bh / 2, NV_ACCENT);
+	const char *cl = "Chọn thư mục này";
+	lw = nv_textw(3, cl);
+	nv_text(rx + (bw - lw) / 2, vtext(by, bh, 3), 3, NV_ON_ACCENT, cl);
+}
+
 static void tap(int x, int y)
 {
+	if (mode == M_PICK) {
+		if (in_top_back(x, y)) {
+			mode = M_LIST;
+			return;
+		}
+		int lt, lb, by, bw, bh;
+		pick_layout(&lt, &lb, &by, &bw, &bh);
+		if (y >= by && y < by + bh) {
+			if (x >= margin && x < margin + bw)
+				mode = M_LIST;
+			else if (x >= margin + bw + dp(12) &&
+				 x < margin + 2 * bw + dp(12))
+				pick_confirm();
+			return;
+		}
+		if (y < lt || y >= lb)
+			return;
+		int has_up = pick_has_up();
+		int idx = (y - lt + pick_scroll) / row_pitch();
+		int n = npick + (has_up ? 1 : 0);
+		if (idx < 0 || idx >= n)
+			return;
+		char np[768];
+		if (idx == 0 && has_up) {
+			pick_parent(np, sizeof(np));
+		} else {
+			struct pick_ent *e = &pick_list[idx - (has_up ? 1 : 0)];
+			if (strlen(pick_path) + 1 + strlen(e->name) + 1 >
+			    sizeof(pick_path)) {
+				toast("Đường dẫn quá dài");
+				return;
+			}
+			path_join(np, sizeof(np), pick_path, e->name);
+		}
+		snprintf(pick_path, sizeof(pick_path), "%s", np);
+		pick_load();
+		return;
+	}
 	if (mode == M_MENU) {
 		int x0, y0, w0, h0;
 		menu_rect(&x0, &y0, &w0, &h0);
@@ -2329,7 +2579,7 @@ static void tap(int x, int y)
 			mode = M_LIST;
 			return;
 		}
-		int i = (y - y0 - dp(8)) / dp(48);
+		int i = (y - y0 - dp(8)) / dp(44);
 		if (i < 0 || i > 3)
 			return;
 		if (menu_page == 0) {
@@ -2371,7 +2621,7 @@ static void tap(int x, int y)
 			mode = M_LIST;
 			return;
 		}
-		int i = (y - y0 - dp(8)) / dp(48);
+		int i = (y - y0 - dp(8)) / dp(44);
 		int ids[8];
 		int n = ctx_ids(ids);
 		if (i >= 0 && i < n)
@@ -2506,10 +2756,23 @@ static void scroll_by(int dy)
 			scroll_px = 0;
 		if (scroll_px > maxs)
 			scroll_px = maxs;
+	} else if (mode == M_PICK) {
+		int lt, lb;
+		pick_layout(&lt, &lb, NULL, NULL, NULL);
+		int lh = lb - lt;
+		int n = npick + (pick_has_up() ? 1 : 0);
+		int maxs = n * row_pitch() - lh;
+		if (maxs < 0)
+			maxs = 0;
+		pick_scroll += dy;
+		if (pick_scroll < 0)
+			pick_scroll = 0;
+		if (pick_scroll > maxs)
+			pick_scroll = maxs;
 	} else if (mode == M_TEXT) {
 		int lh = H() - top_h() - dp(14);
 		txt_scroll += dy;
-		int maxs = nlines * dp(15) - lh;
+		int maxs = nlines * dp(20) - lh;
 		if (maxs < 0)
 			maxs = 0;
 		if (txt_scroll < 0)
@@ -2556,7 +2819,7 @@ static void gesture(int kind)
 	case NV_GESTURE_HOME:
 	case NV_GESTURE_BACK:
 		if (mode == M_CTX || mode == M_INPUT || mode == M_CONFIRM ||
-		    mode == M_MENU) {
+		    mode == M_MENU || mode == M_PICK) {
 			mode = M_LIST;
 			draw();
 			break;
@@ -2599,6 +2862,17 @@ static void debug_cmd(void)
 		if (sscanf(buf, "tap %d %d", &x, &y) == 2) {
 			tap(x, y);
 			draw();
+		} else if (sscanf(buf, "long %d %d", &x, &y) == 2) {
+			if (mode == M_LIST && tab != TAB_SETTINGS) {
+				int i = row_hit(x, y);
+				if (i >= 0) {
+					ctx_sel = i;
+					ctx_ax = x;
+					ctx_ay = y;
+					mode = M_CTX;
+					draw();
+				}
+			}
 		} else if (!strcmp(buf, "quit")) {
 			running = 0;
 		}
@@ -2656,7 +2930,7 @@ int main(void)
 				}
 			}
 		} else if (ev == NV_EV_DRAG) {
-			if (mode == M_LIST && drag_last >= 0) {
+			if ((mode == M_LIST || mode == M_PICK) && drag_last >= 0) {
 				scroll_by(-(y - drag_last));
 				drag_last = y;
 				draw();
