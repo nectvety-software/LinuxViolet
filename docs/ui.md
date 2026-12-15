@@ -1202,3 +1202,37 @@ Assistant, Wi-Fi, Recent`
   A_DEV_BASE/A_BTDEV_BASE/A_TZ_BASE/A_WIDGET_BASE chỉ cách nhau 1 số
   nên action widget rơi vào khoảng múi giờ và bị xử lý thành đổi múi
   giờ; đã đặt khoảng cách 16/16/32 cho từng nhóm.
+
+### 15.12 Nén/giải nén, thumbnail, mở nhạc/video, editor, PIN/ẩn tệp, sửa khoá màn hình khi thoát app (2026-12-15)
+
+- Nén kiểu WinRAR trong NovaFiles: menu nhấn-giữ có Nén (.zip) (binary
+  `zip` 3.0 trong rootfs), Nén (.tar.gz) và Giải nén cho
+  .zip/.tar.gz/.tgz/.tar/.tar.bz2/.tar.xz. Giải nén vào thư mục cùng tên
+  trong thư mục hiện tại; từ chối archive chứa đường dẫn tuyệt đối hoặc
+  `..` (quét danh sách thành viên trước khi giải nén); nếu archive chỉ
+  có một thư mục gốc thì nâng nội dung lên thư mục đích (kể cả lồng
+  nhiều lớp) thay vì tạo thư mục lồng.
+- Thumbnail: ảnh (.png/.jpg/...) giải mã bằng stb_image thu về tối đa
+  256px và vẽ phủ kín ô; gói .qeapp/.vqea trích icon từ manifest.json
+  (`icon`, thường là RGBA thô) bằng `unzip -p` — các icon này cũng hiện
+  ở tab Yêu thích/Gần đây. Video dùng ô glyph phát, âm thanh dùng glyph
+  nốt nhạc.
+- Nhấn tệp: âm thanh mở /usr/bin/nova-music-player (binary mới trên
+  nova-music-player lib: mpg123 remote cho MP3, aplay cho WAV, playlist
+  theo thư mục); video mở /usr/bin/nova-video (trang HTML5 qua
+  nova-browser app-mode); văn bản mở trình soạn thảo tích hợp trong
+  NovaFiles (con trỏ theo chạm, nút Huỷ/Lưu, bàn phím hệ thống, lưu tại
+  chỗ). Files nhả DRM trước khi chạy player và lấy lại với vòng thử
+  tối đa ~15 giây khi player con thoát chậm; xoá after_app sót.
+- Menu nhấn-giữ thêm: Ẩn tệp/Hiện tệp (đổi dấu chấm đầu tên) và Đặt mã
+  PIN/Gỡ mã PIN. PIN lưu dạng băm FNV-1a của đường dẫn+PIN trong
+  /opt/state/files_pins; tệp/thư mục có PIN hiện glyph ổ khoá và đòi
+  nhập PIN trước khi mở trong phiên hiện tại (đúng PIN được miễn trong
+  phiên). Đã kiểm chứng trên máy: đặt PIN, nhập sai bị từ chối, nhập
+  đúng mở được editor.
+- Sửa lỗi vuốt cạnh dưới đóng ứng dụng gây nháy sáng rồi vào màn hình
+  khoá: thời gian chờ màn hình dùng đồng hồ đơn điệu thay vì giờ tường
+  và được reset ngay sau khi shell_launch trả về (trước đây last_input
+  đứng yên trong lúc app chạy cộng với bước nhảy giờ tường khiến vòng
+  lặp đầu sau khi thoát app tự khoá). Đã kiểm chứng: timeout 30s, ở
+  trong Files 35s rồi thoát — máy về trang chủ, không khoá.

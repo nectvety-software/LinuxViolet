@@ -2981,13 +2981,16 @@ static void play_external(const char *bin, const char *path)
 		waitpid(p, &st, 0);
 	}
 	unlink("/opt/state/after_app");
-	/* Re-acquiring the display can lose a race with the child exiting;
-	 * retry like the browser's suspend/resume instead of drawing into a
-	 * dead framebuffer. */
+	/* Re-acquiring the display can lose a race with the child exiting
+	 * (Chromium shutdown is slow and its renderers linger on the DRM
+	 * node); retry for a while instead of drawing into a dead
+	 * framebuffer, and give up cleanly if it never comes back. */
 	for (int i = 0; i < 60; i++) {
 		if (nv_ui_init() == 0)
 			break;
-		usleep(50 * 1000);
+		usleep(250 * 1000);
+		if (i == 59)
+			_exit(1);
 	}
 	sbh = nv_status_height();
 	if (sbh < dp(20))
