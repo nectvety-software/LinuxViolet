@@ -114,7 +114,11 @@ NOVA_URL=https://m.youtube.com/ NOVA_APP_MODE=youtube /usr/bin/nova-browser
 Trong mode này browser khóa một tab vào URL đó, **không đọc/ghi session** của
 trình duyệt thường, bỏ toolbar/tab bar/omnibox và vẽ bottom bar native
 Back/Home/Reload. Chromium profile/cookie dùng chung nên đăng nhập YouTube vẫn
-giữ. Chi tiết và giới hạn: [youtube.md](youtube.md).
+giữ. Sau lần điều hướng đầu, app gọi `Page.resetNavigationHistory` để bỏ entry
+`about:blank`, nên Back ở trang chủ không mở trang trắng. Wrapper
+`/usr/bin/nova-youtube` nằm trong danh sách `job_aware()` của shell, nhận
+`NOVA_SHELL_JOB=1`: cử chỉ Home suspend app (`SIGSTOP`) và chạm lại tile resume
+đúng PID/URL. Chi tiết và giới hạn: [youtube.md](youtube.md).
 
 ## 5. Build và deploy
 

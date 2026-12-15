@@ -73,6 +73,7 @@ screen=overlay5 ... engine=ok                                     # overlay Cài
 | 29 | GPU acceleration | Blocked | — | Chạy `--disable-gpu`; compositor CPU/SwiftShader |
 | 30 | Media (video/DRM/codec) | Partially Implemented | Có (360p, 15/12/2026) | YouTube `m.youtube.com/watch?v=jNQXAC9IVRw`: `readyState=4`, `currentTime` tăng, `640x360`, `paused=false`; ALSA PCM `RUNNING`; hai frame PPM khác hash. 1080p/DRM/Widevine chưa có; software decode + screencast |
 | 31 | Benchmark hiệu năng | Not Implemented | — | Không đo chính thức RAM/CPU/FPS |
+| 32 | YouTube app mode (chromeless, bottom bar native) | Implemented | Có (15/12/2026) | `NOVA_APP_MODE=youtube`; `history.length=1` ở home, Back không rơi về `about:blank`; watch 640×360 `readyState=4`; Home gesture `SIGSTOP` và resume đúng PID; không có toolbar/omnibox/tab |
 
 ## 3. Bảo mật và an toàn
 

@@ -21,11 +21,27 @@ browser**, not a stream extractor and not a QEAPP:
 |---|---|
 | `rootfs-overlay/usr/bin/nova-youtube` | wrapper: exports `NOVA_URL` + `NOVA_APP_MODE=youtube`, execs `/usr/bin/nova-browser` |
 | `tools/browser-rs/crates/nova-browser/src/main.rs` | app-mode render/tap/debug path |
-| `tools/browser-rs/crates/nova-browser/src/app.rs` | fixed app URL, no session writes, no desktop override |
+| `tools/browser-rs/crates/nova-browser/src/app.rs` | fixed app URL, no session writes, no desktop override, one-shot navigation-history reset |
 | `tools/browser-rs/crates/nova-browser/src/views.rs` | native bottom bar / hit testing |
-| `tools/shell/shell_core.c` | built-in YouTube tile and launch mapping |
+| `tools/shell/shell_core.c` | built-in YouTube tile, launch mapping, `NOVA_SHELL_JOB` for suspend/resume |
 | `tools/shell-vq/screens_chrome.c` | YouTube red tint |
 | `tools/shell/shell_icons.c` | existing `youtube` → `video` glyph mapping |
+
+## App-mode behavior (verified on device, 2026-12-15)
+
+| Action | Result |
+|---|---|
+| launch tile | `NOVA_APP_MODE=youtube`, `NOVA_URL=https://m.youtube.com/`, `NOVA_SHELL_JOB=1`; one tab |
+| initial history | `Page.resetNavigationHistory` drops the seed `about:blank`; `history.length=1` at home |
+| Back at home | no-op; never leaves YouTube for a blank page |
+| Back on a watch page | returns to the previous YouTube page (`history.length=2` → home) |
+| Home | navigates to `https://m.youtube.com/` |
+| Reload | `Page.reload`; `loading=1` observed immediately |
+| OS Home gesture (`swipe home`) | browser writes `after_app`, releases DRM and stops (`stat=T`) |
+| resume from tile | same PID, same URL/history, engine re-initialises |
+
+The twice-tested sequence `home → watch v=dQw4w9WgXcQ → Back → home` passed, with
+`video.readyState=4`, `paused=false`, `640x360` and `currentTime` advancing.
 
 ## Playback evidence
 
@@ -41,6 +57,19 @@ two frame.ppm captures differ
 
 That proves normal YouTube mobile video and the ALSA path work at 360p.
 1080p and long-soak performance are not claimed.
+
+Re-measured on the app-mode build (same device, Chromium 158):
+
+```text
+state: screen=page tabs=1 fs=0 engine=ok url=https://m.youtube.com/
+watch dQw4w9WgXcQ: readyState=4, t=6.16 -> 14.20, paused=false, 640x360
+history at home=1, at watch=2; Back -> home; Reload -> loading=1
+suspend: nova-browser stat=T; resume: same PID, url/history preserved
+```
+
+The screenshot check also confirms there is no browser toolbar, omnibox or tab
+strip: the page fills the 1080×2100 content area and only the native
+Back/Home/Reload bar (plus the system status bar) is drawn.
 
 ## Build
 
@@ -60,15 +89,15 @@ writes `/root/build/out/boot-novalinux.img` (stage a copy under `out/`).
 
 | Image | Size (bytes) | SHA-256 |
 |---|---|---|
-| `out/boot-novalinux.youtube.img` | 45,035,520 | `5816fc9b46b2ce278b29d31b484b04898c3cec2586136355cbcd0ae6b68f58c3` |
-| `out/recovery-novalinux.youtube.img` | 24,584,192 | `bebe5d2b1fb8aa7088dd10012d023c447635f70ffb95ac20988f58ee56892275` |
+| `out/boot-novalinux.youtube.img` | 45,039,616 | `f389e74bdd0d78b20202b763cd021d6b4e000380be6bf6ce91148c433ab7325e` |
+| `out/recovery-novalinux.youtube.img` | 24,584,192 | `c729dd848b5b14819662d242cfe6d9f8eee8f84199f0a608c53ac62d9dc143d6` |
 
 Both images contain a verified initramfs: `nova-youtube` is mode `0755`,
 `nova-browser` is the YouTube-mode build (SHA-256
-`c1942ce4d00c25fac068ba481732defd3109eb4140e54e41182c2009a0c5f6d1`), and
+`62f9f3274db0f22773bb1e91a242f4c47185e2b16e06d065d9ad88574e189b9f`), and
 `/etc/shadow` has a `root:$6$...` hash for the documented password. The
 recovery image pins the boot hash in `/etc/recovery.conf`
-(`NOVA_BOOT_SHA=5816fc9b...`); rebuild recovery after any boot rebuild or its
+(`NOVA_BOOT_SHA=f389e74b...`); rebuild recovery after any boot rebuild or its
 UI will refuse the new boot image.
 
 
