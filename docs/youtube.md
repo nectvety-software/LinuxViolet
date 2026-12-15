@@ -40,8 +40,9 @@ browser**, not a stream extractor and not a QEAPP:
 | OS Home gesture (`swipe home`) | browser writes `after_app`, releases DRM and stops (`stat=T`) |
 | resume from tile | same PID, same URL/history, engine re-initialises |
 
-The twice-tested sequence `home → watch v=dQw4w9WgXcQ → Back → home` passed, with
+The sequence `home → watch v=dQw4w9WgXcQ → Back → home` passed with
 `video.readyState=4`, `paused=false`, `640x360` and `currentTime` advancing.
+A Shorts page measured `currentTime` 38.91 → 46.95 over five seconds.
 
 ## Playback evidence
 
@@ -62,7 +63,8 @@ Re-measured on the app-mode build (same device, Chromium 158):
 
 ```text
 state: screen=page tabs=1 fs=0 engine=ok url=https://m.youtube.com/
-watch dQw4w9WgXcQ: readyState=4, t=6.16 -> 14.20, paused=false, 640x360
+watch dQw4w9WgXcQ: readyState=4, t=6.16, paused=false, 640x360
+Shorts: t=38.91 -> 46.95 over 5 s
 history at home=1, at watch=2; Back -> home; Reload -> loading=1
 suspend: nova-browser stat=T; resume: same PID, url/history preserved
 ```
@@ -92,13 +94,13 @@ writes `/root/build/out/boot-novalinux.img` (stage a copy under `out/`).
 | `out/boot-novalinux.youtube.img` | 45,039,616 | `f389e74bdd0d78b20202b763cd021d6b4e000380be6bf6ce91148c433ab7325e` |
 | `out/recovery-novalinux.youtube.img` | 24,584,192 | `c729dd848b5b14819662d242cfe6d9f8eee8f84199f0a608c53ac62d9dc143d6` |
 
-Both images contain a verified initramfs: `nova-youtube` is mode `0755`,
+The boot image contains a verified initramfs: `nova-youtube` is mode `0755`,
 `nova-browser` is the YouTube-mode build (SHA-256
 `62f9f3274db0f22773bb1e91a242f4c47185e2b16e06d065d9ad88574e189b9f`), and
 `/etc/shadow` has a `root:$6$...` hash for the documented password. The
-recovery image pins the boot hash in `/etc/recovery.conf`
-(`NOVA_BOOT_SHA=f389e74b...`); rebuild recovery after any boot rebuild or its
-UI will refuse the new boot image.
+recovery initramfs passes `gzip -t` and pins the boot hash in
+`/etc/recovery.conf` (`NOVA_BOOT_SHA=f389e74b...`); rebuild recovery after any
+boot rebuild or its UI will refuse the new boot image.
 
 
 ## Limitations

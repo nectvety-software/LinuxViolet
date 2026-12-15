@@ -344,3 +344,17 @@ ls -la "$RF/lib/libz.so.1" "$RF/lib/libutmps.so.0.1"
 cd "$RF"
 find . -print0 | cpio --null -o -H newc 2>/dev/null | xz --format=lzma -9 -c > "$OUT"
 ls -la "$OUT"
+
+# xz has produced a corrupt tail here on some runs even though the writer
+# exited 0 (observed twice on 2026-12-15). Verify the stream before it is
+# packed into a boot image; a bad initramfs is unbootable. Repacking from the
+# same tree has produced a valid stream every time.
+sync
+if ! xz --format=lzma -t "$OUT" 2>/dev/null; then
+    echo "warning: initramfs failed xz -t; repacking"
+    find . -print0 | cpio --null -o -H newc 2>/dev/null \
+        | xz --format=lzma -9 -c > "$OUT.repack"
+    xz --format=lzma -t "$OUT.repack"
+    mv -f "$OUT.repack" "$OUT"
+fi
+ls -la "$OUT"
