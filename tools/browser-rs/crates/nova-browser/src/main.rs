@@ -46,8 +46,12 @@ fn wait_handoff() {
 }
 
 fn start_boot(st: &mut App, tx: Sender<BootOut>) {
-    let urls = st.store.session.urls.clone();
-    let active = st.store.session.active;
+    let urls = if st.youtube {
+        vec![st.start_url.clone()]
+    } else {
+        st.store.session.urls.clone()
+    };
+    let active = if st.youtube { 0 } else { st.store.session.active };
     let desktop = st.store.desktop;
     let ev = st.events_tx.clone();
     st.engine_err.clear();
@@ -64,16 +68,34 @@ fn shell_suspend(dest: &str, st: &mut App) {
     unsafe {
         sync();
     }
+    st.sync_session();
     ui::release();
     unsafe {
         raise(SIGSTOP);
     }
-    if !ui::init() {
+    // Resumed by the shell (it released DRM before SIGCONT). Re-acquiring
+    // the display can still lose a race with the shell's close animation,
+    // so retry for a few seconds instead of exiting: a single failed init
+    // here is what used to throw the browser out of Recents/Control Center.
+    let mut ok = false;
+    for _ in 0..60 {
+        if ui::init() {
+            ok = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !ok {
         std::process::exit(1);
     }
-    // Chromium stops the screencast while no frame acks are sent during the
-    // suspend, so restart it or the page stays frozen after resume.
-    st.start_screencast(st.active);
+    // Drop touches queued during the suspend and forget any half-finished
+    // pinch, then restart the screencast (Chromium pauses it while no
+    // frames are acked, so the page would stay frozen after resume).
+    ui::drain();
+    st.reset_touch();
+    if st.engine_ok {
+        st.start_screencast(st.active);
+    }
     st.dirty = true;
 }
 
@@ -82,12 +104,35 @@ fn render(st: &App) {
         views::draw_splash(st);
         return;
     }
-    if st.is_home() {
+    // Fullscreen video: the page owns the panel. Chrome Android also
+    // hides the system bars, so neither the toolbar nor the OS status
+    // glyphs are painted (the volume HUD still overlays via nv_present).
+    let fs = st.is_fullscreen() && st.overlay == Overlay::None && st.kb == KbTarget::None;
+    if app::youtube_mode() {
+        if !fs {
+            views::draw_page(st);
+            views::draw_youtube_bar(st);
+        }
+        if st.kb != KbTarget::None {
+            ui::kb_layout(st.kb_page, ui::dp(24), false);
+            ui::kb_draw(st.kb_page, st.kb_shift, st.kb_vi);
+        }
+        if !st.toast.is_empty() {
+            views::draw_toast(st);
+        }
+        if fs {
+            return;
+        }
+        let p = st.pal();
+        ui::status(p.text, p.text2);
+        return;
+    }
+    if st.is_home() && !fs {
         views::draw_ntp(st);
     } else {
         views::draw_page(st);
     }
-    if st.overlay == Overlay::None || st.overlay == Overlay::Menu {
+    if !fs && (st.overlay == Overlay::None || st.overlay == Overlay::Menu) {
         views::draw_chrome(st);
     }
     match st.overlay {
@@ -111,7 +156,11 @@ fn render(st: &App) {
     if !st.toast.is_empty() {
         views::draw_toast(st);
     }
-    ui::volume_draw();
+    if fs {
+        return;
+    }
+    // The OS volume HUD is painted by nv_present itself (shared with every
+    // app); drawing it here too would only paint the same pixels twice.
     let p = st.pal();
     ui::status(p.text, p.text2);
 }
@@ -121,6 +170,12 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
         Action::None => {}
         Action::Stop => st.stop(),
         Action::Reload => st.reload(),
+        Action::YtBack => st.back(),
+        Action::YtHome => {
+            let home = st.start_url.clone();
+            st.navigate_url(&home);
+        }
+        Action::YtReload => st.reload(),
         Action::RestartEngine => start_boot(st, btx.clone()),
         Action::EditOmnibox => {
             st.kb = KbTarget::Omnibox;
@@ -350,25 +405,39 @@ fn tap(st: &mut App, x: i32, y: i32, btx: &Sender<BootOut>) -> Option<Cmd> {
     if a != Action::None {
         return apply(st, a, btx);
     }
+    // Fullscreen has no toolbar strip: taps anywhere on the panel go to
+    // the page. Otherwise only taps inside the content rect do.
     if st.overlay == Overlay::None
         && st.kb != KbTarget::Omnibox
         && !st.is_home()
-        && views::in_content(x, y)
+        && (st.is_fullscreen() || views::in_content(x, y))
     {
-        let cy = page_y(y);
-        st.page_tap(x, cy);
+        st.page_tap(x, y);
     }
     None
 }
 
-fn page_y(y: i32) -> i32 {
-    (y - app::content_y()).clamp(0, app::content_h() - 1)
-}
-
 fn gesture(st: &mut App, kind: i32) -> Option<Cmd> {
     st.last_gesture = kind;
+    // Page-scroll gestures must not scroll the page behind a fullscreen
+    // video; system gestures (Home/Recents/Control) still suspend normally.
+    if st.is_fullscreen()
+        && matches!(
+            kind,
+            ui::G_SCROLL_UP | ui::G_SCROLL_DOWN | ui::G_PAGE_NEXT | ui::G_PAGE_PREV
+        )
+    {
+        return None;
+    }
     match kind {
         ui::G_BACK => {
+            // Back leaves fullscreen first; it must not navigate away or
+            // suspend the browser while a video is fullscreen.
+            if st.is_fullscreen() {
+                st.exit_fullscreen();
+                st.dirty = true;
+                return None;
+            }
             if st.kb != KbTarget::None {
                 st.kb = KbTarget::None;
                 st.dirty = true;
@@ -383,7 +452,9 @@ fn gesture(st: &mut App, kind: i32) -> Option<Cmd> {
                 st.back();
                 return None;
             }
-            return Some(Cmd::Exit);
+            // Back at the new-tab page goes Home (suspend), it must not
+            // quit the browser when the shell owns the job.
+            return Some(Cmd::Home);
         }
         ui::G_HOME => return Some(Cmd::Home),
         ui::G_RECENTS => return Some(Cmd::Recents),
@@ -442,7 +513,7 @@ fn write_state(st: &App) {
         None => "-".to_string(),
     };
     let body = format!(
-        "screen={} tabs={} active={} loading={} engine={} kb={} overlay={} viewport={}x{} frame={} icon={} draw={}ms pres={}ms dec={}ms lastg={} url={} title={} text={} err={}\n",
+        "screen={} tabs={} active={} loading={} engine={} kb={} overlay={} fs={} viewport={}x{} frame={} icon={} draw={}ms pres={}ms dec={}ms lastg={} url={} title={} text={} err={}\n",
         screen,
         st.tabs.len(),
         st.active,
@@ -450,6 +521,7 @@ fn write_state(st: &App) {
         if st.engine_ok { "ok" } else { "down" },
         st.kb as u8,
         st.overlay as u8,
+        st.is_fullscreen() as u8,
         browser_ui::w(),
         browser_ui::h(),
         frame,
@@ -519,6 +591,10 @@ fn debug_poll(st: &mut App, btx: &Sender<BootOut>, running: &mut bool) {
             if let Ok(code) = arg.parse::<i32>() {
                 ui::volume_key(code, false);
             }
+        }
+        "volexpand" => {
+            ui::volume_expand();
+            st.dirty = true;
         }
         "reload" => st.reload(),
         "retry" | "boot" => start_boot(st, btx.clone()),
@@ -638,7 +714,12 @@ fn main() {
             && !st.is_home();
         if capture {
             let b = ui::back_strip();
-            ui::capture(b, app::content_y(), ui::w() - 2 * b, app::content_h());
+            if st.is_fullscreen() {
+                // Fullscreen owns every edge (top swipe = Control Center).
+                ui::capture(b, 0, ui::w() - 2 * b, ui::h());
+            } else {
+                ui::capture(b, app::content_y(), ui::w() - 2 * b, app::content_h());
+            }
         } else {
             ui::capture(0, 0, 0, 0);
         }
@@ -666,16 +747,16 @@ fn main() {
                         }
                         let dy = y - wheel_last;
                         if dy.abs() >= 4 {
-                            st.wheel(x, page_y(y), -dy, 0);
+                            st.wheel(x, y, -dy, 0);
                             wheel_last = y;
                         }
                     } else {
                         if !touch_down {
                             let (ox, oy) = ui::drag_origin();
-                            st.touch("touchStart", ox, page_y(oy));
+                            st.touch("touchStart", ox, oy);
                             touch_down = true;
                         }
-                        st.touch("touchMove", x, page_y(y));
+                        st.touch("touchMove", x, y);
                     }
                 }
             }
@@ -707,16 +788,18 @@ fn main() {
             }
             ui::EV_KEY => {
                 if x == 116 {
-                    running = false;
-                } else if x == 114 || x == 115 {
-                    ui::volume_key(x, true);
+                    // Power button: suspend to Home when the shell owns
+                    // the job; only standalone runs actually quit.
+                    if std::env::var("NOVA_SHELL_JOB").is_ok() {
+                        shell_suspend("home", &mut st);
+                        st.dirty = true;
+                    } else {
+                        running = false;
+                    }
                 }
+                // Volume keys are handled inside nv_poll (shared OS HUD).
             }
-            ui::EV_KEYUP => {
-                if x == 114 || x == 115 {
-                    ui::volume_key(x, false);
-                }
-            }
+            ui::EV_KEYUP => {}
             _ => {}
         }
 
@@ -733,6 +816,7 @@ fn main() {
         }
         st.drain_events();
         st.poll_downloads();
+        st.poll_fullscreen();
         if ui::volume_tick() {
             st.dirty = true;
         }

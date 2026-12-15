@@ -149,3 +149,19 @@ ADSP firmware (`adsp.*`) được copy từ dump stock như mô tả ở `wifi.m
 | A2DP ngắt sau vài giây | Wi-Fi/BT cùng 2.4 GHz nhiễu, nguồn | thử file ngắn, đổi kênh Wi-Fi |
 | Không có `/proc/asound/cards` | ADSP không boot, firmware thiếu | `audio-probe`, `dmesg \| grep adsp` |
 | Có card, im tiếng | Thiếu ACDB/routing | `tinymix`, so với mixer_paths của violet |
+
+## 7. Chia sẻ thiết bị qua dmix + asound.conf trong chroot trình duyệt (2026-12-15)
+
+- `/etc/asound.conf` nay có thêm `pcm.dmixa` (type dmix) nằm **dưới**
+  softvol: `default -> plug -> softvol(SoftMaster) -> dmixa -> hw:0,0`.
+  Nhờ vậy trình duyệt, media player và đường thoại/VoIP dùng chung thiết
+  bị thay vì tranh nhau `hw:0,0` độc quyền (một client giữ máy là các
+  client khác mất tiếng).
+- Chromium chạy trong chroot `/opt/chromeroot` không nhìn thấy
+  `/etc/asound.conf` của host nên trước đây mở thẳng `hw:0,0`, bỏ qua
+  SoftMaster (phím âm lượng hệ thống không chỉnh được tiếng trình duyệt).
+  `chromium_cmd()` (browser-engine) nay chép `/etc/asound.conf` vào chroot
+  mỗi lần khởi động và thêm `--alsa-output-device=default` +
+  `--autoplay-policy=no-user-gesture-required`. Toàn bộ app dùng chung
+  thanh âm lượng hệ thống (`nv_volume_*` + `/usr/bin/volume-set`, đã gồm
+  gain thoại/VoIP) kể cả khi đang gọi.

@@ -23,6 +23,9 @@ struct nv_fb {
 #define NV_EV_SCREENSHOT  7
 #define NV_EV_PINCH       8
 
+/* Theme token used by the folder rename/PIN screens (dark panel colour). */
+#define NV_PANEL 0x171C22
+
 enum {
     NV_GESTURE_NONE = 0,
     NV_GESTURE_BACK,
@@ -32,7 +35,8 @@ enum {
     NV_GESTURE_PAGE_NEXT,
     NV_GESTURE_PAGE_PREV,
     NV_GESTURE_SCROLL_UP,
-    NV_GESTURE_SCROLL_DOWN
+    NV_GESTURE_SCROLL_DOWN,
+    NV_GESTURE_APP_SWITCH
 };
 
 int  nv_ui_init(void);
@@ -47,6 +51,13 @@ void nv_capture_region(int x, int y, int w, int h);
 void nv_drag_origin(int *x, int *y);
 void nv_drag_velocity(int *x, int *y);
 int  nv_gesture_strip_height(void);
+int  nv_volume_level(void);
+int  nv_volume_call_level(void);
+int  nv_volume_alarm_level(void);
+int  nv_volume_muted(void);
+int  nv_volume_dnd(void);
+int  nv_volume_tick(void);
+int  nv_volume_active(void);
 int  nv_back_strip_width(void);
 int  nv_status_strip_height(void);
 int  nv_read_int(const char *path, int def);

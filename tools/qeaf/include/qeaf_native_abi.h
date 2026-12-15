@@ -1,8 +1,8 @@
-/* QEAPP native ABI v2 - module/simulator contract.
+/* QEAPP native ABI v2-v7 - module/simulator contract.
  *
- * The framework call table lives in qeaf_api.h (qeaf_app_api_v2). This header
- * defines the permission bits, the lifecycle event ids, the module export and
- * import names, and the optional input event delivered by host and device sessions.
+ * The framework call table lives in qeaf_api.h. This header defines the
+ * permission bits, lifecycle event ids, module export/import names, the
+ * optional input event and the optional v7 tick callback.
  * The .qen container layout is documented in docs/QEAPP_NATIVE_ABI_V2.md and
  * implemented in sdk/compiler/qen.py + platform/violet/ui/vqeaf_qeapp_native.c.
  */
@@ -36,7 +36,8 @@ typedef enum {
 
 /* Required module exports (name -> offset into the code section). pause and
  * resume are optional; on_input opts into interactive host/device sessions and
- * is called only while input.receive is granted. */
+ * is called only while input.receive is granted. on_tick is optional on a v7
+ * module; the runtime calls it at roughly 60 Hz while the app is running. */
 #define QEAPP_EXPORT_CREATE   "create"
 #define QEAPP_EXPORT_START    "start"
 #define QEAPP_EXPORT_PAUSE    "pause"
@@ -44,6 +45,7 @@ typedef enum {
 #define QEAPP_EXPORT_STOP     "stop"
 #define QEAPP_EXPORT_DESTROY  "destroy"
 #define QEAPP_EXPORT_ON_INPUT "on_input"
+#define QEAPP_EXPORT_ON_TICK  "on_tick"
 
 /* The only framework import a v2 module may declare. The API table itself is
  * passed to create(); imports are a capability check, not address binding.
@@ -53,12 +55,17 @@ typedef enum {
  * v5 modules import QEAPP_IMPORT_API_V5 (abi_version byte 5) and add
  * layout_split_weighted (proportional layout weight). v6 modules import
  * QEAPP_IMPORT_API_V6 (abi_version byte 6) and add measured/scalable text,
- * rounded surfaces and elevation for Material Design layouts. */
+ * rounded surfaces and elevation for Material Design layouts. v7 modules import
+ * QEAPP_IMPORT_API_V7 (abi_version byte 7) and add `now_ms`, app-private
+ * write/list/remove storage and the optional on_tick callback. The runtime
+ * passes a v6-shaped table to v2-v6 modules and the v7 table only to v7
+ * modules. */
 #define QEAPP_IMPORT_API_V2 "qeaf_app_api_v2"
 #define QEAPP_IMPORT_API_V3 "qeaf_app_api_v3"
 #define QEAPP_IMPORT_API_V4 "qeaf_app_api_v4"
 #define QEAPP_IMPORT_API_V5 "qeaf_app_api_v5"
 #define QEAPP_IMPORT_API_V6 "qeaf_app_api_v6"
+#define QEAPP_IMPORT_API_V7 "qeaf_app_api_v7"
 
 /* Maps a manifest permission string to its bit, or 0 when unknown. */
 static inline uint32_t qeaf_permission_bit(const char *name)
@@ -89,5 +96,10 @@ typedef struct {
 
 typedef void (QEAF_APP_CALL *qeapp_input_fn)(void *handle,
                                              const qeaf_input_event_t *event);
+
+/* Optional v7 callback. now_ms is monotonic; dt_ms is the clamped time since
+ * the previous tick. Return 0 to keep running, non-zero to request a stop. */
+typedef int (QEAF_APP_CALL *qeapp_tick_fn)(void *handle, uint64_t now_ms,
+                                            uint32_t dt_ms);
 
 #endif /* VQEAF_QEAF_NATIVE_ABI_H */

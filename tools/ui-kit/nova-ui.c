@@ -857,6 +857,10 @@ void nv_present(void)
 {
 	if (!use_drm)
 		return;
+	/* The OS volume HUD is painted here so every app shows the same one
+	 * without wiring anything; apps may still call nv_volume_draw()
+	 * explicitly beforehand (same pixels, drawn twice in that case). */
+	nv_volume_draw();
 	if (fb.rot) {
 		if (!fb.scan[0])
 			return;
@@ -1457,7 +1461,7 @@ static int finish_touch(void)
 	return NV_EV_TAP;
 }
 
-int nv_poll(int *cx, int *cy)
+static int nv_poll_raw(int *cx, int *cy)
 {
 	int got = 0;
 	for (int i = 0; i < in_n; i++) {
@@ -1735,15 +1739,32 @@ int nv_read_str(const char *path, char *buf, int len)
 }
 
 /* ---------------- system volume overlay ----------------
- * One implementation for every app: volume keys call nv_volume_key(), the
- * loop calls nv_volume_tick(), and the overlay is painted last with
- * nv_volume_draw(). The level itself lives in /opt/state/volume and is
- * applied by /usr/bin/volume-set (softvol master + codec gains). */
+ * One OS volume HUD for every app (shell, browser, standalone apps):
+ * nv_poll() feeds the volume keys here and swallows taps/drags on the
+ * HUD, and nv_present() paints it last, so no app wires anything itself.
+ * Collapsed it is the slim pill (speaker cap, stream fill with glyph,
+ * "..." expand affordance, round mute button below). Tapping the pill
+ * expands the three-stream panel (media / ring+call / alarm) with mute
+ * and do-not-disturb buttons, like the reference sheet.
+ *
+ * Levels persist in /opt/state/volume (media), /opt/state/volume_call
+ * (ring/call voice gains) and /opt/state/volume_alarm (alarm preset);
+ * /usr/bin/volume-set applies them. While a voice call path is live the
+ * volume keys drive the call stream instead of media. */
+
+enum { VS_MEDIA = 0, VS_CALL = 1, VS_ALARM = 2, VS_N = 3 };
 
 static int vol_level = -1;
+static int vol_call_level = -1;
+static int vol_alarm_level = -1;
 static long long vol_until;
 static int vol_hold;
+static int vol_hold_stream = VS_MEDIA;
 static long long vol_next;
+static int vol_expanded;
+static int vol_focus = VS_MEDIA;
+static int vol_changed;
+static int vol_dragging;
 
 static int vol_unit(void)
 {
@@ -1752,46 +1773,97 @@ static int vol_unit(void)
 	return u < 1 ? 1 : u;
 }
 
+static void vol_write(const char *path, int v)
+{
+	FILE *f = fopen(path, "w");
+	if (f) { fprintf(f, "%d\n", v); fclose(f); }
+}
+
 int nv_volume_level(void)
 {
-	return vol_level < 0 ? nv_read_int("/opt/state/volume", 50) : vol_level;
+	int v = nv_read_int("/opt/state/volume", -1);
+	if (v >= 0) return v > 100 ? 100 : v;
+	return vol_level < 0 ? 50 : vol_level;
 }
 
-/* Persist the level; applying it to the hardware is slow (mixer helper), so
- * hold repeats only persist and the final value is applied on release. */
-static int vol_store(int v)
+static int vol_call_level_get(void)
 {
-	FILE *f = fopen("/opt/state/volume", "w");
-	if (!f)
-		return 0;
-	fprintf(f, "%d\n", v);
-	fclose(f);
-	return 1;
+	int v = nv_read_int("/opt/state/volume_call", -1);
+	if (v >= 0) return v > 100 ? 100 : v;
+	return vol_call_level < 0 ? nv_volume_level() : vol_call_level;
 }
 
-static void vol_apply(int v)
+static int vol_alarm_level_get(void)
 {
-	char cmd[96];
-	snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set %d", v);
+	int v = nv_read_int("/opt/state/volume_alarm", -1);
+	if (v >= 0) return v > 100 ? 100 : v;
+	return vol_alarm_level < 0 ? 50 : vol_alarm_level;
+}
+
+int nv_volume_call_level(void) { return vol_call_level_get(); }
+int nv_volume_alarm_level(void) { return vol_alarm_level_get(); }
+int nv_volume_muted(void) { return nv_read_int("/opt/state/volume_muted", 0) != 0; }
+int nv_volume_dnd(void) { return nv_read_int("/opt/state/dnd", 0) != 0; }
+
+static int vol_stream_level(int s)
+{
+	return s == VS_CALL ? vol_call_level_get()
+	     : s == VS_ALARM ? vol_alarm_level_get() : nv_volume_level();
+}
+
+static const char *vol_stream_path(int s)
+{
+	return s == VS_CALL ? "/opt/state/volume_call"
+	     : s == VS_ALARM ? "/opt/state/volume_alarm" : "/opt/state/volume";
+}
+
+static void vol_apply_stream(int s, int v)
+{
+	char cmd[128];
+	if (s == VS_CALL)
+		snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set call %d", v);
+	else if (s == VS_ALARM)
+		snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set alarm %d", v);
+	else
+		snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set %d", v);
 	if (system(cmd) != 0) { }
 }
 
-static int vol_move(int delta, int apply)
+/* Persist one stream level. Applying to hardware forks volume-set, so
+ * hold repeats and slider drags only persist and apply on release. */
+static void vol_set_stream(int s, int v, int apply)
 {
-	int v = nv_volume_level() + delta;
 	if (v < 0) v = 0;
 	if (v > 100) v = 100;
-	vol_level = v;
-	vol_until = now_ms() + 1600;
-	vol_store(v);
+	vol_write(vol_stream_path(s), v);
+	if (s == VS_MEDIA) vol_level = v;
+	else if (s == VS_CALL) vol_call_level = v;
+	else vol_alarm_level = v;
+	vol_focus = s;
+	vol_until = now_ms() + (vol_expanded ? 4000 : 1600);
+	vol_changed = 1;
 	if (apply)
-		vol_apply(v);
-	return v;
+		vol_apply_stream(s, v);
+}
+
+static int vol_move_stream(int s, int delta, int apply)
+{
+	vol_set_stream(s, vol_stream_level(s) + delta, apply);
+	return vol_stream_level(s);
+}
+
+/* While a voice call is live the volume keys drive the call stream. The
+ * call app owns the signal: it creates /opt/state/call_active for the
+ * duration of a call. (Probing tinymix for the voice control is unreliable
+ * here - the control can exist with no call path open.) */
+static int vol_call_active(void)
+{
+	return access("/opt/state/call_active", F_OK) == 0;
 }
 
 int nv_volume_step(int delta)
 {
-	return vol_move(delta, 1);
+	return vol_move_stream(VS_MEDIA, delta, 1);
 }
 
 void nv_volume_key(int code, int down)
@@ -1799,12 +1871,16 @@ void nv_volume_key(int code, int down)
 	if (code != 114 && code != 115)
 		return;
 	if (down) {
-		nv_volume_step(code == 115 ? 10 : -10);
+		int s = vol_call_active() ? VS_CALL
+		      : vol_expanded ? vol_focus : VS_MEDIA;
+		vol_hold_stream = s;
+		vol_move_stream(s, code == 115 ? 10 : -10, 1);
 		vol_hold = code;
 		vol_next = now_ms() + 400;
 	} else {
 		if (vol_hold)
-			vol_apply(nv_volume_level());
+			vol_apply_stream(vol_hold_stream,
+					 vol_stream_level(vol_hold_stream));
 		vol_hold = 0;
 	}
 }
@@ -1812,10 +1888,15 @@ void nv_volume_key(int code, int down)
 int nv_volume_tick(void)
 {
 	if (vol_hold && now_ms() >= vol_next) {
-		vol_move(vol_hold == 115 ? 10 : -10, 0);
+		vol_move_stream(vol_hold_stream, vol_hold == 115 ? 10 : -10, 0);
 		vol_next = now_ms() + 80;
 		return 1;
 	}
+	if (vol_expanded && now_ms() > vol_until) {
+		vol_expanded = 0;
+		vol_changed = 1;
+	}
+	if (vol_changed) { vol_changed = 0; return 1; }
 	return 0;
 }
 
@@ -1823,7 +1904,373 @@ int nv_volume_holding(void) { return vol_hold != 0; }
 
 int nv_volume_active(void)
 {
-	return vol_level >= 0 && now_ms() <= vol_until;
+	return now_ms() <= vol_until;
+}
+
+/* Mute keeps the previous media/call levels to restore on unmute. */
+static void vol_toggle_mute(void)
+{
+	if (!nv_volume_muted()) {
+		if (nv_volume_level() > 0)
+			vol_write("/opt/state/volume_prev", nv_volume_level());
+		if (vol_call_level_get() > 0)
+			vol_write("/opt/state/volume_call_prev", vol_call_level_get());
+		vol_write("/opt/state/volume_muted", 1);
+		vol_set_stream(VS_MEDIA, 0, 0);
+		vol_set_stream(VS_CALL, 0, 0);
+		vol_apply_stream(VS_MEDIA, 0);
+		vol_apply_stream(VS_CALL, 0);
+	} else {
+		int pm = nv_read_int("/opt/state/volume_prev", -1);
+		int pc = nv_read_int("/opt/state/volume_call_prev", -1);
+		vol_write("/opt/state/volume_muted", 0);
+		vol_set_stream(VS_MEDIA, pm >= 0 ? pm : 50, 1);
+		vol_set_stream(VS_CALL, pc >= 0 ? pc : nv_volume_level(), 1);
+	}
+	vol_changed = 1;
+	vol_until = now_ms() + (vol_expanded ? 4000 : 1600);
+}
+
+/* Do-not-disturb silences the ring/call stream (and restores it after);
+ * the flag itself is the state the rest of the OS can read. */
+static void vol_toggle_dnd(void)
+{
+	if (!nv_volume_dnd()) {
+		if (vol_call_level_get() > 0)
+			vol_write("/opt/state/volume_call_prev", vol_call_level_get());
+		vol_write("/opt/state/dnd", 1);
+		vol_set_stream(VS_CALL, 0, 1);
+	} else {
+		int pc = nv_read_int("/opt/state/volume_call_prev", -1);
+		vol_write("/opt/state/dnd", 0);
+		vol_set_stream(VS_CALL, pc >= 0 ? pc : nv_volume_level(), 1);
+	}
+	vol_changed = 1;
+	vol_until = now_ms() + 4000;
+}
+
+/* ---------- HUD geometry (shared by drawing and hit-testing) ---------- */
+typedef struct { int x, y, w, h; } volrect_t;
+
+static int vol_in(const volrect_t *r, int x, int y)
+{
+	return x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;
+}
+
+static void vol_pill_geo(volrect_t *pill, volrect_t *mute)
+{
+	int u = vol_unit();
+	int pw = 56 * u, ph = 212 * u;
+	int x = fb.w - pw - 12 * u;
+	int total = ph + 14 * u + 48 * u;
+	int y = (fb.h - total) / 2;
+	if (y < 0) y = 0;
+	pill->x = x; pill->y = y; pill->w = pw; pill->h = ph;
+	mute->x = x + (pw - 48 * u) / 2;
+	mute->y = y + ph + 14 * u;
+	mute->w = 48 * u; mute->h = 48 * u;
+}
+
+static void vol_panel_geo(volrect_t *card, volrect_t bars[VS_N], volrect_t *btns)
+{
+	int u = vol_unit();
+	int cw = 300 * u, chh = 232 * u;
+	int x = fb.w - cw - 12 * u;
+	int y = (fb.h - chh - 64 * u) / 2;
+	if (y < 0) y = 0;
+	card->x = x; card->y = y; card->w = cw; card->h = chh;
+	int slot = (cw - 4 * 16 * u) / 3;
+	for (int i = 0; i < VS_N; i++) {
+		bars[i].w = 30 * u;
+		bars[i].h = 156 * u;
+		bars[i].x = x + 16 * u + i * (slot + 16 * u) + (slot - bars[i].w) / 2;
+		bars[i].y = y + 22 * u;
+	}
+	btns->x = x; btns->y = y + chh + 12 * u; btns->w = cw; btns->h = 52 * u;
+}
+
+static int vol_level_at(const volrect_t *t, int y)
+{
+	int v = (t->y + t->h - y) * 100 / t->h;
+	return v < 0 ? 0 : v > 100 ? 100 : v;
+}
+
+static int vol_hit_stream(int x, int y)
+{
+	volrect_t card, bars[VS_N], btns;
+	int u = vol_unit();
+	vol_panel_geo(&card, bars, &btns);
+	for (int s = 0; s < VS_N; s++) {
+		volrect_t t = bars[s];
+		t.x -= 8 * u; t.w += 16 * u;
+		t.y -= 6 * u; t.h += 12 * u;
+		if (vol_in(&t, x, y))
+			return s;
+	}
+	return -1;
+}
+
+/* Returns 1 when the tap was consumed by the volume HUD. */
+int nv_volume_tap(int x, int y)
+{
+	if (!nv_volume_active())
+		return 0;
+	int u = vol_unit();
+	if (vol_expanded) {
+		volrect_t card, bars[VS_N], btns;
+		vol_panel_geo(&card, bars, &btns);
+		int s = vol_hit_stream(x, y);
+		if (s >= 0) {
+			vol_dragging = 1;
+			vol_set_stream(s, vol_level_at(&bars[s], y), 1);
+			return 1;
+		}
+		if (vol_in(&btns, x, y)) {
+			if (x < btns.x + btns.w / 2)
+				vol_toggle_mute();
+			else
+				vol_toggle_dnd();
+			return 1;
+		}
+		if (vol_in(&card, x, y)) {
+			vol_until = now_ms() + 4000;
+			return 1;
+		}
+		(void)u;
+		vol_expanded = 0;
+		vol_until = now_ms() + 1600;
+		vol_changed = 1;
+		return 1;
+	}
+	{
+		volrect_t pill, mute;
+		vol_pill_geo(&pill, &mute);
+		if (vol_in(&mute, x, y)) {
+			vol_toggle_mute();
+			return 1;
+		}
+		if (vol_in(&pill, x, y)) {
+			vol_expanded = 1;
+			vol_until = now_ms() + 4000;
+			vol_changed = 1;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* Slider drags in the expanded panel: persist now, apply on drop. */
+int nv_volume_drag(int x, int y)
+{
+	if (!vol_expanded)
+		return 0;
+	volrect_t card, bars[VS_N], btns;
+	vol_panel_geo(&card, bars, &btns);
+	int s = vol_hit_stream(x, y);
+	if (s >= 0) {
+		vol_dragging = 1;
+		vol_set_stream(s, vol_level_at(&bars[s], y), 0);
+		return 1;
+	}
+	return vol_dragging ? 1 : 0;
+}
+
+void nv_volume_drop(void)
+{
+	if (vol_dragging) {
+		vol_apply_stream(vol_focus, vol_stream_level(vol_focus));
+		vol_dragging = 0;
+	}
+}
+
+/* Open the expanded panel programmatically (debug/QA entry point; the
+ * power/volume keys and pill taps reach the same state). */
+void nv_volume_expand(void)
+{
+	vol_expanded = 1;
+	vol_until = now_ms() + 4000;
+	vol_changed = 1;
+}
+
+/* ---------- HUD glyphs (tiny primitive drawings) ---------- */
+static void vol_disc(int cx, int cy, int r, uint32_t col)
+{
+	if (r > 0)
+		nv_rrect(cx - r, cy - r, 2 * r, 2 * r, r, col);
+}
+
+static void vol_line(int x0, int y0, int x1, int y1, uint32_t col, int t)
+{
+	int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+	int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
+	int err = dx + dy;
+	if (t < 1) t = 1;
+	for (;;) {
+		nv_fill(x0 - t / 2, y0 - t / 2, t, t, col);
+		if (x0 == x1 && y0 == y1) break;
+		int e2 = 2 * err;
+		if (e2 >= dy) { err += dy; x0 += sx; }
+		if (e2 <= dx) { err += dx; y0 += sy; }
+	}
+}
+
+static void vol_glyph_speaker(int cx, int cy, int s, uint32_t col, int muted)
+{
+	nv_rrect(cx - s * 55 / 100, cy - s * 20 / 100, s * 26 / 100, s * 40 / 100,
+		 s * 8 / 100, col);
+	for (int i = 0; i < 10; i++) {
+		int yy = cy - s * 46 / 100 + i * s * 9 / 100;
+		int k = i < 5 ? i : 9 - i;
+		int wdt = s * (18 + k * 4) / 100;
+		nv_fill(cx - s * 29 / 100, yy, wdt + 1, s * 9 / 100 + 1, col);
+	}
+	if (muted) {
+		vol_line(cx + s * 34 / 100, cy - s * 48 / 100,
+			 cx + s * 78 / 100, cy + s * 48 / 100, col, s * 10 / 100 + 1);
+	} else {
+		vol_line(cx + s * 40 / 100, cy - s * 30 / 100,
+			 cx + s * 62 / 100, cy, col, s * 9 / 100 + 1);
+		vol_line(cx + s * 40 / 100, cy + s * 30 / 100,
+			 cx + s * 62 / 100, cy, col, s * 9 / 100 + 1);
+	}
+}
+
+static void vol_glyph_note(int cx, int cy, int s, uint32_t col)
+{
+	nv_rrect(cx + s * 8 / 100, cy - s * 56 / 100, s * 15 / 100, s * 84 / 100,
+		 s * 6 / 100, col);
+	nv_rrect(cx - s * 44 / 100, cy + s * 10 / 100, s * 54 / 100, s * 36 / 100,
+		 s * 17 / 100, col);
+	vol_line(cx + s * 10 / 100, cy - s * 56 / 100,
+		 cx + s * 50 / 100, cy - s * 36 / 100, col, s * 15 / 100);
+}
+
+static void vol_glyph_bell(int cx, int cy, int s, uint32_t col)
+{
+	for (int i = 0; i < 8; i++) {
+		int yy = cy - s * 52 / 100 + i * s * 11 / 100;
+		int wdt = s * (30 + i * 8) / 100;
+		nv_rrect(cx - wdt / 2, yy, wdt, s * 12 / 100, s * 5 / 100, col);
+	}
+	nv_rrect(cx - s * 52 / 100, cy + s * 36 / 100, s * 104 / 100, s * 15 / 100,
+		 s * 7 / 100, col);
+	vol_disc(cx, cy + s * 62 / 100, s * 11 / 100, col);
+}
+
+static void vol_glyph_alarm(int cx, int cy, int s, uint32_t col, uint32_t face)
+{
+	vol_disc(cx - s * 40 / 100, cy - s * 44 / 100, s * 15 / 100, col);
+	vol_disc(cx + s * 40 / 100, cy - s * 44 / 100, s * 15 / 100, col);
+	vol_disc(cx, cy, s * 42 / 100, col);
+	vol_disc(cx, cy, s * 32 / 100, face);
+	vol_line(cx, cy, cx, cy - s * 22 / 100, col, s * 8 / 100 + 1);
+	vol_line(cx, cy, cx + s * 16 / 100, cy + s * 10 / 100, col, s * 8 / 100 + 1);
+}
+
+static void vol_glyph_moon(int cx, int cy, int s, uint32_t col, uint32_t bg)
+{
+	vol_disc(cx, cy, s * 40 / 100, col);
+	vol_disc(cx + s * 18 / 100, cy - s * 10 / 100, s * 34 / 100, bg);
+}
+
+static void vol_glyph_stream(int stream, int cx, int cy, int s,
+			     uint32_t col, uint32_t face)
+{
+	if (stream == VS_CALL)
+		vol_glyph_bell(cx, cy, s, col);
+	else if (stream == VS_ALARM)
+		vol_glyph_alarm(cx, cy, s, col, face);
+	else
+		vol_glyph_note(cx, cy, s, col);
+}
+
+/* ---------- HUD painting ---------- */
+static void vol_draw_collapsed(int u)
+{
+	volrect_t pill, mute;
+	vol_pill_geo(&pill, &mute);
+	int cx = pill.x + pill.w / 2;
+	int s = vol_call_active() ? VS_CALL : VS_MEDIA;
+	int lvl = vol_stream_level(s);
+
+	nv_rrect(pill.x, pill.y, pill.w, pill.h, pill.w / 2, NV_PANEL);
+	nv_rrect_outline(pill.x, pill.y, pill.w, pill.h, pill.w / 2, 1, NV_BORDER);
+
+	int capr = 19 * u;
+	vol_disc(cx, pill.y + 40 * u, capr, NV_ACCENT);
+	vol_glyph_speaker(cx, pill.y + 40 * u, 22 * u, NV_ON_ACCENT, lvl == 0);
+
+	int tw = 20 * u, ty0 = pill.y + 68 * u, ty1 = pill.y + pill.h - 52 * u;
+	nv_rrect(cx - tw / 2, ty0, tw, ty1 - ty0, tw / 2, NV_PANEL2);
+	int fh = (ty1 - ty0) * lvl / 100;
+	if (fh > 6 * u)
+		nv_rrect(cx - tw / 2, ty1 - fh, tw, fh, tw / 2, NV_ACCENT);
+	uint32_t gc = fh > 44 * u ? NV_ON_ACCENT : NV_DIM;
+	vol_glyph_stream(s, cx, ty1 - 24 * u, 22 * u, gc, NV_PANEL2);
+
+	int ds = u > 1 ? u - 1 : 1;
+	nv_text(cx - nv_textw(ds, "...") / 2, pill.y + pill.h - 38 * u, ds, NV_DIM, "...");
+
+	int mcx = mute.x + mute.w / 2, mcy = mute.y + mute.h / 2, mr = mute.w / 2;
+	int muted = nv_volume_muted();
+	vol_disc(mcx, mcy, mr, muted ? NV_ACCENT : NV_PANEL);
+	if (!muted)
+		nv_rrect_outline(mcx - mr, mcy - mr, 2 * mr, 2 * mr, mr, 1, NV_BORDER);
+	vol_glyph_speaker(mcx, mcy, 20 * u, muted ? NV_ON_ACCENT : NV_TEXT, 1);
+}
+
+static void vol_draw_expanded(int u)
+{
+	volrect_t card, bars[VS_N], btns;
+	vol_panel_geo(&card, bars, &btns);
+
+	nv_rrect(card.x, card.y, card.w, card.h, 28 * u, NV_PANEL);
+	nv_rrect_outline(card.x, card.y, card.w, card.h, 28 * u, 1, NV_BORDER);
+	for (int s = 0; s < VS_N; s++) {
+		volrect_t *t = &bars[s];
+		int lvl = vol_stream_level(s);
+		nv_rrect(t->x, t->y, t->w, t->h, t->w / 2, NV_PANEL2);
+		int fh = t->h * lvl / 100;
+		if (fh > 4 * u)
+			nv_rrect(t->x, t->y + t->h - fh, t->w, fh, t->w / 2, NV_ACCENT);
+		if (s == vol_focus)
+			nv_rrect_outline(t->x - 3 * u, t->y - 3 * u, t->w + 6 * u,
+					 t->h + 6 * u, t->w / 2 + 3 * u, 2, NV_ACCENT);
+		int cx = t->x + t->w / 2;
+		uint32_t gc = fh > 44 * u ? NV_ON_ACCENT : NV_DIM;
+		uint32_t face = fh > 44 * u ? NV_ACCENT : NV_PANEL2;
+		vol_glyph_stream(s, cx, t->y + t->h - 26 * u, 22 * u, gc, face);
+	}
+
+	nv_rrect(btns.x, btns.y, btns.w, btns.h, btns.h / 2, NV_PANEL);
+	nv_rrect_outline(btns.x, btns.y, btns.w, btns.h, btns.h / 2, 1, NV_BORDER);
+	int midx = btns.x + btns.w / 2;
+	nv_fill(midx, btns.y + 10 * u, 1, btns.h - 20 * u, NV_DIVIDER);
+	int muted = nv_volume_muted(), dnd = nv_volume_dnd();
+	if (muted)
+		nv_rrect(btns.x + 4 * u, btns.y + 4 * u, btns.w / 2 - 8 * u,
+			 btns.h - 8 * u, btns.h / 2 - 4 * u, NV_ACCENT_SOFT);
+	if (dnd)
+		nv_rrect(midx + 4 * u, btns.y + 4 * u, btns.w / 2 - 8 * u,
+			 btns.h - 8 * u, btns.h / 2 - 4 * u, NV_ACCENT_SOFT);
+
+	int ty = btns.y + (btns.h - 32) / 2;
+	{
+		const char *lab = "Im lặng";
+		int lw = nv_textw(2, lab);
+		int cx = btns.x + btns.w / 4;
+		uint32_t tc = muted ? NV_ACCENT : NV_TEXT;
+		vol_glyph_speaker(cx - lw / 2 - 16 * u, btns.y + btns.h / 2, 16 * u, tc, 1);
+		nv_text(cx - lw / 2 + 18 * u, ty, 2, tc, lab);
+	}
+	{
+		const char *lab = "Không làm phiền";
+		int lw = nv_textw(2, lab);
+		int cx = midx + btns.w / 4;
+		uint32_t tc = dnd ? NV_ACCENT : NV_TEXT;
+		vol_glyph_moon(cx - lw / 2 - 16 * u, btns.y + btns.h / 2, 16 * u, tc, NV_PANEL);
+		nv_text(cx - lw / 2 + 18 * u, ty, 2, tc, lab);
+	}
 }
 
 void nv_volume_draw(void)
@@ -1831,34 +2278,31 @@ void nv_volume_draw(void)
 	if (!nv_volume_active())
 		return;
 	int u = vol_unit();
-	int cw = 72 * u, ch = 300 * u;
-	int x = fb.w - cw - 16 * u;
-	int y = (fb.h - ch - 80 * u) / 2;
-	if (y < 0) y = 0;
-	int cx = x + cw / 2;
-	int s = u;                 /* font size unit */
-	int r = 26 * u;
-	int lvl = nv_volume_level();
+	if (vol_expanded)
+		vol_draw_expanded(u);
+	else
+		vol_draw_collapsed(u);
+}
 
-	nv_rrect(x, y, cw, ch, cw / 2, NV_PANEL);
-	nv_rrect_outline(x, y, cw, ch, cw / 2, 1, NV_PANEL2);
-
-	nv_rrect(cx - r, y + 34 * u - r, 2 * r, 2 * r, r, NV_ACCENT);
-	char num[8];
-	snprintf(num, sizeof(num), "%d", lvl);
-	nv_text(cx - nv_textw(s, num) / 2, y + 34 * u - 8 * s, s, NV_ON_ACCENT, num);
-
-	int tw = 24 * u;
-	int ty0 = y + 76 * u, ty1 = y + ch - 64 * u;
-	nv_rrect(cx - tw / 2, ty0, tw, ty1 - ty0, tw / 2, NV_PANEL2);
-	int fh = (ty1 - ty0) * lvl / 100;
-	if (fh > 8 * u)
-		nv_rrect(cx - tw / 2, ty1 - fh, tw, fh, tw / 2, NV_ACCENT);
-
-	int ds = u > 1 ? u - 1 : 1;
-	nv_text(cx - nv_textw(ds, "...") / 2, y + ch - 44 * u, ds, NV_DIM, "...");
-
-	int my = y + ch + 38 * u;
-	nv_rrect(cx - r, my - r, 2 * r, 2 * r, r, NV_PANEL);
-	nv_text(cx - nv_textw(s, "x") / 2, my - 8 * s, s, NV_TEXT, "x");
+/* ---------- public poll: OS volume keys + HUD touches live here ---------- */
+int nv_poll(int *cx, int *cy)
+{
+	int ev = nv_poll_raw(cx, cy);
+	if (ev == NV_EV_KEY || ev == NV_EV_KEYUP) {
+		int code = *cx;
+		if (code == 114 || code == 115) {
+			nv_volume_key(code, ev == NV_EV_KEY);
+			return 0;
+		}
+		return ev;
+	}
+	if (ev == NV_EV_TAP && nv_volume_tap(*cx, *cy))
+		return 0;
+	if (ev == NV_EV_DRAG && nv_volume_drag(*cx, *cy))
+		return 0;
+	if (ev == NV_EV_DROP && vol_dragging) {
+		nv_volume_drop();
+		return 0;
+	}
+	return ev;
 }

@@ -1,8 +1,39 @@
 #!/bin/sh
-# Apply the system volume (0..100) to every output stage that exists.
-#   volume-set [N]    set to N; without an argument use /opt/state/volume
-# The value is persisted in /opt/state/volume for the shell, launcher and
-# browser, which all call this helper.
+# Apply the system volume to every output stage that exists.
+#   volume-set N          media level (SoftMaster + headphone PA), persisted
+#                         in /opt/state/volume; voice gains follow
+#                         /opt/state/volume_call when that file exists.
+#   volume-set call N     ring/call level -> /opt/state/volume_call and the
+#                         Voice/VoIP Rx gains (the path used while calling).
+#   volume-set alarm N    alarm level preset -> /opt/state/volume_alarm
+#                         (stored for the alarm player; no hardware path
+#                         of its own yet, so nothing is applied).
+# The value is persisted for the shell, launcher and browser, which all
+# call this helper through the one OS volume HUD in nova-ui.
+case $1 in
+call)
+	v=$2
+	[ -n "$v" ] || v=$(cat /opt/state/volume_call 2>/dev/null)
+	[ -n "$v" ] || v=50
+	[ "$v" -lt 0 ] 2>/dev/null && v=0
+	[ "$v" -gt 100 ] 2>/dev/null && v=100
+	echo "$v" > /opt/state/volume_call
+	vg=$((v * 13 / 100))
+	tinymix set "Voice Rx Gain" "$vg" "$vg" "$vg" >/dev/null 2>&1
+	tinymix set "Voip Rx Gain" "$vg" "$vg" >/dev/null 2>&1
+	exit 0
+	;;
+alarm)
+	v=$2
+	[ -n "$v" ] || v=$(cat /opt/state/volume_alarm 2>/dev/null)
+	[ -n "$v" ] || v=50
+	[ "$v" -lt 0 ] 2>/dev/null && v=0
+	[ "$v" -gt 100 ] 2>/dev/null && v=100
+	echo "$v" > /opt/state/volume_alarm
+	exit 0
+	;;
+esac
+
 v="$1"
 [ -n "$v" ] || v=$(cat /opt/state/volume 2>/dev/null)
 [ -n "$v" ] || v=50
@@ -21,9 +52,10 @@ pa=$((v * 24 / 100))
 tinymix set "HPHL Volume" "$pa" >/dev/null 2>&1
 tinymix set "HPHR Volume" "$pa" >/dev/null 2>&1
 
-# Voice call / VoIP gains so the same volume control applies while calling
-# (the voice path only exists during a call; errors are ignored otherwise).
-vg=$((v * 13 / 100))
+# Voice call / VoIP gains follow the call stream when it has its own level.
+cv=$(cat /opt/state/volume_call 2>/dev/null)
+case $cv in ''|*[!0-9]*) cv=$v ;; esac
+vg=$((cv * 13 / 100))
 tinymix set "Voice Rx Gain" "$vg" "$vg" "$vg" >/dev/null 2>&1
 tinymix set "Voip Rx Gain" "$vg" "$vg" >/dev/null 2>&1
 

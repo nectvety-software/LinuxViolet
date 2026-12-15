@@ -103,6 +103,7 @@ sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" "$RF/etc/motd" "$RF/etc/nova-u
     "$RF/etc/wpa_supplicant.conf" 2>/dev/null || true
 chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/audio-route" "$RF/usr/bin/bt-audio" \
     "$RF/usr/bin/usb-mode"
+chmod 0755 "$RF/usr/bin/nova-youtube"
 
 # dbus-daemon drops to the messagebus user; BlueZ policy uses group bluetooth
 grep -q '^messagebus:' "$RF/etc/group" || echo 'messagebus:x:100:' >> "$RF/etc/group"
@@ -202,7 +203,7 @@ else
     echo "warning: llama-server not built, assistant runs without local AI"
 fi
 
-# QEAF native ABI v6 runtime + .qeapp/.vqea installer
+# QEAF native ABI v6/v7 runtime + .qeapp/.vqea installer
 bash /mnt/d/os-system/LinuxViolet/tools/qeaf/build.sh "$RF/usr/bin/qeaf-run"
 install -m 0755 /mnt/d/os-system/LinuxViolet/rootfs-overlay/usr/bin/qeaf-install \
     "$RF/usr/bin/qeaf-install"
@@ -263,8 +264,8 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
 
-# Files / Gallery / Music apps (UI kit front-ends, standalone binaries)
-for app in files gallery music; do
+# Files / Gallery / Music / Calendar / Weather apps (UI kit front-ends, standalone binaries)
+for app in files gallery music calendar weather; do
     aarch64-linux-gnu-gcc-12 -static -Os -s \
         -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
         -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
@@ -304,7 +305,8 @@ for l in libnl-3.so.200 libnl-genl-3.so.200 libpcsclite.so.1 \
 done
 cp -L "$WPKG/wproot/lib/firmware/regulatory.db" "$RF/lib/firmware/"
 cp -L "$WPKG/wproot/lib/firmware/regulatory.db.p7s" "$RF/lib/firmware/"
-chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join"
+chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join" \
+    "$RF/usr/bin/time-sync" "$RF/usr/bin/weather-sync"
 
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-shell usr/bin/gptnames \
@@ -312,6 +314,7 @@ for t in init usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/qeaf-run usr/bin/qeaf-install \
          usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
          usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music \
+         usr/bin/nova-calendar usr/bin/nova-weather \
          usr/bin/nova-hw \
          usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
@@ -328,7 +331,10 @@ for f in usr/share/fonts/Roboto.ttf usr/share/fonts/Montserrat-Medium.ttf \
     [ -s "$RF/$f" ] || { echo "missing: $f"; exit 1; }
 done
 HASH=$(openssl passwd -6 novalinux)
+[ -n "$HASH" ] || { echo "root password hash generation failed"; exit 1; }
 sed -i "s|^root:[^:]*:|root:$HASH:|" "$RF/etc/shadow"
+grep -q '^root:\$6\$' "$RF/etc/shadow" || {
+    echo "root password was not applied"; exit 1; }
 grep '^root:' "$RF/etc/shadow"
 mkdir -p "$RF/etc/dropbear" "$RF/proc" "$RF/sys" "$RF/dev" "$RF/tmp" "$RF/run"
 ln -sf ../usr/lib/libz.so.1 "$RF/lib/libz.so.1"

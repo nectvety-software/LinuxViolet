@@ -151,17 +151,28 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
 #define NV_DRAG_SLOP  60   /* px of movement that cancels the long press */
 int nv_poll(int *x, int *y);
 
-/* System volume overlay. Feed the volume keys to nv_volume_key() (NV_EV_KEY
- * and NV_EV_KEYUP), call nv_volume_tick() every loop for hold-to-slide, and
- * paint nv_volume_draw() last before presenting. The level lives in
- * /opt/state/volume and /usr/bin/volume-set applies it to the hardware. */
+/* System volume overlay: the one OS volume HUD for every app. nv_poll()
+ * itself feeds the volume keys here and swallows taps/drags on the HUD,
+ * and nv_present() paints it last, so apps normally wire nothing; the
+ * explicit calls remain for apps that want manual control. Levels live in
+ * /opt/state/volume (media), volume_call (ring/call) and volume_alarm,
+ * applied by /usr/bin/volume-set. Collapsed is the slim pill with a mute
+ * button; tapping it expands the three-stream panel. */
 int  nv_volume_level(void);
+int  nv_volume_call_level(void);
+int  nv_volume_alarm_level(void);
+int  nv_volume_muted(void);
+int  nv_volume_dnd(void);
 int  nv_volume_step(int delta);
 void nv_volume_key(int code, int down);
 int  nv_volume_tick(void);
 int  nv_volume_holding(void);
 int  nv_volume_active(void);
 void nv_volume_draw(void);
+int  nv_volume_tap(int x, int y);
+int  nv_volume_drag(int x, int y);
+void nv_volume_drop(void);
+void nv_volume_expand(void);
 
 /* Pinch spread for the last NV_EV_PINCH: squared distance between the two
  * fingers now and when the contact began.  The app multiplies its start

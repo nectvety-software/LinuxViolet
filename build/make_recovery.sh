@@ -36,7 +36,10 @@ sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" \
 chmod +x "$RF/init" "$RF/usr/bin/flash-image" "$RF/usr/bin/list-parts" \
     "$RF/usr/bin/flash-novalinux" "$RF/usr/bin/restore-lineage"
 HASH=$(openssl passwd -6 novalinux)
+[ -n "$HASH" ] || { echo "root password hash generation failed"; exit 1; }
 sed -i "s|^root:[^:]*:|root:$HASH:|" "$RF/etc/shadow"
+grep -q '^root:\$6\$' "$RF/etc/shadow" || {
+    echo "root password was not applied"; exit 1; }
 grep '^root:' "$RF/etc/shadow"
 mkdir -p "$RF/etc/dropbear" "$RF/proc" "$RF/sys" "$RF/dev" "$RF/tmp" "$RF/run"
 ln -sf ../usr/lib/libz.so.1 "$RF/lib/libz.so.1"

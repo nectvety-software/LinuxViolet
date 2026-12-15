@@ -53,6 +53,9 @@ pub enum Action {
     EditClear,
     EditGo,
     Suggestion(usize),
+    YtBack,
+    YtHome,
+    YtReload,
 }
 
 fn pal(app: &App) -> ui::Palette { app.pal() }
@@ -136,7 +139,6 @@ pub fn draw_chrome(app: &App) {
     let w = ui::w();
     let sy = toolbar_top();
     ui::fill(0, sy, w, app::toolbar_h(), p.surface);
-
     // Omnibox: a rounded Chrome search/address pill.
     let (ox, oy, ow, oh) = ob_rect();
     ui::rrect(ox, oy, ow, oh, oh / 2, p.surface2);
@@ -169,16 +171,35 @@ pub fn draw_chrome(app: &App) {
                     rx + (rw - ui::dp(22)) / 2, ry + (rh - ui::dp(22)) / 2,
                     ui::dp(22), p.text2);
 
-    // Tab counter: Chrome's rounded square with the number inside.
+    // Tab counter: a filled rounded square with the number inside.
     let (tx, ty, tw, th) = tabcount_rect();
-    ui::rrect_out(tx, ty, tw, th, ui::dp(10), 2, p.text2);
+    ui::rrect(tx, ty, tw, th, ui::dp(12), p.surface2);
     let n = app.tabs.len().max(1).to_string();
     let nw = ui::textw(2, &n);
-    ui::text(tx + (tw - nw) / 2, ty + (th - ui::text_h(2)) / 2, 2, p.text, &n);
+    let ncol = if app.tabs.len() > 1 { p.accent } else { p.text };
+    ui::text(tx + (tw - nw) / 2, ty + (th - ui::text_h(2)) / 2, 2, ncol, &n);
 
     let (mx, my, mw, mh) = menu_rect();
     ui::icons::draw("more", mx + (mw - ui::dp(24)) / 2, my + (mh - ui::dp(24)) / 2,
                     ui::dp(24), p.text);
+}
+
+/// Chromeless YouTube app bar: the page keeps the whole 1080x2100 content
+/// area and this strip fills the space the browser toolbar would have used.
+pub fn draw_youtube_bar(_app: &App) {
+    let w = ui::w();
+    let h = ui::h();
+    let th = app::toolbar_h();
+    let y = h - th;
+    ui::fill(0, y, w, th, 0xFF0F0F0F);
+    ui::fill(0, y, w, ui::dp(3), 0xFFFF0000);
+    let ink = 0xFFF1F1F1;
+    let s = ui::dp(26);
+    let cy = y + (th - s) / 2;
+    let one = w / 3;
+    ui::icons::draw("back", one / 2 - s / 2, cy, s, ink);
+    ui::icons::draw("home", one + one / 2 - s / 2, cy, s, ink);
+    ui::icons::draw("reload", 2 * one + one / 2 - s / 2, cy, s, ink);
 }
 
 
@@ -201,13 +222,13 @@ pub fn draw_ntp(app: &App) {
     ui::text(sx + ui::dp(46), sy2 + (sh - ui::text_h(2)) / 2, 2, p.text2,
              "Tìm kiếm hoặc nhập URL");
 
-    // Shortcuts: circular tiles, Chrome's most-visited grid.
+    // Shortcuts: squircle tiles, Chrome Android's most-visited grid.
     for (i, sc) in app.store.shortcuts.iter().enumerate().take(8) {
         let (x, y, cw, _) = ntp_shortcut(i);
         let d = ui::dp(48);
         let cxx = x + cw / 2;
-        ui::disc(cxx, y + ui::dp(28), d / 2,
-                 ui::mix(sc.color, if p.dark { 0x000000 } else { 0xffffff }, 35));
+        ui::rrect(cxx - d / 2, y + ui::dp(28) - d / 2, d, d, ui::dp(14),
+                  ui::mix(sc.color, if p.dark { 0x000000 } else { 0xffffff }, 35));
         let letter: String = sc.title.chars().next().unwrap_or('?').to_string();
         let lw2 = ui::textw(3, &letter);
         ui::text(cxx - lw2 / 2, y + ui::dp(28) - ui::dp(24), 3, 0xffffff, &letter);
@@ -245,6 +266,26 @@ pub fn draw_ntp(app: &App) {
 
 pub fn draw_page(app: &App) {
     let p = pal(app);
+    // Fullscreen: the page (video) owns the whole panel — no toolbar, no
+    // status, no loading bar. Frames whose aspect does not match the
+    // emulated viewport (the brief 800x600 surface switch on entry) draw
+    // as black instead of a stretched smear until the metrics reapply.
+    if app.is_fullscreen() {
+        ui::fill(0, 0, ui::w(), ui::h(), 0x000000);
+        if let Some(t) = app.active_tab() {
+            if let Some((rgb, fw, fh)) = &t.frame {
+                let vw = browser_engine::viewport_width(app.store.desktop) as f32;
+                let vh = browser_engine::viewport_height(app.store.desktop) as f32;
+                let want = vw / vh;
+                let got = *fw as f32 / (*fh as f32).max(1.0);
+                if (got - want).abs() / want < 0.03 {
+                    let (ox, oy, dw, dh) = app.fs_view_rect();
+                    ui::blit(ox, oy, dw, dh, rgb, *fw, *fh);
+                }
+            }
+        }
+        return;
+    }
     let cy = app::content_y();
     let ch = app::content_h();
     let frame = app.active_tab().and_then(|t| t.frame.as_ref());
@@ -657,7 +698,11 @@ pub fn draw_splash(app: &App) {
     ui::fill(0, 0, ui::w(), ui::h(), p.bg);
     draw_chrome_logo(ui::w() / 2, ui::h() / 2 - ui::dp(80), ui::dp(34));
     draw_spinner(app, ui::w() / 2, ui::h() / 2 + ui::dp(10));
-    let msg = "Đang khởi động Chromium...";
+    let msg = if app::youtube_mode() {
+        "Đang mở YouTube..."
+    } else {
+        "Đang khởi động Chromium..."
+    };
     let mw = ui::textw(2, msg);
     ui::text((ui::w() - mw) / 2, ui::h() / 2 + ui::dp(54), 2, p.text2, msg);
     if !app.engine_err.is_empty() {
@@ -729,6 +774,28 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
             }
             return Action::None;
         }
+    }
+
+    if app::youtube_mode() {
+        let bar_top = ui::h() - app::toolbar_h();
+        if y >= bar_top {
+            let third = (ui::w() / 3).max(1);
+            return if x < third {
+                Action::YtBack
+            } else if x < 2 * third {
+                Action::YtHome
+            } else {
+                Action::YtReload
+            };
+        }
+        // Page taps are handled by main.rs once hit() returns None.
+        return Action::None;
+    }
+
+    // Fullscreen: no toolbar to hit — every tap belongs to the page
+    // (player controls), including the strip the toolbar used to occupy.
+    if app.is_fullscreen() && app.overlay == Overlay::None {
+        return Action::None;
     }
 
     match app.overlay {

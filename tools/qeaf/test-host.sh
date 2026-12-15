@@ -108,3 +108,45 @@ for pkg in test/bad-size.vqea test/bad-sha.vqea test/bad-path.vqea; do
     grep -E "qeaf-run: \.vqea rejected" /tmp/qeaf-bad.log
 done
 
+# ABI v7: real on_tick ticks and app-private storage. The source lives in the
+# SDK's acceptance sample; make-qen compiles it against the OS include tree.
+echo "== ABI v7 timer/storage"
+V7SRC=/mnt/d/desktop-webapps/VQEAFEngine/examples/abi7-timer-storage-qeapp-native/src
+rm -rf test/abi7
+mkdir -p test/abi7/native/x86_64
+python3 make-qen.py "$V7SRC" test/abi7/native/x86_64/app.qen --abi 7 --arch x86_64
+python3 - <<'EOF'
+import json
+m = {"format": "qeapp", "format_version": 2, "abi_version": 7,
+     "runtime": "native", "id": "org.novalinux.abi7", "name": "ABI v7 probe",
+     "version": "1.0.0", "entry": "native/x86_64/app.qen",
+     "icon": "assets/icon.rgba", "architecture": ["x86_64"],
+     "permissions": ["ui.display", "input.receive", "storage.read",
+                     "storage.write.app"]}
+open("test/abi7/manifest.json", "w").write(json.dumps(m, indent=2) + "\n")
+EOF
+rm -rf /tmp/qeaf-abi7-test
+QEAF_HEADLESS=1 QEAF_TEST_TICKS=5 QEAF_TICK_MS=16 \
+QEAF_APP_DATA=/tmp/qeaf-abi7-test \
+    ./qeaf-run-host test/abi7 >test/abi7.log 2>&1
+grep -q "V7-READ v7-tick" test/abi7.log
+grep -q "V7-TRAVERSAL=-1" test/abi7.log
+grep -q "V7-TICK 5 dt=16" test/abi7.log
+test "$(cat /tmp/qeaf-abi7-test/tick.txt)" = "v7-tick"
+echo "ABI7_OK"
+
+# Same v7 module without storage permissions: write/list/remove must be denied.
+python3 - <<'EOF'
+import json
+path = "test/abi7/manifest.json"
+m = json.load(open(path))
+m["permissions"] = ["ui.display", "input.receive"]
+open(path, "w").write(json.dumps(m, indent=2) + "\n")
+EOF
+rm -rf /tmp/qeaf-abi7-deny
+QEAF_HEADLESS=1 QEAF_TEST_TICKS=1 QEAF_APP_DATA=/tmp/qeaf-abi7-deny \
+    ./qeaf-run-host test/abi7 >test/abi7-deny.log 2>&1
+grep -q "V7-WRITE=-1" test/abi7-deny.log
+grep -q "V7-LIST=-1" test/abi7-deny.log
+echo "ABI7_PERMISSION_OK"
+

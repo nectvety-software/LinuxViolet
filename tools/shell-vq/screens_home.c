@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <dirent.h>
+#include <unistd.h>
 #include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,14 +110,51 @@ vqe_node_t *vq_build_lock(vqe_node_t *root)
     return root;
 }
 
+/* ---------- home items: ungrouped apps, then folder tiles ---------- */
+static int item_ai[MAX_APPS];
+static int home_nitems;
+static int folder_base;
+
+static void home_items_build(void)
+{
+    home_nitems = 0;
+    for(int i = 0; i < napps; i++)
+        if(vq_app_in_folder(i) < 0)
+            item_ai[home_nitems++] = i;
+    folder_base = home_nitems;
+    home_nitems += vq_folder_count();
+}
+
 /* ---------- home ---------- */
 typedef struct {
     int icon, gap, margin, pitch, first, dock_h, dock_top;
     int cols, rows, per_page, pages;
+    int rows0, per_page0, first0, wid_stack, wid_kind, wid_folder;
 } home_grid_t;
+
+#define WID_H_DP 118
+#define WID_CAP_DP 20
+
+static int hpage_start(const home_grid_t *g, int p)
+{
+    return p <= 0 ? 0 : g->per_page0 + (p - 1) * g->per_page;
+}
+static int hpage_cap(const home_grid_t *g, int p)
+{
+    return p <= 0 ? g->per_page0 : g->per_page;
+}
+static int hpage_first(const home_grid_t *g, int p)
+{
+    return p <= 0 ? g->first0 : g->first;
+}
+static int hpage_rows(const home_grid_t *g, int p)
+{
+    return p <= 0 ? g->rows0 : g->rows;
+}
 
 static void home_grid(home_grid_t *g)
 {
+    memset(g, 0, sizeof(*g));
     g->icon = vq_hw(60);
     g->gap = vq_hw(32);
     /* Columns follow the width; rows follow the remaining height. */
@@ -146,11 +184,34 @@ static void home_grid(home_grid_t *g)
         if(g->pitch < g->icon) g->pitch = g->icon;
     }
 
-    if((nv_read_int("/opt/state/home_widget", 0) ||
-        nv_read_int("/opt/state/home_widgets", 1)) && g->rows > 1)
-        g->rows--;
+    /* Widgets span the top of page 0 only (medium-size cards, like the
+     * reference): weather + calendar stacked, or the single clock card. */
+    if(nv_read_int("/opt/state/home_widgets", 1))
+        g->wid_kind = 2;
+    else if(nv_read_int("/opt/state/home_widget", 0))
+        g->wid_kind = 1;
+    if(g->wid_kind == 2)
+        g->wid_stack = SDP(2 * (WID_H_DP + WID_CAP_DP));
+    else if(g->wid_kind == 1)
+        g->wid_stack = SDP(WID_H_DP + WID_CAP_DP);
+    g->wid_folder = nv_read_int("/opt/state/home_widget_folder", 0) != 0;
+    if(g->wid_folder)
+        g->wid_stack += SDP(WID_H_DP + WID_CAP_DP);
+    g->first0 = g->first + g->wid_stack;
+    g->rows0 = (g->dock_top - g->first0) / g->pitch;
+    if(g->rows0 < 1) g->rows0 = 1;
+    if(g->rows0 > g->rows) g->rows0 = g->rows;
     g->per_page = g->rows * g->cols;
-    g->pages = (napps + g->per_page - 1) / g->per_page;
+    g->per_page0 = g->rows0 * g->cols;
+
+    int nitems = 0;
+    for(int i = 0; i < napps; i++)
+        if(vq_app_in_folder(i) < 0) nitems++;
+    nitems += vq_folder_count();
+    if(g->wid_kind && nitems > g->per_page0)
+        g->pages = 1 + (nitems - g->per_page0 + g->per_page - 1) / g->per_page;
+    else if(g->per_page > 0)
+        g->pages = (nitems + g->per_page - 1) / g->per_page;
     if(g->pages < 1) g->pages = 1;
 }
 
@@ -213,6 +274,7 @@ static int home_bg_w, home_bg_h, home_bg_page = -1, home_bg_napps = -1;
 static int home_bg_dark = -1;
 static int home_bg_dock[4] = { -1, -1, -1, -1 };
 static int home_bg_folders = -1;
+static int home_bg_first0 = -1, home_bg_per0 = -1;
 
 static const uint32_t *home_bg_image(void)
 {
@@ -227,6 +289,7 @@ static const uint32_t *home_bg_image(void)
     if(home_bg_buf && home_bg_w == w && home_bg_h == h && home_bg_wp == wp &&
        home_bg_dark == shell_theme_dark && home_bg_page == home_page &&
        home_bg_napps == napps && home_bg_folders == vq_folder_count() &&
+       home_bg_first0 == g.first0 && home_bg_per0 == g.per_page0 &&
        memcmp(home_bg_dock, dock_idx, sizeof(home_bg_dock)) == 0)
         return home_bg_buf;
 
@@ -245,16 +308,20 @@ static const uint32_t *home_bg_image(void)
 
     int dm = vq_hw(8);
 
-    int start = home_page * g.per_page;
-    for(int k = 0; k < g.per_page; k++) {
-        int i = start + k;
-        if(i >= napps) break;
-        /* Apps inside a folder are not on the grid: their pre-blended plate
-         * would stay behind as a stray coloured square. */
-        if(vq_app_in_folder(i) >= 0) continue;
+    home_items_build();
+    int start = hpage_start(&g, home_page);
+    int cap = hpage_cap(&g, home_page);
+    int fy = hpage_first(&g, home_page);
+    for(int k = 0; k < cap; k++) {
+        int idx = start + k;
+        if(idx >= home_nitems) break;
+        /* Folder tiles draw their own fill; only app plates are baked. */
+        if(idx >= folder_base) continue;
+        int i = item_ai[idx];
+        if(apps[i].icon_tile || vq_app_has_icon(i)) continue;
         int col = k % g.cols, row = k / g.cols;
         int x = g.margin + col * (g.icon + g.gap);
-        int y = g.first + row * g.pitch;
+        int y = fy + row * g.pitch;
         unsigned tint = vq_tint(apps[i].name);
         bg_rr(home_bg_buf, w, x, y, g.icon, g.icon,
               g.icon * 22 / 100, 0xFF000000u | tint, 255);
@@ -276,6 +343,8 @@ static const uint32_t *home_bg_image(void)
     home_bg_page = home_page;
     home_bg_napps = napps;
     home_bg_folders = vq_folder_count();
+    home_bg_first0 = g.first0;
+    home_bg_per0 = g.per_page0;
     return home_bg_buf;
 }
 
@@ -286,6 +355,8 @@ void home_bg_invalidate(void)
     home_bg_buf = NULL;
     home_bg_page = -1;
     home_bg_folders = -1;
+    home_bg_first0 = -1;
+    home_bg_per0 = -1;
     home_bg_napps = -1;
 }
 
@@ -299,7 +370,7 @@ static void home_cell(vqe_node_t *parent, int i, int x, int y, int plate)
 
     /* Packages with their own icon art are drawn bigger and without the
      * system plate, like a desktop icon. */
-    int gsz = vq_app_has_icon(i) ? plate * 82 / 100 : plate * 58 / 100;
+    int gsz = (apps[i].icon_tile || vq_app_has_icon(i)) ? plate : plate * 58 / 100;
     vq_app_icon(parent, i, x + (plate - gsz) / 2, y + (plate - gsz) / 2, gsz,
                 C(0xFFFFFF));
     vq_app_badge_draw(parent, i, x, y, plate);
@@ -314,20 +385,6 @@ static void home_cell(vqe_node_t *parent, int i, int x, int y, int plate)
     vqe_node_set_tap(cell, vq_app_tap, (void *)(intptr_t)i);
 }
 
-/* ---------- home items: ungrouped apps, then folder tiles ---------- */
-static int item_ai[MAX_APPS];
-static int home_nitems;
-static int folder_base;
-
-static void home_items_build(void)
-{
-    home_nitems = 0;
-    for(int i = 0; i < napps; i++)
-        if(vq_app_in_folder(i) < 0)
-            item_ai[home_nitems++] = i;
-    folder_base = home_nitems;
-    home_nitems += vq_folder_count();
-}
 
 static void folder_cell(vqe_node_t *parent, int fi, int x, int y, int plate)
 {
@@ -369,12 +426,323 @@ static void folder_cell(vqe_node_t *parent, int fi, int x, int y, int plate)
     vqe_node_set_tap(cell, vq_folder_tap, (void *)(intptr_t)fi);
 }
 
+/* ---------- home widgets (page 0, medium cards) ---------- */
+typedef struct {
+    char city[48];
+    char cond[64];
+    char icon[16];
+    int temp, hi, lo, has_temp;
+    int nh;
+    char ht_time[5][16];
+    char ht_icon[5][16];
+    int ht_temp[5];
+} weather_t;
+
+static void weather_icon_sanitize(char *s)
+{
+    if(strcmp(s, "sun") && strcmp(s, "cloudy") && strcmp(s, "cloud"))
+        snprintf(s, 16, "cloud");
+}
+
+/* /opt/state/weather is written by /usr/bin/weather-sync (key=value lines);
+ * a plain one-line file is still read as the condition text. */
+static void weather_load(weather_t *w)
+{
+    memset(w, 0, sizeof(*w));
+    snprintf(w->icon, sizeof(w->icon), "cloud");
+    FILE *f = fopen("/opt/state/weather", "r");
+    if(!f) return;
+    char line[192];
+    while(fgets(line, sizeof(line), f)) {
+        char *eq = strchr(line, '=');
+        line[strcspn(line, "\r\n")] = 0;
+        if(!eq) {
+            if(!w->cond[0])
+                snprintf(w->cond, sizeof(w->cond), "%s", line);
+            continue;
+        }
+        *eq = 0;
+        const char *val = eq + 1;
+        if(!strcmp(line, "CITY")) snprintf(w->city, sizeof(w->city), "%s", val);
+        else if(!strcmp(line, "COND")) snprintf(w->cond, sizeof(w->cond), "%s", val);
+        else if(!strcmp(line, "ICON")) snprintf(w->icon, sizeof(w->icon), "%s", val);
+        else if(!strcmp(line, "TEMP")) { w->temp = atoi(val); w->has_temp = 1; }
+        else if(!strcmp(line, "HI")) w->hi = atoi(val);
+        else if(!strcmp(line, "LO")) w->lo = atoi(val);
+        else if(!strcmp(line, "HOUR") && w->nh < 5) {
+            char *p1 = strchr(val, '|');
+            if(!p1) continue;
+            char *p2 = strchr(p1 + 1, '|');
+            if(!p2) continue;
+            *p1 = 0; *p2 = 0;
+            snprintf(w->ht_time[w->nh], sizeof(w->ht_time[0]), "%s", val);
+            snprintf(w->ht_icon[w->nh], sizeof(w->ht_icon[0]), "%s", p1 + 1);
+            weather_icon_sanitize(w->ht_icon[w->nh]);
+            w->ht_temp[w->nh] = atoi(p2 + 1);
+            w->nh++;
+        }
+    }
+    fclose(f);
+    weather_icon_sanitize(w->icon);
+    if(!w->city[0])
+        snprintf(w->city, sizeof(w->city), "Thời tiết");
+}
+
+static void wid_card(vqe_node_t *root, int x, int y, int w, int h,
+                     unsigned rgb_dark, const shell_pal_t *P)
+{
+    vqe_color_t col = shell_theme_dark ? C(rgb_dark) : P->card;
+    vq_fill(root, x, y, w, h, col, shell_theme_dark ? 242 : 248, SDP(22));
+}
+
+static void wid_tap(vqe_node_t *root, int x, int y, int w, int h, int action)
+{
+    vqe_node_t *hit = vq_nd(root);
+    vq_box(hit, x, y, w, h);
+    hit->style.radius = SDP(22);
+    vqe_node_set_tap(hit, vq_action, (void *)(intptr_t)action);
+}
+
+static void wid_caption(vqe_node_t *root, const char *text, int x, int y, int w)
+{
+    const shell_pal_t *P = pal();
+    vqe_font_t *f = shell_font(SDP(10));
+    int tw = f ? vqe_font_width(f, text, w) : SDP(40);
+    int pw = tw + SDP(20), ph = SDP(20);
+    int px = x + (w - pw) / 2;
+    /* Frosted pill behind the caption so it stays readable on bright
+     * wallpapers (the reference captions sit on the photo). */
+    vq_fill(root, px, y - SDP(2), pw, ph,
+            shell_theme_dark ? C(0x000000) : C(0xFFFFFF),
+            shell_theme_dark ? 110 : 140, ph / 2);
+    vqe_node_t *l = vq_lab(root, text, SDP(10),
+                           shell_theme_dark ? C(0xFFFFFF) : P->ink2,
+                           VQE_TEXT_CENTER);
+    vq_text_in(l, px, y - SDP(2), pw, ph, VQE_TEXT_CENTER);
+}
+
+static void draw_weather_widget(vqe_node_t *root, int x, int y, int w, int h)
+{
+    const shell_pal_t *P = pal();
+    weather_t wt;
+    weather_load(&wt);
+    int dark = shell_theme_dark;
+    vqe_color_t ink = dark ? C(0xFFFFFF) : P->ink;
+    vqe_color_t sub = dark ? C(0xB9C4D4) : P->ink2;
+    int pad = SDP(14);
+
+    wid_card(root, x, y, w, h, 0x2E3B4C, P);
+
+    vqe_node_t *city = vq_lab(root, wt.city, SDP(14), ink, VQE_TEXT_LEFT);
+    vq_text_in(city, x + pad, y + SDP(6), w - 2 * pad - SDP(26), SDP(20),
+               VQE_TEXT_LEFT);
+    vq_icon(root, shell_icon_cp(wt.icon), x + w - pad - SDP(22), y + SDP(6),
+            SDP(20), sub);
+
+    if(wt.has_temp) {
+        char tb[16], hb[40];
+        snprintf(tb, sizeof(tb), "%d°", wt.temp);
+        vqe_node_t *t = vq_lab(root, tb, SDP(36), ink, VQE_TEXT_LEFT);
+        vq_text_in(t, x + pad - SDP(2), y + SDP(24), w / 2, SDP(44),
+                   VQE_TEXT_LEFT);
+        snprintf(hb, sizeof(hb), "C:%d°  T:%d°", wt.hi, wt.lo);
+        vqe_node_t *hl = vq_lab(root, hb, SDP(13), ink, VQE_TEXT_RIGHT);
+        vq_text_in(hl, x + w / 2, y + SDP(44), w / 2 - pad, SDP(20),
+                   VQE_TEXT_RIGHT);
+    } else {
+        vqe_node_t *t = vq_lab(root, wt.cond[0] ? wt.cond : "Chưa có dữ liệu",
+                               SDP(15), sub, VQE_TEXT_LEFT);
+        vq_text_in(t, x + pad, y + SDP(30), w - 2 * pad, SDP(22),
+                   VQE_TEXT_LEFT);
+        vqe_node_t *hint = vq_lab(root, "Chạm để cập nhật", SDP(11),
+                                  dark ? C(0x8E9DB4) : P->ink3, VQE_TEXT_LEFT);
+        vq_text_in(hint, x + pad, y + SDP(54), w - 2 * pad, SDP(16),
+                   VQE_TEXT_LEFT);
+    }
+
+    if(wt.nh > 0) {
+        vq_fill(root, x + pad, y + SDP(72), w - 2 * pad, 1,
+                dark ? C(0xFFFFFF) : C(0x000000), 40, 0);
+        int slotw = (w - 2 * pad) / wt.nh;
+        for(int i = 0; i < wt.nh; i++) {
+            int sx = x + pad + i * slotw;
+            vqe_node_t *tm = vq_lab(root, wt.ht_time[i], SDP(11), sub,
+                                    VQE_TEXT_CENTER);
+            vq_text_in(tm, sx, y + SDP(75), slotw, SDP(13), VQE_TEXT_CENTER);
+            vq_icon(root, shell_icon_cp(wt.ht_icon[i]),
+                    sx + (slotw - SDP(15)) / 2, y + SDP(88), SDP(15), ink);
+            char tb[12];
+            snprintf(tb, sizeof(tb), "%d°", wt.ht_temp[i]);
+            vqe_node_t *tt = vq_lab(root, tb, SDP(11), ink, VQE_TEXT_CENTER);
+            vq_text_in(tt, sx, y + SDP(102), slotw, SDP(14), VQE_TEXT_CENTER);
+        }
+    }
+
+    wid_tap(root, x, y, w, h, A_WEATHER_REFRESH);
+}
+
+static int days_in_month(int y, int m)
+{
+    static const int d[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if(m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return d[m - 1];
+}
+
+static void draw_calendar_widget(vqe_node_t *root, int x, int y, int w, int h)
+{
+    const shell_pal_t *P = pal();
+    int dark = shell_theme_dark;
+    vqe_color_t ink = dark ? C(0xFFFFFF) : P->ink;
+    vqe_color_t sub = dark ? C(0xA7ADB8) : P->ink2;
+    vqe_color_t red = dark ? C(0xFF6B60) : C(0xD92D20);
+    int pad = SDP(14);
+
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    static const char *wdcap[] = { "CHỦ NHẬT", "THỨ 2", "THỨ 3", "THỨ 4",
+                                   "THỨ 5", "THỨ 6", "THỨ 7" };
+    static const char *wdhead[] = { "T2", "T3", "T4", "T5", "T6", "T7", "CN" };
+
+    wid_card(root, x, y, w, h, 0x17181C, P);
+    int left_w = w * 34 / 100;
+
+    vqe_node_t *wd = vq_lab(root, wdcap[tm.tm_wday], SDP(12), red,
+                            VQE_TEXT_LEFT);
+    vq_text_in(wd, x + pad, y + SDP(10), left_w, SDP(16), VQE_TEXT_LEFT);
+    char db[8];
+    snprintf(db, sizeof(db), "%d", tm.tm_mday);
+    vqe_node_t *dnum = vq_lab(root, db, SDP(38), ink, VQE_TEXT_LEFT);
+    vq_text_in(dnum, x + pad - SDP(2), y + SDP(26), left_w, SDP(44),
+               VQE_TEXT_LEFT);
+    vqe_node_t *ev = vq_lab(root, "Chưa có sự kiện", SDP(11), sub,
+                            VQE_TEXT_LEFT);
+    vq_text_in(ev, x + pad, y + SDP(80), left_w + SDP(24), SDP(16),
+               VQE_TEXT_LEFT);
+
+    int divx = x + left_w + pad;
+    vq_fill(root, divx, y + SDP(12), 1, h - SDP(24),
+            dark ? C(0xFFFFFF) : C(0x000000), 35, 0);
+
+    int rx = divx + SDP(10);
+    int rw = x + w - pad - rx;
+    char mh[24];
+    snprintf(mh, sizeof(mh), "THÁNG %d", tm.tm_mon + 1);
+    vqe_node_t *mt = vq_lab(root, mh, SDP(12), red, VQE_TEXT_LEFT);
+    vq_text_in(mt, rx, y + SDP(10), rw, SDP(16), VQE_TEXT_LEFT);
+
+    int cellw = rw / 7;
+    for(int i = 0; i < 7; i++) {
+        vqe_node_t *hh = vq_lab(root, wdhead[i], SDP(8), sub,
+                                VQE_TEXT_CENTER);
+        vq_text_in(hh, rx + i * cellw, y + SDP(27), cellw, SDP(11),
+                   VQE_TEXT_CENTER);
+    }
+    int off = (tm.tm_wday + 6) % 7;   /* Monday first */
+    int dim = days_in_month(tm.tm_year + 1900, tm.tm_mon + 1);
+    int gy = y + SDP(40);
+    int rowh = SDP(11);
+    for(int d = 1; d <= dim; d++) {
+        int idx = off + d - 1;
+        int cx = rx + (idx % 7) * cellw;
+        int cy = gy + (idx / 7) * rowh;
+        char db2[8];
+        snprintf(db2, sizeof(db2), "%d", d);
+        vqe_color_t col = ink;
+        if(d == tm.tm_mday) {
+            int r = SDP(8);
+            vq_fill(root, cx + cellw / 2 - r, cy + rowh / 2 - r, 2 * r, 2 * r,
+                    C(0xE8322A), 255, r);
+            col = C(0xFFFFFF);
+        }
+        vqe_node_t *dl = vq_lab(root, db2, SDP(9), col, VQE_TEXT_CENTER);
+        vq_text_in(dl, cx, cy, cellw, rowh, VQE_TEXT_CENTER);
+    }
+
+    wid_tap(root, x, y, w, h, A_CALENDAR_OPEN);
+}
+
+static void draw_clock_widget(vqe_node_t *root, int x, int y, int w, int h)
+{
+    const shell_pal_t *P = pal();
+    int dark = shell_theme_dark;
+    vqe_color_t ink = dark ? C(0xFFFFFF) : P->ink;
+    vqe_color_t sub = dark ? C(0xA7ADB8) : P->ink2;
+    int pad = SDP(16);
+
+    wid_card(root, x, y, w, h, 0x17181C, P);
+    char t[16], d[64];
+    shell_clock_str(t, sizeof(t));
+    shell_date_str(d, sizeof(d));
+    vqe_node_t *tl = vq_lab(root, t, SDP(36), ink, VQE_TEXT_LEFT);
+    vq_text_in(tl, x + pad, y + SDP(22), w - 2 * pad, SDP(44), VQE_TEXT_LEFT);
+    vqe_node_t *dl = vq_lab(root, d, SDP(13), sub, VQE_TEXT_LEFT);
+    vq_text_in(dl, x + pad, y + SDP(72), w - 2 * pad, SDP(18), VQE_TEXT_LEFT);
+
+    wid_tap(root, x, y, w, h, A_CALENDAR_OPEN);
+}
+
+static void draw_folder_widget(vqe_node_t *root, int x, int y, int w, int h)
+{
+    const shell_pal_t *P = pal();
+    int dark = shell_theme_dark;
+    vqe_color_t ink = dark ? C(0xFFFFFF) : P->ink;
+    vqe_color_t sub = dark ? C(0xA7ADB8) : P->ink2;
+    int pad = SDP(14);
+
+    wid_card(root, x, y, w, h, 0x17181C, P);
+    if(vq_folder_count() <= 0) {
+        vqe_node_t *t = vq_lab(root, "Chưa có thùng chứa", SDP(15), ink,
+                               VQE_TEXT_CENTER);
+        vq_text_in(t, x + pad, y + SDP(36), w - 2 * pad, SDP(22),
+                   VQE_TEXT_CENTER);
+        vqe_node_t *s = vq_lab(root, "Nhấn giữ một biểu tượng để tạo thùng chứa",
+                               SDP(11), sub, VQE_TEXT_CENTER);
+        vq_text_in(s, x + pad, y + SDP(62), w - 2 * pad, SDP(16),
+                   VQE_TEXT_CENTER);
+        wid_tap(root, x, y, w, h, A_FOLDER_WIDGET);
+        return;
+    }
+
+    vqe_node_t *t = vq_lab(root, vq_folder_name(0), SDP(14), ink,
+                           VQE_TEXT_LEFT);
+    vq_text_in(t, x + pad, y + SDP(8), w - 2 * pad - SDP(90), SDP(20),
+               VQE_TEXT_LEFT);
+    const char *ids[32];
+    int nall = vq_folder_apps(0, ids, 32);
+    char cnt[32];
+    snprintf(cnt, sizeof(cnt), "%d ứng dụng", nall);
+    vqe_node_t *c = vq_lab(root, cnt, SDP(11), sub, VQE_TEXT_RIGHT);
+    vq_text_in(c, x + w - pad - SDP(90), y + SDP(8), SDP(90), SDP(20),
+               VQE_TEXT_RIGHT);
+
+    int cols = 4;
+    int plate = SDP(34);
+    int pitch = (w - 2 * pad) / cols;
+    for(int k = 0; k < nall && k < 8; k++) {
+        int ai = app_find(ids[k]);
+        if(ai < 0) continue;
+        int ix = x + pad + (k % cols) * pitch + (pitch - plate) / 2;
+        int iy = y + SDP(34) + (k / cols) * SDP(46);
+        if(vq_app_has_icon(ai))
+            vq_app_icon(root, ai, ix, iy, plate, C(0xFFFFFF));
+        else {
+            vq_app_plate(root, ai, ix, iy, plate);
+            vq_app_icon(root, ai, ix + SDP(5), iy + SDP(5), plate - SDP(10),
+                        P->ink);
+        }
+    }
+    wid_tap(root, x, y, w, h, A_FOLDER_WIDGET);
+}
+
 vqe_node_t *vq_build_home(vqe_node_t *root)
 {
     const shell_pal_t *P = pal();
+    home_items_build();
     home_grid_t g;
     home_grid(&g);
     if(home_page >= g.pages) home_page = g.pages - 1;
+    if(home_page < 0) home_page = 0;
 
     const uint32_t *bgpx = home_bg_image();
     if(bgpx) {
@@ -385,16 +753,17 @@ vqe_node_t *vq_build_home(vqe_node_t *root)
     }
     vq_status_bar(root, !shell_theme_dark);
 
-    home_items_build();
-    if(home_page * g.per_page >= home_nitems && home_page > 0)
+    while(home_page > 0 && hpage_start(&g, home_page) >= home_nitems)
         home_page--;
-    int start = home_page * g.per_page;
-    for(int k = 0; k < g.per_page; k++) {
+    int start = hpage_start(&g, home_page);
+    int cap = hpage_cap(&g, home_page);
+    int fy = hpage_first(&g, home_page);
+    for(int k = 0; k < cap; k++) {
         int idx = start + k;
         if(idx >= home_nitems) break;
         int col = k % g.cols, row = k / g.cols;
         int hx = g.margin + col * (g.icon + g.gap);
-        int hy = g.first + row * g.pitch;
+        int hy = fy + row * g.pitch;
         if(idx < folder_base)
             home_cell(root, item_ai[idx], hx, hy, g.icon);
         else
@@ -407,20 +776,44 @@ vqe_node_t *vq_build_home(vqe_node_t *root)
         vq_text_in(empty, 0, g.first, SW(), vq_hw(24), VQE_TEXT_CENTER);
     }
 
+    /* Medium widgets across the top of the first page only. */
+    if(home_page == 0 && (g.wid_kind || g.wid_folder)) {
+        int wx = g.margin, ww = SW() - 2 * g.margin, wy = g.first;
+        int whh = SDP(WID_H_DP);
+        if(g.wid_kind == 2) {
+            draw_weather_widget(root, wx, wy, ww, whh);
+            wid_caption(root, "Thời tiết", wx, wy + whh + SDP(2), ww);
+            wy += SDP(WID_H_DP + WID_CAP_DP);
+            draw_calendar_widget(root, wx, wy, ww, whh);
+            wid_caption(root, "Lịch", wx, wy + whh + SDP(2), ww);
+            wy += SDP(WID_H_DP + WID_CAP_DP);
+        } else if(g.wid_kind == 1) {
+            draw_clock_widget(root, wx, wy, ww, whh);
+            wid_caption(root, "Đồng hồ", wx, wy + whh + SDP(2), ww);
+            wy += SDP(WID_H_DP + WID_CAP_DP);
+        }
+        if(g.wid_folder) {
+            draw_folder_widget(root, wx, wy, ww, whh);
+            wid_caption(root, "Thùng chứa", wx, wy + whh + SDP(2), ww);
+        }
+    }
+
     /* Search pill above the dock; the page dots live inside it. */
     int dot = vq_hw(7);
+    int ndots = g.pages < 6 ? g.pages : 6;
+    int dots_w = ndots > 1 ? ndots * dot + (ndots - 1) * dot : 0;
     int pill_h = vq_hh(40);
-    int pill_w = vq_hw(200);
+    int pill_w = vq_hw(14) + vq_hw(15) + vq_hw(9) + vq_hw(58) + vq_hw(14);
+    if(dots_w) pill_w += vq_hw(12) + dots_w;
     int pill_x = SW() / 2 - pill_w / 2;
-    int pill_y = g.dock_top - vq_hh(30) - pill_h;
+    int pill_y = g.dock_top - vq_hh(26) - pill_h;
     vq_fill(root, pill_x, pill_y, pill_w, pill_h, P->card, 170, pill_h / 2);
     vq_icon(root, shell_icon_cp("search"), pill_x + vq_hw(14),
             pill_y + (pill_h - vq_hw(15)) / 2, vq_hw(15), P->ink2);
     vqe_node_t *pt = vq_lab(root, "Tìm kiếm", SDP(12), P->ink2, VQE_TEXT_LEFT);
-    vq_text_in(pt, pill_x + vq_hw(34), pill_y, vq_hw(80), pill_h, VQE_TEXT_LEFT);
-    int total = g.pages * dot + (g.pages - 1) * dot;
-    int dot_x = pill_x + pill_w - vq_hw(14) - total;
-    for(int p = 0; p < g.pages && p < 6; p++)
+    vq_text_in(pt, pill_x + vq_hw(38), pill_y, vq_hw(58), pill_h, VQE_TEXT_LEFT);
+    int dot_x = pill_x + pill_w - vq_hw(14) - dots_w;
+    for(int p = 0; p < ndots; p++)
         vq_fill(root, dot_x + p * dot * 2, pill_y + (pill_h - dot) / 2, dot, dot,
                 p == home_page ? P->ink : P->ink3,
                 p == home_page ? 240 : 110, dot / 2);
@@ -430,53 +823,10 @@ vqe_node_t *vq_build_home(vqe_node_t *root)
         vqe_node_set_tap(ph, vq_action, (void *)(intptr_t)A_APPS_OPEN);
     }
 
-    if(nv_read_int("/opt/state/home_widgets", 1)) {
-        int wy = g.first + g.rows * g.pitch;
-        int py = g.dock_top - SDP(6);
-        int wh = py - wy;
-        if(wh > SDP(60)) {
-            int ww = SW() - 2 * g.margin;
-            int hw2 = (ww - SDP(10)) / 2;
-            vq_fill(root, g.margin, wy, hw2, wh, P->card, 210, SDP(20));
-            char wd[64];
-            shell_date_str(wd, sizeof(wd));
-            vqe_node_t *ct = vq_lab(root, "Lịch", SDP(12), P->ink2, VQE_TEXT_LEFT);
-            vq_text_in(ct, g.margin + SDP(14), wy + SDP(8), hw2 - SDP(28),
-                       SDP(18), VQE_TEXT_LEFT);
-            vqe_node_t *cd = vq_lab(root, wd, SDP(13), P->ink, VQE_TEXT_LEFT);
-            vq_text_in(cd, g.margin + SDP(14), wy + SDP(30), hw2 - SDP(28),
-                       SDP(22), VQE_TEXT_LEFT);
-            int wx = g.margin + hw2 + SDP(10);
-            vq_fill(root, wx, wy, hw2, wh, P->card, 210, SDP(20));
-            char wv[64] = "";
-            nv_read_str("/opt/state/weather", wv, sizeof(wv));
-            vqe_node_t *wt = vq_lab(root, "Thời tiết", SDP(12), P->ink2,
-                                    VQE_TEXT_LEFT);
-            vq_text_in(wt, wx + SDP(14), wy + SDP(8), hw2 - SDP(28), SDP(18),
-                       VQE_TEXT_LEFT);
-            vqe_node_t *wvv = vq_lab(root, wv[0] ? wv : "Chưa có dữ liệu",
-                                      SDP(13), P->ink, VQE_TEXT_LEFT);
-            vq_text_in(wvv, wx + SDP(14), wy + SDP(30), hw2 - SDP(28), SDP(22),
-                       VQE_TEXT_LEFT);
-        }
-    } else if(nv_read_int("/opt/state/home_widget", 0)) {
-        int wy = g.first + g.rows * g.pitch;
-        int py = g.dock_top - SDP(6);
-        int wh = py - wy;
-        if(wh > SDP(60)) {
-            int ww = SW() - 2 * g.margin;
-            vq_fill(root, g.margin, wy, ww, wh, P->card, 210, SDP(20));
-            char wt[16], wd[64];
-            shell_clock_str(wt, sizeof(wt));
-            shell_date_str(wd, sizeof(wd));
-            vqe_node_t *wtl = vq_lab(root, wt, SDP(30), P->ink, VQE_TEXT_LEFT);
-            vq_text_in(wtl, g.margin + SDP(18), wy + SDP(8), ww - SDP(36),
-                       SDP(44), VQE_TEXT_LEFT);
-            vqe_node_t *wdl = vq_lab(root, wd, SDP(12), P->ink2, VQE_TEXT_LEFT);
-            vq_text_in(wdl, g.margin + SDP(18), wy + SDP(50), ww - SDP(36),
-                       SDP(20), VQE_TEXT_LEFT);
-        }
-    }
+    /* Frosted dock panel behind the dock icons. */
+    vq_fill(root, SDP(14), g.dock_top, SW() - 2 * SDP(14), g.dock_h,
+            shell_theme_dark ? C(0x14181E) : C(0xFFFFFF),
+            shell_theme_dark ? 150 : 130, SDP(26));
 
     int dm = vq_hw(8);
     for(int s = 0; s < 4; s++) {
@@ -484,7 +834,7 @@ vqe_node_t *vq_build_home(vqe_node_t *root)
         if(ai < 0 || ai >= napps) continue;
         int cx = dm + (SW() - 2 * dm) * (2 * s + 1) / 8;
         int cy = g.dock_top + (g.dock_h - g.icon) / 2;
-        int dgsz = g.icon * 58 / 100;
+        int dgsz = (apps[ai].icon_tile || vq_app_has_icon(ai)) ? g.icon : g.icon * 58 / 100;
         vq_app_icon(root, ai, cx - dgsz / 2, cy + (g.icon - dgsz) / 2, dgsz,
                     C(0xFFFFFF));
         vq_app_badge_draw(root, ai, cx - g.icon / 2, cy, g.icon);
@@ -740,11 +1090,13 @@ void home_drag_move(int x, int y)
 /* Cell index under a point, -1 outside the grid. */
 static int home_cell_at(home_grid_t *g, int x, int y)
 {
-    if(x < g->margin || y < g->first) return -1;
+    int fy = hpage_first(g, home_page);
+    if(x < g->margin || y < fy) return -1;
     int col = (x - g->margin) / (g->icon + g->gap);
-    int row = (y - g->first) / g->pitch;
-    if(col < 0 || col >= g->cols || row < 0 || row >= g->rows) return -1;
-    return row * g->cols + col;
+    int row = (y - fy) / g->pitch;
+    if(col < 0 || col >= g->cols ||
+       row < 0 || row >= hpage_rows(g, home_page)) return -1;
+    return hpage_start(g, home_page) + row * g->cols + col;
 }
 
 void home_drag_end(int x, int y)
@@ -759,7 +1111,7 @@ void home_drag_end(int x, int y)
     int cell = home_cell_at(&g, x, y);
     if(cell < 0) return;
     home_items_build();
-    int idx = home_page * g.per_page + cell;
+    int idx = cell;
     if(idx < home_nitems) {
         if(idx < folder_base) {
             int aj = item_ai[idx];
@@ -771,8 +1123,12 @@ void home_drag_end(int x, int y)
         shell_dirty = 1;
         return;
     }
-    int target = idx;
-    if(target >= napps) target = napps - 1;
+    /* Empty cell: move to the end of the ungrouped apps. */
+    int target;
+    if(folder_base > 0)
+        target = item_ai[folder_base - 1];
+    else
+        return;
     if(target == ai) return;
 
     struct sapp moved = apps[ai];
@@ -884,7 +1240,8 @@ vqe_node_t *vq_build_recents(vqe_node_t *root)
 
         /* header: icon + name */
         int ps = SDP(30);
-        vq_app_plate(root, cards[i].ai, x + SDP(12), cy + SDP(10), ps);
+        if(cards[i].ai < 0 || !vq_app_has_icon(cards[i].ai))
+            vq_app_plate(root, cards[i].ai, x + SDP(12), cy + SDP(10), ps);
         if(cards[i].ai >= 0)
             vq_app_icon(root, cards[i].ai, x + SDP(12), cy + SDP(10), ps, C(0xFFFFFF));
         else

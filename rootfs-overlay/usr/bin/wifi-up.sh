@@ -105,6 +105,7 @@ while [ $i -lt 90 ]; do
 			echo "udhcpc ok"
 			# network time once the link has an address
 			[ -x /usr/bin/time-sync ] && sh /usr/bin/time-sync >/dev/null 2>&1 &
+			[ -x /usr/bin/weather-sync ] && sh /usr/bin/weather-sync >/dev/null 2>&1 &
 			break
 		fi
 		echo "udhcpc retry"

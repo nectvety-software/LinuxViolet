@@ -3,6 +3,11 @@
 #
 #   usb-mode charge    no data functions (UDC left unbound)
 #   usb-mode mtp       MTP over FunctionFS, virtual tree of /opt/storage
+#   usb-mode ptp       PTP variant of the same responder (camera-style)
+#   usb-mode debug     RNDIS network + ACM console, gated by the trust file
+#                      /opt/state/usb_debug_trusted (the shell's "allow USB
+#                      debugging" prompt writes it; tether is the same
+#                      gadget without the gate and stays the boot default)
 #   usb-mode tether    RNDIS network + ACM console (default at boot)
 #   usb-mode boot      re-apply the saved mode (tether is already set by init)
 #
@@ -106,17 +111,30 @@ net_up() {
 mode=${1:-}
 boot=0
 case "$mode" in
-charge|mtp|tether) ;;
+charge|mtp|ptp|debug|tether) ;;
 boot)
 	boot=1
 	mode=$(cat "$MODE_FILE" 2>/dev/null || echo tether)
 	;;
 *)
-	echo "usage: usb-mode charge|mtp|tether|boot" >&2
+	echo "usage: usb-mode charge|mtp|ptp|debug|tether|boot" >&2
 	exit 2
 	;;
 esac
-case "$mode" in charge|mtp|tether) ;; *) mode=tether ;; esac
+case "$mode" in charge|mtp|ptp|debug|tether) ;; *) mode=tether ;; esac
+
+# Debug gate: refuse before touching the current gadget. At boot an
+# untrusted saved debug mode falls back to charge-only instead.
+if [ "$mode" = debug ]; then
+	if [ -f /opt/state/usb_debug_trusted ]; then
+		mode=tether
+	elif [ "$boot" = 1 ]; then
+		mode=charge
+	else
+		log "USB debugging not trusted from this PC yet"
+		exit 1
+	fi
+fi
 
 # init builds the RNDIS gadget before /opt exists; nothing to redo then
 if [ "$boot" = 1 ] && [ "$mode" = tether ]; then
@@ -136,7 +154,7 @@ charge)
 	log "charge only"
 	save_mode charge
 	;;
-mtp)
+mtp|ptp)
 	[ -d /opt ] || exit 1
 	mkdir -p /opt/storage/Documents /opt/storage/Downloads /opt/storage/Videos
 	mkdir -p /opt/state/DCIM
@@ -144,7 +162,11 @@ mtp)
 	[ -e /opt/storage/Music ] || ln -s /opt/music /opt/storage/Music
 	[ -e /opt/storage/Pictures ] || ln -s /opt/state/DCIM /opt/storage/Pictures
 
-	gadget_new 0x18d1 0x4ee1 "NovaLinux MTP" || exit 1
+	if [ "$mode" = ptp ]; then
+		gadget_new 0x18d1 0x4ee2 "NovaLinux PTP" || exit 1
+	else
+		gadget_new 0x18d1 0x4ee1 "NovaLinux MTP" || exit 1
+	fi
 	mkdir -p "$G/functions/ffs.mtp" || exit 1
 	mkdir -p "$FFS_DIR"
 	if ! mount -t functionfs mtp "$FFS_DIR" 2>/dev/null; then
@@ -173,7 +195,7 @@ mtp)
 		exit 1
 	fi
 	log "MTP over FunctionFS, root /opt/storage"
-	save_mode mtp
+	save_mode "$mode"
 	;;
 tether)
 	gadget_new 0x1d6b 0x0104 "NovaLinux (Alpine) phone" || exit 1

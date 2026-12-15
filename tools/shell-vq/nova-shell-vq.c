@@ -568,8 +568,32 @@ static void debug_cmd(const char *cmd)
     }
     if(!strncmp(cmd, "key ", 4)) {
         int c = 0;
-        if(sscanf(cmd + 4, "%d", &c) == 1)
+        if(sscanf(cmd + 4, "%d", &c) == 1) {
+            if(c == 114 || c == 115) {
+                /* synthetic volume keys bypass nv_poll, so drive the
+                 * shared HUD directly here (real keys are intercepted
+                 * inside nv_poll for every app) */
+                nv_volume_key(c, 1);
+                nv_volume_key(c, 0);
+                shell_volume = nv_volume_level();
+                shell_dirty = 1;
+                return;
+            }
             handle_event(NV_EV_KEY, c, 0);
+        }
+        return;
+    }
+    if(!strcmp(cmd, "volexpand")) {
+        nv_volume_expand();
+        shell_dirty = 1;
+        return;
+    }
+    if(!strcmp(cmd, "usbsheet")) {
+        vq_usb_open_sheet();
+        return;
+    }
+    if(!strcmp(cmd, "usbrsa")) {
+        vq_usb_open_rsa();
         return;
     }
     if(!strncmp(cmd, "long ", 5)) {
@@ -718,6 +742,8 @@ static void debug_poll(void) { }
 static void handle_event(int ev, int x, int y)
 {
     if(ev == NV_EV_TAP) {
+        if(vq_usb_tap(x, y))
+            return;
         unlock_swallowed = 0;
         if(shell_screen == S_OOBE) {
             vq_oobe_tap(x, y);
@@ -803,6 +829,9 @@ static void handle_event(int ev, int x, int y)
                 shell_vibrate(10);
                 return;
             }
+            /* Folder tile or empty space: context menu. */
+            vq_home_long(x, y);
+            return;
         }
         if(shell_screen == S_APPS) {
             vq_home_long(x, y);
@@ -971,10 +1000,8 @@ static void handle_event(int ev, int x, int y)
             apply_capture();
             shell_dirty = 1;
         } else if(x == 115 || x == 114) {
-            shell_set_volume(shell_volume + (x == 115 ? 10 : -10));
-            shell_vibrate(8);
-            shell_toast("Âm lượng %d%%", shell_volume);
-            shell_dirty = 1;
+            /* Handled inside nv_poll() now (the shared OS volume HUD in
+             * nova-ui); nothing reaches the shell for volume keys. */
         }
     }
 }
@@ -1203,20 +1230,54 @@ int main(void)
         int ev = nv_poll(&x, &y);
         time_t now = time(NULL);
 
+        /* USB plug edge: offer the mode sheet (charge/MTP/PTP/debug). */
+        {
+            static int64_t last_usb_poll;
+            static int prev_online = -1;
+            if(nowt - last_usb_poll >= 1000) {
+                last_usb_poll = nowt;
+                int online = nv_read_int("/sys/class/power_supply/usb/online", 0);
+                if(prev_online < 0) {
+                    prev_online = online;
+                } else {
+                    if(online && !prev_online && !vq_oobe_active())
+                        vq_usb_open_sheet();
+                    if(!online && (vq_usb_sheet_open || vq_usb_rsa_open)) {
+                        vq_usb_sheet_open = 0;
+                        vq_usb_rsa_open = 0;
+                        shell_dirty = 1;
+                    }
+                    prev_online = online;
+                }
+            }
+        }
+
         if(ev) {
             last_input = now;
             if(screen_off) {
                 screen_off = 0;
                 nv_backlight(shell_bright);
                 shell_dirty = 1;
-                /* A volume key both wakes and acts, so the level HUD shows
-                 * on the very first press. */
                 if(!(ev == NV_EV_KEY && (x == 114 || x == 115)))
                     ev = 0;
             }
         }
 
         if(ev) handle_event(ev, x, y);
+
+        /* The shared OS volume HUD lives in nova-ui (nv_poll/nv_present):
+         * tick it for hold-to-slide and HUD redraws, keep the Control
+         * Center slider in step, and let a volume press wake the screen. */
+        if(nv_volume_tick()) {
+            shell_volume = nv_volume_level();
+            shell_dirty = 1;
+        }
+        if(screen_off && nv_volume_active()) {
+            screen_off = 0;
+            nv_backlight(shell_bright);
+            last_input = now;
+            shell_dirty = 1;
+        }
 
         /* Actions can switch screens directly; keep the sheet session state
          * in step so a stale panel pointer is never moved after rebuild. */

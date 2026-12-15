@@ -2,8 +2,9 @@
 
 `qeaf-run` chạy ứng dụng QEAF native (`.qen`) đã đóng gói bằng SDK
 `D:\desktop-webapps\VQEAFEngine` trên violet: không libc, không LVGL, không
-Android. Module ARM64 freestanding chỉ giao tiếp với runtime qua bảng hàm
-`qeaf_app_api_v6` (hoặc bảng cũ hơn tương thích ngược).
+Android. Module ARM64 freestanding giao tiếp với runtime qua bảng
+`qeaf_app_api_v7` (có timer + storage) hoặc bảng v6/v2-v5 tương thích ngược.
+Runtime chọn bảng theo `abi_version` của module.
 
 Nguồn: `tools/qeaf/` (README gốc: `tools/qeaf/README.md`).
 
@@ -78,7 +79,7 @@ Header cố định **64 byte, little-endian** (định nghĩa bởi SDK
 |---|---|---|
 | 0 | 9 | magic `"QEAF-QEN1"` |
 | 9 | 1 | module_version = 1 |
-| 10 | 1 | abi_version (2–6) |
+| 10 | 1 | abi_version (2–7) |
 | 11 | 1 | arch: 1 = arm64, 2 = x86_64 |
 | 12 | 1 | flags = 0 |
 | 13 | 2 | header_size = 64 |
@@ -149,6 +150,30 @@ typedef struct {
                            int radius, uint32_t level);
 } qeaf_app_api_v6;
 ```
+
+### ABI v7
+
+`qeaf_app_api_v7` giữ nguyên 15 field v6 và thêm, theo thứ tự:
+
+```c
+    int  (*write_file)(const char *path, const void *data, size_t size);
+    int  (*list_dir)(const char *path, char *buffer, uint32_t capacity);
+    int  (*remove_file)(const char *path);
+    uint64_t (*now_ms)(void);
+```
+
+Module 2–6 nhận bảng v6 (để `create()` cũ thấy đúng `abi_version == 6`);
+module 7 nhận bảng v7. Module v7 có thể export tuỳ chọn:
+
+```c
+int on_tick(void *handle, uint64_t now_ms, uint32_t dt_ms);
+```
+
+`qeaf-run` gọi `on_tick` khoảng 16 ms/lần; `dt_ms` bị kẹp. Storage ghi dưới
+`<app-dir>/data/`: write/remove cần `storage.write.app`, list/read cần
+`storage.read`; path `..`/absolute/bị chặn, write tối đa 1 MiB, temp+rename.
+`qeaf-install` giữ `data/` khi cài lại. `QEAF_TEST_TICKS`/`QEAF_TICK_MS` chỉ
+dùng cho test headless.
 
 Canvas và font:
 

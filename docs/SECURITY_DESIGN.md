@@ -24,6 +24,11 @@ nào dưới mục "đích" được coi là đã hoạt động.
   `storage.write.app`, `input.receive`, `media.read`) và
   `request_permission`; đây là **kiểm soát trong runtime**, không phải ranh
   giới kernel. App native khác (launcher/browser/camera) không bị giới hạn.
+- ABI v7 thêm ghi file **chỉ** dưới `<app-dir>/data/`; app không thể ghi đè
+  `manifest.json`, `run.sh`, `app.conf` hay module. Đường dẫn `..`/absolute/
+  backslash và vượt symlink bị từ chối; write tối đa 1 MiB, temp+rename.
+  `qeaf-install` giữ `data/` khi cài lại. Đây vẫn là sandbox đường dẫn trong
+  cùng UID root, không phải cách ly kernel.
 - `.vqea`/`.qeapp` được kiểm tra format, kích thước, SHA-256 payload và sự
   tồn tại của `SIGNATURE`; **chữ ký không được xác thực trên máy** vì khoá
   HMAC nằm ở SDK/PC (`vqea.py validate`). Vì vậy runtime đảm bảo *toàn vẹn*

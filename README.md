@@ -18,8 +18,11 @@ chạy trên runtime QEAF (ABI v6).
 - **UI kit** (`tools/ui-kit`): framebuffer DRM/KMS, evdev, nhận diện cử chỉ,
   kéo-thả, capture region cho slider.
 - **QEAF runtime** (`tools/qeaf`): chạy app `.qeapp` / `.vqea` / `.vqea-run`.
-- **Trình duyệt** (`tools/browser`): engine WML/HTML port từ Qeafbrowser v1.7
-  (không chạy JavaScript), tải trang bằng `wget`.
+- **Trình duyệt** (`tools/browser-rs`): `nova-browser` dùng Chromium 158
+  trong `/opt/chromeroot` qua CDP, UI Rust trên `nova-ui`; có app YouTube
+  riêng (`/usr/bin/nova-youtube`, tile hệ thống, bottom bar native).
+- **Trình duyệt C cũ** (`tools/browser`): engine WML/HTML port từ Qeafbrowser
+  v1.7 (không chạy JavaScript), tải trang bằng `wget`; giữ làm fallback.
 - **MTP responder** (`tools/mtp`): truyền file qua USB (FunctionFS).
 - **Bluetooth** (`tools/bt`): `btattach`, HAL HCI thô, chẩn đoán WCN3990.
 - **Recovery** (`rootfs-overlay-recovery`): flash boot/recovery với xác minh

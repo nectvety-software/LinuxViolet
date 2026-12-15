@@ -39,6 +39,7 @@ struct sapp {
     /* Metadata icon (assets/icon.rgba) as 0xAARRGGBB, 0 = none. */
     uint32_t *icon_px;
     int icon_w, icon_h;
+    int icon_tile;   /* full-bleed squircle tile art (draw at plate size) */
 };
 
 typedef struct {

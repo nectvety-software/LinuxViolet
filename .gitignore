@@ -18,3 +18,5 @@ tools/launcher/preview.log
 
 # host build scratch
 .hostbuild/
+tools/browser-rs/target/debug/
+tmp/

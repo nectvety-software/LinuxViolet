@@ -1,0 +1,116 @@
+#!/bin/sh
+# Fetch current weather from Open-Meteo (no API key required) into
+# /opt/state/weather in the key=value format the home widget reads.
+# Default location: Ho Chi Minh City. Override with a line
+# "lat,lon,Name" in /opt/state/weather_loc. Runs in the background from
+# the Wi-Fi bring-up scripts; --force bypasses the 30-minute throttle.
+FORCE=0
+[ "$1" = "--force" ] && FORCE=1
+
+LOC=$(cat /opt/state/weather_loc 2>/dev/null)
+LAT=$(printf %s "$LOC" | cut -d, -f1)
+LON=$(printf %s "$LOC" | cut -d, -f2)
+CITY=$(printf %s "$LOC" | cut -d, -f3-)
+[ -n "$LAT" ] || LAT=10.8231
+[ -n "$LON" ] || LON=106.6297
+[ -n "$CITY" ] || CITY="Hồ Chí Minh"
+
+TS=$(cat /opt/state/weather_ts 2>/dev/null)
+case $TS in ''|*[!0-9]*) TS=0 ;; esac
+NOW=$(date +%s)
+if [ "$FORCE" = 0 ] && [ -f /opt/state/weather ] && [ "$NOW" -le $((TS + 1800)) ]; then
+	exit 0
+fi
+
+URL="https://api.open-meteo.com/v1/forecast?latitude=$LAT&longitude=$LON&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m&hourly=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=7"
+J=$(timeout 20 busybox wget -qO- "$URL" 2>/dev/null) || exit 1
+[ -n "$J" ] || exit 1
+
+get1() {
+	printf %s "$J" | sed -n "s/.*\"current\":{[^}]*\"$1\":\\([-0-9.]*\\).*/\\1/p" | head -1
+}
+getarr() {
+	printf %s "$J" | sed -n "s/.*\"hourly\":{.*\"$1\":\\[\\([^]]*\\)\\].*/\\1/p" | head -1
+}
+getdarr() {
+	printf %s "$J" | sed -n "s/.*\"daily\":{[^}]*\"$1\":\\[\\([^]]*\\)\\].*/\\1/p" | head -1
+}
+rnd() { printf %s "$1" | cut -d. -f1; }
+icon_of() {
+	case $1 in
+	0) echo sun ;;
+	1|2) echo cloudy ;;
+	*) echo cloud ;;
+	esac
+}
+
+TEMP=$(get1 temperature_2m)
+CODE=$(get1 weather_code)
+HUM=$(get1 relative_humidity_2m)
+WIND=$(get1 wind_speed_10m)
+HI=$(printf %s "$J" | sed -n 's/.*"temperature_2m_max":\[\([-0-9.]*\).*/\1/p' | head -1)
+LO=$(printf %s "$J" | sed -n 's/.*"temperature_2m_min":\[\([-0-9.]*\).*/\1/p' | head -1)
+HT=$(getarr temperature_2m)
+HC=$(getarr weather_code)
+TIMES=$(printf %s "$J" | sed -n 's/.*"hourly":{"time":\[\([^]]*\)\].*/\1/p' | head -1)
+DT=$(printf %s "$J" | sed -n 's/.*"daily":{"time":\[\([^]]*\)\].*/\1/p' | head -1)
+DC=$(getdarr weather_code)
+DMX=$(getdarr temperature_2m_max)
+DMN=$(getdarr temperature_2m_min)
+case $TEMP in ''|*[!0-9.-]*) exit 1 ;; esac
+[ -n "$HT" ] || exit 1
+
+case $CODE in
+0) COND="Nắng" ;;
+1|2) COND="Có mây vài nơi" ;;
+3) COND="Có mây" ;;
+45|48) COND="Sương mù" ;;
+51|53|55) COND="Mưa nhỏ" ;;
+61|63|65|66|67) COND="Mưa" ;;
+71|73|75|77|85|86) COND="Tuyết" ;;
+80|81|82) COND="Mưa rào" ;;
+95|96|99) COND="Dông bão" ;;
+*) COND="Có mây" ;;
+esac
+
+# Hour index comes from the API's own current time (location timezone),
+# so it stays correct whatever the phone's timezone is set to.
+CT=$(printf %s "$J" | sed -n 's/.*"current":{"time":"\([^"]*\)".*/\1/p' | head -1)
+H=$(printf %s "$CT" | cut -dT -f2 | cut -d: -f1 | sed 's/^0//')
+[ -n "$H" ] || H=0
+
+{
+	echo "CITY=$CITY"
+	echo "TEMP=$(rnd "$TEMP")"
+	echo "COND=$COND"
+	echo "ICON=$(icon_of "$CODE")"
+	echo "HI=$(rnd "$HI")"
+	echo "LO=$(rnd "$LO")"
+	case $HUM in ''|*[!0-9.]*) ;; *) echo "HUM=$(rnd "$HUM")" ;; esac
+	case $WIND in ''|*[!0-9.]*) ;; *) echo "WIND=$(rnd "$WIND")" ;; esac
+	i=0
+	while [ $i -lt 5 ]; do
+		n=$((H + i + 1))
+		t=$(printf %s "$HT" | cut -d, -f$n)
+		c=$(printf %s "$HC" | cut -d, -f$n)
+		lab=$(printf %s "$TIMES" | cut -d, -f$n | cut -d'"' -f2 | cut -dT -f2 | cut -d: -f1)
+		[ -n "$t" ] || break
+		echo "HOUR=$lab giờ|$(icon_of "$c")|$(rnd "$t")"
+		i=$((i + 1))
+	done
+	# 7-day forecast for the Weather app: DAY=<date>|<wmo code>|<min>|<max>
+	i=1
+	while [ $i -le 7 ]; do
+		dt=$(printf %s "$DT" | cut -d, -f$i | cut -d'"' -f2)
+		dc=$(printf %s "$DC" | cut -d, -f$i)
+		dmn=$(printf %s "$DMN" | cut -d, -f$i)
+		dmx=$(printf %s "$DMX" | cut -d, -f$i)
+		[ -n "$dt" ] || break
+		echo "DAY=$dt|$dc|$(rnd "$dmn")|$(rnd "$dmx")"
+		i=$((i + 1))
+	done
+} > /opt/state/weather.tmp || exit 1
+mv /opt/state/weather.tmp /opt/state/weather
+date +%s > /opt/state/weather_ts
+echo "weather-sync: $CITY $(rnd "$TEMP")C $COND"
+exit 0

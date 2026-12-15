@@ -1,4 +1,4 @@
-/* qeaf-run: QEAF native ABI v6 runtime for NovaLinux (aarch64).
+/* qeaf-run: QEAF native ABI v6/v7 runtime for NovaLinux (aarch64).
  *
  *   qeaf-run <app-dir>            run an extracted app directory
  *   qeaf-run <file.qeapp|.vqea>   unpack (busybox unzip) and run
@@ -30,8 +30,17 @@
 #include "qen_loader.h"
 
 #define QEAF_EXPORT_MAX 32
+#define QEAF_DEFAULT_TICK_MS 16
 
 static volatile sig_atomic_t g_exit;
+static int g_input_allowed = 1;
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 
 static void on_signal(int sig)
 {
@@ -481,6 +490,25 @@ static int json_root_object(const char *json, const char **start,
     return 0;
 }
 
+/* Returns the manifest abi_version, or 0 when absent/unparseable. The runtime
+ * still validates the module header; this catches a manifest/module mismatch
+ * before create() is called. */
+static int manifest_abi_version(const char *dir)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/manifest.json", dir);
+    char *json = read_whole_text(path, NULL);
+    if (json == NULL) return 0;
+    const char *start = NULL, *end = NULL;
+    int abi = 0;
+    if (json_root_object(json, &start, &end) == 0) {
+        const char *v = json_value_in(start, end, "abi_version");
+        if (v != NULL) abi = (int)strtol(v, NULL, 10);
+    }
+    free(json);
+    return abi;
+}
+
 static const char *json_value(const char *json, const char *key)
 {
     char needle[64];
@@ -762,6 +790,7 @@ static int to_canvas_y(int ly)
 typedef void *(*create_fn)(const qeaf_app_api_v2 *api);
 typedef int (*life_fn)(void *handle);
 typedef void (*destroy_fn)(void *handle);
+typedef int (*tick_fn)(void *handle, uint64_t now_ms, uint32_t dt_ms);
 
 struct input_ctx {
     void *handle;
@@ -772,7 +801,7 @@ struct input_ctx {
 static void emit_event(struct input_ctx *ctx, uint32_t type, uint32_t code,
                        int x, int y, uint32_t pressed)
 {
-    if (ctx->on_input == NULL) return;
+    if (ctx->on_input == NULL || !g_input_allowed) return;
     qeaf_input_event_t ev;
     ev.type = type;
     ev.code = code;
@@ -892,6 +921,7 @@ static int run_app(const char *dir)
         return 3;
     }
     uint32_t granted = qeaf_host_permissions(dir);
+    g_input_allowed = (granted & QEAF_PERM_INPUT_RECEIVE) != 0u;
     int landscape = manifest_landscape(dir);
     qeaf_host_init(dir, granted);
     if (landscape) qeaf_host_set_canvas(QEAF_LANDSCAPE_W, QEAF_LANDSCAPE_H);
@@ -908,11 +938,21 @@ static int run_app(const char *dir)
     fprintf(stderr, "qeaf-run: abi=%u code=%zu exports=%d\n",
             mod.abi_version, mod.code_size, mod.export_count);
 
+    int manifest_abi = manifest_abi_version(dir);
+    if (manifest_abi != 0 && manifest_abi != (int)mod.abi_version) {
+        fprintf(stderr, "qeaf-run: manifest abi=%d does not match module abi=%u\n",
+                manifest_abi, mod.abi_version);
+        qen_unload(&mod);
+        return 3;
+    }
+
     create_fn create = (create_fn)qen_export(&mod, "create");
     life_fn start = (life_fn)qen_export(&mod, "start");
     life_fn stop = (life_fn)qen_export(&mod, "stop");
     destroy_fn destroy = (destroy_fn)qen_export(&mod, "destroy");
     input_cb_fn on_input = (input_cb_fn)qen_export(&mod, "on_input");
+    tick_fn on_tick = mod.abi_version >= 7
+                          ? (tick_fn)qen_export(&mod, "on_tick") : NULL;
     if (create == NULL || start == NULL || destroy == NULL) {
         fprintf(stderr, "qeaf-run: module misses create/start/destroy\n");
         qen_unload(&mod);
@@ -936,7 +976,9 @@ static int run_app(const char *dir)
         }
     }
 
-    const qeaf_app_api_v6 *api = qeaf_host_api();
+    const void *api = mod.abi_version >= 7
+                          ? (const void *)qeaf_host_api_v7()
+                          : (const void *)qeaf_host_api_v6();
     void *handle = create((const qeaf_app_api_v2 *)api);
     if (handle == NULL) {
         fprintf(stderr, "qeaf-run: create() returned NULL\n");
@@ -950,6 +992,27 @@ static int run_app(const char *dir)
     int started = start(handle);
     fprintf(stderr, "qeaf-run: start() = %d\n", started);
     inject_test_touches(handle, on_input);
+
+    /* Deterministic headless timer exercise. Each test tick uses a synthetic
+     * monotonic stamp so v7 apps can be snapshotted without wall-clock waits. */
+    const char *test_ticks = getenv("QEAF_TEST_TICKS");
+    if (on_tick != NULL && test_ticks != NULL && test_ticks[0] != 0) {
+        int count = atoi(test_ticks);
+        int tick_ms = QEAF_DEFAULT_TICK_MS;
+        const char *tick_env = getenv("QEAF_TICK_MS");
+        if (tick_env != NULL && atoi(tick_env) > 0) tick_ms = atoi(tick_env);
+        if (tick_ms < 1) tick_ms = 1;
+        if (tick_ms > 999) tick_ms = 999;
+        uint64_t base = monotonic_ms();
+        if (count > 0) {
+            for (int i = 0; i < count; i++) {
+                (void)on_tick(handle, base + (uint64_t)(i + 1) * (uint64_t)tick_ms,
+                              (uint32_t)tick_ms);
+            }
+        }
+        fprintf(stderr, "qeaf-run: test ticks=%d dt=%d\n", count, tick_ms);
+    }
+
     qeaf_host_present();
 
     const char *snap = getenv("QEAF_SNAPSHOT");
@@ -965,6 +1028,12 @@ static int run_app(const char *dir)
     } else {
         struct input_ctx ctx = { handle, on_input, 0 };
         int last_min = -1;
+        uint64_t last_tick = monotonic_ms();
+        int tick_ms = QEAF_DEFAULT_TICK_MS;
+        const char *tick_env = getenv("QEAF_TICK_MS");
+        if (tick_env != NULL && atoi(tick_env) > 0) tick_ms = atoi(tick_env);
+        if (tick_ms < 1) tick_ms = 1;
+        if (tick_ms > 999) tick_ms = 999;
         input_open();
         while (!g_exit) {
             fd_set rf;
@@ -974,16 +1043,36 @@ static int run_app(const char *dir)
                 FD_SET(g_fd[i], &rf);
                 if (g_fd[i] > maxfd) maxfd = g_fd[i];
             }
-            struct timeval tv = { 0, 250 * 1000 };
-            int rc = maxfd >= 0 ? select(maxfd + 1, &rf, NULL, NULL, &tv) : 0;
+            struct timeval tv = { 0, (on_tick != NULL ? tick_ms : 250) * 1000 };
+            int rc;
+            if (maxfd >= 0)
+                rc = select(maxfd + 1, &rf, NULL, NULL, &tv);
+            else
+                /* No evdev nodes: still sleep, or the loop would busy-spin. */
+                rc = select(0, NULL, NULL, NULL, &tv);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                usleep(1000);
+                continue;
+            }
             if (rc > 0) {
                 for (int i = 0; i < g_ndev; i++)
                     if (FD_ISSET(g_fd[i], &rf)) handle_events(&ctx, g_fd[i]);
             }
-            time_t now = time(NULL);
+
+            uint64_t now = monotonic_ms();
+            if (on_tick != NULL && now - last_tick >= (uint64_t)tick_ms) {
+                uint64_t delta = now - last_tick;
+                if (delta > 100) delta = 100;
+                (void)on_tick(handle, now, (uint32_t)delta);
+                last_tick = now;
+            }
+
+            time_t wall = time(NULL);
             struct tm tm;
-            localtime_r(&now, &tm);
-            if (ctx.dirty || tm.tm_min != last_min) {
+            localtime_r(&wall, &tm);
+            int dirty = ctx.dirty || qeaf_host_take_dirty();
+            if (dirty || tm.tm_min != last_min) {
                 ctx.dirty = 0;
                 last_min = tm.tm_min;
                 qeaf_host_present();

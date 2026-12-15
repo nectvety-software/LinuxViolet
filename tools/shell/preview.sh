@@ -8,7 +8,7 @@ VQG=$ROOT/tools/vqgraphies
 rm -rf "$B"
 mkdir -p "$B" "$ROOT/out/vqg-demo"
 CC="gcc -std=gnu99 -O2 -Wall -Wextra -Wno-unused-parameter"
-INC="-I$VQG/include -I$VQG/engine -I$VQG -I$ROOT/tools/shell -I$ROOT/tools/shell-vq -I$ROOT/tools"
+INC="-I$VQG/include -I$VQG/engine -I$VQG -I$ROOT/tools/shell -I$ROOT/tools/shell-vq -I$ROOT/tools -I$ROOT/tools/ui-kit"
 FONT="-DNOVA_FONT_FILE=\"$ROOT/tools/ui-kit/fonts/Roboto-wd75.ttf\""
 IFONT="-DNOVA_ICON_FONT_FILE=\"$ROOT/tools/ui-kit/fonts/MaterialIcons-Regular.ttf\""
 WALL="-DNOVA_WALLPAPER_FILE=\"$ROOT/tools/ui-kit/wallpapers/nova.jpg\""
@@ -18,7 +18,7 @@ done
 for s in vqe vqe_draw vqe_font vqe_display vqe_path; do
     $CC $INC -c "$VQG/engine/$s.c" -o "$B/$s.o"
 done
-for s in nova-shell-vq screens_home screens_system screens_chrome shell_core shell_icons; do
+for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe folders shell_core shell_icons; do
     src="$ROOT/tools/shell-vq/$s.c"
     [ -f "$src" ] || src="$ROOT/tools/shell/$s.c"
     $CC $INC -DNOVA_SHELL_HOST $FONT $IFONT $WALL -c "$src" -o "$B/$s.o"

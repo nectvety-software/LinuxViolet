@@ -21,6 +21,8 @@ static const struct {
     { "calc",      0xEA5F },   /* calculate */
     { "weather",   0xE430 },   /* wb_sunny */
     { "sun",       0xE430 },   /* wb_sunny */
+    { "cloudy",    0xE42D },   /* wb_cloudy */
+    { "cloud",     0xE2BD },   /* cloud */
     { "volume",    0xE050 },   /* volume_up */
     { "cast",      0xE307 },   /* cast */
     { "apps",      0xE5C3 },   /* apps */

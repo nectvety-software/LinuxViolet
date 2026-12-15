@@ -97,6 +97,9 @@ int vui_dark(void) { return nv_theme_is_dark(); }
 int vui_pinch_dist2(void) { return nv_pinch_dist2(); }
 int vui_pinch_base_dist2(void) { return nv_pinch_base_dist2(); }
 
+/* ---- suspend/resume helpers (nova-ui.c) ---- */
+void vui_drain(void) { nv_drain_input(); }
+
 /* ---- system volume overlay (nova-ui.c) ---- */
 int vui_volume_level(void) { return nv_volume_level(); }
 int vui_volume_step(int delta) { return nv_volume_step(delta); }
@@ -105,6 +108,7 @@ int vui_volume_tick(void) { return nv_volume_tick(); }
 int vui_volume_holding(void) { return nv_volume_holding(); }
 int vui_volume_active(void) { return nv_volume_active(); }
 void vui_volume_draw(void) { nv_volume_draw(); }
+void vui_volume_expand(void) { nv_volume_expand(); }
 
 /* OS theme colours for menus that should match the system UI. */
 void vui_os_palette(uint32_t *out)

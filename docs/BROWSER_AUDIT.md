@@ -71,7 +71,7 @@ screen=overlay5 ... engine=ok                                     # overlay Cài
 | 27 | DevTools / developer mode | Not Implemented | — | CDP 9222 chỉ mở localhost, không có UI bật/tắt |
 | 28 | Sandbox / site isolation đầy đủ | Blocked | — | Thiết bị root; Chromium `--no-sandbox`. Không thể coi là sandbox thật |
 | 29 | GPU acceleration | Blocked | — | Chạy `--disable-gpu`; compositor CPU/SwiftShader |
-| 30 | Media (video/DRM/codec) | Not Implemented / chưa kiểm chứng | — | Chưa test; bản Alpine có thể thiếu codec |
+| 30 | Media (video/DRM/codec) | Partially Implemented | Có (360p, 15/12/2026) | YouTube `m.youtube.com/watch?v=jNQXAC9IVRw`: `readyState=4`, `currentTime` tăng, `640x360`, `paused=false`; ALSA PCM `RUNNING`; hai frame PPM khác hash. 1080p/DRM/Widevine chưa có; software decode + screencast |
 | 31 | Benchmark hiệu năng | Not Implemented | — | Không đo chính thức RAM/CPU/FPS |
 
 ## 3. Bảo mật và an toàn

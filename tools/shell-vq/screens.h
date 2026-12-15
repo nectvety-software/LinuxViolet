@@ -2,6 +2,7 @@
 #define SHELL_VQ_SCREENS_H
 
 #include "shell_vq.h"
+#include "nova-kb.h"
 
 enum {
     A_THEME = 1, A_ROTATE, A_TORCH, A_CAMERA, A_LOCK,
@@ -11,7 +12,13 @@ enum {
     A_HOME_SETTINGS, A_HOME_GRID, A_HOME_LOCKLAYOUT, A_HOME_DTAP, A_HOME_LOCKON,
     A_REC_MEM, A_DT_SETTINGS, A_DEV_SETTINGS, A_DT_AUTO, A_DT_TZ, A_DT_24H,
     A_DT_DUAL, A_DT_DAY, A_DT_HOUR, A_DT_MIN, A_CLEAR_ALL, A_BT_SCREEN,
-    A_BT_SCAN, A_APPS_OPEN, A_ACC_HAPTIC, A_ACC_LONG, A_ACC_SCREEN, A_DEV_BASE,
+    A_BT_SCAN, A_APPS_OPEN, A_ACC_HAPTIC, A_ACC_LONG, A_ACC_SCREEN,
+    /* Home widget taps. These must stay below A_DEV_BASE: the range checks
+     * for dev/Bluetooth/timezone/widget-picker actions in vq_action() would
+     * otherwise hijack them (they previously landed inside the timezone
+     * range, so tapping a widget changed the timezone instead). */
+    A_WEATHER_REFRESH, A_CALENDAR_OPEN, A_FOLDER_WIDGET,
+    A_DEV_BASE,
     A_BTDEV_BASE, A_TZ_BASE, A_WIDGET_BASE
 };
 
@@ -95,12 +102,26 @@ void vq_app_tap(vqe_node_t *n, void *u);
 void vq_close_recent(vqe_node_t *n, void *u);
 void vq_close_job(vqe_node_t *n, void *u);
 
+/* Shared OS keyboard (VQE rendering of nova-kb.c): one keyboard for every
+ * shell screen. Geometry comes from the caller's kb_geo (kb_layout() for
+ * bottom-docked keyboards, a hand-built geo for the Wi-Fi sheet); key data
+ * comes from kb_rows(). tap_fn, when given, gets (row << 4) | idx per key. */
+void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
+                    int shift, void (*tap_fn)(vqe_node_t *, void *));
+
 /* long-press context menu / dialogs on top of the sheet */
 vqe_node_t *vq_root(void);
+void vq_usb_open_sheet(void);
+void vq_usb_open_rsa(void);
+int  vq_usb_tap(int x, int y);
+extern int vq_usb_sheet_open;
+extern int vq_usb_rsa_open;
 void vq_home_long(int x, int y);
 void vq_shell_overlays(vqe_node_t *root);
 int  vq_icon_at(int x, int y);
 void vq_ctx_open_at(int ai, int x, int y);
+int  vq_folder_at(int x, int y);
+void vq_ctx_folder_open(int fi, int x, int y);
 void vq_ctx_empty_open(int x, int y);
 void vq_wall_cycle(void);
 extern int vq_ctx_open;
@@ -124,6 +145,9 @@ vqe_node_t *vq_build_folder(vqe_node_t *root);
 void vq_folder_pin_key(int ch);
 void vq_folder_pin_back(void);
 int  vq_folder_pin_active(void);
+void vq_folder_begin_rename(int fi);
+void vq_folder_begin_setpin(int fi);
+void vq_folder_clear_name(void);
 
 /* home icon drag and drop */
 extern int home_drag_ai;

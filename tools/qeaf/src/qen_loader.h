@@ -6,8 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* qenlink exports every global code symbol; a multi-file app can easily
- * pass the old 64-symbol ceiling (code editor: 94). */
+/* qenlink exports only lifecycle names (create/start/pause/resume/stop/
+ * destroy/on_input/on_tick); the loader still caps the table defensively. */
 #define QEN_MAX_EXPORTS 256
 #define QEN_NAME_MAX 48
 

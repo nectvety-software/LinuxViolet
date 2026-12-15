@@ -127,7 +127,7 @@ def main():
               "second OpenSession rejected")
 
         data = s.xfer(GET_STORAGE_IDS)[0]
-        check(struct.unpack("<I", data[3][:4])[0] == STORAGE,
+        check(struct.unpack("<II", data[3][:8]) == (1, STORAGE),
               "GetStorageIDs returns the storage")
         data, resp = s.xfer(GET_STORAGE_INFO, STORAGE)
         check(resp[1] == 0x2001 and len(data[3]) > 20, "GetStorageInfo OK")

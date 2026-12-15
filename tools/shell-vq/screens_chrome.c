@@ -38,7 +38,7 @@ unsigned vq_tint(const char *name){
     static const struct { const char *key; unsigned rgb; } M[] = {
         { "phone", 0x30D158 }, { "message", 0x0A84FF }, { "browser", 0x30B0C7 },
         { "chrome", 0xFF453A }, { "mail", 0x0A84FF }, { "music", 0xFF375F },
-        { "video", 0xFF453A }, { "record", 0xFF453A }, { "camera", 0x8E8E93 },
+        { "video", 0xFF453A }, { "youtube", 0xFF453A }, { "record", 0xFF453A }, { "camera", 0x8E8E93 },
         { "setting", 0x8E8E93 }, { "about", 0x8E8E93 }, { "photo", 0xFF9F0A },
         { "gallery", 0xFF9F0A }, { "weather", 0x0A84FF }, { "note", 0xFFD60A },
         { "radio", 0xFF9F0A }, { "map", 0x30D158 }, { "store", 0x0A84FF },
@@ -217,6 +217,7 @@ void vq_app_tap(vqe_node_t *n, void *u)
 
 int vq_ctx_open, vq_ctx_ai, vq_ctx_x, vq_ctx_y;
 static int vq_ctx_empty;      /* long press on empty home space */
+static int vq_ctx_fi = -1;    /* folder of the open menu, -1 = none */
 static int vq_dlg;                /* 0 none, 1 info, 2 uninstall confirm */
 static char vq_dlg_title[64];
 static char vq_dlg_msg[384];
@@ -268,6 +269,35 @@ static void ctx_uninstall(void *u)
     shell_dirty = 1;
 }
 
+static void ctx_folder_rename(void *u)
+{
+    (void)u;
+    int fi = vq_ctx_fi;
+    vq_ctx_open = 0;
+    vq_ctx_fi = -1;
+    vq_folder_begin_rename(fi);
+}
+
+static void ctx_folder_pin(void *u)
+{
+    (void)u;
+    int fi = vq_ctx_fi;
+    vq_ctx_open = 0;
+    vq_ctx_fi = -1;
+    vq_folder_begin_setpin(fi);
+}
+
+static void ctx_folder_dissolve(void *u)
+{
+    (void)u;
+    int fi = vq_ctx_fi;
+    vq_ctx_open = 0;
+    vq_ctx_fi = -1;
+    if(fi >= 0 && vq_folder_dissolve(fi) == 0)
+        shell_toast("Đã giải tán thư mục");
+    shell_dirty = 1;
+}
+
 /* Long press on an app icon: remember it and open the menu. */
 int vq_icon_at(int x, int y)
 {
@@ -285,7 +315,34 @@ void vq_ctx_open_at(int ai, int x, int y)
     if(ai < 0 || ai >= napps || vq_dlg)
         return;
     vq_ctx_empty = 0;
+    vq_ctx_fi = -1;
     vq_ctx_ai = ai;
+    vq_ctx_x = x;
+    vq_ctx_y = y;
+    vq_ctx_open = 1;
+    shell_vibrate(14);
+    shell_dirty = 1;
+}
+
+/* Folder tile under a point (long-press menu), -1 = none. */
+int vq_folder_at(int x, int y)
+{
+    vqe_node_t *n = vq_root() ? vqe_node_hit(vq_root(), x, y) : NULL;
+    while(n && n->on_tap != vq_folder_tap)
+        n = n->parent;
+    if(!n)
+        return -1;
+    int fi = (int)(intptr_t)n->user;
+    return (fi >= 0 && fi < vq_folder_count()) ? fi : -1;
+}
+
+void vq_ctx_folder_open(int fi, int x, int y)
+{
+    if(fi < 0 || fi >= vq_folder_count() || vq_dlg)
+        return;
+    vq_ctx_empty = 0;
+    vq_ctx_ai = -1;
+    vq_ctx_fi = fi;
     vq_ctx_x = x;
     vq_ctx_y = y;
     vq_ctx_open = 1;
@@ -297,6 +354,11 @@ void vq_home_long(int x, int y)
 {
     if(shell_screen != S_HOME && shell_screen != S_APPS)
         return;
+    int fi = vq_folder_at(x, y);
+    if(fi >= 0 && shell_screen == S_HOME) {
+        vq_ctx_folder_open(fi, x, y);
+        return;
+    }
     int ai = vq_icon_at(x, y);
     if(ai < 0 && shell_screen == S_HOME)
         vq_ctx_empty_open(x, y);
@@ -308,6 +370,7 @@ void vq_home_long(int x, int y)
 void vq_ctx_empty_open(int x, int y)
 {
     vq_ctx_empty = 1;
+    vq_ctx_fi = -1;
     vq_ctx_ai = -1;
     vq_ctx_x = x;
     vq_ctx_y = y;
@@ -350,11 +413,275 @@ static void ctx_wallpaper(void *u)
     shell_dirty = 1;
 }
 
-/* Added on top of the rebuilt sheet: context menu or dialog. */
+
+/* ---------- USB mode sheet + debugging prompt ----------
+ * Shown when a USB cable is plugged in (edge detected in the main loop):
+ * charge / MTP / PTP / USB debugging (SSH) / open the file manager.
+ * Choosing debugging goes through the trust prompt first (the phone's SSH
+ * identity code); the choice is applied by /usr/bin/usb-mode. */
+int vq_usb_sheet_open;
+int vq_usb_rsa_open;
+static int vq_usb_always = 1;
+
+enum { USB_OPT_CHARGE, USB_OPT_MTP, USB_OPT_PTP, USB_OPT_DEBUG, USB_OPT_FILES, USB_OPT_N };
+
+static int usb_current_mode(void)
+{
+    char m[32] = "";
+    nv_read_str("/opt/state/usb_mode", m, sizeof(m));
+    if(!strcmp(m, "charge")) return USB_OPT_CHARGE;
+    if(!strcmp(m, "mtp")) return USB_OPT_MTP;
+    if(!strcmp(m, "ptp")) return USB_OPT_PTP;
+    return USB_OPT_DEBUG;   /* tether/debug or unset (boot default) */
+}
+
+static void usb_apply(const char *mode)
+{
+    char cmd[160];
+    snprintf(cmd, sizeof(cmd), "sh /usr/bin/usb-mode %s >/tmp/usb-mode-sheet.log 2>&1 &",
+             mode);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+static void usb_sheet_geo(int *y0, int *row_h)
+{
+    *row_h = SDP(56);
+    *y0 = SH() - SDP(64 + 12 + 52 + 24) - USB_OPT_N * *row_h;
+}
+
+static void usb_draw_sheet(vqe_node_t *root)
+{
+    const shell_pal_t *P = pal();
+    static const char *labels[USB_OPT_N] = {
+        "Sạc thiết bị này", "Truyền tệp (MTP)", "Truyền ảnh (PTP)",
+        "Gỡ lỗi USB (SSH)", "Mở trình quản lý tệp",
+    };
+    int rh, y0;
+    usb_sheet_geo(&y0, &rh);
+    vq_fill(root, 0, 0, SW(), SH(), C(0x000000), 110, 0);
+    vq_fill(root, 0, y0, SW(), SH() - y0, P->card, 255, SDP(28));
+    vq_fill(root, 0, y0 + SDP(28), SW(), SH() - y0 - SDP(28), P->card, 255, 0);
+    vqe_node_t *t = vq_lab(root, "Sử dụng USB để", SDP(20), P->ink, VQE_TEXT_CENTER);
+    vq_text_in(t, 0, y0 + SDP(14), SW(), SDP(34), VQE_TEXT_CENTER);
+    int cur = usb_current_mode();
+    int ry = y0 + SDP(64);
+    for(int i = 0; i < USB_OPT_N; i++, ry += rh) {
+        int sel = (i == cur);
+        if(sel) {
+            vqe_node_t *ch = vq_lab(root, ">", SDP(20), P->accent, VQE_TEXT_LEFT);
+            vq_text_in(ch, SDP(18), ry, SDP(24), rh, VQE_TEXT_LEFT);
+        }
+        vqe_node_t *l = vq_lab(root, labels[i], SDP(17),
+                               sel ? P->accent : P->ink, VQE_TEXT_LEFT);
+        vq_text_in(l, SDP(48), ry, SW() - SDP(64), rh, VQE_TEXT_LEFT);
+    }
+    int by = ry + SDP(12);
+    vq_fill(root, SDP(24), by, SW() - 2 * SDP(24), SDP(52), P->sheet, 255, SDP(26));
+    vqe_node_t *b = vq_lab(root, "Huỷ", SDP(17), P->ink2, VQE_TEXT_CENTER);
+    vq_text_in(b, SDP(24), by, SW() - 2 * SDP(24), SDP(52), VQE_TEXT_CENTER);
+}
+
+static char usb_fp[160];
+static const char *usb_fingerprint(void)
+{
+    if(usb_fp[0])
+        return usb_fp;
+    char hex[80] = "";
+    FILE *f = popen("sha256sum /etc/machine-id 2>/dev/null", "r");
+    if(f) {
+        if(fgets(hex, sizeof(hex), f)) {
+            char *sp = strchr(hex, ' ');
+            if(sp) *sp = 0;
+        }
+        fclose(f);
+    }
+    if(!hex[0])
+        snprintf(hex, sizeof(hex), "%s",
+                 "????????????????????????????????????????????????????????????????");
+    int o = 0;
+    for(int i = 0; hex[2 * i] && hex[2 * i + 1] && o < (int)sizeof(usb_fp) - 4; i++) {
+        usb_fp[o++] = (char)toupper((unsigned char)hex[2 * i]);
+        usb_fp[o++] = (char)toupper((unsigned char)hex[2 * i + 1]);
+        usb_fp[o++] = ':';
+    }
+    if(o) usb_fp[o - 1] = 0;
+    return usb_fp;
+}
+
+static void usb_rsa_geo(int *x, int *y, int *w, int *h)
+{
+    *w = SW() - 2 * SDP(24);
+    *h = SDP(330);
+    *x = SDP(24);
+    *y = (SH() - *h) / 2;
+}
+
+static void usb_draw_rsa(vqe_node_t *root)
+{
+    const shell_pal_t *P = pal();
+    vq_fill(root, 0, 0, SW(), SH(), C(0x000000), 110, 0);
+    int x, y, w, h;
+    usb_rsa_geo(&x, &y, &w, &h);
+    vq_fill(root, x, y, w, h, P->card, 255, SDP(28));
+    vqe_node_t *t = vq_lab(root, "Cho phép gỡ lỗi USB?", SDP(18), P->ink,
+                           VQE_TEXT_CENTER);
+    vq_text_in(t, x, y + SDP(18), w, SDP(30), VQE_TEXT_CENTER);
+    vqe_node_t *b1 = vq_lab(root, "Mã xác thực kết nối SSH của thiết bị này là:",
+                            SDP(15), P->ink2, VQE_TEXT_LEFT);
+    vq_text_in(b1, x + SDP(24), y + SDP(62), w - SDP(48), SDP(24), VQE_TEXT_LEFT);
+    const char *fp = usb_fingerprint();
+    char l1[40], l2[40], l3[48];
+    snprintf(l1, sizeof(l1), "%.31s", fp);
+    snprintf(l2, sizeof(l2), "%.31s", fp + (strlen(fp) > 31 ? 31 : 0));
+    snprintf(l3, sizeof(l3), "%s", fp + (strlen(fp) > 62 ? 62 : 0));
+    vqe_node_t *f1 = vq_lab(root, l1, SDP(15), P->ink, VQE_TEXT_LEFT);
+    vq_text_in(f1, x + SDP(24), y + SDP(92), w - SDP(48), SDP(24), VQE_TEXT_LEFT);
+    if(l2[0]) {
+        vqe_node_t *f2 = vq_lab(root, l2, SDP(15), P->ink, VQE_TEXT_LEFT);
+        vq_text_in(f2, x + SDP(24), y + SDP(116), w - SDP(48), SDP(24),
+                   VQE_TEXT_LEFT);
+    }
+    if(l3[0]) {
+        vqe_node_t *f3 = vq_lab(root, l3, SDP(15), P->ink, VQE_TEXT_LEFT);
+        vq_text_in(f3, x + SDP(24), y + SDP(140), w - SDP(48), SDP(24),
+                   VQE_TEXT_LEFT);
+    }
+    /* always-trust checkbox */
+    int cy = y + SDP(176);
+    int cr = SDP(13);
+    if(vq_usb_always) {
+        vq_fill(root, x + SDP(24), cy, 2 * cr, 2 * cr, P->accent, 255, cr);
+        vq_fill(root, x + SDP(24) + cr - SDP(4), cy + cr - SDP(4), SDP(8), SDP(8),
+                C(0xFFFFFF), 255, SDP(2));
+    } else {
+        vq_fill(root, x + SDP(24), cy, 2 * cr, 2 * cr, P->card, 255, cr);
+    }
+    vqe_node_t *al = vq_lab(root, "Luôn cho phép từ máy tính này", SDP(15),
+                            P->ink2, VQE_TEXT_LEFT);
+    vq_text_in(al, x + SDP(24) + 2 * cr + SDP(12), cy - SDP(4),
+               w - SDP(72) - 2 * cr, SDP(36), VQE_TEXT_LEFT);
+    /* buttons */
+    int by = y + h - SDP(48) - SDP(20);
+    int bw = (w - SDP(48) - SDP(12)) / 2;
+    vq_fill(root, x + SDP(24), by, bw, SDP(48), P->sheet, 255, SDP(24));
+    vqe_node_t *c = vq_lab(root, "Huỷ", SDP(16), P->ink, VQE_TEXT_CENTER);
+    vq_text_in(c, x + SDP(24), by, bw, SDP(48), VQE_TEXT_CENTER);
+    vq_fill(root, x + SDP(36) + bw, by, bw, SDP(48), P->accent, 255, SDP(24));
+    vqe_node_t *ok = vq_lab(root, "OK", SDP(16), P->on_accent, VQE_TEXT_CENTER);
+    vq_text_in(ok, x + SDP(36) + bw, by, bw, SDP(48), VQE_TEXT_CENTER);
+}
+
+void vq_usb_open_sheet(void)
+{
+    vq_ctx_open = 0;
+    vq_usb_rsa_open = 0;
+    vq_usb_sheet_open = 1;
+    shell_dirty = 1;
+}
+
+void vq_usb_open_rsa(void)
+{
+    vq_ctx_open = 0;
+    vq_usb_sheet_open = 0;
+    vq_usb_always = 1;
+    vq_usb_rsa_open = 1;
+    shell_dirty = 1;
+}
+
+static int usb_in(int x, int y, int rx, int ry, int rw, int rh)
+{
+    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+/* Returns 1 when the tap was consumed by the USB sheet/prompt. */
+int vq_usb_tap(int x, int y)
+{
+    if(vq_usb_rsa_open) {
+        int cx, cy, cw, chh;
+        usb_rsa_geo(&cx, &cy, &cw, &chh);
+        int by = cy + chh - SDP(48) - SDP(20);
+        int bw = (cw - SDP(48) - SDP(12)) / 2;
+        int chk_y = cy + SDP(176);
+        if(usb_in(x, y, cx + SDP(12), chk_y - SDP(8), cw - SDP(24), SDP(44))) {
+            vq_usb_always = !vq_usb_always;
+        } else if(usb_in(x, y, cx + SDP(36) + bw, by, bw, SDP(48))) {
+            if(vq_usb_always) {
+                FILE *f = fopen("/opt/state/usb_debug_trusted", "w");
+                if(f) { fprintf(f, "1\n"); fclose(f); }
+            }
+            usb_apply("debug");
+            vq_usb_rsa_open = 0;
+        } else {
+            vq_usb_rsa_open = 0;
+        }
+        shell_dirty = 1;
+        return 1;
+    }
+    if(!vq_usb_sheet_open)
+        return 0;
+    int rh, y0;
+    usb_sheet_geo(&y0, &rh);
+    if(y < y0) {
+        vq_usb_sheet_open = 0;
+        shell_dirty = 1;
+        return 1;
+    }
+    int ry = y0 + SDP(64);
+    for(int i = 0; i < USB_OPT_N; i++, ry += rh) {
+        if(!usb_in(x, y, 0, ry, SW(), rh))
+            continue;
+        vq_usb_sheet_open = 0;
+        switch(i) {
+        case USB_OPT_CHARGE:
+            usb_apply("charge");
+            shell_toast("USB: sạc");
+            break;
+        case USB_OPT_MTP:
+            usb_apply("mtp");
+            shell_toast("USB: truyền tệp (MTP)");
+            break;
+        case USB_OPT_PTP:
+            usb_apply("ptp");
+            shell_toast("USB: truyền ảnh (PTP)");
+            break;
+        case USB_OPT_DEBUG:
+            if(access("/opt/state/usb_debug_trusted", F_OK) == 0) {
+                usb_apply("debug");
+                shell_toast("USB: gỡ lỗi (SSH)");
+            } else {
+                vq_usb_always = 1;
+                vq_usb_rsa_open = 1;
+            }
+            break;
+        case USB_OPT_FILES:
+            pending_launch = app_find("files");
+            if(pending_launch < 0)
+                shell_toast("Chưa có trình quản lý tệp");
+            break;
+        }
+        shell_dirty = 1;
+        return 1;
+    }
+    int by = ry + SDP(12);
+    if(usb_in(x, y, SDP(24), by, SW() - 2 * SDP(24), SDP(52)))
+        vq_usb_sheet_open = 0;
+    shell_dirty = 1;
+    return 1;
+}
+
+/* Added on top of the rebuilt sheet: context menu, dialog, USB sheet. */
 void vq_shell_overlays(vqe_node_t *root)
 {
     if(!root)
         return;
+    if(vq_usb_sheet_open || vq_usb_rsa_open) {
+        if(vq_usb_sheet_open)
+            usb_draw_sheet(root);
+        else
+            usb_draw_rsa(root);
+        return;
+    }
     if(!vq_ctx_open && !vq_dlg)
         return;
     /* QEAF widgets are sized for a 390-unit reference design; the shell runs
@@ -366,6 +693,14 @@ void vq_shell_overlays(vqe_node_t *root)
         qeaf_context_item(&m, "Tùy chỉnh", QEAF_TONE_NEUTRAL, ctx_customize, NULL);
         qeaf_context_item(&m, "Sửa trang", QEAF_TONE_NEUTRAL, ctx_editpage, NULL);
         qeaf_context_item(&m, "Sửa hình nền", QEAF_TONE_NEUTRAL, ctx_wallpaper, NULL);
+    } else if(vq_ctx_open && vq_ctx_fi >= 0 && vq_ctx_fi < vq_folder_count()) {
+        qeaf_context_menu_t m = qeaf_context_menu(root, vq_ctx_x, vq_ctx_y);
+        qeaf_context_item(&m, "Đổi tên", QEAF_TONE_NEUTRAL, ctx_folder_rename, NULL);
+        qeaf_context_item(&m,
+                          vq_folder_locked(vq_ctx_fi) ? "Bỏ mật khẩu" : "Đặt mật khẩu",
+                          QEAF_TONE_NEUTRAL, ctx_folder_pin, NULL);
+        qeaf_context_item(&m, "Giải tán thư mục", QEAF_TONE_NEGATIVE,
+                          ctx_folder_dissolve, NULL);
     } else if(vq_ctx_open && vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
         struct sapp *a = &apps[vq_ctx_ai];
         qeaf_context_menu_t m = qeaf_context_menu(root, vq_ctx_x, vq_ctx_y);
@@ -456,6 +791,28 @@ void vq_action(vqe_node_t *n, void *u)
         break;
     case A_RECENTS:
         shell_screen = S_RECENTS;
+        shell_dirty = 1;
+        break;
+    case A_FOLDER_WIDGET:
+        if(vq_folder_count() <= 0)
+            shell_toast("Nhấn giữ một biểu tượng rồi kéo lên biểu tượng khác để tạo thùng chứa");
+        else
+            vq_folder_tap(NULL, (void *)(intptr_t)0);
+        shell_dirty = 1;
+        break;
+    case A_WEATHER_REFRESH: {
+        /* Tapping the weather widget opens the Weather app; refreshing
+         * happens there (and automatically after Wi-Fi connects). */
+        pending_launch = app_find("weather");
+        if(pending_launch < 0)
+            shell_toast("Chưa có ứng dụng Thời tiết");
+        shell_dirty = 1;
+        break;
+    }
+    case A_CALENDAR_OPEN:
+        pending_launch = app_find("calendar");
+        if(pending_launch < 0)
+            shell_toast("Chưa có ứng dụng Lịch");
         shell_dirty = 1;
         break;
     case A_CLEAR_ALL: {
@@ -856,6 +1213,77 @@ void vq_toast(vqe_node_t *root)
     vq_text_in(t, SDP(60), SH() - SDP(150), w, h, VQE_TEXT_CENTER);
 }
 
+/* ---------- shared OS keyboard ----------
+ * One keyboard for the whole shell: key data and geometry come from
+ * nova-kb.c (kb_rows/kb_key_box - the same source kb_hit() uses in the
+ * launcher and the browser); only the painting is VQE nodes here. The
+ * folder rename/PIN screens pass tap_fn = NULL and keep using the global
+ * kb_hit() handler; the Wi-Fi sheet passes its tap handler instead. */
+void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
+                    int shift, void (*tap_fn)(vqe_node_t *, void *))
+{
+    const shell_pal_t *P = pal();
+    vq_fill(root, 0, g->y, SW(), g->h,
+            shell_theme_dark ? C(0x111318) : C(0xE9ECF0), 255, 0);
+    for(int r = 0; r < 4; r++) {
+        const struct kb_row *row = &kb_rows(page)[r];
+        for(int i = 0; i < row->n; i++) {
+            const struct kb_key *k = &row->keys[i];
+            int x, y, w, h;
+            kb_key_box(g, page, r, i, &x, &y, &w, &h);
+            vqe_color_t bg =
+                k->code == K_ENTER ? P->accent :
+                k->code == K_SHIFT && shift ? P->accent :
+                k->code == K_CHAR ? (shell_theme_dark ? C(0x23272F)
+                                                      : C(0xFFFFFF))
+                                  : (shell_theme_dark ? C(0x2B2F36)
+                                                      : C(0xD8DCE2));
+            vq_fill(root, x, y, w, h, bg, 255, SDP(8));
+            if(k->code == K_BACK) {
+                vq_icon(root, shell_icon_cp("backspace"),
+                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2, SDP(18),
+                        P->ink);
+            } else if(k->code == K_SHIFT) {
+                vq_icon(root, shell_icon_cp("shift"),
+                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2, SDP(18),
+                        shift ? P->on_accent : P->ink);
+            } else if(k->code == K_ENTER) {
+                vq_icon(root, shell_icon_cp("check"),
+                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2, SDP(18),
+                        P->on_accent);
+            } else if(k->code == K_SPACE) {
+                vq_fill(root, x + w / 2 - SDP(24), y + h / 2 - SDP(2),
+                        SDP(48), SDP(4), P->ink3, 255, SDP(2));
+            } else if(k->code == K_EMOJI && !strcmp(k->label, "gallery")) {
+                vq_icon(root, shell_icon_cp("gallery"),
+                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2, SDP(18),
+                        P->ink);
+            } else if((k->code == K_CHAR || k->code == K_PAGE ||
+                       k->code == K_LANG) && k->label[0] >= 32) {
+                char t[16];
+                snprintf(t, sizeof(t), "%s", k->label);
+                if(shift && k->code == K_CHAR && t[0] >= 'a' && t[0] <= 'z')
+                    t[0] = (char)(t[0] - 32);
+                vqe_node_t *l = vq_lab(root, t, SDP(16), P->ink,
+                                       VQE_TEXT_CENTER);
+                vq_text_in(l, x, y + SDP(3), w, h - SDP(6), VQE_TEXT_CENTER);
+                if(k->shift && k->shift[0]) {
+                    vqe_node_t *s = vq_lab(root, k->shift, SDP(9), P->ink3,
+                                           VQE_TEXT_CENTER);
+                    vq_text_in(s, x, y + SDP(1), w, SDP(12),
+                               VQE_TEXT_CENTER);
+                }
+            }
+            if(tap_fn) {
+                vqe_node_t *hit = vq_nd(root);
+                vq_box(hit, x, y, w, h);
+                vqe_node_set_tap(hit, tap_fn,
+                                 (void *)(intptr_t)((r << 4) | i));
+            }
+        }
+    }
+}
+
 /* ---------- app grid cell ---------- */
 vqe_node_t *vq_app_cell(vqe_node_t *parent, int i, int x, int y,
                         int plate, int scale, int with_label)
@@ -866,9 +1294,14 @@ vqe_node_t *vq_app_cell(vqe_node_t *parent, int i, int x, int y,
     vqe_node_t *cell = vq_nd(parent);
     vq_box(cell, x - SDP(8), y - SDP(8), pm, pm + (with_label ? SDP(44) : 0));
 
-    vq_app_plate(parent, i, x, y, plate);
-    vq_app_icon(parent, i, x + (plate - 26 * scale) / 2,
-                y + (plate - 26 * scale) / 2, 26 * scale, C(0xFFFFFF));
+    if(vq_app_has_icon(i)) {
+        /* Tile art (system or package) fills the whole plate slot. */
+        vq_app_icon(parent, i, x, y, plate, C(0xFFFFFF));
+    } else {
+        vq_app_plate(parent, i, x, y, plate);
+        vq_app_icon(parent, i, x + (plate - 26 * scale) / 2,
+                    y + (plate - 26 * scale) / 2, 26 * scale, C(0xFFFFFF));
+    }
 
     if(with_label) {
         int lpx = SDP(12);

@@ -103,6 +103,19 @@ Thư mục `/opt/state/nova-browser/` (ghi atomic tmp + rename):
 Lịch sử/đánh dấu/tuỳ chọn được ghi ngay khi thay đổi; session ghi khi
 navigate và khi thoát.
 
+## 4.1 YouTube app mode
+
+`/usr/bin/nova-youtube` chạy:
+
+```sh
+NOVA_URL=https://m.youtube.com/ NOVA_APP_MODE=youtube /usr/bin/nova-browser
+```
+
+Trong mode này browser khóa một tab vào URL đó, **không đọc/ghi session** của
+trình duyệt thường, bỏ toolbar/tab bar/omnibox và vẽ bottom bar native
+Back/Home/Reload. Chromium profile/cookie dùng chung nên đăng nhập YouTube vẫn
+giữ. Chi tiết và giới hạn: [youtube.md](youtube.md).
+
 ## 5. Build và deploy
 
 Yêu cầu: WSL/Linux có Rust + target `aarch64-unknown-linux-gnu`,
@@ -156,3 +169,27 @@ key 116            reload                  retry|boot            state
 - Trạng thái engine dựa trên CDP; nếu Chromium chết, app báo
   "Chromium đã dừng" và cho `retry` (debug) / nút thử lại ở màn splash khi
   lỗi boot.
+
+## Toàn màn hình video (2026-12-15)
+
+- Khi phần tử web vào fullscreen (nút mở rộng của YouTube...), Chromium
+  headless đổi bề mặt screencast sang cửa sổ mặc định 800x600 (sau khi
+  thoát là kích thước cửa sổ thô 1073x2100), khiến video bị thu nhỏ/lệch
+  và ánh xạ chạm sai hoàn toàn. Trình duyệt phát hiện bằng cách poll
+  `document.fullscreenElement` (mỗi 600 ms, và ngay khi frame lệch khỏi
+  360x700); khi trạng thái đổi (cả vào lẫn ra) nó khởi động lại screencast
+  để áp lại device-metrics, frame trở về đúng viewport.
+- Ở chế độ fullscreen: ẩn toolbar + thanh trạng thái, trang được
+  aspect-fit phủ toàn panel (đen hai đầu), mọi chạm map theo vùng
+  aspect-fit đó. Long-press menu, pinch-zoom và cử chỉ cuộn trang bị
+  chặn; cử chỉ Back thoát fullscreen trước (`document.exitFullscreen()`),
+  Back tiếp theo mới điều hướng. Nút thu nhỏ của player và nút này đều
+  hoạt động trên máy thật (đã kiểm chứng vào/ra bằng cả nút player lẫn
+  cử chỉ Back).
+- Bài học build: tuyệt đối không chạy `make_rootfs.sh | head` — `head`
+  đóng pipe sớm làm script chết giữa chừng (thiếu cargo nếu chạy bash
+  không-login), `repack_shell.sh` đóng gói cây rootfs dở dang (shadow
+  còn `root:*`, thiếu app) và boot.img đó đã từng bị flash thật. Luôn
+  build bằng login shell (có cargo trong PATH), không cắt pipe, và kiểm
+  chứng ramdisk trong boot.img (shadow `$6$`, đủ `nova-calendar`,
+  `wpa_supplicant`...) trước khi flash.

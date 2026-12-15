@@ -8,26 +8,17 @@
  * calls with no absolute relocations and no runtime dependency.
  *
  * ---------------------------------------------------------------------------
- * THE ONE CONSTRAINT THAT SHAPES THIS WHOLE HEADER: there is no clock.
+ * THE ONE CONSTRAINT THAT SHAPES THIS WHOLE HEADER: ABI v6 has no clock.
  * ---------------------------------------------------------------------------
- * ABI v6 exposes a 15-entry table (size, abi_version, log_utf8, draw_text,
- * request_permission, read_file, free, blit_pixels, read_file_part,
- * draw_text_weighted, layout_split_weighted, measure_text, draw_text_ex,
- * fill_rounded_rect, draw_elevation). There is no now_ms(), no sleep(), no
- * request_frame(), and no per-frame callback. The framebuffer is
- * immediate-mode: nothing survives between frames, so the app repaints from
- * on_input(handle, event) and from the lifecycle hooks.
+ * A v6 app owns its time and passes dt_ms to qeaf_g_tick(). ABI v7 adds a
+ * monotonic now_ms table entry and an optional on_tick(handle, now_ms, dt_ms)
+ * export; the runtime calls it at roughly 60 Hz. The helpers below stay
+ * dt-driven either way, so the same physics/animation code works in both
+ * revisions. There is still no sleep() and no implicit frame callback in the
+ * rendering functions.
  *
- * The engine therefore runs on a *clock the app owns*. The app counts its own
- * elapsed time and passes dt_ms to qeaf_g_tick(). On the desktop simulator
- * (qeaf-sim.exe) each input event is one tick; on a device the shell calls
- * on_input per touch and per key, so a tick per event is the natural cadence.
- * If the host ever grows a real clock it only has to feed a different dt_ms;
- * every function below is dt-driven and has no notion of a frame rate.
+ * The rest of this comment describes the v6 shape, which remains frozen:
  *
- * All game time is in milliseconds. All velocities are pixels per second in
- * Q16.16 fixed point, so a 720x1560 canvas can carry sub-pixel motion without
- * floats (soft-float would need libgcc, which a .qen does not link).
  * ---------------------------------------------------------------------------
  */
 #ifndef VQEAF_QEAF_GAME_H
@@ -719,6 +710,146 @@ static inline int32_t qeaf_g_anim_frame(const qeaf_g_anim_t *anim)
 }
 
 /* ===========================================================================
+ * 2D particles (visual SFX)
+ *
+ * A fixed pool in .bss, no allocation and no clock: the app calls
+ * qeaf_g_particles_step(dt_ms) and qeaf_g_particles_draw(api). Positions are
+ * screen/canvas pixels, velocities are Q16.16 px/s. ABI v6 has no audio; these
+ * particles are the visual stand-in for sound effects.
+ * =========================================================================*/
+#define QEAF_G_MAX_PARTICLES 64
+
+typedef struct {
+    qeaf_g_fix x, y;
+    qeaf_g_fix vx, vy;
+    int32_t life_ms;
+    int32_t max_life_ms;
+    int32_t size;
+    uint16_t color;
+    int32_t active;
+} qeaf_g_particle_t;
+
+typedef struct {
+    qeaf_g_particle_t items[QEAF_G_MAX_PARTICLES];
+    qeaf_g_fix gravity;       /* px/s², default 600 */
+    uint32_t seed;
+} qeaf_g_particles_t;
+
+static inline void qeaf_g_particles_init(qeaf_g_particles_t *p, uint32_t seed)
+{
+    if(p == NULL) return;
+    for(int32_t i = 0; i < QEAF_G_MAX_PARTICLES; i++) {
+        p->items[i].x = 0;
+        p->items[i].y = 0;
+        p->items[i].vx = 0;
+        p->items[i].vy = 0;
+        p->items[i].life_ms = 0;
+        p->items[i].max_life_ms = 0;
+        p->items[i].size = 0;
+        p->items[i].color = 0;
+        p->items[i].active = 0;
+    }
+    p->gravity = QEAF_G_FX(600);
+    p->seed = seed ? seed : 0x9E3779B9u;
+}
+
+static inline uint32_t qeaf_g_particles_rand(qeaf_g_particles_t *p)
+{
+    uint32_t x = p->seed;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    p->seed = x;
+    return x;
+}
+
+/* Spawns one particle at a canvas point. Returns the slot or -1 when full. */
+static inline int32_t qeaf_g_particle_spawn(qeaf_g_particles_t *p,
+                                            int32_t x, int32_t y,
+                                            qeaf_g_fix vx, qeaf_g_fix vy,
+                                            uint16_t color, int32_t life_ms,
+                                            int32_t size)
+{
+    if(p == NULL || life_ms <= 0 || size <= 0) return -1;
+    for(int32_t i = 0; i < QEAF_G_MAX_PARTICLES; i++) {
+        qeaf_g_particle_t *particle = &p->items[i];
+        if(particle->active) continue;
+        particle->x = (qeaf_g_fix)((int64_t)x * QEAF_G_FX_ONE);
+        particle->y = (qeaf_g_fix)((int64_t)y * QEAF_G_FX_ONE);
+        particle->vx = vx;
+        particle->vy = vy;
+        particle->life_ms = life_ms;
+        particle->max_life_ms = life_ms;
+        particle->size = size;
+        particle->color = color;
+        particle->active = 1;
+        return i;
+    }
+    return -1;
+}
+
+/* Deterministic burst: same seed/count gives the same particles. */
+static inline int32_t qeaf_g_particles_burst(qeaf_g_particles_t *p,
+                                             int32_t x, int32_t y,
+                                             uint16_t color, int32_t count,
+                                             qeaf_g_fix speed,
+                                             int32_t life_ms, int32_t size)
+{
+    if(p == NULL || count <= 0) return 0;
+    int32_t made = 0;
+    for(int32_t i = 0; i < count; i++) {
+        int32_t dx = (int32_t)(qeaf_g_particles_rand(p) % 2001u) - 1000;
+        int32_t dy = (int32_t)(qeaf_g_particles_rand(p) % 2001u) - 1000;
+        qeaf_g_fix vx = (qeaf_g_fix)(((int64_t)speed * dx) / 1000);
+        qeaf_g_fix vy = (qeaf_g_fix)(((int64_t)speed * dy) / 1000) -
+                        (speed / 2);
+        if(qeaf_g_particle_spawn(p, x, y, vx, vy, color, life_ms, size) >= 0)
+            made++;
+    }
+    return made;
+}
+
+static inline void qeaf_g_particles_step(qeaf_g_particles_t *p, int32_t dt_ms)
+{
+    if(p == NULL || dt_ms <= 0) return;
+    for(int32_t i = 0; i < QEAF_G_MAX_PARTICLES; i++) {
+        qeaf_g_particle_t *particle = &p->items[i];
+        if(!particle->active) continue;
+        particle->vy += (qeaf_g_fix)(((int64_t)p->gravity * dt_ms) / 1000);
+        particle->x += (qeaf_g_fix)(((int64_t)particle->vx * dt_ms) / 1000);
+        particle->y += (qeaf_g_fix)(((int64_t)particle->vy * dt_ms) / 1000);
+        particle->life_ms -= dt_ms;
+        if(particle->life_ms <= 0) {
+            particle->active = 0;
+            particle->life_ms = 0;
+        }
+    }
+}
+
+static inline int32_t qeaf_g_particles_active(const qeaf_g_particles_t *p)
+{
+    if(p == NULL) return 0;
+    int32_t n = 0;
+    for(int32_t i = 0; i < QEAF_G_MAX_PARTICLES; i++)
+        if(p->items[i].active) n++;
+    return n;
+}
+
+static inline void qeaf_g_particles_draw(const qeaf_app_api_v6 *api,
+                                         const qeaf_g_particles_t *p)
+{
+    if(api == NULL || p == NULL || api->fill_rounded_rect == NULL) return;
+    for(int32_t i = 0; i < QEAF_G_MAX_PARTICLES; i++) {
+        const qeaf_g_particle_t *particle = &p->items[i];
+        if(!particle->active) continue;
+        int32_t x = qeaf_g_fx_to_int(particle->x) - particle->size / 2;
+        int32_t y = qeaf_g_fx_to_int(particle->y) - particle->size / 2;
+        (void)api->fill_rounded_rect(x, y, particle->size, particle->size,
+                                     particle->size / 2, particle->color);
+    }
+}
+
+/* ===========================================================================
  * Input
  *
  * Baked-down view of the raw qeaf_input_event_t stream. The runtime delivers
@@ -896,6 +1027,116 @@ static inline void qeaf_g_button_draw(const qeaf_app_api_v6 *api, qeaf_rect_t r,
     (void)api->fill_rounded_rect(r.x, r.y, r.w, r.h, QEAF_MD_RADIUS_PILL, fill);
     qeaf_md_text_centered(api, r.x, r.y, r.w, r.h, label,
                           QEAF_TEXT_SIZE_LABEL, QEAF_TEXT_WEIGHT_BOLD, ink, fill);
+}
+
+/* ===========================================================================
+ * Virtual analog joystick and buttons
+ *
+ * The platform is touch-only, so a game draws its own stick. This is the
+ * counterpart of qeaf_g_dpad_*: layout, hit test, clamping and drawing live in
+ * one place. Call qeaf_g_joystick_update() after folding each input event (and
+ * before reading the axes) so a drag updates the knob even when the finger
+ * leaves the base. A joystick press is identified by the press origin, not the
+ * live position, so sliding off the base does not cancel the stick.
+ * =========================================================================*/
+typedef struct {
+    qeaf_rect_t pad;       /* touch area that counts as "on the stick" */
+    int32_t cx;
+    int32_t cy;
+    int32_t radius;
+    int32_t active;        /* a press began on this stick */
+    int32_t dx;            /* clamped vector from centre, canvas pixels */
+    int32_t dy;
+} qeaf_g_joystick_t;
+
+static inline void qeaf_g_joystick_layout(qeaf_g_joystick_t *joy,
+                                         int32_t cx, int32_t cy,
+                                         int32_t radius)
+{
+    if(joy == NULL || radius <= 0) return;
+    joy->cx = cx;
+    joy->cy = cy;
+    joy->radius = radius;
+    joy->pad = qeaf_g_rect(cx - radius, cy - radius, radius * 2, radius * 2);
+    joy->active = 0;
+    joy->dx = 0;
+    joy->dy = 0;
+}
+
+/* Folds the current pointer into the stick. Returns the X axis in -1000..1000
+ * (0 when inactive or inside the centre dead zone). */
+static inline int32_t qeaf_g_joystick_update(qeaf_g_joystick_t *joy,
+                                            const qeaf_g_input_t *in)
+{
+    if(joy == NULL || in == NULL) return 0;
+
+    if(in->pressed_edge) {
+        joy->active = qeaf_g_rect_contains(joy->pad, in->press_x, in->press_y);
+        if(!joy->active) {
+            joy->dx = 0;
+            joy->dy = 0;
+        }
+    }
+    if(!in->pointer_down) {
+        joy->active = 0;
+        joy->dx = 0;
+        joy->dy = 0;
+        return 0;
+    }
+    if(!joy->active) return 0;
+
+    int32_t dx = in->pointer_x - joy->cx;
+    int32_t dy = in->pointer_y - joy->cy;
+    int64_t len2 = (int64_t)dx * dx + (int64_t)dy * dy;
+    int64_t r2 = (int64_t)joy->radius * joy->radius;
+    if(len2 > r2) {
+        int32_t len = 0;
+        while((int64_t)(len + 1) * (len + 1) <= len2) len++;
+        if(len > 0) {
+            dx = dx * joy->radius / len;
+            dy = dy * joy->radius / len;
+        }
+    }
+    int32_t dead = joy->radius / 6;
+    if(dx * dx + dy * dy < dead * dead) {
+        dx = 0;
+        dy = 0;
+    }
+    joy->dx = dx;
+    joy->dy = dy;
+    return dx * 1000 / joy->radius;
+}
+
+static inline int32_t qeaf_g_joystick_axis_x(const qeaf_g_joystick_t *joy)
+{
+    if(joy == NULL || !joy->active || joy->radius <= 0) return 0;
+    return joy->dx * 1000 / joy->radius;
+}
+
+static inline int32_t qeaf_g_joystick_axis_y(const qeaf_g_joystick_t *joy)
+{
+    if(joy == NULL || !joy->active || joy->radius <= 0) return 0;
+    return joy->dy * 1000 / joy->radius;
+}
+
+static inline void qeaf_g_joystick_draw(const qeaf_app_api_v6 *api,
+                                       const qeaf_g_joystick_t *joy,
+                                       const qeaf_g_input_t *in)
+{
+    if(api == NULL || joy == NULL || api->fill_rounded_rect == NULL) return;
+    (void)in;
+    int32_t r = joy->radius;
+    (void)api->fill_rounded_rect(joy->cx - r, joy->cy - r,
+                                 r * 2, r * 2, r,
+                                 QEAF_MD_RGB565(32, 48, 72));
+    (void)api->fill_rounded_rect(joy->cx - r + 6, joy->cy - r + 6,
+                                 r * 2 - 12, r * 2 - 12, r - 6,
+                                 QEAF_MD_RGB565(120, 144, 180));
+    int32_t kx = joy->cx + (joy->active ? joy->dx / 2 : 0);
+    int32_t ky = joy->cy + (joy->active ? joy->dy / 2 : 0);
+    (void)api->fill_rounded_rect(kx - r / 2 + 6, ky - r / 2 + 6,
+                                 r - 12, r - 12, r / 2 - 6,
+                                 QEAF_MD_RGB565(235, 240, 248));
 }
 
 /* ===========================================================================
@@ -1420,10 +1661,10 @@ static inline void qeaf_g_tick(qeaf_game_t *game, int32_t dt_ms)
     qeaf_g_render(game);
 }
 
-/* Runs `steps` fixed steps of `step_ms`, repainting once at the end. A .qen has
- * no timer, so when the host delivers a burst of events the app can advance
- * several steps per event instead of one; this keeps the game speed independent
- * of how the shell batches input. */
+/* Runs `steps` fixed steps of `step_ms`, repainting once at the end. A v6 host
+ * has no timer, so when the host delivers a burst of events the app can advance
+ * several steps per event instead of one. A v7 app can compute the same step
+ * count from on_tick's dt_ms. */
 static inline void qeaf_g_advance(qeaf_game_t *game, int32_t steps,
                                   int32_t step_ms)
 {

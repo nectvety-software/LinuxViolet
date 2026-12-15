@@ -112,9 +112,12 @@ fn chromium_cmd() -> String {
          mountpoint -q $M/opt/state || mount --bind /opt/state $M/opt/state; \
          mountpoint -q $M/dev/shm || mount -t tmpfs -o size=192m tmpfs $M/dev/shm; \
          [ -r /etc/resolv.conf ] && cp /etc/resolv.conf $M/etc/resolv.conf 2>/dev/null; \
+         [ -r /etc/asound.conf ] && cp /etc/asound.conf $M/etc/asound.conf 2>/dev/null; \
          mkdir -p $M/root/nova-profile; \
          exec chroot $M /usr/bin/chromium \
            --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+           --alsa-output-device=default \
+           --autoplay-policy=no-user-gesture-required \
            --disable-breakpad --disable-sync --no-first-run --no-default-browser-check \
            --disable-background-networking --disable-component-update \
            --hide-scrollbars --force-device-scale-factor=1 \

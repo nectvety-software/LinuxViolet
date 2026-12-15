@@ -2,21 +2,3 @@
 /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c:790:17: warning: ignoring return value of ‘write’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
   790 |                 write(f, b, n);
       |                 ^~~~~~~~~~~~~~
-/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c: In function ‘nv_volume_draw’:
-/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c:1847:37: warning: ‘%d’ directive output may be truncated writing between 1 and 10 bytes into a region of size 8 [-Wformat-truncation=]
- 1847 |         snprintf(num, sizeof(num), "%d", lvl);
-      |                                     ^~
-/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c:1847:36: note: directive argument in the range [0, 2147483647]
- 1847 |         snprintf(num, sizeof(num), "%d", lvl);
-      |                                    ^~~~
-In file included from /usr/aarch64-linux-gnu/include/stdio.h:974,
-                 from /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c:2:
-In function ‘snprintf’,
-    inlined from ‘nv_volume_draw’ at /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c:1847:2:
-/usr/aarch64-linux-gnu/include/bits/stdio2.h:68:10: note: ‘__builtin___snprintf_chk’ output between 2 and 11 bytes into a destination of size 8
-   68 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
-      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-   69 |                                    __glibc_objsize (__s), __fmt,
-      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-   70 |                                    __va_arg_pack ());
-      |                                    ~~~~~~~~~~~~~~~~~

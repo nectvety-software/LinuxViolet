@@ -1033,3 +1033,135 @@ Assistant, Wi-Fi, Recent`
   và "wifi").
 
 
+
+### 15.5 Trang chủ & widget theo video tham chiếu (2026-12-15)
+
+- Widget cỡ trung bình nay nằm ở **đầu trang 0** (thay cho dải nhỏ ở đáy):
+  Thời tiết (thành phố, nhiệt độ lớn, C:/T:, dự báo 5 giờ kế tiếp với icon
+  nắng/mây) rồi Lịch (thứ + ngày lớn bên trái, lưới tháng mini bên phải,
+  hôm nay vòng đỏ), mỗi thẻ có nhãn nhỏ căn giữa bên dưới
+  ("Thời tiết"/"Lịch"/"Đồng hồ") đeo nền kính mờ để đọc được trên nền sáng.
+  Bật/tắt trong Cài đặt → Tiện ích (`home_widgets` mặc định bật; `home_widget`
+  chỉ đồng hồ). Các trang sau không có widget; lưới tính riêng số hàng của
+  trang 0 (`rows0`/`per_page0`) và vị trí kéo-thả tính theo item thật.
+- Dữ liệu thời tiết thật từ Open-Meteo (không cần khoá): `/usr/bin/weather-sync`
+  ghi `/opt/state/weather` dạng `CITY/TEMP/COND/ICON/HI/LO/HOUR=`; tự chạy sau
+  Wi-Fi có địa chỉ cùng `time-sync`, throttle 30 phút, `weather-sync --force`
+  để cập nhật ngay. Vị trí đổi qua `/opt/state/weather_loc`
+  (`lat,lon,Tên`, mặc định TP Hồ Chí Minh). Chạm widget Thời tiết cập nhật;
+  chạm Lịch/Đồng hồ mở Ngày & giờ. Không có dữ liệu thì widget hiện
+  "Chưa có dữ liệu".
+- Dock có nền kính mờ (panel bo góc sau 4 icon), search pill thu gọn theo
+  nội dung (chữ + chấm trang) ngay trên dock.
+- Thư mục mở: nền wallpaper phủ tối + thẻ kính mờ chứa lưới app, tên thư mục
+  lớn ở trên. Nhấn giữ thư mục có menu (Đổi tên / Đặt–bỏ mật khẩu / Giải tán);
+  đổi tên là ô nhập pill kính mờ với nút × xoá và bàn phím hệ thống. Nhấn giữ
+  vùng trống trang chủ mở menu tiện ích/tuỳ chỉnh như trước.
+- Chưa làm theo video: chế độ sửa "rung" (Sửa/Xong + dấu − xoá) và Thư viện
+  ứng dụng theo danh mục - Nova giữ mô hình nhấn-giữ: kéo để sắp xếp/thư mục,
+  nhấn-giữ icon mở menu thông tin/gỡ cài đặt.
+- Đã flash bản này qua recovery (boot `e9f00ee8…`, read-back VERIFIED,
+  2026-12-15) và chụp khung hình thật từ máy: widget Thời tiết hiện dữ liệu
+  thật của `/usr/bin/weather-sync`, Lịch đúng ngày/tháng hiện tại, dock kính
+  và search pill đúng mẫu. Bàn phím đổi tên thư mục trước đây không hiện vì
+  `kb_draw()` vẽ thẳng lên DRM bị lớp VQE ghi đè; nay vẽ bằng node VQE
+  (`folder_kb_draw` theo hình học `kb_layout`/`kb_key_box`) và đã kiểm chứng
+  gõ/xoá/lưu trên máy thật.
+
+### 15.6 Widget Thùng chứa, một bàn phím cho toàn shell (2026-12-15)
+
+- Menu Cài đặt → Tiện ích thêm mục **Thùng chứa** (`home_widget_folder`):
+  hiện thẻ cỡ trung bình đầu trang 0 với thư mục đầu tiên của máy (tên +
+  số ứng dụng + tối đa 8 icon đầu); chạm thẻ mở thư mục đó (kể cả màn PIN).
+  Chưa có thư mục nào thì thẻ hiện hướng dẫn tạo bằng nhấn-giữ/kéo-thả.
+- Shell VQE nay dùng đúng một bàn phím hệ thống: `vq_kb_draw_geo()`
+  (screens_chrome) vẽ từ `kb_rows`/`kb_key_box` của nova-kb cho cả Wi-Fi
+  (bỏ bảng `wk_*` riêng, giữ hình học đặt phím cũ qua `kb_geo` tự dựng) và
+  thư mục (đổi tên/PIN, giữ handler `kb_hit` toàn cục). Đặc tả đầy đủ và
+  prompt cho nhà phát triển QEAF: `docs/keyboard.md`, bản prompt đặt ở
+  VQEAFEngine `docs/KEYBOARD_PROMPT.md`.
+
+### 15.7 App Lịch & Thời tiết, sửa cơ chế treo trình duyệt (2026-12-15)
+
+- Widget Lịch chạm mở **app Lịch** (`/usr/bin/nova-calendar`): tháng dương
+  lịch với ngày âm nhỏ dưới mỗi ô (thuật toán Meeus GMT+7, kiểm chứng với
+  Tết 2024/2025/2026 và 15/12/2026 = 7/11 Bính Ngọ), hôm nay vòng đỏ, màn
+  ngày với danh sách sự kiện (`/opt/state/calendar/events`) và thêm sự kiện
+  qua bàn phím hệ thống (tên + giờ HHMM, chạm 2 lần vào sự kiện để xoá).
+  Widget Thời tiết chạm mở **app Thời tiết** (`/usr/bin/nova-weather`):
+  danh sách thành phố (Hà Nội, Hồ Chí Minh, Đà Nẵng, Cần Thơ), màn chi tiết
+  với nhiệt độ lớn, dự báo theo giờ và 7 ngày (cuộn kéo), dữ liệu thật từ
+  `weather-sync` (đã bổ sung DAY/HUM/WIND). Lưu ý: enum action của widget
+  phải nằm ngoài các khoảng ID của picker/múi giờ trong `vq_action()`,
+  nếu không chạm widget sẽ bị hiểu nhầm thành đổi múi giờ.
+- Trình duyệt không còn bị "out" khi vuốt đa nhiệm / mở Control Center:
+  `shell_suspend()` thử khởi tạo lại DRM tối đa ~3 giây thay vì thoát ngay
+  khi khởi tạo thất bại một lần, xả input tồn đọng (`nv_drain_input`) và
+  quên pinch dở dang sau khi resume, khởi động lại screencast sau khi dừng
+  phiên cũ; Back ở trang chủ mới và phím nguồn trong trình duyệt chuyển
+  thành treo về Home thay vì thoát app. Shell luôn cấp `NOVA_SHELL_JOB`
+  cho trình duyệt kể cả khi pipe handoff tạo không được. Đã kiểm chứng trên
+  máy: vuốt đa nhiệm (trình duyệt ở trạng thái T, quay lại đúng trang YouTube
+  cùng pid) và Control Center mở trên trình duyệt rồi quay lại bằng dock.
+- UI trình duyệt giữ nguyên hình học/hit-test đã ổn định, chỉ làm mới bề
+  mặt: ô tắt mới bo vuông (squircle) thay vì tròn, nút số thẻ tô nền.
+- Icon Lịch & Thời tiết vẽ lại theo phong cách tile squircle pastel trong
+  VPEPixel (`icon_calendar`/`icon_weather` trong `make_nova_app_icons.py`):
+  Lịch = trang lịch trắng đầu đỏ + vòng ghim + lưới chấm với ô hôm nay đỏ
+  trên nền kem; Thời tiết = mặt trời vàng sau mây trắng trên nền trời xanh.
+  Hai icon này là tile art phủ kín ô (cờ `icon_tile` trong shell), không có
+  nền tint phía sau. Cỡ chữ trong app Lịch (số âm, thứ trong tuần, tiêu đề
+  ngày, hàng sự kiện, nút) và Thời tiết (tên thành phố, nút, dòng meta) đã
+  tăng một nấc so với bản đầu.
+- Thanh âm lượng hệ thống nay là HUD duy nhất trong nova-ui (`nv_poll` tự
+  xử lý phím VOL± và chạm/kéo trên HUD, `nv_present` tự vẽ HUD sau cùng)
+  nên mọi app dùng chung và không cần nối dây riêng; shell VQE cũng dùng
+  chung cơ chế này (bỏ toast âm lượng riêng). Bản thu gọn là pill dọc mỏng
+  với nắp loa, mức điền kèm glyph luồng đang chỉnh, dấu … để mở rộng và
+  nút tròn tắt tiếng bên dưới; chạm pill mở panel ba luồng (Nhạc /
+  Chuông-cuộc gọi / Báo thức, lưu ở `/opt/state/volume{,_call,_alarm}`,
+  áp qua các chế độ của `volume-set`) với nút Im lặng và Không làm phiền
+  (tắt luồng chuông/gọi). Khi app gọi tạo `/opt/state/call_active`, phím
+  âm lượng tự chuyển sang luồng cuộc gọi.
+
+### 15.8 Sheet USB khi cắm cáp + sửa responder MTP (2026-12-15)
+
+- Cắm USB lần đầu sau khởi động shell sẽ hiện sheet "Sử dụng USB để" ở đáy
+  màn hình: Sạc thiết bị này / Truyền tệp (MTP) / Truyền ảnh (PTP) /
+  Gỡ lỗi USB (SSH) / Mở trình quản lý tệp, với dấu › ở chế độ đang áp dụng
+  và nút Huỷ. Chọn chế độ gọi `/usr/bin/usb-mode` ở nền (nó dựng lại gadget
+  configfs); PTP dùng cùng responder với PID 0x4ee2. Chọn gỡ lỗi lần đầu
+  hiện hộp thoại "Cho phép gỡ lỗi USB?" với mã xác thực SSH của máy
+  (SHA-256 của `/etc/machine-id`) và ô "Luôn cho phép từ máy tính này" -
+  ghi `/opt/state/usb_debug_trusted`; chưa được tin thì `usb-mode debug`
+  từ chối dựng gadget gỡ lỗi (ở boot rơi về sạc). Mặc định khởi động vẫn
+  là tether để giữ SSH qua cáp cho phát triển.
+- Tên thiết bị/thư mục trên PC: responder công bố model "NovaLinux violet"
+  và thư mục bộ nhớ "Bộ nhớ trong" (StorageDescription) chứa Documents /
+  Downloads / Music / Pictures / Videos từ `/opt/storage`. Ba lỗi giao thức
+  đã sửa để Windows Explorer liệt kê được thiết bị: đọc FunctionFS theo
+  packet nguyên vẹn (đọc thiếu byte trong packet làm mất tham số lệnh),
+  layout DeviceInfo đúng chuẩn TinyUSB/libmtp (VendorExtensionID=6 sau
+  StandardVersion, không còn hai mảng formats thừa và chuỗi version sai
+  chỗ), GetStorageIDs có trường đếm, StorageInfo bỏ TotalObjects theo
+  layout MTP 1.0 mà driver Windows đọc. Test host `tools/mtp/test_mtp.py`
+  vẫn PASS.
+
+### 15.9 Toàn bộ icon hệ thống dạng tile + firmware loa TAS2563 (2026-12-15)
+
+- Toàn bộ 20 icon trong `make_nova_app_icons.py` (VPEPixel) đã vẽ lại theo
+  phong cách tile squircle pastel của ảnh tham chiếu: nền gradient nhạt,
+  vật thể bóng glossy ở giữa (điện thoại, bong bóng chat, ống kính, chong
+  chóng ảnh, la bàn, bánh răng, thư mục, nốt nhạc, prompt terminal, đồng
+  hồ, sổ ghi chú, pin bản đồ, thư, máy tính, túi cửa hàng, lưới ứng dụng,
+  lịch, thẻ đa nhiệm, tia sáng trợ lý, cộng Lịch/Thời tiết đã làm trước).
+  Shell gán tile art cho mọi builtin qua `builtin_tile_icon()` (tra bảng
+  `nova_app_icons` theo id); app/game đã cài có icon riêng cũng vẽ tràn ô
+  (không nền tint phía sau) ở lưới trang chủ, dock, ngăn ứng dụng và thẻ
+  đa nhiệm.
+- Sửa mất tiếng loa ngoài: codec TAS2563 (I2C 3-004c) đã probe nhưng thiếu
+  `tas2563_uCDSP.bin` nên firmware timeout sau ~66 s và loa câm (tai nghe
+  WCD937x vẫn có tiếng). Đã đưa file từ cây Lineage violet vào
+  `rootfs-overlay/lib/firmware/`; sau flash, dmesg cho thấy
+  `tas2563_load_default, ret = 0` ngay lúc boot và luồng phát qua
+  `default` chạy qua codec đã lên nguồn.

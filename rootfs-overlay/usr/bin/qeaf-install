@@ -64,9 +64,20 @@ esac
 
 echo "STAGE extract"
 dest="/opt/apps/$id"
+saved=""
+# v7 app-private storage lives under <app>/data. Preserve it across updates;
+# the rest of the package directory is replaceable.
+if [ -d "$dest/data" ]; then
+    saved="$tmp/appdata"
+    mv "$dest/data" "$saved"
+fi
 rm -rf "$dest"
 mkdir -p "$dest"
 cp -a "$app"/. "$dest"/
+if [ -n "$saved" ]; then
+    rm -rf "$dest/data"
+    mv "$saved" "$dest/data"
+fi
 
 echo "STAGE register"
 # fonts/ and advanced/ live in the .vqea container, not in the payload

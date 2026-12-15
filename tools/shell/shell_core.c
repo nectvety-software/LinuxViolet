@@ -31,6 +31,7 @@
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
 #include "../launcher/vendor/stb_image.h"
+#include "../launcher/icons/nova_app_icons.h"
 
 #define APPS_DIR   "/opt/apps"
 #define STATE_DIR  "/opt/state"
@@ -362,7 +363,10 @@ static const struct { const char *id, *name; } BUILTINS[] = {
     { "messages",  "Messages"  },
     { "camera",    "Camera"    },
     { "gallery",   "Gallery"   },
+    { "calendar",  "Calendar"  },
+    { "weather",   "Weather"   },
     { "browser",   "Browser"   },
+    { "youtube",   "YouTube"   },
     { "settings",  "Settings"  },
     { "files",     "Files"     },
     { "music",     "Music"     },
@@ -375,6 +379,29 @@ static int builtin_index(const char *id)
     for(int i = 0; i < NBUILTIN; i++)
         if(!strcmp(BUILTINS[i].id, id)) return i;
     return -1;
+}
+
+/* Full-bleed squircle tile art for built-ins that ship in the color icon
+ * set (RGB565, NOVA_APP_KEY transparent): expand to ARGB once per scan. */
+static void builtin_tile_icon(struct sapp *a)
+{
+    const unsigned short *px = NULL;
+    for(unsigned i = 0; i < sizeof(nova_app_icons) / sizeof(nova_app_icons[0]); i++)
+        if(!strcmp(nova_app_icons[i].name, a->id)) { px = nova_app_icons[i].px; break; }
+    if(!px)
+        return;
+    uint32_t *pix = (uint32_t *)malloc((size_t)NOVA_APP_LEN * sizeof(uint32_t));
+    if(!pix) return;
+    for(int k = 0; k < NOVA_APP_LEN; k++) {
+        unsigned short v = px[k];
+        if(v == NOVA_APP_KEY) { pix[k] = 0; continue; }
+        unsigned r = (v >> 11) & 0x1F, g = (v >> 5) & 0x3F, b = v & 0x1F;
+        pix[k] = 0xFF000000u | ((r * 255 / 31) << 16) |
+                 ((g * 255 / 63) << 8) | (b * 255 / 31);
+    }
+    a->icon_px = pix;
+    a->icon_w = a->icon_h = NOVA_APP_W;
+    a->icon_tile = 1;
 }
 
 static int app_cmp(const void *a, const void *b)
@@ -454,6 +481,7 @@ void shell_scan_apps(void)
         snprintf(apps[i].id, sizeof(apps[i].id), "%s", BUILTINS[i].id);
         snprintf(apps[i].name, sizeof(apps[i].name), "%s", BUILTINS[i].name);
         snprintf(apps[i].exec, sizeof(apps[i].exec), "@builtin");
+        builtin_tile_icon(&apps[i]);
     }
     napps += nb;
 
@@ -904,19 +932,21 @@ static int job_aware(const char *path)
 }
 
 static pid_t spawn_app(const char *path, const char *dir, const char *env_start,
-                       int gate, int gate_keep, int gate_close)
+                       int handoff_rd, int handoff_wr, int job_env)
 {
     pid_t p = fork();
     if(p != 0) return p;
 
-    if(gate) close(gate_close);
+    if(handoff_wr >= 0 && handoff_wr != handoff_rd) close(handoff_wr);
     setsid();
     if(chdir(dir) != 0) { }
-    if(gate) {
+    if(job_env || handoff_rd >= 0) {
         char fd[16];
-        snprintf(fd, sizeof(fd), "%d", gate_keep);
         setenv("NOVA_SHELL_JOB", "1", 1);
-        setenv("NOVA_HANDOFF_FD", fd, 1);
+        if(handoff_rd >= 0) {
+            snprintf(fd, sizeof(fd), "%d", handoff_rd);
+            setenv("NOVA_HANDOFF_FD", fd, 1);
+        }
     }
     if(env_start) setenv("NOVA_START", env_start, 1);
     execl(path, path, (char *)NULL);
@@ -968,10 +998,16 @@ void shell_launch(int i)
             snprintf(path, sizeof(path), "/usr/bin/nova-camera");
         else if(!strcmp(id, "browser"))
             snprintf(path, sizeof(path), "/usr/bin/nova-browser");
+        else if(!strcmp(id, "youtube"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-youtube");
         else if(!strcmp(id, "files"))
             snprintf(path, sizeof(path), "/usr/bin/nova-files");
         else if(!strcmp(id, "gallery"))
             snprintf(path, sizeof(path), "/usr/bin/nova-gallery");
+        else if(!strcmp(id, "calendar"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-calendar");
+        else if(!strcmp(id, "weather"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-weather");
         else if(!strcmp(id, "music"))
             snprintf(path, sizeof(path), "/usr/bin/nova-music");
         else {
@@ -1014,22 +1050,25 @@ void shell_launch(int i)
             p = -1;
         }
     } else {
-        int gate = job_aware(path);
+        /* Job-aware apps (the browser) always get NOVA_SHELL_JOB, even
+         * when the handoff pipe could not be created: without the env the
+         * browser treats Home/Recents gestures as "quit" and gets thrown
+         * out of the job instead of suspending. */
+        int aware = job_aware(path);
+        int gate = 0;
         int hp[2] = { -1, -1 };
-        if(gate && pipe(hp) == 0) {
-            /* let the app load while the card is still expanding */
-            p = spawn_app(path, dir, env_start, 1, hp[0], hp[1]);
+        if(aware && pipe(hp) == 0) {
+            p = spawn_app(path, dir, env_start, hp[0], hp[1], 1);
             if(p > 0) close(hp[0]);
-            else { close(hp[0]); close(hp[1]); gate = 0; }
-        } else {
-            gate = 0;
+            else { close(hp[0]); close(hp[1]); hp[0] = hp[1] = -1; }
+            gate = p > 0;
         }
 
         shell_anim_open(cxp, cyp);
         nv_ui_release();
 
-        if(!gate || p < 0) {
-            p = spawn_app(path, dir, env_start, 0, -1, -1);
+        if(!gate) {
+            p = spawn_app(path, dir, env_start, -1, -1, aware);
         } else {
             char c = '1';
             ssize_t wr = write(hp[1], &c, 1);

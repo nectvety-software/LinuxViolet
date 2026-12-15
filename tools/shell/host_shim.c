@@ -1,5 +1,6 @@
 #define _DEFAULT_SOURCE 1
 #include "host_shim.h"
+#include "nova-kb.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -133,3 +134,69 @@ void nv_text_right(int xr, int y, int s, uint32_t rgb, const char *str)
 {
     (void)xr; (void)y; (void)s; (void)rgb; (void)str;
 }
+
+/* Keyboard stubs: the host preview never opens a text field. */
+void kb_layout(int page, int bottom, int toolbar, struct kb_geo *g)
+{
+    (void)page; (void)bottom; (void)toolbar;
+    if(g) *g = (struct kb_geo){0};
+}
+void kb_draw(const struct kb_geo *g, int page, int shift, int vi, kb_icon_fn icon)
+{
+    (void)g; (void)page; (void)shift; (void)vi; (void)icon;
+}
+void kb_draw_toolbar(const struct kb_geo *g, kb_icon_fn icon)
+{
+    (void)g; (void)icon;
+}
+const struct kb_key *kb_hit(const struct kb_geo *g, int page, int x, int y)
+{
+    (void)g; (void)page; (void)x; (void)y;
+    return NULL;
+}
+int kb_tool_hit(const struct kb_geo *g, int x, int y)
+{
+    (void)g; (void)x; (void)y;
+    return -1;
+}
+void kb_key_box(const struct kb_geo *g, int page, int row, int idx,
+                int *x, int *y, int *w, int *h)
+{
+    (void)g; (void)page; (void)row; (void)idx;
+    if(x) *x = 0;
+    if(y) *y = 0;
+    if(w) *w = 0;
+    if(h) *h = 0;
+}
+const struct kb_row *kb_rows(int page)
+{
+    (void)page;
+    return NULL;
+}
+void kb_telex_key(struct kb_telex *t, char *text, int *len, int cap, char c)
+{
+    (void)t;
+    if(len && *len < cap - 1) {
+        text[*len] = c;
+        text[++(*len)] = 0;
+    }
+}
+void kb_telex_backspace(struct kb_telex *t, char *text, int *len, int cap)
+{
+    (void)t; (void)cap;
+    if(len && *len > 0)
+        text[--(*len)] = 0;
+}
+void kb_telex_end(struct kb_telex *t)
+{
+    (void)t;
+}
+
+/* OS volume HUD stubs (real implementation lives in nova-ui.c). */
+int nv_volume_level(void) { return nv_read_int("/opt/state/volume", 50); }
+int nv_volume_call_level(void) { return nv_read_int("/opt/state/volume_call", 50); }
+int nv_volume_alarm_level(void) { return nv_read_int("/opt/state/volume_alarm", 50); }
+int nv_volume_muted(void) { return 0; }
+int nv_volume_dnd(void) { return 0; }
+int nv_volume_tick(void) { return 0; }
+int nv_volume_active(void) { return 0; }

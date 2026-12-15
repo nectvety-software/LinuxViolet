@@ -658,7 +658,8 @@ void vq_tz_pick(int i)
 void vq_widget_toggle(int i)
 {
     const char *path = i == 0 ? "/opt/state/home_widget" :
-                       i == 1 ? "/opt/state/home_widgets" : NULL;
+                       i == 1 ? "/opt/state/home_widgets" :
+                       i == 2 ? "/opt/state/home_widget_folder" : NULL;
     if(!path)
         return;
     int on = nv_read_int(path, 0) != 0;
@@ -667,9 +668,12 @@ void vq_widget_toggle(int i)
         fprintf(f, "%d\n", on ? 0 : 1);
         fclose(f);
     }
-    shell_toast(i == 0 ? (on ? "Đã tắt đồng hồ" : "Đã thêm đồng hồ")
-                       : (on ? "Đã tắt lịch & thời tiết"
-                             : "Đã thêm lịch & thời tiết"));
+    shell_toast("%s", on ? (i == 0 ? "Đã tắt đồng hồ" :
+                            i == 1 ? "Đã tắt lịch & thời tiết" :
+                                     "Đã tắt thùng chứa")
+                         : (i == 0 ? "Đã thêm đồng hồ" :
+                            i == 1 ? "Đã thêm lịch & thời tiết" :
+                                     "Đã thêm thùng chứa"));
     shell_dirty = 1;
 }
 
@@ -737,14 +741,16 @@ vqe_node_t *vq_build_widget_picker(vqe_node_t *root)
             255, SDP(18));
     int ry = y;
     ry = set_row(sl, x, ry, cw, rh, "clock", 0xE37400, "Đồng hồ",
-                 "Giờ và ngày", NULL, 1,
+                 "Giờ và ngày ở đầu trang chính", NULL, 1,
                  nv_read_int("/opt/state/home_widget", 0), 0, A_WIDGET_BASE, 0);
     ry = set_row(sl, x, ry, cw, rh, "calendar", 0x1A73E8, "Lịch & Thời tiết",
-                 "Hai khung thông tin", NULL, 1,
+                 "Thời tiết và Lịch ở đầu trang chính", NULL, 1,
                  nv_read_int("/opt/state/home_widgets", 1), 0,
                  A_WIDGET_BASE + 1, 0);
-    set_row(sl, x, ry, cw, rh, "settings", 0x5F6368, "Tiện ích khác",
-            NULL, "Chưa có", 0, 0, 0, 0, 1);
+    set_row(sl, x, ry, cw, rh, "files", 0x2A8FA8, "Thùng chứa",
+            "Một thùng chứa ở đầu trang chính", NULL, 1,
+            nv_read_int("/opt/state/home_widget_folder", 0), 0,
+            A_WIDGET_BASE + 2, 1);
     vq_toast(root);
     return root;
 }
@@ -1086,12 +1092,69 @@ static void folder_dissolve_tap(vqe_node_t *n, void *u)
     shell_dirty = 1;
 }
 
+void vq_folder_begin_rename(int fi)
+{
+    if(fi < 0 || fi >= vq_folder_count()) return;
+    vq_folder_open = fi;
+    vq_folder_unlocked = 1;
+    snprintf(fold_name, sizeof(fold_name), "%s", vq_folder_name(fi));
+    fold_name_len = (int)strlen(fold_name);
+    fold_mode = 3;
+    shell_screen = S_FOLDER;
+    shell_dirty = 1;
+}
+
+void vq_folder_begin_setpin(int fi)
+{
+    if(fi < 0 || fi >= vq_folder_count()) return;
+    vq_folder_open = fi;
+    if(vq_folder_locked(fi)) {
+        vq_folder_set_pin(fi, NULL);
+        vq_folder_unlocked = 1;
+        fold_mode = 0;
+        shell_toast("Đã bỏ mật khẩu");
+    } else {
+        vq_folder_unlocked = 0;
+        fold_mode = 2;
+        fold_pin_len = 0;
+        fold_bad = 0;
+    }
+    shell_screen = S_FOLDER;
+    shell_dirty = 1;
+}
+
+void vq_folder_clear_name(void)
+{
+    fold_name[0] = 0;
+    fold_name_len = 0;
+    shell_dirty = 1;
+}
+
+static void folder_clear_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    (void)u;
+    vq_folder_clear_name();
+}
+
+/* VQE-native keyboard for the folder rename/PIN screens. kb_draw() paints
+ * through nova-ui straight onto the DRM buffer, which the VQE present then
+ * overwrites - the keys never appeared. Same geometry as kb_hit() (used by
+ * the tap handler), drawn as nodes like the Wi-Fi keyboard. */
+static void folder_kb_draw(vqe_node_t *root, int page)
+{
+    struct kb_geo g;
+    kb_layout(page, SDP(24), 0, &g);
+    vq_kb_draw_geo(root, &g, page, 0, NULL);
+}
+
 vqe_node_t *vq_build_folder(vqe_node_t *root)
 {
     const shell_pal_t *P = pal();
-    if(shell_theme_dark)
-        vq_fill(root, 0, 0, SW(), SH(), C(0x000000), 255, 0);
-    vq_status_bar(root, 1);
+    /* Dimmed wallpaper behind the glass card, like the reference. */
+    vq_fill(root, 0, 0, SW(), SH(), C(0x000000), 255, 0);
+    wallpaper_dim(root, 170);
+    vq_status_bar(root, 0);
     vqe_color_t card = shell_theme_dark ? C(0x1C1C1E) : P->card;
 
     int bd = SDP(30);
@@ -1103,23 +1166,34 @@ vqe_node_t *vq_build_folder(vqe_node_t *root)
         vq_box(hit, SDP(8), SDP(36), SDP(46), SDP(46));
         vqe_node_set_tap(hit, folder_back_tap, NULL);
     }
-    vqe_node_t *t = vq_lab(root, vq_folder_name(vq_folder_open), SDP(17),
-                            P->ink, VQE_TEXT_CENTER);
-    vq_text_in(t, 0, SDP(56), SW(), SDP(30), VQE_TEXT_CENTER);
+    vqe_node_t *t = vq_lab(root, vq_folder_name(vq_folder_open), SDP(21),
+                            C(0xFFFFFF), VQE_TEXT_CENTER);
+    vq_text_in(t, 0, SDP(84), SW(), SDP(32), VQE_TEXT_CENTER);
 
     if(fold_mode == 3) {
-        vqe_node_t *msg = vq_lab(root, "Đổi tên thùng chứa", SDP(15), P->ink2,
-                                 VQE_TEXT_CENTER);
-        vq_text_in(msg, 0, SH() * 28 / 100, SW(), SDP(26), VQE_TEXT_CENTER);
-        vq_fill(root, SDP(24), SH() * 34 / 100, SW() - SDP(48), SDP(50), card,
-                255, SDP(12));
-        vqe_node_t *in = vq_lab(root, fold_name, SDP(15), P->ink, VQE_TEXT_LEFT);
-        vq_text_in(in, SDP(36), SH() * 34 / 100, SW() - SDP(72), SDP(50),
-                   VQE_TEXT_LEFT);
-        struct kb_geo g;
-        kb_layout(0, SDP(24), 0, &g);
-        vq_fill(root, 0, g.y, SW(), g.h, C(NV_PANEL), 255, 0);
-        kb_draw(&g, 0, 0, 0, NULL);
+        /* Inline rename field: a glass pill under the title, OS keyboard. */
+        int fw = SW() * 72 / 100;
+        int fx = SW() / 2 - fw / 2;
+        int fy = SH() * 30 / 100;
+        int fh = SDP(52);
+        vq_fill(root, fx, fy, fw, fh,
+                shell_theme_dark ? C(0x000000) : C(0xFFFFFF),
+                shell_theme_dark ? 140 : 220, fh / 2);
+        vqe_node_t *in = vq_lab(root, fold_name, SDP(16),
+                                shell_theme_dark ? C(0xFFFFFF) : P->ink,
+                                VQE_TEXT_LEFT);
+        vq_text_in(in, fx + SDP(20), fy, fw - SDP(64), fh, VQE_TEXT_LEFT);
+        int cb = SDP(30);
+        vq_fill(root, fx + fw - cb - SDP(10), fy + (fh - cb) / 2, cb, cb,
+                shell_theme_dark ? C(0xFFFFFF) : C(0x000000),
+                shell_theme_dark ? 60 : 30, cb / 2);
+        vqe_node_t *cx = vq_lab(root, "×", SDP(16),
+                                shell_theme_dark ? C(0xFFFFFF) : P->ink,
+                                VQE_TEXT_CENTER);
+        vq_text_in(cx, fx + fw - cb - SDP(10), fy + (fh - cb) / 2, cb, cb,
+                   VQE_TEXT_CENTER);
+        vqe_node_set_tap(cx, folder_clear_tap, NULL);
+        folder_kb_draw(root, 0);
         return root;
     }
 
@@ -1142,39 +1216,48 @@ vqe_node_t *vq_build_folder(vqe_node_t *root)
             else
                 vq_fill(root, cx - r, cy - r, dot, dot, P->ink3, 120, r);
         }
-        struct kb_geo g;
-        kb_layout(1, SDP(24), 0, &g);
-        vq_fill(root, 0, g.y, SW(), g.h, C(NV_PANEL), 255, 0);
-        kb_draw(&g, 1, 0, 0, NULL);
+        folder_kb_draw(root, 1);
         return root;
     }
 
-    /* unlocked: grid of the folder's apps */
+    /* unlocked: glass card over the dimmed wallpaper, folder's apps inside */
     const char *ids[16];
     int n = vq_folder_apps(vq_folder_open, ids, 16);
     int cols = 4;
-    int plate = SDP(58);
-    int gap = SDP(24);
-    int margin = (SW() - cols * plate - (cols - 1) * gap) / 2;
-    int y0 = SDP(140);
+    int plate = SDP(56);
+    int cardx = SDP(20), cardw = SW() - 2 * SDP(20);
+    int cardy = SDP(140);
+    int rows = (n + cols - 1) / cols;
+    if(rows < 2) rows = 2;
+    int cardh = SDP(24) + rows * SDP(104);
+    vq_fill(root, cardx, cardy, cardw, cardh,
+            shell_theme_dark ? C(0x14161C) : C(0xFFFFFF),
+            shell_theme_dark ? 165 : 120, SDP(28));
+    int pitch = (cardw - 2 * SDP(16)) / cols;
+    int margin = cardx + SDP(16) + (pitch - plate) / 2;
+    vqe_color_t fink = shell_theme_dark ? C(0xFFFFFF) : P->ink;
     for(int k = 0; k < n; k++) {
         int ai = app_find(ids[k]);
         int col = k % cols, row = k / cols;
-        int x = margin + col * (plate + gap);
-        int y = y0 + row * SDP(104);
-        if(ai < 0) {
-            vq_fill(root, x, y, plate, plate, P->card, 200, SDP(14));
+        int x = margin + col * pitch;
+        int y = cardy + SDP(20) + row * SDP(104);
+        if(ai < 0)
             continue;
+        if(vq_app_has_icon(ai)) {
+            vq_app_icon(root, ai, x, y, plate, C(0xFFFFFF));
+        } else {
+            vq_app_plate(root, ai, x, y, plate);
+            vq_app_icon(root, ai, x + SDP(8), y + SDP(8), plate - SDP(16), P->ink);
         }
-        vq_app_plate(root, ai, x, y, plate);
-        vq_app_icon(root, ai, x + SDP(8), y + SDP(8), plate - SDP(16), P->ink);
         vqe_node_t *cell = vq_nd(root);
-        vq_box(cell, x, y, plate, plate);
+        vq_box(cell, x - SDP(4), y - SDP(4), plate + SDP(8), plate + SDP(8));
         vqe_node_set_tap(cell, vq_app_tap, (void *)(intptr_t)ai);
-        vqe_node_t *lb = vq_lab(root, apps[ai].name, SDP(11), P->ink,
+        char lbl[64];
+        vq_short_label(apps[ai].name, lbl, sizeof(lbl), 12);
+        vqe_node_t *lb = vq_lab(root, lbl, SDP(11), fink,
                                 VQE_TEXT_CENTER);
-        vq_text_in(lb, x - SDP(8), y + plate, plate + SDP(16), SDP(18),
-                   VQE_TEXT_CENTER);
+        vq_text_in(lb, x - SDP(10), y + plate + SDP(2), plate + SDP(20),
+                   SDP(18), VQE_TEXT_CENTER);
     }
 
     /* folder actions */

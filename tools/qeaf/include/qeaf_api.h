@@ -327,6 +327,102 @@ typedef struct {
     qeaf_draw_elevation_fn draw_elevation;
 } qeaf_app_api_v6;
 
+/* Framework API v7 (QEAPP native ABI v7). Strict superset of v6: the first
+ * fifteen fields are byte-identical to qeaf_app_api_v6, so the runtime can pass
+ * a v7 table to a v7 module and keep a separate v6 table for v2-v6 modules.
+ *
+ * v7 adds the three calls an app needs to keep its own data: write a file,
+ * enumerate a directory, and remove a file. Writes are confined to the app's
+ * own data directory (the host decides where that is); `storage.write.app` is
+ * the permission that gates them, and a host that has not granted it returns
+ * -1 rather than silently dropping the write.
+ *
+ * v7 also adds a monotonic millisecond clock. A timer alone cannot animate a
+ * clock-free app, so a v7 module may export the optional on_tick lifecycle
+ * hook (see qeaf_native_abi.h); the host calls it at roughly 60 Hz and passes
+ * both the current clock and the elapsed milliseconds.
+ *
+ * The v6 table remains frozen on disk and at runtime. A v6 module must receive
+ * the v6 table: existing modules check `abi_version == 6` in create(). A v7
+ * module receives this table and may use the new entries.
+ */
+#define VQEAF_APP_API_V7_VERSION 7u
+
+/* Writes `size` bytes to `path`, creating it and any missing parent
+ * directories, truncating an existing file. `path` is relative to the app's
+ * data directory. Requires storage.write.app. Returns the number of bytes
+ * written, or -1 on a bad path, a path outside the app's data directory, a
+ * missing permission, an oversized write, or a full filesystem. Writes are
+ * staged in the same directory and renamed so a crash cannot expose a partial
+ * file at the final name. */
+typedef int (QEAF_APP_CALL *qeaf_write_file_fn)(const char *path,
+                                                 const void *data,
+                                                 size_t size);
+
+/* Writes the names of the entries in `path` into `buffer`, one per line,
+ * NUL terminated. `path` is relative to the app's data directory. Returns the
+ * number of bytes written (never `capacity` or more) or -1 on a bad buffer, a
+ * missing directory or a missing permission. The text is truncated rather than
+ * rejected, so a caller with a small buffer still gets a usable list; an empty
+ * directory writes nothing and returns 0. Directories are reported with a
+ * trailing '/'. Requires storage.read. */
+typedef int (QEAF_APP_CALL *qeaf_list_dir_fn)(const char *path, char *buffer,
+                                               uint32_t capacity);
+
+/* Removes `path` relative to the app's data directory. Returns 0 on success,
+ * -1 when the path does not exist, is outside the app's data directory, or the
+ * permission is missing. Removing a non-empty directory fails. */
+typedef int (QEAF_APP_CALL *qeaf_remove_file_fn)(const char *path);
+
+/* Monotonic milliseconds. The epoch is unspecified (normally boot); it never
+ * goes backwards and is not a wall-clock date. */
+typedef uint64_t (QEAF_APP_CALL *qeaf_now_ms_fn)(void);
+
+typedef struct {
+    /* v2..v6 prefix (frozen layout, keep byte-identical). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    /* v7 additions. Storage keeps the draft order; the clock is appended last. */
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+} qeaf_app_api_v7;
+
+/* True when `api` is a v7-or-later table, judged by the two fields every
+ * revision shares (size then abi_version). Checking `size` as well as the
+ * version is what makes reading the extra fields safe: a host that bumps the
+ * version but not the size is a host bug, and this returns 0 for it instead of
+ * letting the app call through a truncated table. */
+static inline int qeaf_api_supports_v7(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v7) &&
+           head[1] >= VQEAF_APP_API_V7_VERSION;
+}
+
+/* The v7 view of `api`, or NULL on a v6-or-earlier table. The host passes this
+ * table only to v7 modules; a v6 module cannot reach v7 calls through its v6
+ * table. */
+static inline const qeaf_app_api_v7 *qeaf_api_v7(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v7(api) ? (const qeaf_app_api_v7 *)api : NULL;
+}
+
 /* Lifecycle exports. create returns an app handle (NULL on failure);
  * start/pause/resume/stop return 0 on success; destroy returns void. */
 typedef void *(QEAF_APP_CALL *qeapp_create_fn)(const qeaf_app_api_v2 *api);

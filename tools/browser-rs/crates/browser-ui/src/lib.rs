@@ -52,6 +52,8 @@ extern "C" {
     fn vui_volume_holding() -> c_int;
     fn vui_volume_active() -> c_int;
     fn vui_volume_draw();
+    fn vui_volume_expand();
+    fn vui_drain();
     fn vui_jpeg(buf: *const c_uchar, len: c_int, w: *mut c_int, h: *mut c_int) -> *mut c_uchar;
     fn vui_jpeg_free(p: *mut std::os::raw::c_void);
     fn vui_dump_ppm(path: *const c_char);
@@ -263,6 +265,11 @@ pub fn volume_tick() -> bool { unsafe { vui_volume_tick() != 0 } }
 pub fn volume_holding() -> bool { unsafe { vui_volume_holding() != 0 } }
 pub fn volume_active() -> bool { unsafe { vui_volume_active() != 0 } }
 pub fn volume_draw() { unsafe { vui_volume_draw() } }
+pub fn volume_expand() { unsafe { vui_volume_expand() } }
+
+/// Drop input queued while the process was suspended (stale touches from
+/// before the suspend must not act after resume).
+pub fn drain() { unsafe { vui_drain() } }
 
 pub fn dump_ppm(path: &str) {
     let cs = cstr(path);

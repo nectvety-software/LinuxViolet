@@ -1,8 +1,16 @@
-/* QEAF native ABI v6 host: canvas drawing + v6 function table. */
+/* QEAF native ABI v7 host: canvas drawing, v6/v7 function tables and
+ * app-private storage. */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "nova-ui.h"
 #include "qeaf_host.h"
@@ -13,6 +21,8 @@ static int g_canvas_w = 720;
 static int g_canvas_h = 1560;
 static uint32_t g_granted;
 static char g_dir[512];
+static char g_data_dir[600];
+static int g_dirty;
 
 /* ---------- raw canvas primitives (RGB565) ---------- */
 
@@ -24,6 +34,7 @@ static void cfill(int x, int y, int w, int h, uint16_t color)
     if (x + w > g_canvas_w) w = g_canvas_w - x;
     if (y + h > g_canvas_h) h = g_canvas_h - y;
     if (w <= 0 || h <= 0) return;
+    g_dirty = 1;
     for (int j = 0; j < h; j++) {
         uint16_t *row = g_canvas + (size_t)(y + j) * g_canvas_w + x;
         for (int i = 0; i < w; i++) row[i] = color;
@@ -87,7 +98,7 @@ static char *read_whole(const char *path, size_t *len)
     if (f == NULL) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long n = ftell(f);
-    if (n <= 0 || n > (1 << 20)) { fclose(f); return NULL; }
+    if (n < 0 || n > (1 << 20)) { fclose(f); return NULL; }
     rewind(f);
     char *buf = malloc((size_t)n + 1);
     if (buf == NULL) { fclose(f); return NULL; }
@@ -135,15 +146,38 @@ uint32_t qeaf_host_permissions(const char *app_dir)
 void qeaf_host_clear(void)
 {
     memset(g_canvas, 0, sizeof(g_canvas));
+    g_dirty = 1;
+}
+
+/* Builds the app-private write root. Installed apps keep data next to the
+ * package so qeaf-install can preserve it; direct .qeapp/.vqea runs use a
+ * temporary directory and therefore do not persist across runs. */
+static void set_data_dir(const char *app_dir)
+{
+    const char *override = getenv("QEAF_APP_DATA");
+    if (override != NULL && override[0] != 0) {
+        snprintf(g_data_dir, sizeof(g_data_dir), "%s", override);
+        return;
+    }
+    snprintf(g_data_dir, sizeof(g_data_dir), "%s/data", app_dir ? app_dir : ".");
 }
 
 void qeaf_host_init(const char *app_dir, uint32_t granted)
 {
     snprintf(g_dir, sizeof(g_dir), "%s", app_dir ? app_dir : ".");
+    set_data_dir(g_dir);
     g_granted = granted;
     g_canvas_w = QEAF_CANVAS_W;
     g_canvas_h = QEAF_CANVAS_H;
+    g_dirty = 1;
     qeaf_host_clear();
+}
+
+int qeaf_host_take_dirty(void)
+{
+    int was = g_dirty;
+    g_dirty = 0;
+    return was;
 }
 
 void qeaf_host_set_canvas(int width, int height)
@@ -184,13 +218,72 @@ static int QEAF_APP_CALL api_request_permission(const char *permission)
 static int sandbox_path(const char *path, char *out, size_t out_len)
 {
     if (path == NULL || path[0] == 0 || path[0] == '/') return -1;
-    if (strstr(path, "..") != NULL) return -1;
+    if (strstr(path, "..") != NULL || strchr(path, '\\') != NULL) return -1;
     size_t dl = strlen(g_dir), pl = strlen(path);
     if (dl + pl + 2 > out_len) return -1;
     memcpy(out, g_dir, dl);
     out[dl] = '/';
     memcpy(out + dl + 1, path, pl + 1);
     return 0;
+}
+
+/* Paths for write/list/remove are relative to the app data directory. An empty
+ * path is allowed only for listing the data root. */
+static int data_path(const char *path, char *out, size_t out_len, int allow_empty)
+{
+    if (path == NULL) return -1;
+    if (path[0] == 0 && !allow_empty) return -1;
+    if (path[0] == '/' || strstr(path, "..") != NULL || strchr(path, '\\') != NULL)
+        return -1;
+    size_t dl = strlen(g_data_dir), pl = strlen(path);
+    if (dl + pl + 2 > out_len) return -1;
+    memcpy(out, g_data_dir, dl);
+    if (pl > 0) {
+        out[dl] = '/';
+        memcpy(out + dl + 1, path, pl + 1);
+    } else {
+        out[dl] = 0;
+    }
+    return 0;
+}
+
+static int make_dirs(const char *path)
+{
+    char tmp[700];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, len + 1);
+    for (char *p = tmp + 1; *p != 0; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static int make_parents(const char *path)
+{
+    char parent[700];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(parent)) return -1;
+    memcpy(parent, path, len + 1);
+    char *slash = strrchr(parent, '/');
+    if (slash == NULL) return -1;
+    *slash = 0;
+    return make_dirs(parent);
+}
+
+/* read_file keeps its package-root semantics, except for the reserved data/
+ * prefix which resolves to the v7 app-private directory. */
+static int read_path(const char *path, char *out, size_t out_len)
+{
+    static const char prefix[] = "data/";
+    size_t prefix_len = sizeof(prefix) - 1u;
+    if (path != NULL && strncmp(path, prefix, prefix_len) == 0)
+        return data_path(path + prefix_len, out, out_len, 0);
+    return sandbox_path(path, out, out_len);
 }
 
 static int QEAF_APP_CALL api_read_file(const char *path, void **out, size_t *size)
@@ -200,7 +293,7 @@ static int QEAF_APP_CALL api_read_file(const char *path, void **out, size_t *siz
     *size = 0;
     if (!(g_granted & QEAF_PERM_STORAGE_READ)) return -1;
     char real[700];
-    if (sandbox_path(path, real, sizeof(real)) != 0) return -1;
+    if (read_path(path, real, sizeof(real)) != 0) return -1;
     size_t len = 0;
     char *buf = read_whole(real, &len);
     if (buf == NULL) return -1;
@@ -219,6 +312,7 @@ static int QEAF_APP_CALL api_blit_pixels(int x, int y, int w, int h, int stride,
 {
     if (rgb565 == NULL || w <= 0 || h <= 0 || stride < w) return -1;
     if (!(g_granted & QEAF_PERM_UI_DISPLAY)) return -1;
+    g_dirty = 1;
     int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
@@ -238,7 +332,7 @@ static int QEAF_APP_CALL api_read_file_part(const char *path, uint32_t offset,
     if (out == NULL) return -1;
     if (!(g_granted & QEAF_PERM_STORAGE_READ)) return -1;
     char real[700];
-    if (sandbox_path(path, real, sizeof(real)) != 0) return -1;
+    if (read_path(path, real, sizeof(real)) != 0) return -1;
     FILE *f = fopen(real, "rb");
     if (f == NULL) return -1;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
@@ -248,6 +342,101 @@ static int QEAF_APP_CALL api_read_file_part(const char *path, uint32_t offset,
     size_t got = fread(out, 1, size, f);
     fclose(f);
     return got == size ? 0 : -1;
+}
+
+static uint64_t QEAF_APP_CALL api_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static int QEAF_APP_CALL api_write_file(const char *path, const void *data,
+                                        size_t size)
+{
+    if (path == NULL || (data == NULL && size != 0)) return -1;
+    if (!(g_granted & QEAF_PERM_STORAGE_WRITE_APP)) return -1;
+    if (size > (size_t)(1 << 20)) return -1;
+
+    char real[700];
+    if (data_path(path, real, sizeof(real), 0) != 0) return -1;
+    if (make_parents(real) != 0) return -1;
+
+    char temporary[740];
+    if (snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", real, (long)getpid())
+        >= (int)sizeof(temporary))
+        return -1;
+    int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    size_t written = 0;
+    while (written < size) {
+        ssize_t n = write(fd, (const uint8_t *)data + written, size - written);
+        if (n <= 0) {
+            close(fd);
+            unlink(temporary);
+            return -1;
+        }
+        written += (size_t)n;
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        unlink(temporary);
+        return -1;
+    }
+    if (close(fd) != 0) {
+        unlink(temporary);
+        return -1;
+    }
+    if (rename(temporary, real) != 0) {
+        unlink(temporary);
+        return -1;
+    }
+    return (int)written;
+}
+
+static int QEAF_APP_CALL api_list_dir(const char *path, char *buffer,
+                                      uint32_t capacity)
+{
+    if (buffer == NULL || capacity == 0) return -1;
+    if (!(g_granted & QEAF_PERM_STORAGE_READ)) return -1;
+    char real[700];
+    if (data_path(path, real, sizeof(real), 1) != 0) return -1;
+
+    DIR *dir = opendir(real);
+    if (dir == NULL) return -1;
+    size_t used = 0;
+    buffer[0] = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        char child[900];
+        if (snprintf(child, sizeof(child), "%s/%s", real, entry->d_name)
+            >= (int)sizeof(child))
+            continue;
+        struct stat st;
+        int is_dir = stat(child, &st) == 0 && S_ISDIR(st.st_mode);
+        size_t name_len = strlen(entry->d_name);
+        size_t need = name_len + (is_dir ? 1u : 0u) + 1u;
+        if (used + need >= capacity) break;
+        memcpy(buffer + used, entry->d_name, name_len);
+        used += name_len;
+        if (is_dir) buffer[used++] = '/';
+        buffer[used++] = '\n';
+        buffer[used] = 0;
+    }
+    closedir(dir);
+    return (int)used;
+}
+
+static int QEAF_APP_CALL api_remove_file(const char *path)
+{
+    if (!(g_granted & QEAF_PERM_STORAGE_WRITE_APP)) return -1;
+    char real[700];
+    if (data_path(path, real, sizeof(real), 0) != 0) return -1;
+    if (unlink(real) == 0) return 0;
+    if (errno == EISDIR && rmdir(real) == 0) return 0;
+    return -1;
 }
 
 static int QEAF_APP_CALL api_draw_text_weighted(int x, int y, const char *utf8,
@@ -301,7 +490,7 @@ static int QEAF_APP_CALL api_draw_elevation(int x, int y, int w, int h,
     return 0;
 }
 
-static const qeaf_app_api_v6 g_api = {
+static const qeaf_app_api_v6 g_api_v6 = {
     sizeof(qeaf_app_api_v6),
     VQEAF_APP_API_V6_VERSION,
     api_log_utf8,
@@ -319,9 +508,36 @@ static const qeaf_app_api_v6 g_api = {
     api_draw_elevation,
 };
 
-const qeaf_app_api_v6 *qeaf_host_api(void)
+static const qeaf_app_api_v7 g_api_v7 = {
+    sizeof(qeaf_app_api_v7),
+    VQEAF_APP_API_V7_VERSION,
+    api_log_utf8,
+    api_draw_text,
+    api_request_permission,
+    api_read_file,
+    api_free,
+    api_blit_pixels,
+    api_read_file_part,
+    api_draw_text_weighted,
+    api_layout_split_weighted,
+    api_measure_text,
+    api_draw_text_ex,
+    api_fill_rounded_rect,
+    api_draw_elevation,
+    api_write_file,
+    api_list_dir,
+    api_remove_file,
+    api_now_ms,
+};
+
+const qeaf_app_api_v6 *qeaf_host_api_v6(void)
 {
-    return &g_api;
+    return &g_api_v6;
+}
+
+const qeaf_app_api_v7 *qeaf_host_api_v7(void)
+{
+    return &g_api_v7;
 }
 
 /* ---------- presentation ---------- */

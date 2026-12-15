@@ -495,67 +495,10 @@ static int wifi_info_row(vqe_node_t *card, int x, int y, int w,
     return y + h;
 }
 
-/* ---------- virtual keyboard ---------- */
-enum { WK_CHAR = 0, WK_SHIFT, WK_BACK, WK_PAGE, WK_SPACE, WK_OK };
-
-struct wk_key {
-    const char *lbl;
-    int half;
-    int code;
-};
-
-struct wk_row {
-    const struct wk_key *keys;
-    int n;
-    int ind;
-};
-
-static const struct wk_key wk_a1[] = {
-    { "q", 2, WK_CHAR }, { "w", 2, WK_CHAR }, { "e", 2, WK_CHAR },
-    { "r", 2, WK_CHAR }, { "t", 2, WK_CHAR }, { "y", 2, WK_CHAR },
-    { "u", 2, WK_CHAR }, { "i", 2, WK_CHAR }, { "o", 2, WK_CHAR },
-    { "p", 2, WK_CHAR },
-};
-static const struct wk_key wk_a2[] = {
-    { "a", 2, WK_CHAR }, { "s", 2, WK_CHAR }, { "d", 2, WK_CHAR },
-    { "f", 2, WK_CHAR }, { "g", 2, WK_CHAR }, { "h", 2, WK_CHAR },
-    { "j", 2, WK_CHAR }, { "k", 2, WK_CHAR }, { "l", 2, WK_CHAR },
-};
-static const struct wk_key wk_a3[] = {
-    { "shift", 3, WK_SHIFT }, { "z", 2, WK_CHAR }, { "x", 2, WK_CHAR },
-    { "c", 2, WK_CHAR }, { "v", 2, WK_CHAR }, { "b", 2, WK_CHAR },
-    { "n", 2, WK_CHAR }, { "m", 2, WK_CHAR }, { "backspace", 3, WK_BACK },
-};
-static const struct wk_key wk_a4[] = {
-    { "123", 3, WK_PAGE }, { "space", 11, WK_SPACE }, { "OK", 6, WK_OK },
-};
-
-static const struct wk_key wk_n1[] = {
-    { "1", 2, WK_CHAR }, { "2", 2, WK_CHAR }, { "3", 2, WK_CHAR },
-    { "4", 2, WK_CHAR }, { "5", 2, WK_CHAR }, { "6", 2, WK_CHAR },
-    { "7", 2, WK_CHAR }, { "8", 2, WK_CHAR }, { "9", 2, WK_CHAR },
-    { "0", 2, WK_CHAR },
-};
-static const struct wk_key wk_n2[] = {
-    { "-", 2, WK_CHAR }, { "/", 2, WK_CHAR }, { ":", 2, WK_CHAR },
-    { ";", 2, WK_CHAR }, { "(", 2, WK_CHAR }, { ")", 2, WK_CHAR },
-    { "$", 2, WK_CHAR }, { "&", 2, WK_CHAR }, { "@", 2, WK_CHAR },
-};
-static const struct wk_key wk_n3[] = {
-    { "ABC", 3, WK_PAGE }, { ".", 2, WK_CHAR }, { ",", 2, WK_CHAR },
-    { "?", 2, WK_CHAR }, { "!", 2, WK_CHAR }, { "'", 2, WK_CHAR },
-    { "\"", 2, WK_CHAR }, { "%", 2, WK_CHAR }, { "backspace", 3, WK_BACK },
-};
-static const struct wk_key wk_n4[] = {
-    { "ABC", 3, WK_PAGE }, { "space", 11, WK_SPACE }, { "OK", 6, WK_OK },
-};
-
-static const struct wk_row wk_abc[4] = {
-    { wk_a1, 10, 0 }, { wk_a2, 9, 1 }, { wk_a3, 9, 0 }, { wk_a4, 3, 0 },
-};
-static const struct wk_row wk_num[4] = {
-    { wk_n1, 10, 0 }, { wk_n2, 9, 1 }, { wk_n3, 9, 0 }, { wk_n4, 3, 0 },
-};
+/* ---------- virtual keyboard ----------
+/* Key data and painting come from the shared OS keyboard
+ * (kb_rows + vq_kb_draw_geo in screens_chrome.c); only the
+ * placement geometry below is Wi-Fi-specific. */
 
 #define KB_KBM  SDP(6)
 #define KB_GAP  SDP(5)
@@ -600,81 +543,29 @@ void vq_kb_metrics(int *x0, int *w, int *top, int *keyh)
     if(keyh) *keyh = kb_keyh();
 }
 
-static const struct wk_row *wk_rows(int page)
-{
-    return page ? wk_num : wk_abc;
-}
-
 static void wifi_kb_tap(vqe_node_t *n, void *u);
 
-static void kb_box(int page, int row, int idx, int *x, int *y, int *w, int *h)
+static void wifi_kb_geo(struct kb_geo *g)
 {
-    const struct wk_row *r = &wk_rows(page)[row];
-    int half = (kb_width() - 2 * KB_KBM + KB_GAP) / 20;
-    int hx = kb_x0() + KB_KBM + r->ind;
-    for(int i = 0; i < idx; i++)
-        hx += r->keys[i].half * half;
-    *x = hx;
-    *w = r->keys[idx].half * half - KB_GAP;
-    *y = kb_top() + row * (kb_keyh() + KB_RGAP);
-    *h = kb_keyh();
+    memset(g, 0, sizeof(*g));
+    g->kbm = kb_x0() + KB_KBM;
+    g->gap = KB_GAP;
+    g->half = (kb_width() - 2 * KB_KBM + KB_GAP) / 20;
+    g->key_h = kb_keyh();
+    g->row_gap = KB_RGAP;
+    g->row_y0 = kb_top();
+    g->y = kb_land() ? kb_top() - SDP(16) : kb_top() - SDP(8);
+    g->h = SH() - g->y;
 }
 
 static void wifi_kb_draw(vqe_node_t *root, int page, int shift)
 {
-    const shell_pal_t *P = pal();
-    {
-        int bx = kb_land() ? kb_x0() - SDP(12) : 0;
-        int bt = kb_land() ? kb_top() - SDP(16) : kb_top() - SDP(8);
-        vq_fill(root, bx, bt, SW() - bx, SH() - bt,
-                shell_theme_dark ? C(0x000000) : C(0xE8E8ED), 255, 0);
-    }
-    for(int r = 0; r < 4; r++) {
-        const struct wk_row *row = &wk_rows(page)[r];
-        for(int i = 0; i < row->n; i++) {
-            const struct wk_key *k = &row->keys[i];
-            int x, y, w, h;
-            kb_box(page, r, i, &x, &y, &w, &h);
-            vqe_color_t bg = wifi_card_col();
-            int txt = 1;
-            if(k->code == WK_OK) { bg = C(0x30D158); txt = 0; }
-            else if(k->code == WK_SHIFT && shift) { bg = C(0x0A84FF); txt = 0; }
-            else if(k->code != WK_CHAR) bg = shell_theme_dark ? C(0x3A3A3C) :
-                                                              C(0xD1D1D6);
-            vq_fill(root, x, y, w, h, bg, 255, SDP(8));
-            if(k->code == WK_BACK) {
-                vq_icon(root, shell_icon_cp("backspace"),
-                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2,
-                        SDP(18), P->ink);
-            } else if(k->code == WK_SHIFT) {
-                vq_icon(root, shell_icon_cp("shift"),
-                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2,
-                        SDP(18), txt ? P->ink : C(0xFFFFFF));
-            } else if(k->code == WK_SPACE) {
-                vq_fill(root, x + w / 2 - SDP(24), y + h / 2 - SDP(2),
-                        SDP(48), SDP(4), P->ink3, 255, SDP(2));
-            } else {
-                char t[4];
-                if(k->code == WK_CHAR) {
-                    char c = k->lbl[0];
-                    if(shift && c >= 'a' && c <= 'z') c -= 32;
-                    t[0] = c;
-                    t[1] = 0;
-                } else {
-                    snprintf(t, sizeof(t), "%s", k->lbl);
-                }
-                vqe_node_t *l = vq_lab(root, t, SDP(16),
-                                       txt ? P->ink : C(0xFFFFFF),
-                                       VQE_TEXT_CENTER);
-                vq_text_in(l, x, y, w, h, VQE_TEXT_CENTER);
-            }
-            vqe_node_t *hit = vq_nd(root);
-            vq_box(hit, x, y, w, h);
-            vqe_node_set_tap(hit, wifi_kb_tap,
-                             (void *)(intptr_t)((k->code << 8) | (r << 4) | i));
-        }
-    }
+    struct kb_geo g;
+    wifi_kb_geo(&g);
+    vq_kb_draw_geo(root, &g, page, shift, wifi_kb_tap);
 }
+
+
 /* ---------- keyboard input ---------- */
 static char *kb_buf(void)
 {
@@ -776,43 +667,43 @@ static void wifi_kb_tap(vqe_node_t *n, void *u)
 {
     (void)n;
     int enc = (int)(intptr_t)u;
-    int code = enc >> 8;
     int row = (enc >> 4) & 0xF;
     int idx = enc & 0xF;
-    const struct wk_row *r = &wk_rows(wifi_page)[row];
+    const struct kb_row *r = &kb_rows(wifi_page)[row];
     if(idx >= r->n) return;
-    const struct wk_key *k = &r->keys[idx];
+    const struct kb_key *k = &r->keys[idx];
     char *buf = kb_buf();
     int *len = kb_lenp();
     int cap = kb_cap();
 
-    switch(code) {
-    case WK_CHAR: {
-        char ch = k->lbl[0];
+    switch(k->code) {
+    case K_CHAR: {
+        char ch = k->label[0];
         if(wifi_shift && ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
         if(*len < cap) { buf[*len] = ch; buf[++*len] = 0; }
         break;
     }
-    case WK_SHIFT:
+    case K_SHIFT:
         wifi_shift = !wifi_shift;
         break;
-    case WK_BACK:
+    case K_BACK:
         if(*len > 0) buf[--*len] = 0;
         break;
-    case WK_PAGE:
+    case K_PAGE:
         wifi_page = !wifi_page;
         break;
-    case WK_SPACE:
+    case K_SPACE:
         if(*len < cap) { buf[*len] = ' '; buf[++*len] = 0; }
         break;
-    case WK_OK:
+    case K_ENTER:
         wifi_kb_submit(NULL, NULL);
         return;
-    default:
+    default:        /* VI/emoji/globe: no Telex for passwords and IPs */
         break;
     }
     shell_dirty = 1;
 }
+
 
 /* ---------- actions ---------- */
 static void wifi_refresh_tap(vqe_node_t *n, void *u)

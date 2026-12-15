@@ -1,10 +1,16 @@
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser_core::{self as core, Store, ThemeMode};
 use browser_engine::{Conn, EngEvent, TabConn};
+
+static YOUTUBE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_youtube_mode(on: bool) { YOUTUBE_MODE.store(on, Ordering::Relaxed); }
+pub fn youtube_mode() -> bool { YOUTUBE_MODE.load(Ordering::Relaxed) }
 
 pub struct Tab {
     pub conn: Arc<Conn>,
@@ -18,6 +24,9 @@ pub struct Tab {
     pub icon: Option<(Vec<u8>, i32, i32)>,
     /// Visual-viewport zoom set by pinch, 1.0 = fit.
     pub zoom: f32,
+    /// A web page element is in fullscreen (e.g. YouTube player): the
+    /// browser chrome hides and touches map over the whole panel.
+    pub fullscreen: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -53,6 +62,9 @@ pub struct App {
     pub kb_shift: bool,
     pub kb_vi: bool,
     pub url_text: String,
+    pub youtube: bool,
+    pub start_url: String,
+    pub yt_hist_reset: bool,
     pub toast: String,
     pub toast_until: Option<Instant>,
     pub dirty: bool,
@@ -73,6 +85,8 @@ pub struct App {
     icon_rx: Receiver<(u64, Vec<u8>, i32, i32)>,
     dl_known: Vec<String>,
     dl_check: Instant,
+    fs_check: Instant,
+    fs_due: bool,
     pub events_tx: Sender<EngEvent>,
     pub events_rx: Receiver<EngEvent>,
 }
@@ -101,14 +115,26 @@ pub fn list_downloads(dir: &str) -> Vec<(String, u64)> {
 }
 
 pub fn toolbar_h() -> i32 { browser_ui::dp(56) }
-pub fn content_y() -> i32 { browser_ui::status_h() + toolbar_h() }
-pub fn content_h() -> i32 { (h() - content_y()).max(1) }
+pub fn content_y() -> i32 {
+    browser_ui::status_h() + if youtube_mode() { 0 } else { toolbar_h() }
+}
+pub fn content_h() -> i32 {
+    (h() - browser_ui::status_h() - toolbar_h()).max(1)
+}
 
 impl App {
     pub fn new() -> App {
         let (tx, rx) = browser_engine::events();
         let (icon_tx, icon_rx) = std::sync::mpsc::channel();
         let store = Store::load();
+        let youtube = std::env::var("NOVA_APP_MODE")
+            .map(|v| v == "youtube")
+            .unwrap_or(false);
+        set_youtube_mode(youtube);
+        let start_url = std::env::var("NOVA_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://m.youtube.com/".to_string());
         let _ = fs::create_dir_all(&store.dl_dir);
         let dl_known: Vec<String> = list_downloads(&store.dl_dir)
             .into_iter()
@@ -127,6 +153,9 @@ impl App {
             kb_shift: false,
             kb_vi: browser_ui::read_int("/opt/state/kb_vi", 0) != 0,
             url_text: String::new(),
+            youtube,
+            start_url,
+            yt_hist_reset: false,
             toast: String::new(),
             toast_until: None,
             dirty: true,
@@ -147,10 +176,16 @@ impl App {
             icon_rx,
             dl_known,
             dl_check: Instant::now(),
+            fs_check: Instant::now(),
+            fs_due: false,
             events_tx: tx,
             events_rx: rx,
         };
-        app.store.save_settings();
+        if youtube {
+            app.store.desktop = false;
+        } else {
+            app.store.save_settings();
+        }
         app
     }
 
@@ -182,6 +217,87 @@ impl App {
         }
     }
 
+    /// True when a page element is fullscreen on the active tab: browser
+    /// chrome hides, the page draws over the whole panel and Back exits
+    /// fullscreen before it navigates.
+    pub fn is_fullscreen(&self) -> bool {
+        self.active_tab().map(|t| t.fullscreen).unwrap_or(false)
+    }
+
+    /// Panel rect (x, y, w, h) the CSS viewport is aspect-fitted into while
+    /// fullscreen, centred with black bars on the long axis.
+    pub fn fs_view_rect(&self) -> (i32, i32, i32, i32) {
+        let vw = browser_engine::viewport_width(self.store.desktop) as f32;
+        let vh = browser_engine::viewport_height(self.store.desktop) as f32;
+        let (pw, ph) = (w() as f32, h() as f32);
+        let s = (pw / vw).min(ph / vh);
+        let dw = (vw * s) as i32;
+        let dh = (vh * s) as i32;
+        (((pw as i32 - dw) / 2).max(0), ((ph as i32 - dh) / 2).max(0), dw.max(1), dh.max(1))
+    }
+
+    /// Ask the page to leave fullscreen (Back gesture / debug back). The
+    /// poll below flips the flag once the page confirms, so a rejected
+    /// exit cannot leave the UI stuck.
+    pub fn exit_fullscreen(&self) {
+        if let Some(t) = self.active_tab() {
+            t.conn.notify(
+                "Runtime.evaluate",
+                serde_json::json!({
+                    "expression": "document.exitFullscreen&&document.exitFullscreen().catch(()=>0)"
+                }),
+            );
+        }
+    }
+
+    /// Track `document.fullscreenElement` on the active tab. Entering
+    /// fullscreen makes headless Chromium switch the screencast surface to
+    /// its 800x600 window (mostly black, wrong scale); restarting the
+    /// screencast reapplies the emulated device metrics and the frames
+    /// return to viewport size (verified on device).
+    pub fn poll_fullscreen(&mut self) {
+        if self.startup || self.is_home() || self.tabs.is_empty() {
+            return;
+        }
+        if !self.fs_due && self.fs_check.elapsed().as_millis() < 600 {
+            return;
+        }
+        self.fs_due = false;
+        self.fs_check = Instant::now();
+        let on = match self.active_tab() {
+            Some(t) => t
+                .conn
+                .call_t(
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "document.fullscreenElement?1:0",
+                        "returnByValue": true
+                    }),
+                    300,
+                )
+                .ok()
+                .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_i64()))
+                .map(|n| n != 0),
+            None => None,
+        };
+        let Some(on) = on else { return };
+        let changed = match self.active_mut() {
+            Some(t) if t.fullscreen != on => {
+                t.fullscreen = on;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            // Both transitions switch Chromium's screencast surface away
+            // from the emulated viewport (800x600 on entry, the raw
+            // window size on exit); restarting the screencast reapplies
+            // the device metrics and restores viewport-sized frames.
+            self.start_screencast(self.active);
+            self.dirty = true;
+        }
+    }
+
     pub fn install_tabs(&mut self, conns: Vec<TabConn>, active: usize) {
         self.tabs = conns
             .into_iter()
@@ -195,18 +311,31 @@ impl App {
                 failed: None,
                 icon: None,
                 zoom: 1.0,
+                fullscreen: false,
             })
             .collect();
         self.active = active.min(self.tabs.len().saturating_sub(1));
         self.startup = false;
         self.engine_ok = true;
         // Recover real URLs from the restore list (Page.frameNavigated can be
-        // missed while a tab was created before its socket was open).
-        for (i, u) in self.store.session.urls.iter().enumerate() {
-            if let Some(t) = self.tabs.get_mut(i) {
-                if !u.is_empty() {
-                    t.url = u.clone();
-                    t.loading = !u.starts_with("about:");
+        // missed while a tab was created before its socket was open). An app
+        // mode always starts on its own URL and never touches the browser
+        // session file.
+        if self.youtube {
+            // Drop the initial about:blank entry so Back never leaves YouTube
+            // for a blank page; the reset runs once the first page commits.
+            self.yt_hist_reset = false;
+            if let Some(t) = self.tabs.get_mut(0) {
+                t.url = self.start_url.clone();
+                t.loading = true;
+            }
+        } else {
+            for (i, u) in self.store.session.urls.iter().enumerate() {
+                if let Some(t) = self.tabs.get_mut(i) {
+                    if !u.is_empty() {
+                        t.url = u.clone();
+                        t.loading = !u.starts_with("about:");
+                    }
                 }
             }
         }
@@ -216,7 +345,10 @@ impl App {
 
     pub fn start_screencast(&self, idx: usize) {
         if let Some(t) = self.tabs.get(idx) {
-            let _ = t.conn.call_t("Page.bringToFront", serde_json::json!({}), 1500);
+            // Stop any session left over from before a suspend first, or
+            // Chromium rejects the new one and the page stays frozen.
+            t.conn.notify("Page.stopScreencast", serde_json::json!({}));
+            let _ = t.conn.call_t("Page.bringToFront", serde_json::json!({}), 800);
             browser_engine::set_mode(&t.conn, self.store.desktop);
             t.conn.notify(
                 "Emulation.setPageScaleFactor",
@@ -245,7 +377,7 @@ impl App {
                     "maxWidth": 1080, "maxHeight": 2100,
                     "everyNthFrame": 1
                 }),
-                3000,
+                2000,
             );
         }
     }
@@ -298,6 +430,7 @@ impl App {
                         failed: None,
                         icon: None,
                         zoom: 1.0,
+                        fullscreen: false,
                     };
                     let at = self.active + 1;
                     self.tabs.insert(at, tab);
@@ -334,6 +467,9 @@ impl App {
     }
 
     pub fn sync_session(&mut self) {
+        if self.youtube {
+            return;
+        }
         self.store.session.urls = self.tabs.iter().map(|t| t.url.clone()).collect();
         if self.store.session.urls.is_empty() { self.store.session.urls.push("about:blank".into()) }
         self.store.session.active = self.active.min(self.store.session.urls.len() - 1);
@@ -377,6 +513,13 @@ impl App {
         if self.is_home() {
             return;
         }
+        // In fullscreen Back first leaves the element fullscreen (like
+        // Chrome Android); only the next Back navigates.
+        if self.is_fullscreen() {
+            self.exit_fullscreen();
+            self.dirty = true;
+            return;
+        }
         if let Some(t) = self.active_tab() {
             let _ = t.conn.call_t(
                 "Runtime.evaluate",
@@ -407,20 +550,31 @@ impl App {
         self.dirty = true;
     }
 
-    /// Map a panel point (x = screen x, y = content y) into the page viewport.
-    fn to_css(&self, x: i32, y: i32) -> (i32, i32) {
+    /// Map a panel point (panel x/y) into the page viewport CSS space.
+    /// Normal mode: the page occupies the content rect below the toolbar.
+    /// Fullscreen: the page is aspect-fitted over the whole panel, so
+    /// points in the black bars clamp to the nearest viewport edge (the
+    /// player controls live inside the video rect anyway).
+    fn page_pt(&self, x: i32, y: i32) -> (i32, i32) {
         let vw = browser_engine::viewport_width(self.store.desktop);
         let vh = browser_engine::viewport_height(self.store.desktop);
-        let sw = browser_ui::w().max(1) as i64;
+        if self.is_fullscreen() {
+            let (ox, oy, dw, dh) = self.fs_view_rect();
+            let px = ((x - ox) as i64 * vw / dw.max(1) as i64).clamp(0, vw - 1) as i32;
+            let py = ((y - oy) as i64 * vh / dh.max(1) as i64).clamp(0, vh - 1) as i32;
+            return (px, py);
+        }
+        let sw = w().max(1) as i64;
         let sh = content_h().max(1) as i64;
         (
             (x as i64 * vw / sw) as i32,
-            (y as i64 * vh / sh) as i32,
+            ((y - content_y()) as i64 * vh / sh).clamp(0, vh - 1) as i32,
         )
     }
 
     pub fn touch(&self, kind: &str, x: i32, y: i32) {
         if let Some(t) = self.active_tab() {
+            let (px, py) = self.page_pt(x, y);
             if self.store.desktop {
                 // Desktop pages only respond to mouse/hover events.
                 let (ty, buttons) = match kind {
@@ -433,14 +587,13 @@ impl App {
                 t.conn.notify(
                     "Input.dispatchMouseEvent",
                     serde_json::json!({
-                        "type": ty, "x": x, "y": y, "button": "left",
+                        "type": ty, "x": px, "y": py, "button": "left",
                         "buttons": buttons,
                         "clickCount": if kind == "touchMove" { 0 } else { 1 }
                     }),
                 );
                 return;
             }
-            let (px, py) = self.to_css(x, y);
             let pts = if kind == "touchEnd" {
                 serde_json::json!([])
             } else {
@@ -458,7 +611,7 @@ impl App {
 
     pub fn wheel(&self, x: i32, y: i32, dy: i32, dx: i32) {
         if let Some(t) = self.active_tab() {
-            let (px, py) = self.to_css(x, y);
+            let (px, py) = self.page_pt(x, y);
             t.conn.notify(
                 "Input.dispatchMouseEvent",
                 serde_json::json!({
@@ -472,6 +625,10 @@ impl App {
     pub fn page_tap(&mut self, x: i32, y: i32) {
         self.touch("touchStart", x, y);
         self.touch("touchEnd", x, y);
+        // Fullscreen video controls must never pop the OS keyboard.
+        if self.is_fullscreen() {
+            return;
+        }
         std::thread::sleep(Duration::from_millis(60));
         // If a text field took focus, bring up the keyboard for it. Focus can
         // land a little after the touch (overlays, animations), so retry.
@@ -537,14 +694,18 @@ impl App {
     /// Long press on the page: select the word / link under the finger and
     /// open the Chrome-style context sheet.
     pub fn open_context(&mut self, sx: i32, sy: i32) {
-        if self.overlay != Overlay::None || self.kb != KbTarget::None || self.is_home() {
+        if self.overlay != Overlay::None
+            || self.kb != KbTarget::None
+            || self.is_home()
+            || self.is_fullscreen()
+        {
             return;
         }
         let cy = content_y();
         if sy < cy {
             return;
         }
-        let (x_css, y_css) = self.to_css(sx, sy - cy);
+        let (x_css, y_css) = self.page_pt(sx, sy);
         let link;
         let text;
         if let Some(t) = self.active_tab() {
@@ -666,6 +827,10 @@ impl App {
     /// Two-finger pinch. The spread ratio is relative to the gesture start,
     /// so the start zoom is latched whenever a new gesture begins.
     pub fn pinch(&mut self) {
+        // Pinch must not zoom the page behind a fullscreen video.
+        if self.is_fullscreen() {
+            return;
+        }
         let d2 = browser_ui::pinch_dist2();
         let base = browser_ui::pinch_base_dist2();
         if d2 <= 0 || base <= 0 {
@@ -680,6 +845,9 @@ impl App {
     }
 
     pub fn zoom_set(&mut self, z: f32) {
+        if self.is_fullscreen() {
+            return;
+        }
         let z = z.clamp(0.25, 5.0);
         if let Some(t) = self.tabs.get_mut(self.active) {
             let changed = (z - t.zoom).abs() >= 0.01;
@@ -695,6 +863,14 @@ impl App {
 
     pub fn zoom_reset(&mut self) {
         self.zoom_set(1.0);
+    }
+
+    /// Forget any in-progress touch/pinch after a suspend/resume cycle, so
+    /// a gesture interrupted by Recents/Control Center cannot resume as a
+    /// phantom drag or zoom on return. The page zoom itself is kept.
+    pub fn reset_touch(&mut self) {
+        self.pinch_base = 0;
+        self.pinch_start_zoom = 1.0;
     }
 
     /// Notice finished downloads (Chromium writes them into the folder).
@@ -824,6 +1000,20 @@ impl App {
         self.dec_ms = if self.dec_ms == 0 { ms } else { (self.dec_ms * 3 + ms) / 4 };
         if let Some((rgb, fw, fh)) = decoded {
             if let Some(i) = self.tabs.iter().position(|t| t.conn.tab == tab) {
+                // Mobile frames are exactly the emulated viewport; any
+                // other size means Chromium switched surface (fullscreen
+                // entry), so check fullscreen state right away instead of
+                // waiting for the poll interval.
+                if !self.store.desktop
+                    && i == self.active
+                    && (fw, fh)
+                        != (
+                            browser_engine::viewport_width(false) as i32,
+                            browser_engine::viewport_height(false) as i32,
+                        )
+                {
+                    self.fs_due = true;
+                }
                 self.tabs[i].frame = Some((rgb, fw, fh));
                 self.dirty = true;
             }
@@ -912,12 +1102,26 @@ impl App {
             EngEvent::Nav { tab, url } => {
                 if let Some(i) = self.tabs.iter().position(|t| t.conn.tab == tab) {
                     let url = url.replace('\u{0}', "");
+                    let reset_yt_history = self.youtube
+                        && !self.yt_hist_reset
+                        && !url.starts_with("about:");
                     if url.starts_with("about:") {
                         self.tabs[i].title.clear();
                     }
                     self.tabs[i].url = url;
+                    if reset_yt_history {
+                        self.yt_hist_reset = true;
+                        let conn = self.tabs[i].conn.clone();
+                        let _ = conn.call_t(
+                            "Page.resetNavigationHistory",
+                            serde_json::json!({}),
+                            1500,
+                        );
+                    }
                     // A new page starts unzoomed, like Chrome's visual viewport.
                     self.tabs[i].zoom = 1.0;
+                    // Navigation always leaves fullscreen behind.
+                    self.tabs[i].fullscreen = false;
                     if i == self.active { self.dirty = true }
                 }
             }

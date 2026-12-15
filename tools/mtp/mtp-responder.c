@@ -107,11 +107,33 @@ static FILE *test_in, *test_out;
 static int use_ffs;
 static int ffs_ep0 = -1, ffs_out = -1, ffs_in = -1, ffs_evt = -1;
 
+static uint8_t rxbuf[16384];
+static int rxlen, rxpos;
+
 static int io_read(void *buf, int n)
 {
 	if (use_ffs) {
-		int r = (int)read(ffs_out, buf, n);
-		return r;
+		/* FunctionFS delivers one USB packet per read: bytes past the
+		 * requested count in that packet would be lost, so always read
+		 * whole packets into a buffer and serve from it. */
+		uint8_t *p = buf;
+		int done = 0;
+		while (done < n) {
+			if (rxpos >= rxlen) {
+				int r = (int)read(ffs_out, rxbuf, sizeof(rxbuf));
+				if (r <= 0)
+					return done ? done : -1;
+				rxlen = r;
+				rxpos = 0;
+			}
+			int take = rxlen - rxpos;
+			if (take > n - done)
+				take = n - done;
+			memcpy(p + done, rxbuf + rxpos, (size_t)take);
+			rxpos += take;
+			done += take;
+		}
+		return done;
 	}
 	return (int)fread(buf, 1, n, test_in);
 }
@@ -359,9 +381,10 @@ static int devinfo(uint8_t *p)
 {
 	int o = 0;
 	put16(p + o, 100); o += 2;                       /* standard version */
-	o += put_str(p + o, "microsoft.com: 1.0;");      /* extension */
-	put32(p + o, 100); o += 4;                       /* MTP version */
-	o += put_str(p + o, "1.0");                      /* MTP extension version */
+	put32(p + o, 6); o += 4;                         /* vendor extension id (libmtp expects 6) */
+	put16(p + o, 100); o += 2;                       /* MTP version */
+	o += put_str(p + o, "microsoft.com: 1.0;");      /* vendor extensions */
+	put16(p + o, 0); o += 2;                         /* functional mode: standard */
 	static const uint16_t ops[] = {
 		OP_GET_DEVICE_INFO, OP_OPEN_SESSION, OP_CLOSE_SESSION,
 		OP_GET_STORAGE_IDS, OP_GET_STORAGE_INFO, OP_GET_NUM_OBJECTS,
@@ -376,10 +399,12 @@ static int devinfo(uint8_t *p)
 	put32(p + o, 0); o += 4;                         /* events */
 	put32(p + o, 1); o += 4;                         /* device props */
 	put16(p + o, 0x5001); o += 2;
-	put32(p + o, 1); o += 4;                         /* capture formats */
+	put32(p + o, 2); o += 4;                         /* capture formats */
 	put16(p + o, FMT_UNDEF); o += 2;
-	put32(p + o, 1); o += 4;                         /* playback formats */
+	put16(p + o, FMT_FOLDER); o += 2;
+	put32(p + o, 2); o += 4;                         /* playback formats */
 	put16(p + o, FMT_UNDEF); o += 2;
+	put16(p + o, FMT_FOLDER); o += 2;
 	o += put_str(p + o, "NovaLinux");
 	o += put_str(p + o, "NovaLinux violet");
 	o += put_str(p + o, "1.0");
@@ -396,7 +421,7 @@ static int storage_info(uint8_t *p)
 		fre = (uint64_t)sv.f_bavail * sv.f_frsize;
 	}
 	int o = 0;
-	put16(p + o, 4); o += 2;         /* removable RAM */
+	put16(p + o, 2); o += 2;         /* removable RAM */
 	put16(p + o, 2); o += 2;         /* generic hierarchical */
 	put16(p + o, 0); o += 2;         /* read-write */
 	put32(p + o, (uint32_t)(cap >> 32)); o += 4;
@@ -404,9 +429,8 @@ static int storage_info(uint8_t *p)
 	put32(p + o, (uint32_t)(fre >> 32)); o += 4;
 	put32(p + o, (uint32_t)fre); o += 4;
 	put32(p + o, 0xFFFFFFFF); o += 4;
-	put32(p + o, 0xFFFFFFFF); o += 4;
+	o += put_str(p + o, "Bộ nhớ trong");
 	o += put_str(p + o, "NovaLinux");
-	o += put_str(p + o, "Internal storage");
 	return o;
 }
 
@@ -645,8 +669,8 @@ static int dispatch(uint16_t op, uint32_t tid, const uint32_t *p, int np)
 		respond(RC_OK, tid, NULL, 0);
 		return 0;
 	case OP_GET_STORAGE_IDS: {
-		uint32_t ids[1] = { STORAGE_ID };
-		data_all(ids, 4, OP_GET_STORAGE_IDS, tid);
+		uint32_t ids[2] = { 1, STORAGE_ID };
+		data_all(ids, 8, OP_GET_STORAGE_IDS, tid);
 		respond(RC_OK, tid, NULL, 0);
 		return 0;
 	}
@@ -658,7 +682,29 @@ static int dispatch(uint16_t op, uint32_t tid, const uint32_t *p, int np)
 		return 0;
 	}
 	case OP_GET_NUM_OBJECTS: {
+		if (np < 3) { respond(RC_INVALID_PARAM, tid, NULL, 0); return 0; }
+		if (p[0] != STORAGE_ID) { respond(RC_INVALID_STORAGE, tid, NULL, 0); return 0; }
+		const char *dir = store_root;
+		if (p[2] != 0 && p[2] != 0xFFFFFFFF && p[2] != ROOT_HANDLE) {
+			struct mobj *o = obj_by_handle(p[2]);
+			if (!o || !o->isdir) { respond(RC_INVALID_HANDLE, tid, NULL, 0); return 0; }
+			dir = o->path;
+		}
 		uint32_t rp = 0;
+		DIR *d = opendir(dir);
+		if (d) {
+			struct dirent *de;
+			while ((de = readdir(d))) {
+				if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+					continue;
+				char path[512];
+				path_join(path, sizeof(path), dir, de->d_name);
+				struct stat st;
+				if (stat(path, &st) == 0)
+					rp++;
+			}
+			closedir(d);
+		}
 		respond(RC_OK, tid, &rp, 1);
 		return 0;
 	}
@@ -846,6 +892,7 @@ static void ffs_close_eps(void)
 	if (ffs_in >= 0) close(ffs_in);
 	if (ffs_evt >= 0) close(ffs_evt);
 	ffs_out = ffs_in = ffs_evt = -1;
+	rxlen = rxpos = 0;
 	use_ffs = 0;
 	session_open = 0;
 }
