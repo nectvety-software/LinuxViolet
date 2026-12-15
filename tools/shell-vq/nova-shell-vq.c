@@ -26,7 +26,8 @@ static uint32_t *drawn;
 static int disp_w, disp_h;   /* logical size of disp/shadow */
 static vqe_display_t *disp;
 static int screen_off;
-static time_t last_input;
+static int64_t last_input_ms;   /* monotonic: wall clock jumps must not
+                                   * look like hours of idle time */
 static int unlock_swallowed;   /* rest of the unlocking swipe is not UI input */
 static int64_t unlock_swallowed_until;
 
@@ -692,7 +693,7 @@ static void debug_poll(void)
             if(nl) *nl = 0;
             fclose(f);
             unlink("/opt/state/debug/cmd");
-            last_input = time(NULL);
+            last_input_ms = mono_ms();
             int woke = 0;
             if(screen_off) {
                 screen_off = 0;
@@ -1211,7 +1212,7 @@ int main(void)
 #endif
 
     shell_dirty = 1;
-    last_input = time(NULL);
+    last_input_ms = mono_ms();
 
     time_t last_draw = 0;
     time_t last_batt = 0;
@@ -1253,7 +1254,7 @@ int main(void)
         }
 
         if(ev) {
-            last_input = now;
+            last_input_ms = nowt;
             if(screen_off) {
                 screen_off = 0;
                 nv_backlight(shell_bright);
@@ -1264,6 +1265,10 @@ int main(void)
         }
 
         if(ev) handle_event(ev, x, y);
+        /* handle_event may have blocked for minutes in shell_launch while
+         * an app ran; count the return as activity or the idle check below
+         * locks the screen the instant the app closes. */
+        if(ev) last_input_ms = mono_ms();
 
         /* The shared OS volume HUD lives in nova-ui (nv_poll/nv_present):
          * tick it for hold-to-slide and HUD redraws, keep the Control
@@ -1275,7 +1280,7 @@ int main(void)
         if(screen_off && nv_volume_active()) {
             screen_off = 0;
             nv_backlight(shell_bright);
-            last_input = now;
+            last_input_ms = nowt;
             shell_dirty = 1;
         }
 
@@ -1321,7 +1326,7 @@ int main(void)
         }
         int timeout_s = nv_read_int("/opt/state/screentimeout", 60);
         if(!screen_off && !vq_oobe_active() && timeout_s > 0 &&
-           now - last_input >= timeout_s) {
+           nowt - last_input_ms >= (int64_t)timeout_s * 1000) {
             screen_off = 1;
             nv_backlight(0);
             if(nv_read_int("/opt/state/home_lockon", 0) && shell_screen != S_LOCK)
