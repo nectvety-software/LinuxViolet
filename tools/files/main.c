@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #ifdef __linux__
 #include <sys/statvfs.h>
 #endif
@@ -96,6 +97,7 @@ static int show_hidden;
 #define FAV_FILE  "/opt/state/files_favorites"
 #define REC_FILE  "/opt/state/files_recent"
 #define HID_FILE  "/opt/state/files_hidden"
+#define SORT_FILE "/opt/state/files_sort"
 #define MAX_PATHS 64
 static char fav_paths[MAX_PATHS][512];
 static int nfav;
@@ -140,7 +142,7 @@ static int vis[MAX_ENT];      /* indices surviving the filter */
 static int nvis;
 static int scroll_px;
 static int drag_last = -1;
-enum { M_LIST, M_TEXT, M_IMAGE, M_INFO, M_INSTALL, M_CTX, M_INPUT, M_CONFIRM };
+enum { M_LIST, M_TEXT, M_IMAGE, M_INFO, M_INSTALL, M_CTX, M_INPUT, M_CONFIRM, M_MENU };
 static int mode = M_LIST;
 
 static char *txt;
@@ -294,6 +296,9 @@ static void load_state(void)
 	nfav = state_read_lines(FAV_FILE, fav_paths, MAX_PATHS);
 	nrec = state_read_lines(REC_FILE, rec_paths, REC_MAX);
 	show_hidden = state_int(HID_FILE, 0);
+	sort_mode = state_int(SORT_FILE, SORT_NAME);
+	if (sort_mode < SORT_NAME || sort_mode > SORT_SIZE)
+		sort_mode = SORT_NAME;
 }
 
 /* Current browser download folder (from its settings), else the shared one. */
@@ -1362,6 +1367,7 @@ static void debug_frame(void)
 /* ---------------- package install ---------------- */
 
 static void draw(void);
+static void draw_menu_more(void);
 
 static const char *INST_STEPS[5] = {
 	"Kiểm tra gói",
@@ -1571,7 +1577,7 @@ static void draw_install(void)
 
 /* ---------------- context menu and file operations ---------------- */
 
-enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO };
+enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR };
 
 static int ctx_sel = -1;          /* vis[] index the menu acts on */
 static int ctx_ax, ctx_ay;        /* anchor point of the long press */
@@ -1847,6 +1853,19 @@ static void input_confirm(void)
 	} else if (inp_action == CTX_MOVE) {
 		path_join(dst, sizeof(dst), inp_text, base_name(path));
 		toast(rename(path, dst) == 0 ? "Đã di chuyển" : "Di chuyển thất bại");
+	} else if (inp_action == CTX_NEWDIR) {
+		if (!inp_text[0] || strchr(inp_text, '/')) {
+			toast("Tên thư mục không hợp lệ");
+			return;	/* stay in the input screen to fix the name */
+		}
+		char newp[700];
+		path_join(newp, sizeof(newp), cwd, inp_text);
+		if (mkdir(newp, 0755) != 0) {
+			toast(errno == EEXIST ? "Thư mục đã tồn tại" :
+						"Tạo thư mục thất bại");
+			return;
+		}
+		toast("Đã tạo thư mục");
 	}
 	mode = M_LIST;
 	load_dir();
@@ -1958,6 +1977,7 @@ static void draw(void)
 	case M_INFO: draw_info(); break;
 	case M_INSTALL: draw_install(); break;
 	case M_CTX: draw_ctx(); break;
+	case M_MENU: draw_menu_more(); break;
 	case M_INPUT: draw_input(); break;
 	case M_CONFIRM: draw_confirm(); break;
 	default: draw_list(); break;
@@ -2128,8 +2148,222 @@ static void settings_tap(int x, int y)
 	}
 }
 
+/* ---------------- top-right menu (create / sort / hidden / FTP) -------- */
+
+/* FTP is served by busybox tcpsvd+ftpd (anonymous, writable) rooted at the
+ * same tree MTP exposes. It lives and dies with this app process. */
+static pid_t ftp_pid = -1;
+static int menu_page;	/* 0 = main rows, 1 = sort choices */
+
+static const char *ftp_root(void)
+{
+	return access("/opt/storage", F_OK) == 0 ? "/opt/storage" : "/opt";
+}
+
+static void ftp_reap(void)
+{
+	if (ftp_pid > 0) {
+		int st;
+		if (waitpid(ftp_pid, &st, WNOHANG) == ftp_pid)
+			ftp_pid = -1;
+	}
+}
+
+static void ftp_stop(void)
+{
+	if (ftp_pid > 0) {
+		int st;
+		kill(ftp_pid, SIGTERM);
+		waitpid(ftp_pid, &st, 0);
+		ftp_pid = -1;
+	}
+}
+
+static void ftp_toggle(void)
+{
+	if (ftp_pid > 0) {
+		ftp_stop();
+		toast("FTP đã tắt");
+		return;
+	}
+	pid_t p = fork();
+	if (p == 0) {
+		int fd = open("/tmp/nova-ftpd.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			dup2(fd, 1);
+			dup2(fd, 2);
+		}
+		execl("/bin/busybox-extras", "tcpsvd", "-vE", "0.0.0.0", "2121",
+		      "/bin/busybox-extras", "ftpd", "-w", "-A", ftp_root(),
+		      (char *)NULL);
+		_exit(127);
+	}
+	if (p < 0) {
+		toast("Không khởi động được FTP");
+		return;
+	}
+	ftp_pid = p;
+	usleep(250000);
+	ftp_reap();
+	toast(ftp_pid > 0 ? "FTP đã bật · cổng 2121" : "FTP khởi động thất bại");
+}
+
+static void menu_rect(int *x, int *y, int *w, int *h)
+{
+	int cw = dp(272), row = dp(48);
+	*x = W() - margin - cw;
+	*y = top_h() + dp(6);
+	*w = cw;
+	*h = 4 * row + 2 * dp(8);
+}
+
+static void toggle_pill(int cx, int cy, int on)
+{
+	int w = dp(52), hh = dp(28), r = dp(10);
+	nv_rrect(cx - w / 2, cy - hh / 2, w, hh, hh / 2, on ? NV_ACCENT : NV_PANEL3);
+	circle(on ? cx + w / 2 - r - dp(3) : cx - w / 2 + r + dp(3), cy, r,
+	       on ? NV_ON_ACCENT : NV_FAINT);
+}
+
+static void sort_glyph(int cx, int cy, int sz, uint32_t col)
+{
+	int t = sz / 9 > 1 ? sz / 9 : 2;
+	int r = sz / 3;
+	line(cx - r / 2, cy - r, cx - r / 2, cy + r, t, col);
+	line(cx - r / 2, cy + r, cx - r, cy + r / 2, t, col);
+	line(cx - r / 2, cy + r, cx, cy + r / 2, t, col);
+	line(cx + r / 2, cy + r, cx + r / 2, cy - r, t, col);
+	line(cx + r / 2, cy - r, cx, cy - r / 2, t, col);
+	line(cx + r / 2, cy - r, cx + r, cy - r / 2, t, col);
+}
+
+static void eye_glyph(int cx, int cy, int sz, uint32_t col)
+{
+	int w = sz, h = sz * 3 / 5, t = sz / 9 > 1 ? sz / 9 : 2;
+	nv_rrect_outline(cx - w / 2, cy - h / 2, w, h, h / 2, t, col);
+	circle(cx, cy, sz / 7 > 1 ? sz / 7 : 2, col);
+}
+
+static void ftp_glyph(int cx, int cy, int sz, uint32_t col)
+{
+	int t = sz / 9 > 1 ? sz / 9 : 2;
+	int r = sz / 3, dx = sz / 5;
+	line(cx - dx, cy - r, cx - dx, cy + r, t, col);
+	line(cx - dx, cy + r, cx - dx - r / 2, cy + r / 2, t, col);
+	line(cx - dx, cy + r, cx - dx + r / 2, cy + r / 2, t, col);
+	line(cx + dx, cy + r, cx + dx, cy - r, t, col);
+	line(cx + dx, cy - r, cx + dx - r / 2, cy - r / 2, t, col);
+	line(cx + dx, cy - r, cx + dx + r / 2, cy - r / 2, t, col);
+}
+
+static void draw_menu_more(void)
+{
+	ftp_reap();
+	draw_list();
+	int x, y, w, h;
+	menu_rect(&x, &y, &w, &h);
+	nv_rrect(x, y, w, h, dp(14), NV_PANEL);
+	nv_rrect_outline(x, y, w, h, dp(14), 1, NV_PANEL2);
+	int gx = x + dp(28);
+	if (menu_page == 0) {
+		static const char *labels[4] = {
+			"Tạo thư mục", "Sắp xếp theo", "Hiện tệp ẩn", "FTP"
+		};
+		for (int i = 0; i < 4; i++) {
+			int ry = y + dp(8) + i * dp(48);
+			if (i)
+				nv_fill(x + dp(14), ry, w - dp(28), 1, NV_PANEL2);
+			int cy = ry + dp(24);
+			if (i == 0)
+				folder_glyph(gx - dp(12), cy - dp(12), dp(24),
+					     NV_ACCENT, NV_DIM);
+			else if (i == 1)
+				sort_glyph(gx, cy, dp(20), NV_DIM);
+			else if (i == 2)
+				eye_glyph(gx, cy, dp(20),
+					  show_hidden ? NV_ACCENT : NV_DIM);
+			else
+				ftp_glyph(gx, cy, dp(20),
+					  ftp_pid > 0 ? NV_ACCENT : NV_DIM);
+			nv_text(x + dp(56), ry + dp(14), 2, NV_TEXT, labels[i]);
+			if (i == 1) {
+				nv_text_right(x + w - dp(48), ry + dp(14), 2,
+					      NV_DIM, sort_label());
+				chevron(x + w - dp(30), cy - dp(7), dp(7), dp(14),
+					dp(2), 1, NV_DIM);
+			} else if (i == 2) {
+				toggle_pill(x + w - dp(48), cy, show_hidden);
+			} else if (i == 3) {
+				toggle_pill(x + w - dp(48), cy, ftp_pid > 0);
+			}
+		}
+	} else {
+		static const char *labels[3] = { "Tên", "Ngày sửa", "Kích cỡ" };
+		for (int i = 0; i < 4; i++) {
+			int ry = y + dp(8) + i * dp(48);
+			if (i)
+				nv_fill(x + dp(14), ry, w - dp(28), 1, NV_PANEL2);
+			int cy = ry + dp(24);
+			if (i == 0) {
+				chevron(gx - dp(5), cy - dp(7), dp(7), dp(14),
+					dp(2), -1, NV_TEXT);
+				nv_text(x + dp(56), ry + dp(14), 2, NV_TEXT,
+					"Sắp xếp theo");
+			} else {
+				nv_text(x + dp(56), ry + dp(14), 2,
+					sort_mode == i - 1 ? NV_ACCENT : NV_TEXT,
+					labels[i - 1]);
+				if (sort_mode == i - 1)
+					circle(x + w - dp(28), cy, dp(5), NV_ACCENT);
+			}
+		}
+	}
+}
+
 static void tap(int x, int y)
 {
+	if (mode == M_MENU) {
+		int x0, y0, w0, h0;
+		menu_rect(&x0, &y0, &w0, &h0);
+		if (x < x0 || x >= x0 + w0 || y < y0 || y >= y0 + h0) {
+			mode = M_LIST;
+			return;
+		}
+		int i = (y - y0 - dp(8)) / dp(48);
+		if (i < 0 || i > 3)
+			return;
+		if (menu_page == 0) {
+			if (i == 0) {
+				snprintf(inp_title, sizeof(inp_title), "Thư mục mới");
+				inp_text[0] = 0;
+				inp_action = CTX_NEWDIR;
+				mode = M_INPUT;
+			} else if (i == 1) {
+				menu_page = 1;
+			} else if (i == 2) {
+				show_hidden = !show_hidden;
+				state_set_int(HID_FILE, show_hidden);
+				load_dir();
+			} else {
+				ftp_toggle();
+			}
+		} else {
+			if (i == 0) {
+				menu_page = 0;
+			} else {
+				sort_mode = i - 1;
+				state_set_int(SORT_FILE, sort_mode);
+				qsort(ents, nent, sizeof(ents[0]), ent_cmp);
+				refilter();
+				scroll_px = 0;
+				toast("Sắp xếp theo %s",
+				      sort_mode == SORT_NAME ? "tên" :
+				      sort_mode == SORT_DATE ? "ngày" : "kích thước");
+				mode = M_LIST;
+			}
+		}
+		return;
+	}
 	if (mode == M_CTX) {
 		int x0, y0, w0, h0;
 		ctx_rect(&x0, &y0, &w0, &h0);
@@ -2212,9 +2446,8 @@ static void tap(int x, int y)
 		return;
 	}
 	if (more_hit(x, y)) {
-		show_hidden = !show_hidden;
-		state_set_int(HID_FILE, show_hidden);
-		load_dir();
+		menu_page = 0;
+		mode = M_MENU;
 		return;
 	}
 	if (tab == TAB_SETTINGS) {
@@ -2322,7 +2555,8 @@ static void gesture(int kind)
 	switch (kind) {
 	case NV_GESTURE_HOME:
 	case NV_GESTURE_BACK:
-		if (mode == M_CTX || mode == M_INPUT || mode == M_CONFIRM) {
+		if (mode == M_CTX || mode == M_INPUT || mode == M_CONFIRM ||
+		    mode == M_MENU) {
 			mode = M_LIST;
 			draw();
 			break;
@@ -2446,6 +2680,7 @@ int main(void)
 			}
 		}
 	}
+	ftp_stop();
 	free(txt);
 	free(img);
 	return 0;

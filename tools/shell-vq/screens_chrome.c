@@ -89,20 +89,31 @@ void vq_app_icon(vqe_node_t *parent, int ai, int x, int y, int size,
             x, y, size, col);
 }
 
-/* Character-limited icon caption ("Liên Quân Mo..."). */
+/* Character-limited icon caption ("Liên Quân Mo..."). The ellipsis counts
+ * inside the budget, so a 12-char caption is 9 letters + "..." and always
+ * fits the cell it was sized for. */
 void vq_short_label(const char *in, char *out, size_t n, int maxchars)
 {
+    if(maxchars < 4)
+        maxchars = 4;
+    int total = 0;
+    for(int i = 0; in[i]; ) {
+        unsigned char c = (unsigned char)in[i];
+        i += c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+        total++;
+    }
+    if(total <= maxchars) {
+        snprintf(out, n, "%s", in);
+        return;
+    }
     int i = 0, chars = 0;
-    while(in[i] && chars < maxchars) {
+    while(in[i] && chars < maxchars - 3) {
         unsigned char c = (unsigned char)in[i];
         int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
         i += len;
         chars++;
     }
-    if(in[i])
-        snprintf(out, n, "%.*s...", i, in);
-    else
-        snprintf(out, n, "%s", in);
+    snprintf(out, n, "%.*s...", i, in);
 }
 
 /* Unread notification count for an app: /opt/state/notif/<id>. */
@@ -1305,7 +1316,9 @@ vqe_node_t *vq_app_cell(vqe_node_t *parent, int i, int x, int y,
 
     if(with_label) {
         int lpx = SDP(12);
-        vqe_node_t *l = vq_lab(parent, apps[i].name, lpx, P->ink,
+        char lbl[64];
+        vq_short_label(apps[i].name, lbl, sizeof(lbl), 12);
+        vqe_node_t *l = vq_lab(parent, lbl, lpx, P->ink,
                                VQE_TEXT_CENTER);
         if(l) vq_text_in(l, x - vq_hw(15), y + plate + plate * 4 / 60,
                          plate + vq_hw(30), lpx + SDP(6), VQE_TEXT_CENTER);

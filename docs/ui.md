@@ -1165,3 +1165,19 @@ Assistant, Wi-Fi, Recent`
   `rootfs-overlay/lib/firmware/`; sau flash, dmesg cho thấy
   `tas2563_load_default, ret = 0` ngay lúc boot và luồng phát qua
   `default` chạy qua codec đã lên nguồn.
+
+### 15.10 Menu ⋮ của ứng dụng Tệp + giới hạn tên app (2026-12-15)
+
+- Nút ⋮ góc trên-phải của NovaFiles mở panel neo góc phải gồm: Tạo thư
+  mục (nhập tên bằng bàn phím hệ thống, kiểm tra rỗng/dấu `/`/trùng),
+  Sắp xếp theo (trang con Tên/Ngày sửa/Kích cỡ, dấu accent ở mục đang
+  chọn; lựa chọn lưu ở `/opt/state/files_sort`), Hiện tệp ẩn (toggle
+  pill, lưu `/opt/state/files_hidden`) và FTP (toggle pill).
+- FTP chạy bằng `tcpsvd + busybox-extras ftpd -w -A` trên cổng 2121,
+  thư mục gốc `/opt/storage` (thư mục `/opt` nếu chưa có storage), không
+  cần đăng nhập; tiến trình con chết theo ứng dụng Tệp (kill khi thoát
+  app hoặc khi tắt toggle). Đã kiểm chứng từ PC: LIST/PUT/GET đúng cây
+  thư mục MTP, tắt toggle thì cổng đóng ngay.
+- Tên ứng dụng dài ở màn hình chính, ngăn ứng dụng và lưới app trong
+  thư mục đều qua `vq_short_label` với ngân sách 12 ký tự tính cả dấu
+  `...` (9 ký tự + …), đếm theo ký tự UTF-8 không cắt giữa ký tự.
