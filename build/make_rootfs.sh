@@ -19,7 +19,7 @@ if [ -z "$APK" ]; then
         | sort -u | sed -n 1p || true)
 fi
 [ -n "$APK" ] || { echo "dropbear apk not found"; exit 1; }
-PKGS=("$APK" zlib-1.4-r0.apk utmps-libs-0.1.3.4-r1.apk skalibs-libs-2.16.0.0-r0.apk busybox-extras-1.38.0-r9.apk)
+PKGS=("$APK" zlib-1.4-r0.apk utmps-libs-0.1.3.4-r1.apk skalibs-libs-2.16.0.0-r0.apk busybox-extras-1.38.0-r9.apk zip-3.0-r13.apk)
 for f in "${PKGS[@]}"; do
     [ -f "$f" ] || curl -sfLO "$BASE/$f"
 done
@@ -146,6 +146,23 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/mediactl" \
     /mnt/d/os-system/LinuxViolet/tools/media/mediactl.c \
     /mnt/d/os-system/LinuxViolet/tools/media/nova-media.c
+# Standalone players opened by NovaFiles taps (audio UI / video launcher)
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
+    -I/mnt/d/os-system/LinuxViolet/tools/media \
+    -o "$RF/usr/bin/nova-music-player" \
+    /mnt/d/os-system/LinuxViolet/tools/media/nova-music-player.c \
+    /mnt/d/os-system/LinuxViolet/tools/media/music-player-main.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm -pthread
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I/mnt/d/os-system/LinuxViolet/tools/media \
+    -o "$RF/usr/bin/nova-video" \
+    /mnt/d/os-system/LinuxViolet/tools/media/nova-video-player.c \
+    /mnt/d/os-system/LinuxViolet/tools/media/nova-video-main.c
 
 # VQE shell: the only launcher UI (VQGraphies engine, no LVGL).
 mkdir -p "$RF/usr/share/fonts" "$RF/usr/share/doc/nova"
@@ -310,7 +327,7 @@ chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join" \
 
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-shell usr/bin/gptnames \
-         usr/bin/nova-media usr/bin/mediactl \
+         usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/zip \
          usr/bin/qeaf-run usr/bin/qeaf-install \
          usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
          usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music \

@@ -91,15 +91,15 @@ writes `/root/build/out/boot-novalinux.img` (stage a copy under `out/`).
 
 | Image | Size (bytes) | SHA-256 |
 |---|---|---|
-| `out/boot-novalinux.youtube.img` | 45,039,616 | `f389e74bdd0d78b20202b763cd021d6b4e000380be6bf6ce91148c433ab7325e` |
-| `out/recovery-novalinux.youtube.img` | 24,584,192 | `c729dd848b5b14819662d242cfe6d9f8eee8f84199f0a608c53ac62d9dc143d6` |
+| `out/boot-novalinux.youtube.img` | 45,215,744 | `99b46f79dd60c50996e8e6da013d4aa7d411ac60315532656c9f75976f344bb9` |
+| `out/recovery-novalinux.youtube.img` | 24,584,192 | `9d3bfc917e4027defa9f6d811524171b867b3c621817763fa08f57e5ee4e39da` |
 
 The boot image contains a verified initramfs: `nova-youtube` is mode `0755`,
 `nova-browser` is the YouTube-mode build (SHA-256
-`62f9f3274db0f22773bb1e91a242f4c47185e2b16e06d065d9ad88574e189b9f`), and
+`6b6ec0e5b41d9d618aa592153e6e654cf5d446bdd02873f00b0ed0e89508c546`), and
 `/etc/shadow` has a `root:$6$...` hash for the documented password. The
 recovery initramfs passes `gzip -t` and pins the boot hash in
-`/etc/recovery.conf` (`NOVA_BOOT_SHA=f389e74b...`); rebuild recovery after any
+`/etc/recovery.conf` (`NOVA_BOOT_SHA=99b46f79...`); rebuild recovery after any
 boot rebuild or its UI will refuse the new boot image.
 
 

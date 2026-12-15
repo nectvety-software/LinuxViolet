@@ -23,6 +23,9 @@ chạy trên runtime QEAF (ABI v6).
   riêng (`/usr/bin/nova-youtube`, tile hệ thống, bottom bar native).
 - **Trình duyệt C cũ** (`tools/browser`): engine WML/HTML port từ Qeafbrowser
   v1.7 (không chạy JavaScript), tải trang bằng `wget`; giữ làm fallback.
+- **Media** (`tools/media`): `nova-music-player` (MP3/WAV qua mpg123/aplay),
+  `nova-video-player` (MP4/WebM qua Chromium, fullscreen), daemon phiên
+  `nova-media`; app UI dùng chung trong cùng thư mục.
 - **MTP responder** (`tools/mtp`): truyền file qua USB (FunctionFS).
 - **Bluetooth** (`tools/bt`): `btattach`, HAL HCI thô, chẩn đoán WCN3990.
 - **Recovery** (`rootfs-overlay-recovery`): flash boot/recovery với xác minh

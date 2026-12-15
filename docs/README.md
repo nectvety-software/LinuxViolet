@@ -18,6 +18,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [camera.md](camera.md) | Ứng dụng camera UVC (`nova-camera`): V4L2 trên `/dev/video*`, preview, chụp JPEG, quay AVI MJPG/YUY2, lưu `/opt/state/DCIM`, build/test và giới hạn |
 | [browser.md](browser.md) | Trình duyệt Rust `nova-browser`: Chromium trong `/opt/chromeroot` + CDP, UI nova-ui, NTP/omnibox/tab/overlay, store bền vững, build/deploy, debug channel và giới hạn |
 | [youtube.md](youtube.md) | App YouTube: chế độ Chromium không chrome, tile hệ thống, playback 360p đã đo, audio tai nghe và giới hạn DRM/hiệu năng |
+| [media-libraries.md](media-libraries.md) | Thư viện OS native: `nova-music-player` (MP3/WAV, mpg123/aplay) và `nova-video-player` (MP4/WebM qua Chromium), app UI dùng chung, test và giới hạn |
 | [BROWSER_AUDIT.md](BROWSER_AUDIT.md) | Milestone 0 của trình duyệt: kiểm kê chức năng với nhãn Implemented/Partially/Blocked/Not Implemented, bằng chứng đo trên máy 2026-12-13 và khoảng trống |
 | [ui-prompt.md](ui-prompt.md) | Prompt spec ngắn gọn cho việc chỉnh UI launcher bằng AI: lưới bắt buộc, quy tắc code, quy trình kiểm chứng |
 | [qeaf.md](qeaf.md) | Runtime QEAF: định dạng `.qeapp` / `.vqea` / `.vqea-run`, module `.qen`, ABI v6/v7, lifecycle, quyền, installer, công cụ build |

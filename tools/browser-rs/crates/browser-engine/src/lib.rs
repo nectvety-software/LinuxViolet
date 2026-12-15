@@ -118,6 +118,7 @@ fn chromium_cmd() -> String {
            --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
            --alsa-output-device=default \
            --autoplay-policy=no-user-gesture-required \
+           --allow-file-access-from-files \
            --disable-breakpad --disable-sync --no-first-run --no-default-browser-check \
            --disable-background-networking --disable-component-update \
            --hide-scrollbars --force-device-scale-factor=1 \
