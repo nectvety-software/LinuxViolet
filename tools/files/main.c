@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <math.h>
 #ifdef __linux__
 #include <sys/statvfs.h>
 #endif
@@ -142,7 +143,7 @@ static int vis[MAX_ENT];      /* indices surviving the filter */
 static int nvis;
 static int scroll_px;
 static int drag_last = -1;
-enum { M_LIST, M_TEXT, M_IMAGE, M_INFO, M_INSTALL, M_CTX, M_INPUT, M_CONFIRM, M_MENU, M_PICK };
+enum { M_LIST, M_TEXT, M_IMAGE, M_INFO, M_INSTALL, M_CTX, M_INPUT, M_CONFIRM, M_MENU, M_PICK, M_EDIT };
 static int mode = M_LIST;
 
 static char *txt;
@@ -279,6 +280,74 @@ static void favorite_toggle(const char *path)
 	state_write_lines(FAV_FILE, fav_paths, nfav);
 }
 
+/* Per-file PIN lock: lines of "path<TAB>fnv1a-hex" in PIN_FILE. A correct
+ * PIN also exempts the path for the rest of this app session. */
+#define PIN_FILE "/opt/state/files_pins"
+#define MAX_PINS 64
+static char pin_paths[MAX_PINS][512];
+static unsigned pin_hashes[MAX_PINS];
+static int npins;
+static char pin_exempt[16][512];
+static int npin_exempt;
+
+static unsigned pin_hash_of(const char *path, const char *pin)
+{
+	unsigned h = 2166136261u;
+	const char *s;
+	for (s = path; *s; s++) { h ^= (unsigned char)*s; h *= 16777619u; }
+	h ^= 0xFFu; h *= 16777619u;
+	for (s = pin; *s; s++) { h ^= (unsigned char)*s; h *= 16777619u; }
+	return h;
+}
+
+static int pin_index(const char *path)
+{
+	for (int i = 0; i < npins; i++)
+		if (!strcmp(pin_paths[i], path))
+			return i;
+	return -1;
+}
+
+static int pin_exempted(const char *path)
+{
+	for (int i = 0; i < npin_exempt; i++)
+		if (!strcmp(pin_exempt[i], path))
+			return 1;
+	return 0;
+}
+
+static int has_pin_entry(const char *path) { return pin_index(path) >= 0; }
+static int has_pin(const char *path)
+{
+	return has_pin_entry(path) && !pin_exempted(path);
+}
+
+static void pin_save_all(void)
+{
+	FILE *f = fopen(PIN_FILE, "w");
+	if (!f)
+		return;
+	for (int i = 0; i < npins; i++)
+		fprintf(f, "%s\t%08x\n", pin_paths[i], pin_hashes[i]);
+	fclose(f);
+}
+
+static void pin_load(void)
+{
+	char lines[64][512];
+	int n = state_read_lines(PIN_FILE, lines, 64);
+	npins = 0;
+	for (int i = 0; i < n && npins < MAX_PINS; i++) {
+		char *tab = strchr(lines[i], '\t');
+		if (!tab)
+			continue;
+		*tab = 0;
+		snprintf(pin_paths[npins], 512, "%s", lines[i]);
+		pin_hashes[npins] = (unsigned)strtoul(tab + 1, NULL, 16);
+		npins++;
+	}
+}
+
 #define REC_MAX 20
 static void recent_add(const char *path)
 {
@@ -293,6 +362,7 @@ static void recent_add(const char *path)
 
 static void load_state(void)
 {
+	pin_load();
 	nfav = state_read_lines(FAV_FILE, fav_paths, MAX_PATHS);
 	nrec = state_read_lines(REC_FILE, rec_paths, REC_MAX);
 	show_hidden = state_int(HID_FILE, 0);
@@ -427,15 +497,46 @@ static int ent_cmp(const void *pa, const void *pb)
 	return sort_mode == SORT_NAME ? r : -r;
 }
 
+static int is_audio(const char *name)
+{
+	return ends_ci(name, ".mp3") || ends_ci(name, ".wav") ||
+	       ends_ci(name, ".ogg") || ends_ci(name, ".flac") ||
+	       ends_ci(name, ".m4a") || ends_ci(name, ".aac") ||
+	       ends_ci(name, ".opus");
+}
+
+static int is_video(const char *name)
+{
+	return ends_ci(name, ".mp4") || ends_ci(name, ".mkv") ||
+	       ends_ci(name, ".webm") || ends_ci(name, ".mov") ||
+	       ends_ci(name, ".avi");
+}
+
+static int is_archive(const char *name)
+{
+	return ends_ci(name, ".zip") || ends_ci(name, ".tar.gz") ||
+	       ends_ci(name, ".tgz") || ends_ci(name, ".tar.bz2") ||
+	       ends_ci(name, ".tar.xz") || ends_ci(name, ".tar");
+}
+
+static int is_qeapp(const char *name)
+{
+	return ends_ci(name, ".qeapp") || ends_ci(name, ".vqea");
+}
+
 static int ent_kind(const char *name, int isdir)
 {
 	if (isdir)
 		return 0;
-	if (is_image(name))
+	if (is_image(name) || is_qeapp(name))
 		return 1;
 	if (is_text(name))
 		return 2;
-	return 3;
+	if (is_video(name))
+		return 3;
+	if (is_audio(name))
+		return 4;
+	return 5;
 }
 
 static void refilter(void)
@@ -762,7 +863,8 @@ static void dl_glyph(int cx, int cy, int sz, uint32_t col)
 static void type_tile(int kind, int x, int y, int sz)
 {
 	uint32_t tone = kind == 0 ? TONE_DIR : kind == 1 ? TONE_IMG :
-			kind == 2 ? TONE_TXT : NV_FAINT;
+			kind == 2 ? TONE_TXT : kind == 3 ? 0x74C0FC :
+			kind == 4 ? 0xE599F7 : NV_FAINT;
 	nv_rrect(x, y, sz, sz, dp(4), mix(NV_PANEL, tone, 42));
 	int g = sz * 2 / 3;
 	int gx = x + (sz - g) / 2, gy = y + (sz - g) / 2;
@@ -779,6 +881,20 @@ static void type_tile(int kind, int x, int y, int sz)
 			int lh = g / 12 > 0 ? g / 12 : 1;
 			nv_fill(gx + g / 8, gy + g / 8 + i * g / 5, ww, lh, tone);
 		}
+	} else if (kind == 3) {
+		/* video: frame outline with a play triangle */
+		nv_rrect_outline(gx, gy + g / 8, g, g * 3 / 4, g / 8, t, tone);
+		line(gx + g / 3, gy + g / 3, gx + g / 3, gy + g * 2 / 3, t * 2, tone);
+		line(gx + g / 3, gy + g / 3, gx + g * 2 / 3, gy + g / 2, t * 2, tone);
+		line(gx + g / 3, gy + g * 2 / 3, gx + g * 2 / 3, gy + g / 2, t * 2, tone);
+	} else if (kind == 4) {
+		/* audio: eighth note */
+		int nx1 = gx + g / 5, nx2 = gx + g * 4 / 5;
+		line(nx1, gy + g / 5, nx1, gy + g * 3 / 4, t * 2, tone);
+		line(nx2, gy + g / 8, nx2, gy + g * 5 / 8, t * 2, tone);
+		line(nx1, gy + g / 5, nx2, gy + g / 8, t * 3, tone);
+		circle(nx1, gy + g * 4 / 5, g / 6 > 0 ? g / 6 : 1, tone);
+		circle(nx2, gy + g * 11 / 16, g / 6 > 0 ? g / 6 : 1, tone);
 	} else {
 		nv_rrect_outline(gx + g / 6, gy + g / 6, g * 2 / 3, g * 2 / 3,
 				 g / 10, t, tone);
@@ -943,6 +1059,245 @@ static void row_meta(const struct ent *e, char *out, size_t n)
 	}
 }
 
+
+/* ---------------- thumbnails (images + .qeapp icons) ------------------- */
+
+/* Small LRU cache of decoded RGBA thumbnails. Images decode through
+ * stb_image; .qeapp/.vqea packages are ZIPs whose manifest.json names an
+ * icon entry (usually raw RGBA, sometimes PNG) extracted with unzip -p. */
+struct thumb {
+	char key[640];
+	long long size;
+	time_t mtime;
+	unsigned char *rgba;	/* NULL = not decoded, (void*)-1 = failed */
+	int w, h;
+	unsigned seq;
+};
+
+static struct thumb thumbs[8];
+static unsigned thumb_clock;
+
+static struct thumb *thumb_slot(const char *key, long long size, time_t mtime)
+{
+	struct thumb *lru = &thumbs[0];
+	for (int i = 0; i < 8; i++) {
+		struct thumb *t = &thumbs[i];
+		if (!strcmp(t->key, key) && t->size == size && t->mtime == mtime) {
+			t->seq = ++thumb_clock;
+			return t;
+		}
+		if (t->seq < lru->seq)
+			lru = t;
+	}
+	free(lru->rgba == (unsigned char *)-1 ? NULL : lru->rgba);
+	lru->rgba = NULL;
+	lru->w = lru->h = 0;
+	snprintf(lru->key, sizeof(lru->key), "%s", key);
+	lru->size = size;
+	lru->mtime = mtime;
+	lru->seq = ++thumb_clock;
+	return lru;
+}
+
+static unsigned char *run_unzip_p(const char *arch, const char *entry,
+				  size_t *outlen)
+{
+	int fds[2];
+	if (pipe(fds) != 0)
+		return NULL;
+	pid_t pid = fork();
+	if (pid == 0) {
+		dup2(fds[1], 1);
+		close(fds[0]);
+		close(fds[1]);
+		execlp("unzip", "unzip", "-p", arch, entry, (char *)NULL);
+		_exit(127);
+	}
+	if (pid < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		return NULL;
+	}
+	close(fds[1]);
+	size_t cap = 1 << 16, len = 0;
+	unsigned char *buf = malloc(cap);
+	if (!buf) {
+		close(fds[0]);
+		int st;
+		waitpid(pid, &st, 0);
+		return NULL;
+	}
+	for (;;) {
+		if (len == cap) {
+			if (cap >= (4u << 20))
+				break;
+			cap *= 2;
+			unsigned char *nb = realloc(buf, cap);
+			if (!nb)
+				break;
+			buf = nb;
+		}
+		ssize_t r = read(fds[0], buf + len, cap - len);
+		if (r <= 0)
+			break;
+		len += (size_t)r;
+	}
+	close(fds[0]);
+	int st;
+	waitpid(pid, &st, 0);
+	if (len == 0) {
+		free(buf);
+		return NULL;
+	}
+	*outlen = len;
+	return buf;
+}
+
+static unsigned char *thumb_scale(unsigned char *src, int sw, int sh, int *ow,
+				  int *oh)
+{
+	int maxside = 256;
+	int s = sw > sh ? sw : sh;
+	if (s <= maxside) {
+		*ow = sw;
+		*oh = sh;
+		return src;
+	}
+	int nw = sw * maxside / s, nh = sh * maxside / s;
+	unsigned char *out = malloc((size_t)nw * nh * 4);
+	if (!out) {
+		free(src);
+		return NULL;
+	}
+	for (int y = 0; y < nh; y++) {
+		const unsigned char *srow = src + (size_t)(y * sh / nh) * sw * 4;
+		unsigned char *drow = out + (size_t)y * nw * 4;
+		for (int x = 0; x < nw; x++)
+			memcpy(drow + x * 4, srow + (size_t)(x * sw / nw) * 4, 4);
+	}
+	free(src);
+	*ow = nw;
+	*oh = nh;
+	return out;
+}
+
+static struct thumb *thumb_for(const char *path, int kind)
+{
+	struct stat st;
+	if (stat(path, &st) != 0 || st.st_size > 32 * 1024 * 1024)
+		return NULL;
+	int qeapp = is_qeapp(path);
+	if (!qeapp && kind != 1)
+		return NULL;
+	struct thumb *t = thumb_slot(path, (long long)st.st_size, st.st_mtime);
+	if (t->w < 0)
+		return NULL;	/* failed before; do not retry every frame */
+	if (t->rgba && t->rgba != (unsigned char *)-1)
+		return t;
+	if (qeapp) {
+		char entry[256] = "assets/icon.rgba";
+		size_t mlen = 0;
+		unsigned char *man = run_unzip_p(path, "manifest.json", &mlen);
+		if (man) {
+			char *txt = malloc(mlen + 1);
+			if (txt) {
+				memcpy(txt, man, mlen);
+				txt[mlen] = 0;
+				char *ip = strstr(txt, "\"icon\"");
+				if (ip) {
+					char *q1 = strchr(ip + 6, '"');
+					char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+					if (q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(entry)) {
+						memcpy(entry, q1 + 1, q2 - q1 - 1);
+						entry[q2 - q1 - 1] = 0;
+					}
+				}
+				free(txt);
+			}
+			free(man);
+		}
+		size_t ilen = 0;
+		unsigned char *raw = run_unzip_p(path, entry, &ilen);
+		if (!raw) {
+			t->w = t->h = -1;
+			return NULL;
+		}
+		if (ends_ci(entry, ".rgba") && ilen % 4 == 0) {
+			int side = (int)sqrt((double)(ilen / 4));
+			if (side > 0 && (size_t)side * side * 4 == ilen) {
+				t->rgba = thumb_scale(raw, side, side, &t->w, &t->h);
+				if (t->rgba)
+					return t;
+			}
+		}
+		int iw = 0, ih = 0;
+		unsigned char *px = stbi_load_from_memory(raw, (int)ilen, &iw, &ih,
+							  NULL, 4);
+		free(raw);
+		if (px) {
+			t->rgba = thumb_scale(px, iw, ih, &t->w, &t->h);
+			if (t->rgba)
+				return t;
+		}
+		t->w = t->h = -1;
+		return NULL;
+	}
+	int iw = 0, ih = 0;
+	unsigned char *px = stbi_load(path, &iw, &ih, NULL, 4);
+	if (!px) {
+		t->w = t->h = -1;
+		return NULL;
+	}
+	t->rgba = thumb_scale(px, iw, ih, &t->w, &t->h);
+	return t->rgba ? t : NULL;
+}
+
+/* Cover-fit the thumbnail into the square tile slot. */
+static void draw_thumb_cover(struct thumb *t, int x, int y, int sz)
+{
+	const struct nv_fb *fb = nv_fb();
+	int side = t->w < t->h ? t->w : t->h;
+	int ox = (t->w - side) / 2, oy = (t->h - side) / 2;
+	for (int dy = 0; dy < sz; dy++) {
+		int yy = y + dy;
+		if (yy < 0 || yy >= fb->h)
+			continue;
+		const unsigned char *srow =
+			t->rgba + (size_t)(oy + dy * side / sz) * t->w * 4;
+		if (fb->rgb565) {
+			uint16_t *row = (uint16_t *)(fb->mem +
+				(size_t)yy * fb->stride) + x;
+			for (int dx = 0; dx < sz; dx++) {
+				if (x + dx < 0 || x + dx >= fb->w)
+					continue;
+				const unsigned char *p =
+					srow + (size_t)(ox + dx * side / sz) * 4;
+				row[dx] = (uint16_t)(((p[0] >> 3) << 11) |
+						     ((p[1] >> 2) << 5) | (p[2] >> 3));
+			}
+		} else {
+			uint32_t *row = (uint32_t *)(fb->mem +
+				(size_t)yy * fb->stride) + x;
+			for (int dx = 0; dx < sz; dx++) {
+				if (x + dx < 0 || x + dx >= fb->w)
+					continue;
+				const unsigned char *p =
+					srow + (size_t)(ox + dx * side / sz) * 4;
+				row[dx] = ((uint32_t)p[0] << 16) |
+					  ((uint32_t)p[1] << 8) | p[2];
+			}
+		}
+	}
+}
+
+static void lock_glyph(int cx, int cy, int sz, uint32_t col)
+{
+	nv_rrect_outline(cx - sz / 3, cy - sz / 2, sz * 2 / 3, sz * 2 / 3,
+			 sz / 3, sz / 6 > 0 ? sz / 6 : 1, col);
+	nv_rrect(cx - sz / 2, cy - sz / 6, sz, sz * 5 / 6, sz / 6, col);
+	circle(cx, cy + sz / 3, sz / 8 > 0 ? sz / 8 : 1, NV_PANEL);
+}
+
 static void draw_file_row(int i, int y)
 {
 	struct ent *e = &ents[vis[i]];
@@ -951,7 +1306,15 @@ static void draw_file_row(int i, int y)
 	int tx = x + dp(PAD_ROW);
 	int ty = y + (h - ts) / 2;
 	int kind = ent_kind(e->name, e->isdir);
-	type_tile(kind, tx, ty, ts);
+	char full[768];
+	path_join(full, sizeof(full), cwd, e->name);
+	struct thumb *th = thumb_for(full, kind);
+	if (th)
+		draw_thumb_cover(th, tx, ty, ts);
+	else
+		type_tile(kind, tx, ty, ts);
+	if (has_pin(full))
+		lock_glyph(tx + ts - dp(9), ty + ts - dp(9), dp(18), NV_ACCENT);
 	int lx = tx + ts + dp(PAD_ROW);
 	int rw = x + w - dp(PAD_ROW) - (e->isdir ? dp(18) : 0) - lx;
 	int ny = y + (h - (16 * 4 + dp(4) + 16 * 3)) / 2;
@@ -973,7 +1336,13 @@ static void draw_path_row(int i, int y, const char *path)
 	int tx = x + dp(PAD_ROW);
 	int ty = y + (h - ts) / 2;
 	int kind = ent_kind(path, isdir);
-	type_tile(kind, tx, ty, ts);
+	struct thumb *th = thumb_for(path, kind);
+	if (th)
+		draw_thumb_cover(th, tx, ty, ts);
+	else
+		type_tile(kind, tx, ty, ts);
+	if (has_pin(path))
+		lock_glyph(tx + ts - dp(9), ty + ts - dp(9), dp(18), NV_ACCENT);
 	int lx = tx + ts + dp(PAD_ROW);
 	int rw = x + w - dp(PAD_ROW) - dp(18) - lx;
 	int ny = y + (h - (16 * 4 + dp(4) + 16 * 3)) / 2;
@@ -1370,6 +1739,9 @@ static void draw(void);
 static void draw_menu_more(void);
 static void draw_pick(void);
 static void pick_open(int action, const char *dir);
+static void draw_edit(void);
+static void open_editor(const char *name);
+static void open_path(const char *p);
 
 static const char *INST_STEPS[5] = {
 	"Kiểm tra gói",
@@ -1579,7 +1951,7 @@ static void draw_install(void)
 
 /* ---------------- context menu and file operations ---------------- */
 
-enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR };
+enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR, CTX_HIDE, CTX_PIN, CTX_TARGZ, CTX_UNZIP, CTX_SETPIN, CTX_UNPIN, CTX_UNLOCK };
 
 static int ctx_sel = -1;          /* vis[] index the menu acts on */
 static int ctx_ax, ctx_ay;        /* anchor point of the long press */
@@ -1602,12 +1974,19 @@ static void ent_full(int i, char *buf, size_t n)
 static int ctx_ids(int *ids)
 {
 	int n = 0;
+	const char *nm = (ctx_sel >= 0 && ctx_sel < nvis) ?
+			 ents[vis[ctx_sel]].name : "";
 	ids[n++] = CTX_MOVE;
 	ids[n++] = CTX_RENAME;
 	ids[n++] = CTX_DELETE;
 	ids[n++] = copy_src[0] ? CTX_PASTE : CTX_COPY;
 	ids[n++] = CTX_FAV;
+	ids[n++] = CTX_HIDE;
+	ids[n++] = CTX_PIN;
 	ids[n++] = CTX_ZIP;
+	ids[n++] = CTX_TARGZ;
+	if (is_archive(nm))
+		ids[n++] = CTX_UNZIP;
 	ids[n++] = CTX_INFO;
 	return n;
 }
@@ -1621,8 +2000,20 @@ static const char *ctx_label(int id, char *buf, size_t n)
 	case CTX_COPY: return "Sao chép";
 	case CTX_PASTE: snprintf(buf, n, "Dán %s", base_name(copy_src)); return buf;
 	case CTX_FAV: return "Yêu thích";
-	case CTX_ZIP: return "Nén tệp";
+	case CTX_ZIP: return "Nén (.zip)";
 	case CTX_INFO: return "Chi tiết";
+	case CTX_HIDE: {
+		const char *nm = (ctx_sel >= 0 && ctx_sel < nvis) ?
+				 ents[vis[ctx_sel]].name : "";
+		return nm[0] == '.' ? "Hiện tệp" : "Ẩn tệp";
+	}
+	case CTX_PIN: {
+		char path[640];
+		ent_full(ctx_sel, path, sizeof(path));
+		return has_pin_entry(path) ? "Gỡ mã PIN" : "Đặt mã PIN";
+	}
+	case CTX_TARGZ: return "Nén (.tar.gz)";
+	case CTX_UNZIP: return "Giải nén";
 	}
 	return "";
 }
@@ -1665,12 +2056,32 @@ static void ctx_glyph(int id, int cx, int cy, int sz, uint32_t col)
 		nv_fill(cx - 1, cy - r / 2, 2, 2, col);
 		nv_fill(cx - 1, cy - r / 6, 2, r, col);
 		break;
+	case CTX_HIDE: {
+		int w = sz, hh = sz * 3 / 5;
+		nv_rrect_outline(cx - w / 2, cy - hh / 2, w, hh, hh / 2, t, col);
+		circle(cx, cy, sz / 7 > 0 ? sz / 7 : 1, col);
+		line(cx - r, cy + r, cx + r, cy - r, t, col);
+		break;
+	}
+	case CTX_PIN:
+		lock_glyph(cx, cy, sz, col);
+		break;
+	case CTX_TARGZ:
+		nv_rrect_outline(cx - r, cy - r, 2 * r, 2 * r, 3, t, col);
+		line(cx - r / 2, cy - r, cx - r / 2, cy + r, t, col);
+		break;
+	case CTX_UNZIP:
+		nv_rrect_outline(cx - r, cy - r / 2, 2 * r, 3 * r / 2, 3, t, col);
+		line(cx, cy - r, cx, cy + r / 2, t, col);
+		line(cx, cy - r, cx - r / 2, cy - r / 3, t, col);
+		line(cx, cy - r, cx + r / 2, cy - r / 3, t, col);
+		break;
 	}
 }
 
 static void ctx_rect(int *x, int *y, int *w, int *h)
 {
-	int ids[8];
+	int ids[12];
 	int n = ctx_ids(ids);
 	int cw = dp(250), row = dp(44);
 	int ch = n * row + 2 * dp(8);
@@ -1688,7 +2099,7 @@ static void draw_ctx(void)
 	draw_list();
 	int x, y, w, h;
 	ctx_rect(&x, &y, &w, &h);
-	int ids[8];
+	int ids[12];
 	int n = ctx_ids(ids);
 	nv_rrect(x, y, w, h, dp(14), NV_PANEL);
 	nv_rrect_outline(x, y, w, h, dp(14), 1, NV_PANEL2);
@@ -1772,6 +2183,209 @@ static int rm_path(const char *p)
 
 /* actions ---------------------------------------------------------------- */
 
+
+/* ---------------- archives (zip / tar.gz, WinRAR-style) ---------------- */
+
+static void archive_compress(const char *path, const char *name, int tar_gz)
+{
+	char arch[768];
+	const char *ext;
+	if (!tar_gz && access("/usr/bin/zip", X_OK) == 0)
+		ext = ".zip";
+	else {
+		tar_gz = 1;
+		ext = ".tar.gz";
+	}
+	snprintf(arch, sizeof(arch), "%s%s", path, ext);
+	pid_t p = fork();
+	if (p == 0) {
+		if (tar_gz)
+			execlp("tar", "tar", "czf", arch, "-C", cwd, name,
+			       (char *)NULL);
+		else {
+			chdir(cwd);
+			execlp("zip", "zip", "-r", "-q", arch, name, (char *)NULL);
+		}
+		_exit(127);
+	}
+	int ok = 0;
+	if (p > 0) {
+		int st;
+		waitpid(p, &st, 0);
+		ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	}
+	toast(ok ? (tar_gz ? "Đã nén (.tar.gz)" : "Đã nén (.zip)") : "Nén thất bại");
+	load_dir();
+}
+
+static void archive_stem(const char *name, char *out, size_t n)
+{
+	snprintf(out, n, "%s", name);
+	size_t l = strlen(out);
+	static const char *sufs[] = { ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz",
+				      ".tar", ".zip" };
+	for (size_t i = 0; i < sizeof(sufs) / sizeof(sufs[0]); i++) {
+		size_t sl = strlen(sufs[i]);
+		if (l > sl && ends_ci(out, sufs[i])) {
+			out[l - sl] = 0;
+			return;
+		}
+	}
+}
+
+static const char *tar_flag(const char *name)
+{
+	if (ends_ci(name, ".tar.bz2"))
+		return "xjf";
+	if (ends_ci(name, ".tar.xz"))
+		return "xJf";
+	if (ends_ci(name, ".tar"))
+		return "xf";
+	return "xzf";
+}
+
+/* Refuse archives with absolute or parent-escaping member paths. */
+static int archive_is_safe(const char *path, const char *name)
+{
+	const char *lister = is_archive(name) && ends_ci(name, ".zip") ?
+			     "unzip" : "tar";
+	const char *flag = !strcmp(lister, "unzip") ? "-l" :
+			   ends_ci(name, ".tar.bz2") ? "tjf" :
+			   ends_ci(name, ".tar.xz") ? "tJf" :
+			   ends_ci(name, ".tar") ? "tf" : "tzf";
+	char listp[] = "/tmp/nova-archive-list.txt";
+	pid_t p = fork();
+	if (p == 0) {
+		int fd = open(listp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0 && fd != 1) {
+			dup2(fd, 1);
+			close(fd);
+		}
+		execlp(lister, lister, flag, path, (char *)NULL);
+		_exit(127);
+	}
+	if (p < 0)
+		return 0;
+	int st;
+	waitpid(p, &st, 0);
+	FILE *f = fopen(listp, "r");
+	if (!f)
+		return 0;
+	char line[1024];
+	int safe = 1;
+	while (fgets(line, sizeof(line), f)) {
+		char *nm = line;
+		if (!strcmp(lister, "unzip")) {
+			/* Header lines ("Archive: path", column titles,
+			 * dashed rule, totals) are not entries: the name is
+			 * the remainder after Length/Date/Time fields. */
+			int fields = 0;
+			char *p = line;
+			while (*p && fields < 3) {
+				while (*p == ' ' || *p == '\t')
+					p++;
+				if (!*p)
+					break;
+				while (*p && *p != ' ' && *p != '\t')
+					p++;
+				fields++;
+			}
+			if (fields < 3)
+				continue;
+			while (*p == ' ' || *p == '\t')
+				p++;
+			nm = p;
+		}
+		if (nm[0] == '/' || !strncmp(nm, "../", 3) ||
+		    !strcmp(nm, "..") || strstr(nm, "/../"))
+			safe = 0;
+		if (!safe)
+			break;
+	}
+	fclose(f);
+	unlink(listp);
+	return safe;
+}
+
+static void archive_extract(const char *path, const char *name)
+{
+	char stem[256], dir[700];
+	archive_stem(name, stem, sizeof(stem));
+	path_join(dir, sizeof(dir), cwd, stem);
+	if (!archive_is_safe(path, name)) {
+		toast("Lưu trữ không an toàn");
+		return;
+	}
+	mkdir(dir, 0755);
+	pid_t p = fork();
+	if (p == 0) {
+		if (ends_ci(name, ".zip"))
+			execlp("unzip", "unzip", "-q", "-o", path, "-d", dir,
+			       (char *)NULL);
+		else
+			execlp("tar", "tar", tar_flag(name), path, "-C", dir,
+			       (char *)NULL);
+		_exit(127);
+	}
+	int ok = 0;
+	if (p > 0) {
+		int st;
+		waitpid(p, &st, 0);
+		ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	}
+	if (ok) {
+		/* WinRAR-style: if the archive held a single top folder, lift
+		 * it so its contents land in the destination instead of
+		 * nesting (looped for archives nested more than once). */
+		for (;;) {
+			DIR *d = opendir(dir);
+			if (!d)
+				break;
+			struct dirent *de;
+			int count = 0;
+			char only[256] = "";
+			while ((de = readdir(d))) {
+				if (!strcmp(de->d_name, ".") ||
+				    !strcmp(de->d_name, ".."))
+					continue;
+				count++;
+				snprintf(only, sizeof(only), "%s", de->d_name);
+			}
+			closedir(d);
+			if (count != 1)
+				break;
+			char inner[768], tmp[768];
+			path_join(inner, sizeof(inner), dir, only);
+			struct stat st;
+			if (stat(inner, &st) != 0 || !S_ISDIR(st.st_mode))
+				break;
+			snprintf(tmp, sizeof(tmp), "%s/.flatten-%ld", cwd,
+				 (long)getpid());
+			if (rename(inner, tmp) != 0)
+				break;
+			rmdir(dir);
+			if (rename(tmp, dir) != 0) {
+				rename(tmp, inner);
+				break;
+			}
+		}
+	}
+	toast(ok ? "Đã giải nén" : "Giải nén thất bại");
+	load_dir();
+}
+
+static void start_unlock(const char *full);
+static char unlock_path[640];
+
+static void start_unlock(const char *full)
+{
+	snprintf(unlock_path, sizeof(unlock_path), "%s", full);
+	snprintf(inp_title, sizeof(inp_title), "Nhập mã PIN");
+	inp_text[0] = 0;
+	inp_action = CTX_UNLOCK;
+	mode = M_INPUT;
+}
+
 static void ctx_action(int id)
 {
 	char path[640];
@@ -1803,23 +2417,36 @@ static void ctx_action(int id)
 		favorite_toggle(path);
 		toast("Đã cập nhật yêu thích");
 		break;
-	case CTX_ZIP: {
-		char arch[700];
-		snprintf(arch, sizeof(arch), "%s.tar.gz", path);
-		pid_t p = fork();
-		if (p == 0) {
-			execlp("tar", "tar", "czf", arch, "-C", cwd,
-			       ctx_sel >= 0 ? ents[vis[ctx_sel]].name : ".", (char *)NULL);
-			_exit(127);
-		}
-		if (p > 0) {
-			int stt = 0;
-			waitpid(p, &stt, 0);
-			toast(WIFEXITED(stt) && WEXITSTATUS(stt) == 0 ? "Đã nén" : "Nén thất bại");
-		}
+	case CTX_ZIP:
+		archive_compress(path, ents[vis[ctx_sel]].name, 0);
+		break;
+	case CTX_TARGZ:
+		archive_compress(path, ents[vis[ctx_sel]].name, 1);
+		break;
+	case CTX_UNZIP:
+		archive_extract(path, ents[vis[ctx_sel]].name);
+		break;
+	case CTX_HIDE: {
+		const char *nm = ents[vis[ctx_sel]].name;
+		char nn[300], dst[700];
+		if (nm[0] == '.')
+			snprintf(nn, sizeof(nn), "%s", nm + 1);
+		else
+			snprintf(nn, sizeof(nn), ".%s", nm);
+		path_join(dst, sizeof(dst), cwd, nn);
+		toast(rename(path, dst) == 0 ?
+		      (nm[0] == '.' ? "Đã hiện tệp" : "Đã ẩn tệp") :
+		      "Thao tác thất bại");
 		load_dir();
 		break;
 	}
+	case CTX_PIN:
+		snprintf(inp_title, sizeof(inp_title), "%s",
+			 has_pin_entry(path) ? "Nhập mã PIN để gỡ" : "Đặt mã PIN");
+		inp_text[0] = 0;
+		inp_action = has_pin_entry(path) ? CTX_UNPIN : CTX_SETPIN;
+		mode = M_INPUT;
+		break;
 	case CTX_INFO:
 		if (ctx_sel >= 0) {
 			struct ent *e = &ents[vis[ctx_sel]];
@@ -1854,6 +2481,50 @@ static void input_confirm(void)
 			return;
 		}
 		toast("Đã tạo thư mục");
+	} else if (inp_action == CTX_SETPIN) {
+		size_t l = strlen(inp_text);
+		if (l < 4 || l > 12) {
+			toast("PIN cần từ 4 đến 12 ký tự");
+			return;
+		}
+		int idx = pin_index(path);
+		if (idx < 0) {
+			if (npins >= MAX_PINS) {
+				toast("Hết chỗ lưu PIN");
+				return;
+			}
+			idx = npins++;
+		}
+		snprintf(pin_paths[idx], 512, "%s", path);
+		pin_hashes[idx] = pin_hash_of(path, inp_text);
+		pin_save_all();
+		toast("Đã đặt mã PIN");
+	} else if (inp_action == CTX_UNPIN) {
+		int idx = pin_index(path);
+		if (idx >= 0 && pin_hashes[idx] == pin_hash_of(path, inp_text)) {
+			for (int j = idx; j < npins - 1; j++) {
+				memcpy(pin_paths[j], pin_paths[j + 1], 512);
+				pin_hashes[j] = pin_hashes[j + 1];
+			}
+			npins--;
+			pin_save_all();
+			toast("Đã gỡ mã PIN");
+		} else {
+			toast("Sai mã PIN");
+			return;
+		}
+	} else if (inp_action == CTX_UNLOCK) {
+		snprintf(path, sizeof(path), "%s", unlock_path);
+		int idx = pin_index(path);
+		if (idx >= 0 && pin_hashes[idx] == pin_hash_of(path, inp_text)) {
+			if (npin_exempt < 16)
+				snprintf(pin_exempt[npin_exempt++], 512, "%s", path);
+			mode = M_LIST;
+			open_path(path);
+			return;
+		}
+		toast("Sai mã PIN");
+		return;
 	}
 	mode = M_LIST;
 	load_dir();
@@ -1867,6 +2538,249 @@ static void confirm_ok(void)
 		toast(rm_path(path) == 0 ? "Đã xoá" : "Xoá thất bại");
 	mode = M_LIST;
 	load_dir();
+}
+
+
+/* ---------------- text editor ---------------- */
+
+static char edit_path[640];
+static char *edit_buf;
+static size_t edit_len, edit_cap, edit_cur;
+static int edit_scroll;
+static int edit_dirty;
+
+static void edit_line_bounds(int lineidx, size_t *start, size_t *end)
+{
+	size_t i = 0;
+	int line = 0;
+	while (line < lineidx && i < edit_len) {
+		if (edit_buf[i] == '\n')
+			line++;
+		i++;
+	}
+	*start = i;
+	while (i < edit_len && edit_buf[i] != '\n')
+		i++;
+	*end = i;
+}
+
+static int edit_line_count(void)
+{
+	int n = 1;
+	for (size_t i = 0; i < edit_len; i++)
+		if (edit_buf[i] == '\n')
+			n++;
+	return n;
+}
+
+static void open_editor(const char *name)
+{
+	char p[768];
+	path_join(p, sizeof(p), cwd, name);
+	FILE *f = fopen(p, "rb");
+	if (!f) {
+		toast("Không đọc được tệp");
+		return;
+	}
+	fseek(f, 0, SEEK_END);
+	long sz = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (sz < 0 || sz > 1024 * 1024) {
+		fclose(f);
+		toast("Tệp quá lớn để sửa");
+		return;
+	}
+	free(edit_buf);
+	edit_buf = malloc((size_t)sz + 2);
+	if (!edit_buf) {
+		fclose(f);
+		toast("Hết bộ nhớ");
+		return;
+	}
+	edit_len = fread(edit_buf, 1, (size_t)sz, f);
+	fclose(f);
+	edit_buf[edit_len] = 0;
+	edit_cap = edit_len + 1;
+	for (size_t i = 0; i < edit_len; i++)
+		if (edit_buf[i] == '\r' || edit_buf[i] == '\t')
+			edit_buf[i] = ' ';
+	snprintf(edit_path, sizeof(edit_path), "%s", p);
+	edit_cur = 0;
+	edit_scroll = 0;
+	edit_dirty = 0;
+	mode = M_EDIT;
+	recent_add(p);
+}
+
+static void edit_close(void)
+{
+	free(edit_buf);
+	edit_buf = NULL;
+	edit_len = edit_cap = edit_cur = 0;
+	edit_dirty = 0;
+	mode = M_LIST;
+	load_dir();
+}
+
+static void edit_save(void)
+{
+	FILE *f = fopen(edit_path, "wb");
+	if (!f) {
+		toast("Lưu thất bại");
+		return;
+	}
+	fwrite(edit_buf, 1, edit_len, f);
+	fclose(f);
+	edit_dirty = 0;
+	toast("Đã lưu");
+}
+
+static void edit_btns(int *by, int *bw, int *bh)
+{
+	kb_layout(kb_page, dp(24), 0, &kb_g);
+	*by = kb_g.y - dp(56);
+	*bh = dp(46);
+	*bw = (W() - 2 * margin - dp(12)) / 2;
+}
+
+static void draw_edit(void)
+{
+	nv_fill(0, 0, W(), H(), NV_BG);
+	draw_status();
+	char tb[300];
+	snprintf(tb, sizeof(tb), "%s%s", base_name(edit_path),
+		 edit_dirty ? " *" : "");
+	app_bar(tb, 1);
+
+	int by, bw, bh;
+	edit_btns(&by, &bw, &bh);
+	int ty = top_h() + dp(8), lh = dp(20);
+	int th = by - dp(12) - ty;
+	int nlines = edit_line_count();
+	int maxs = nlines * lh - th;
+	if (maxs < 0)
+		maxs = 0;
+	if (edit_scroll > maxs)
+		edit_scroll = maxs;
+	if (edit_scroll < 0)
+		edit_scroll = 0;
+
+	size_t off = 0;
+	int lineidx = 0;
+	size_t cur_line_start = 0;
+	int cur_line = 0;
+	while (off < edit_len || (lineidx == 0 && edit_len == 0)) {
+		size_t start = off, end = off;
+		while (end < edit_len && edit_buf[end] != '\n')
+			end++;
+		if (edit_cur >= start && edit_cur <= end) {
+			cur_line = lineidx;
+			cur_line_start = start;
+		}
+		int y = ty + lineidx * lh - edit_scroll;
+		if (y + lh > ty && y < ty + th) {
+			size_t ll = end - start;
+			char *tmp = malloc(ll + 1);
+			if (tmp) {
+				memcpy(tmp, edit_buf + start, ll);
+				tmp[ll] = 0;
+				nv_text(margin, vtext(y, lh, 3), 3, NV_TEXT,
+					trunc_name(tmp, W() - 2 * margin, 3));
+				free(tmp);
+			}
+		}
+		off = end + 1;
+		lineidx++;
+		if (end >= edit_len)
+			break;
+	}
+	/* caret */
+	{
+		int y = ty + cur_line * lh - edit_scroll;
+		if (y + lh > ty && y < ty + th) {
+			size_t pl = edit_cur - cur_line_start;
+			char tmp[1025];
+			if (pl > 1024)
+				pl = 1024;
+			memcpy(tmp, edit_buf + cur_line_start, pl);
+			tmp[pl] = 0;
+			int cx = margin + nv_textw(3, tmp);
+			if (cx > W() - margin - dp(4))
+				cx = W() - margin - dp(4);
+			nv_fill(cx, vtext(y, lh, 3), dp(1) > 0 ? dp(1) : 1, 48,
+				NV_ACCENT);
+		}
+	}
+
+	nv_rrect(margin, by, bw, bh, bh / 2, NV_PANEL2);
+	int lw = nv_textw(3, "Huỷ");
+	nv_text(margin + (bw - lw) / 2, vtext(by, bh, 3), 3, NV_TEXT, "Huỷ");
+	int rx = margin + bw + dp(12);
+	nv_rrect(rx, by, bw, bh, bh / 2, NV_ACCENT);
+	lw = nv_textw(3, "Lưu");
+	nv_text(rx + (bw - lw) / 2, vtext(by, bh, 3), 3, NV_ON_ACCENT, "Lưu");
+
+	nv_fill(0, kb_g.y, W(), kb_g.h, NV_BG);
+	kb_draw(&kb_g, kb_page, kb_shift, 0, NULL);
+}
+
+static void edit_insert(int ch)
+{
+	if (edit_len + 1 >= edit_cap) {
+		size_t nc = edit_cap ? edit_cap * 2 : 8192;
+		if (nc > (1u << 20) + 2)
+			nc = (1u << 20) + 2;
+		if (nc <= edit_len + 1)
+			return;
+		char *nb = realloc(edit_buf, nc);
+		if (!nb)
+			return;
+		edit_buf = nb;
+		edit_cap = nc;
+	}
+	memmove(edit_buf + edit_cur + 1, edit_buf + edit_cur,
+		edit_len - edit_cur + 1);
+	edit_buf[edit_cur] = (char)ch;
+	edit_len++;
+	edit_cur++;
+	edit_dirty = 1;
+}
+
+static void edit_backspace(void)
+{
+	if (!edit_cur)
+		return;
+	size_t n = edit_cur - 1;
+	while (n > 0 && ((unsigned char)edit_buf[n] & 0xC0) == 0x80)
+		n--;
+	memmove(edit_buf + n, edit_buf + edit_cur, edit_len - edit_cur + 1);
+	edit_len -= edit_cur - n;
+	edit_cur = n;
+	edit_dirty = 1;
+}
+
+static void edit_key(const struct kb_key *k)
+{
+	if (!k || !edit_buf)
+		return;
+	if (k->code == K_CHAR) {
+		char c = k->label[0];
+		if (c >= 'a' && c <= 'z' && kb_shift) {
+			c -= 32;
+			kb_shift = 0;
+		}
+		edit_insert((unsigned char)c);
+	} else if (k->code == K_SHIFT) {
+		kb_shift = !kb_shift;
+	} else if (k->code == K_BACK) {
+		edit_backspace();
+	} else if (k->code == K_PAGE) {
+		kb_page = !kb_page;
+	} else if (k->code == K_SPACE) {
+		edit_insert(' ');
+	} else if (k->code == K_ENTER) {
+		edit_insert('\n');
+	}
 }
 
 static void input_key(const struct kb_key *k)
@@ -1967,6 +2881,7 @@ static void draw(void)
 	case M_CTX: draw_ctx(); break;
 	case M_MENU: draw_menu_more(); break;
 	case M_PICK: draw_pick(); break;
+	case M_EDIT: draw_edit(); break;
 	case M_INPUT: draw_input(); break;
 	case M_CONFIRM: draw_confirm(); break;
 	default: draw_list(); break;
@@ -2048,9 +2963,47 @@ static int crumb_hit(int x, int y)
 	return CRUMB_NONE;
 }
 
+static void play_external(const char *bin, const char *path)
+{
+	if (access(bin, X_OK) != 0) {
+		toast("Chưa hỗ trợ phát tệp này");
+		return;
+	}
+	recent_add(path);
+	nv_ui_release();
+	pid_t p = fork();
+	if (p == 0) {
+		execl(bin, bin, path, (char *)NULL);
+		_exit(127);
+	}
+	if (p > 0) {
+		int st;
+		waitpid(p, &st, 0);
+	}
+	unlink("/opt/state/after_app");
+	/* Re-acquiring the display can lose a race with the child exiting;
+	 * retry like the browser's suspend/resume instead of drawing into a
+	 * dead framebuffer. */
+	for (int i = 0; i < 60; i++) {
+		if (nv_ui_init() == 0)
+			break;
+		usleep(50 * 1000);
+	}
+	sbh = nv_status_height();
+	if (sbh < dp(20))
+		sbh = dp(24);
+	load_dir();
+}
+
 static void activate_ent(int i)
 {
 	struct ent *e = &ents[vis[i]];
+	char full[768];
+	path_join(full, sizeof(full), cwd, e->name);
+	if (has_pin(full)) {
+		start_unlock(full);
+		return;
+	}
 	if (e->isdir) {
 		push_dir(e->name);
 		return;
@@ -2060,8 +3013,16 @@ static void activate_ent(int i)
 		open_image(e->name);
 		return;
 	}
+	if (is_audio(e->name)) {
+		play_external("/usr/bin/nova-music-player", full);
+		return;
+	}
+	if (is_video(e->name)) {
+		play_external("/usr/bin/nova-video", full);
+		return;
+	}
 	if (is_text(e->name) && e->size <= 1024 * 1024) {
-		open_text(e->name);
+		open_editor(e->name);
 		return;
 	}
 	if (ends_ci(e->name, ".qeapp") || ends_ci(e->name, ".vqea")) {
@@ -2083,6 +3044,10 @@ static void open_path(const char *p)
 	struct stat st;
 	if (stat(p, &st) != 0) {
 		toast("Không mở được");
+		return;
+	}
+	if (has_pin(p)) {
+		start_unlock(p);
 		return;
 	}
 	if (S_ISDIR(st.st_mode)) {
@@ -2534,6 +3499,50 @@ static void draw_pick(void)
 
 static void tap(int x, int y)
 {
+	if (mode == M_EDIT) {
+		kb_layout(kb_page, dp(24), 0, &kb_g);
+		if (y >= kb_g.y) {
+			edit_key(kb_hit(&kb_g, kb_page, x, y));
+			return;
+		}
+		int by, bw, bh;
+		edit_btns(&by, &bw, &bh);
+		if (y >= by && y < by + bh) {
+			if (x >= margin && x < margin + bw)
+				edit_close();
+			else if (x >= margin + bw + dp(12) &&
+				 x < margin + 2 * bw + dp(12))
+				edit_save();
+			return;
+		}
+		if (in_top_back(x, y)) {
+			if (edit_dirty)
+				toast("Chưa lưu — bấm Lưu hoặc Huỷ");
+			else
+				edit_close();
+			return;
+		}
+		int ty = top_h() + dp(8), lh = dp(20);
+		int li = (y - ty + edit_scroll) / lh;
+		if (li < 0)
+			li = 0;
+		if (li >= edit_line_count())
+			li = edit_line_count() - 1;
+		size_t ls, le;
+		edit_line_bounds(li, &ls, &le);
+		int colx = x - margin;
+		size_t cur = ls;
+		while (cur < le) {
+			char one[2] = { edit_buf[cur], 0 };
+			int wch = nv_textw(3, one);
+			if (wch <= 0 || colx < wch / 2)
+				break;
+			colx -= wch;
+			cur++;
+		}
+		edit_cur = cur;
+		return;
+	}
 	if (mode == M_PICK) {
 		if (in_top_back(x, y)) {
 			mode = M_LIST;
@@ -2622,7 +3631,7 @@ static void tap(int x, int y)
 			return;
 		}
 		int i = (y - y0 - dp(8)) / dp(44);
-		int ids[8];
+		int ids[12];
 		int n = ctx_ids(ids);
 		if (i >= 0 && i < n)
 			ctx_action(ids[i]);
@@ -2769,6 +3778,18 @@ static void scroll_by(int dy)
 			pick_scroll = 0;
 		if (pick_scroll > maxs)
 			pick_scroll = maxs;
+	} else if (mode == M_EDIT) {
+		int by, bw, bh;
+		edit_btns(&by, &bw, &bh);
+		int lh = by - dp(12) - (top_h() + dp(8));
+		int maxs = edit_line_count() * dp(20) - lh;
+		if (maxs < 0)
+			maxs = 0;
+		edit_scroll += dy;
+		if (edit_scroll < 0)
+			edit_scroll = 0;
+		if (edit_scroll > maxs)
+			edit_scroll = maxs;
 	} else if (mode == M_TEXT) {
 		int lh = H() - top_h() - dp(14);
 		txt_scroll += dy;
@@ -2818,6 +3839,14 @@ static void gesture(int kind)
 	switch (kind) {
 	case NV_GESTURE_HOME:
 	case NV_GESTURE_BACK:
+		if (mode == M_EDIT) {
+			if (edit_dirty)
+				toast("Chưa lưu — bấm Lưu hoặc Huỷ");
+			else
+				edit_close();
+			draw();
+			break;
+		}
 		if (mode == M_CTX || mode == M_INPUT || mode == M_CONFIRM ||
 		    mode == M_MENU || mode == M_PICK) {
 			mode = M_LIST;
@@ -2930,7 +3959,7 @@ int main(void)
 				}
 			}
 		} else if (ev == NV_EV_DRAG) {
-			if ((mode == M_LIST || mode == M_PICK) && drag_last >= 0) {
+			if ((mode == M_LIST || mode == M_PICK || mode == M_EDIT) && drag_last >= 0) {
 				scroll_by(-(y - drag_last));
 				drag_last = y;
 				draw();
