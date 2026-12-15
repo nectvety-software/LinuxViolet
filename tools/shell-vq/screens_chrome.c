@@ -761,8 +761,14 @@ void vq_action(vqe_node_t *n, void *u)
         vq_tz_pick(action - A_TZ_BASE);
         return;
     }
-    if(action >= A_WIDGET_BASE && action < A_WIDGET_BASE + 16) {
+    if(action >= A_WIDGET_BASE && action < A_WIDGET_BASE + 24) {
         vq_widget_toggle(action - A_WIDGET_BASE);
+        return;
+    }
+    if(action >= A_FOLDERW_BASE && action < A_FOLDERW_BASE + 16) {
+        int fi = action - A_FOLDERW_BASE;
+        if(fi >= 0 && fi < vq_folder_count())
+            vq_folder_tap(NULL, (void *)(intptr_t)fi);
         return;
     }
     if(action >= A_BTDEV_BASE && action < A_TZ_BASE) {

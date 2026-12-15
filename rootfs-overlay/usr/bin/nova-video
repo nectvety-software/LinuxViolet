@@ -1,0 +1,13 @@
+#!/bin/sh
+# nova-video launcher: the real player is a musl-dynamic Rust binary
+# (/usr/bin/nova-video-bin) that dlopens the FFmpeg 9 libraries from
+# the Chromium chroot — those libraries live in userdata and are not
+# on the default loader path, mucking LD_LIBRARY_PATH here is the
+# whole job of this wrapper. Failure is loud (stderr + exit 1) so
+# NovaFiles regains the display instead of a silent black screen.
+export LD_LIBRARY_PATH=/opt/chromeroot/usr/lib:/opt/chromeroot/lib:/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+if [ ! -e /opt/chromeroot/usr/lib/libavcodec.so.63 ]; then
+  echo "nova-video: FFmpeg libraries not found in /opt/chromeroot" >&2
+  exit 1
+fi
+exec /usr/bin/nova-video-bin "$@"

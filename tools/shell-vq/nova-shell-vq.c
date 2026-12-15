@@ -15,6 +15,7 @@
 
 static void handle_event(int ev, int x, int y);
 static int home_press_ai = -1, home_press_x, home_press_y, home_press_moved;
+static int home_press_wid = -1;
 static int64_t last_empty_tap;
 static int last_empty_x, last_empty_y;
 static int64_t mono_ms(void);
@@ -761,29 +762,18 @@ static void handle_event(int ev, int x, int y)
         }
         if(shell_screen == S_FOLDER &&
            (vq_folder_pin_active() || vq_folder_rename_active())) {
-            int ren = vq_folder_rename_active();
-            int page = ren ? 0 : 1;
+            static int was_pin;
+            int pin_now = !vq_folder_rename_active() && vq_folder_pin_active();
+            if(pin_now && !was_pin)
+                vq_folder_kb_reset_pin();
+            was_pin = pin_now;
+            int page = vq_folder_kb_page();
             struct kb_geo kg;
             kb_layout(page, SDP(24), 0, &kg);
             if(y >= kg.y) {
                 const struct kb_key *k = kb_hit(&kg, page, x, y);
-                if(k) {
-                    if(ren) {
-                        if(k->code == K_CHAR)
-                            vq_folder_rename_key(k->label[0]);
-                        else if(k->code == K_SPACE)
-                            vq_folder_rename_key(' ');
-                        else if(k->code == K_BACK)
-                            vq_folder_rename_back();
-                        else if(k->code == K_ENTER)
-                            vq_folder_rename_done();
-                    } else if(k->code == K_CHAR && k->label[0] >= '0' &&
-                              k->label[0] <= '9') {
-                        vq_folder_pin_key(k->label[0]);
-                    } else if(k->code == K_BACK) {
-                        vq_folder_pin_back();
-                    }
-                }
+                if(k)
+                    vq_folder_kb_key(k);
                 return;
             }
         }
@@ -816,6 +806,15 @@ static void handle_event(int ev, int x, int y)
     }
     else if(ev == NV_EV_LONG) {
         if(shell_screen == S_HOME) {
+            int ws = vq_widget_folder_slot_at(x, y);
+            if(ws >= 0) {
+                home_press_wid = ws;
+                home_press_x = x;
+                home_press_y = y;
+                home_press_moved = 0;
+                shell_vibrate(10);
+                return;
+            }
             int ai = vq_icon_at(x, y);
             FILE *df = fopen("/opt/state/debug/longhit", "w");
             if(df) {
@@ -860,6 +859,17 @@ static void handle_event(int ev, int x, int y)
         (void)ox;
 
         /* A held home icon turns into a drag of that icon. */
+        if(home_press_wid >= 0) {
+            int ddx = x - home_press_x, ddy = y - home_press_y;
+            if(!home_press_moved &&
+               ddx * ddx + ddy * ddy > SDP(16) * SDP(16)) {
+                home_press_moved = 1;
+                vq_widget_drag_begin(home_press_wid, x, y);
+            } else if(home_press_moved) {
+                vq_widget_drag_move(x, y);
+            }
+            return;
+        }
         if(home_press_ai >= 0) {
             int ddx = x - home_press_x, ddy = y - home_press_y;
             if(!home_press_moved &&
@@ -920,6 +930,13 @@ static void handle_event(int ev, int x, int y)
         }
     }
     else if(ev == NV_EV_DROP) {
+        if(home_press_wid >= 0) {
+            if(home_press_moved)
+                vq_widget_drag_end(x, y);
+            home_press_wid = -1;
+            home_press_moved = 0;
+            return;
+        }
         if(home_press_ai >= 0) {
             FILE *df = fopen("/opt/state/debug/dropinfo", "w");
             if(df) {

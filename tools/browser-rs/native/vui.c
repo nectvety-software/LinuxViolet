@@ -10,7 +10,6 @@
 #include "nova-kb.h"
 
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
 #include "stb_image.h"
 
 int vui_init(void) { return nv_ui_init(); }

@@ -657,6 +657,23 @@ void vq_tz_pick(int i)
 
 void vq_widget_toggle(int i)
 {
+    if(i >= 4) {
+        int sorted[16];
+        int n = vq_folder_sorted(sorted, 16);
+        int pos = i - 4;
+        if(pos < 0 || pos >= n)
+            return;
+        int fi = sorted[pos];
+        int r = vq_folder_widget_toggle(fi);
+        if(r < 0)
+            shell_toast("Tối đa 3 thùng chứa trên trang chủ");
+        else if(r)
+            shell_toast("Đã thêm \"%s\"", vq_folder_name(fi));
+        else
+            shell_toast("Đã bỏ \"%s\"", vq_folder_name(fi));
+        shell_dirty = 1;
+        return;
+    }
     static const char *paths[4] = {
         "/opt/state/home_widget", "/opt/state/home_w_weather",
         "/opt/state/home_w_calendar", "/opt/state/home_widget_folder"
@@ -741,7 +758,10 @@ vqe_node_t *vq_build_widget_picker(vqe_node_t *root)
     const shell_pal_t *P = pal();
     int cw = SW() - SDP(32), x = SDP(16), y = SDP(8), rh = SET_ROW_H;
     int legacy = nv_read_int("/opt/state/home_widgets", 1);
-    vq_fill(sl, x, y, cw, 4 * rh, shell_theme_dark ? C(0x1C1C1E) : P->card,
+    int sorted[16];
+    int nf = vq_folder_sorted(sorted, 16);
+    int rows = 4 + nf;
+    vq_fill(sl, x, y, cw, rows * rh, shell_theme_dark ? C(0x1C1C1E) : P->card,
             255, SDP(18));
     int ry = y;
     ry = set_row(sl, x, ry, cw, rh, "clock", 0xE37400, "Đồng hồ",
@@ -755,10 +775,19 @@ vqe_node_t *vq_build_widget_picker(vqe_node_t *root)
                  "Ngày tháng ở đầu trang chính", NULL, 1,
                  nv_read_int("/opt/state/home_w_calendar", legacy), 0,
                  A_WIDGET_BASE + 2, 0);
-    set_row(sl, x, ry, cw, rh, "files", 0x2A8FA8, "Thùng chứa",
-            "Một thùng chứa ở đầu trang chính", NULL, 1,
-            nv_read_int("/opt/state/home_widget_folder", 0), 0,
-            A_WIDGET_BASE + 3, 1);
+    ry = set_row(sl, x, ry, cw, rh, "files", 0x2A8FA8, "Thùng chứa",
+                 "Hiện các thùng chứa đã ghim ở đầu trang chính", NULL, 1,
+                 nv_read_int("/opt/state/home_widget_folder", 0), 0,
+                 A_WIDGET_BASE + 3, nf == 0);
+    for(int j = 0; j < nf; j++) {
+        int fi = sorted[j];
+        ry = set_row(sl, x, ry, cw, rh, "files", 0x2A8FA8,
+                     vq_folder_name(fi),
+                     vq_folder_locked(fi) ? "Thùng chứa · có PIN"
+                                          : "Thùng chứa",
+                     NULL, 1, vq_folder_widget_is_pinned(fi), 0,
+                     A_WIDGET_BASE + 4 + j, j == nf - 1);
+    }
     vq_toast(root);
     return root;
 }
@@ -1053,6 +1082,100 @@ void vq_folder_pin_back(void)
     shell_dirty = 1;
 }
 
+/* Folder-screen keyboard state: rename gets ABC page + shift (one-shot)
+ * + 123/ABC page switching + Telex; the PIN pad starts on the number
+ * page and can switch back too. Previously the handler ignored SHIFT
+ * and PAGE entirely, so uppercase and the number page were unreachable
+ * while renaming (and the drawn keyboard never showed shift). */
+static int fold_kb_page, fold_kb_shift, fold_pin_page = 1;
+static struct kb_telex fold_telex;
+
+static void fold_kb_reset(int page)
+{
+    fold_kb_page = page;
+    fold_kb_shift = 0;
+    kb_telex_end(&fold_telex);
+    fold_telex.active = nv_read_int("/opt/state/kb_vi", 0);
+    fold_telex.start = 0;
+    fold_telex.raw[0] = 0;
+}
+
+int vq_folder_kb_page(void)
+{
+    return vq_folder_rename_active() ? fold_kb_page : fold_pin_page;
+}
+
+void vq_folder_kb_reset_pin(void) { fold_pin_page = 1; }
+
+void vq_folder_kb_key(const struct kb_key *k)
+{
+    if(!k)
+        return;
+    if(vq_folder_rename_active()) {
+        switch(k->code) {
+        case K_SHIFT:
+            fold_kb_shift = !fold_kb_shift;
+            break;
+        case K_PAGE:
+            fold_kb_page = !fold_kb_page;
+            kb_telex_end(&fold_telex);
+            break;
+        case K_LANG: {
+            fold_telex.active = !fold_telex.active;
+            kb_telex_end(&fold_telex);
+            FILE *f = fopen("/opt/state/kb_vi", "w");
+            if(f) { fprintf(f, "%d\n", fold_telex.active); fclose(f); }
+            break;
+        }
+        case K_CHAR: {
+            char c = k->label[0];
+            if(fold_kb_shift && c >= 'a' && c <= 'z')
+                c = (char)(c - 32);
+            fold_kb_shift = 0;
+            if(fold_telex.active)
+                kb_telex_key(&fold_telex, fold_name, &fold_name_len,
+                             (int)sizeof(fold_name) - 1, c);
+            else
+                vq_folder_rename_key(c);
+            break;
+        }
+        case K_SPACE:
+            kb_telex_end(&fold_telex);
+            vq_folder_rename_key(' ');
+            break;
+        case K_BACK:
+            if(fold_telex.active)
+                kb_telex_backspace(&fold_telex, fold_name, &fold_name_len,
+                                   (int)sizeof(fold_name) - 1);
+            else
+                vq_folder_rename_back();
+            break;
+        case K_ENTER:
+            kb_telex_end(&fold_telex);
+            vq_folder_rename_done();
+            return;
+        default:
+            break;
+        }
+    } else {
+        switch(k->code) {
+        case K_PAGE:
+            fold_pin_page = !fold_pin_page;
+            break;
+        case K_CHAR:
+            if(k->label[0] >= '0' && k->label[0] <= '9')
+                vq_folder_pin_key(k->label[0]);
+            break;
+        case K_BACK:
+            vq_folder_pin_back();
+            return;
+        default:
+            break;
+        }
+    }
+    shell_dirty = 1;
+}
+
 int vq_folder_pin_active(void)
 {
     return vq_folder_open >= 0 && (!vq_folder_unlocked || fold_mode == 2);
@@ -1077,6 +1200,7 @@ static void folder_setpin_tap(vqe_node_t *n, void *u)
         fold_mode = 2;
         fold_pin_len = 0;
         fold_bad = 0;
+        fold_pin_page = 1;
     }
     shell_dirty = 1;
 }
@@ -1088,6 +1212,7 @@ static void folder_rename_tap(vqe_node_t *n, void *u)
     snprintf(fold_name, sizeof(fold_name), "%s", vq_folder_name(vq_folder_open));
     fold_name_len = (int)strlen(fold_name);
     fold_mode = 3;
+    fold_kb_reset(0);
     shell_dirty = 1;
 }
 
@@ -1108,6 +1233,7 @@ void vq_folder_begin_rename(int fi)
     snprintf(fold_name, sizeof(fold_name), "%s", vq_folder_name(fi));
     fold_name_len = (int)strlen(fold_name);
     fold_mode = 3;
+    fold_kb_reset(0);
     shell_screen = S_FOLDER;
     shell_dirty = 1;
 }
@@ -1126,6 +1252,7 @@ void vq_folder_begin_setpin(int fi)
         fold_mode = 2;
         fold_pin_len = 0;
         fold_bad = 0;
+        fold_pin_page = 1;
     }
     shell_screen = S_FOLDER;
     shell_dirty = 1;
@@ -1149,11 +1276,12 @@ static void folder_clear_tap(vqe_node_t *n, void *u)
  * through nova-ui straight onto the DRM buffer, which the VQE present then
  * overwrites - the keys never appeared. Same geometry as kb_hit() (used by
  * the tap handler), drawn as nodes like the Wi-Fi keyboard. */
-static void folder_kb_draw(vqe_node_t *root, int page)
+static void folder_kb_draw(vqe_node_t *root)
 {
+    int page = vq_folder_kb_page();
     struct kb_geo g;
     kb_layout(page, SDP(24), 0, &g);
-    vq_kb_draw_geo(root, &g, page, 0, NULL);
+    vq_kb_draw_geo(root, &g, page, fold_kb_shift, NULL);
 }
 
 vqe_node_t *vq_build_folder(vqe_node_t *root)
@@ -1201,7 +1329,7 @@ vqe_node_t *vq_build_folder(vqe_node_t *root)
         vq_text_in(cx, fx + fw - cb - SDP(10), fy + (fh - cb) / 2, cb, cb,
                    VQE_TEXT_CENTER);
         vqe_node_set_tap(cx, folder_clear_tap, NULL);
-        folder_kb_draw(root, 0);
+        folder_kb_draw(root);
         return root;
     }
 
@@ -1224,7 +1352,7 @@ vqe_node_t *vq_build_folder(vqe_node_t *root)
             else
                 vq_fill(root, cx - r, cy - r, dot, dot, P->ink3, 120, r);
         }
-        folder_kb_draw(root, 1);
+        folder_kb_draw(root);
         return root;
     }
 

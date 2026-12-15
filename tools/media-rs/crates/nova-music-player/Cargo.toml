@@ -1,0 +1,9 @@
+[package]
+name = "nova-music-player"
+version = "0.1.0"
+edition = "2021"
+description = "NovaLinux native local-audio player UI (Rust) on the nova-media library."
+
+[dependencies]
+nova-media = { path = "../nova-media" }
+browser-ui = { path = "../../../browser-rs/crates/browser-ui" }

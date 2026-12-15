@@ -187,6 +187,11 @@ pub fn draw_chrome(app: &App) {
 /// Chromeless YouTube app bar: the page keeps the whole 1080x2100 content
 /// area and this strip fills the space the browser toolbar would have used.
 pub fn draw_youtube_bar(_app: &App) {
+    // Local-video app mode: the page owns the whole content area,
+    // including where this strip would be.
+    if app::video_mode() {
+        return;
+    }
     let w = ui::w();
     let h = ui::h();
     let th = app::toolbar_h();
@@ -776,7 +781,7 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
         }
     }
 
-    if app::youtube_mode() {
+    if app::youtube_mode() && !app::video_mode() {
         let bar_top = ui::h() - app::toolbar_h();
         if y >= bar_top {
             let third = (ui::w() / 3).max(1);

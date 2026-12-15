@@ -38,6 +38,10 @@ fn main() {
         ));
         let status = Command::new(cc)
             .args(["-c", "-O2", "-static", "-Wno-unused-parameter"])
+            // No fortify: the same objects are linked into both the
+            // glibc-static browser/music binaries and the musl-dynamic
+            // video player, and __*_chk symbols exist only in glibc.
+            .args(["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"])
             .arg("-I").arg(&native)
             .arg("-I").arg(&ui_kit)
             .arg("-I").arg(&vqg)

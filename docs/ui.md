@@ -1236,3 +1236,59 @@ Assistant, Wi-Fi, Recent`
   đứng yên trong lúc app chạy cộng với bước nhảy giờ tường khiến vòng
   lặp đầu sau khi thoát app tự khoá). Đã kiểm chứng: timeout 30s, ở
   trong Files 35s rồi thoát — máy về trang chủ, không khoá.
+
+
+### 15.13 Thư viện media Rust cho tệp cục bộ; widget thư mục nhiều cái; sửa bàn phím thư mục
+
+- Tách hai đường phát media rõ ràng: **tệp lưu trên máy** dùng thư
+  viện Rust native của OS (`tools/media-rs`, crate `nova-media`), còn
+  **media trên web** trong trình duyệt dùng JS/HTML5 của Chromium như
+  trước (trang web tự chứa `<video>`/WebAudio, trình duyệt không đi
+  qua thư viện này).
+- Nhạc (`nova-music-player`, Rust, tĩnh gnu): backend mpg123 remote
+  (-R) cho MP3 và aplay PCM cho WAV, cùng ngữ nghĩa với thư viện C cũ
+  (playlist theo thư mục, seek, repeat, position/duration thật từ
+  mpg123). UI thẻ modal giữ nguyên mẫu tham khảo: nền ảnh bìa ID3 APIC
+  (giải mã stb qua browser-ui, kể cả PNG) hoặc đen trơn + glyph nốt
+  nhạc, tiêu đề • nghệ sĩ • album, sóng tiến trình, shuffle/prev/
+  play/next/yêu thích. Danh sách yêu thích vẫn ở
+  `/opt/state/music_favorites`.
+- Video (`nova-video`, Rust, musl-dynamic): rootfs không đủ chỗ cho
+  ffmpeg Alpine (closure ~50MB so với boot 64MB còn trống ~19MB) nên
+  binary liên kết động musl và dlopen libavformat/libavcodec 63 +
+  libswresample của FFmpeg 9 từ chromeroot
+  (`/opt/chromeroot/usr/lib`, nằm trên userdata) qua
+  `/usr/bin/nova-video` (script wrapper đặt LD_LIBRARY_PATH rồi exec
+  `/usr/bin/nova-video-bin`). Layout struct FFmpeg lấy từ header 9.0
+  đóng gói trong repo (`third_party/ffmpeg`) qua bindgen, khớp soname
+  63 trên máy. Giải mã chạy ở luồng riêng; âm thanh qua swresample về
+  stereo s16 với tốc độ `rate × speed` rồi ra `aplay -D default` (cùng
+  đường âm thanh OS, HUD âm lượng điều khiển được). UI: chạm bật/tắt
+  điều khiển, chạm đôi hai bên ±10s, thanh seek ở dưới, nút tốc độ
+  0.5×–2×, điều khiển tự ẩn sau 3s, xoay theo displaymatrix của
+  stream/frame. Pinch zoom đi qua `nova-media::convert`: mỗi pixel
+  đích nội suy song tuyến trực tiếp từ plane YUV đã giải mã (kể cả
+  NV12/P010/10-bit) nên phóng to không vỡ hình như upscale bitmap;
+  kéo thả khi đã zoom để pan. Bản dựng cần zig cc làm linker musl
+  (`/root/zigcc-aarch64.sh`) — make_rootfs tự chuẩn bị.
+- Trang HTML5 cũ trong `tools/media/nova-video-player.c` không còn
+  dùng cho tệp cục bộ (vẫn giữ trong repo cho tương thích API); Files
+  mở video bằng binary Rust như nhạc, cùng cơ chế nhả/lấy lại DRM.
+- Widget thư mục: thay một công tắc chung bằng danh sách thư mục đã
+  ghim theo tên trong `/opt/state/home_widget_folders` (tối đa 3),
+  mỗi thư mục một thẻ ở đầu trang 0 theo thứ tự đã lưu; trang Tiện
+  ích liệt kê thư mục theo tên kèm công tắc ghim/bỏ ghim. Thẻ thư mục
+  nhấn-giữ và kéo thả dọc để đổi thứ tự (lưu ngay khi thả), giống kéo
+  biểu tượng ứng dụng. Chưa có file trạng thái thì công tắc cũ
+  `home_widget_folder` ghim thư mục đầu tiên như trước.
+- Bàn phím màn hình thư mục (đổi tên/PIN): bản trước bỏ qua phím Shift
+  và phím 123/ABC nên không gõ được chữ hoa và không đổi được trang
+  số khi đổi tên. Nay màn hình đổi tên dùng chung trạng thái
+  trang/shift một lần/Telex như các màn hình khác (lưu
+  /opt/state/kb_vi dùng chung); màn hình PIN mặc định trang số nhưng
+  vẫn đổi trang được. Files cũng thống nhất shift một lần thay vì
+  dính (như browser/editor).
+- Đã kiểm chứng trên máy (binary Rust đẩy trực tiếp, trước khi flash
+  bản tổng hợp): nhạc phát/tạm dừng/seek/yêu thích/chuyển bài tự động
+  gồm cả WAV; video phát/tạm dừng/seek/nút tốc độ/ẩn điều khiển tự
+  động; quit khi đang tạm dừng thoát sạch, Files lấy lại màn hình.

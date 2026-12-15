@@ -280,3 +280,103 @@ int vq_folder_rename(int fi, const char *newname)
     snprintf(folders[fi].name, sizeof(folders[fi].name), "%s", s);
     return 0;
 }
+
+/* ---------- home-screen folder widgets (pinned, ordered) ---------- */
+
+#define WIDGET_FOLDERS_FILE "/opt/state/home_widget_folders"
+#define WIDGET_FOLDERS_MAX 3
+
+static void widget_folders_write(int *idxs, int n)
+{
+    FILE *f = fopen(WIDGET_FOLDERS_FILE, "w");
+    if(!f) return;
+    for(int i = 0; i < n; i++)
+        if(idxs[i] >= 0 && idxs[i] < nfolders)
+            fprintf(f, "%s\n", folders[idxs[i]].name);
+    fclose(f);
+}
+
+/* Pinned folder indices in display order. With no state file, the legacy
+ * single-widget switch (home_widget_folder) pins the first folder, which
+ * is exactly what the old single folder widget showed. */
+int vq_folder_widget_list(int *out, int max)
+{
+    folder_load();
+    FILE *f = fopen(WIDGET_FOLDERS_FILE, "r");
+    if(!f) {
+        if(nfolders > 0 && nv_read_int("/opt/state/home_widget_folder", 0)) {
+            out[0] = 0;
+            return 1;
+        }
+        return 0;
+    }
+    int n = 0;
+    char line[64];
+    while(n < max && fgets(line, sizeof(line), f)) {
+        char *nl = strchr(line, '\n');
+        if(nl) *nl = 0;
+        if(!line[0]) continue;
+        for(int i = 0; i < nfolders; i++) {
+            if(!strcmp(folders[i].name, line)) {
+                int dup = 0;
+                for(int k = 0; k < n; k++)
+                    if(out[k] == i) dup = 1;
+                if(!dup) out[n++] = i;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return n;
+}
+
+int vq_folder_widget_is_pinned(int fi)
+{
+    int list[FOLDER_MAX];
+    int n = vq_folder_widget_list(list, FOLDER_MAX);
+    for(int i = 0; i < n; i++)
+        if(list[i] == fi) return 1;
+    return 0;
+}
+
+/* Returns 1 = pinned now, 0 = unpinned now, -1 = refused (list full). */
+int vq_folder_widget_toggle(int fi)
+{
+    if(fi < 0 || fi >= nfolders) return -1;
+    int list[FOLDER_MAX];
+    int n = vq_folder_widget_list(list, FOLDER_MAX);
+    for(int i = 0; i < n; i++) {
+        if(list[i] == fi) {
+            for(int k = i; k < n - 1; k++) list[k] = list[k + 1];
+            widget_folders_write(list, n - 1);
+            return 0;
+        }
+    }
+    if(n >= WIDGET_FOLDERS_MAX) return -1;
+    list[n++] = fi;
+    widget_folders_write(list, n);
+    FILE *f = fopen("/opt/state/home_widget_folder", "w");
+    if(f) { fprintf(f, "1\n"); fclose(f); }
+    return 1;
+}
+
+void vq_folder_widget_save_order(int *idxs, int n)
+{
+    widget_folders_write(idxs, n);
+}
+
+/* Folder indices sorted by name, for the picker list. */
+static int folder_name_cmp(const void *a, const void *b)
+{
+    int ia = *(const int *)a, ib = *(const int *)b;
+    return strcmp(folders[ia].name, folders[ib].name);
+}
+
+int vq_folder_sorted(int *out, int max)
+{
+    folder_load();
+    int n = nfolders < max ? nfolders : max;
+    for(int i = 0; i < n; i++) out[i] = i;
+    qsort(out, n, sizeof(int), folder_name_cmp);
+    return n;
+}

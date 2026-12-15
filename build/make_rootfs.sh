@@ -104,6 +104,7 @@ sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" "$RF/etc/motd" "$RF/etc/nova-u
 chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/audio-route" "$RF/usr/bin/bt-audio" \
     "$RF/usr/bin/usb-mode"
 chmod 0755 "$RF/usr/bin/nova-youtube"
+chmod 0755 "$RF/usr/bin/nova-video"
 
 # dbus-daemon drops to the messagebus user; BlueZ policy uses group bluetooth
 grep -q '^messagebus:' "$RF/etc/group" || echo 'messagebus:x:100:' >> "$RF/etc/group"
@@ -146,23 +147,60 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/mediactl" \
     /mnt/d/os-system/LinuxViolet/tools/media/mediactl.c \
     /mnt/d/os-system/LinuxViolet/tools/media/nova-media.c
-# Standalone players opened by NovaFiles taps (audio UI / video launcher)
-aarch64-linux-gnu-gcc-12 -static -Os -s \
-    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
-    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
-    -I/mnt/d/os-system/LinuxViolet/tools/media \
-    -o "$RF/usr/bin/nova-music-player" \
-    /mnt/d/os-system/LinuxViolet/tools/media/nova-music-player.c \
-    /mnt/d/os-system/LinuxViolet/tools/media/music-player-main.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm -pthread
-aarch64-linux-gnu-gcc-12 -static -Os -s \
-    -I/mnt/d/os-system/LinuxViolet/tools/media \
-    -o "$RF/usr/bin/nova-video" \
-    /mnt/d/os-system/LinuxViolet/tools/media/nova-video-player.c \
-    /mnt/d/os-system/LinuxViolet/tools/media/nova-video-main.c
+# Standalone players opened by NovaFiles taps — Rust builds from
+# tools/media-rs (native local playback; web media stays JS/HTML5 in
+# the browser). Music: static gnu binary. Video: musl-dynamic binary
+# (/usr/bin/nova-video-bin) because it dlopens the FFmpeg libraries in
+# /opt/chromeroot; /usr/bin/nova-video is the overlay wrapper script
+# that sets LD_LIBRARY_PATH and execs it.
+#
+# Host prerequisites (auto-fetched when missing):
+#   * rustup target aarch64-unknown-linux-musl
+#   * zig 0.15.1 at /root/zig (+ /root/zigcc-aarch64.sh linker wrapper)
+#   * /lib/ld-musl-aarch64.so.1 (from the Alpine musl apk; zig cc needs
+#     the file present at link time to record the right interpreter)
+#   * libclang for nova-media's bindgen step
+export PATH="/root/.cargo/bin:$PATH"
+if [ ! -x /root/zig/zig ]; then
+    echo "fetching zig 0.15.1 for the musl video-player link..."
+    ( cd /tmp && curl -sfLO https://ziglang.org/download/0.15.1/zig-x86_64-linux-0.15.1.tar.xz \
+        && tar xf zig-x86_64-linux-0.15.1.tar.xz \
+        && rm -rf /root/zig && mv zig-x86_64-linux-0.15.1 /root/zig ) \
+        || { echo "zig fetch failed (needed for nova-video musl link)"; exit 1; }
+fi
+if [ ! -f /root/zigcc-aarch64.sh ]; then
+    cat > /root/zigcc-aarch64.sh <<'EOS'
+#!/bin/bash
+args=()
+for a in "$@"; do
+  case "$a" in
+    -Wl,--fix-cortex-a53-843419) ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec /root/zig/zig cc -target aarch64-linux-musl -dynamic-linker /lib/ld-musl-aarch64.so.1 "${args[@]}"
+EOS
+    chmod +x /root/zigcc-aarch64.sh
+fi
+if [ ! -f /lib/ld-musl-aarch64.so.1 ]; then
+    MUSL_APK=$(curl -s "$BASE/" | grep -oE 'musl-[0-9][^"<]*\.apk' | sort -u | tail -1)
+    [ -n "$MUSL_APK" ] || { echo "/lib/ld-musl-aarch64.so.1 missing and musl apk lookup failed"; exit 1; }
+    ( cd /tmp && curl -sfLO "$BASE/$MUSL_APK" && tar xzf "$MUSL_APK" lib/ld-musl-aarch64.so.1 \
+        && cp lib/ld-musl-aarch64.so.1 /lib/ ) \
+        || { echo "musl loader fetch failed"; exit 1; }
+fi
+rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
+command -v clang >/dev/null || { echo "libclang missing (apt install libclang-dev) — needed by nova-media bindgen"; exit 1; }
+MEDIARS=/mnt/d/os-system/LinuxViolet/tools/media-rs
+( cd "$MEDIARS" && cargo build --release --target aarch64-unknown-linux-gnu -p nova-music-player )
+install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-gnu/release/nova-music-player" \
+    "$RF/usr/bin/nova-music-player"
+( cd "$MEDIARS" && \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=/root/zigcc-aarch64.sh \
+  RUSTFLAGS="-C target-feature=-crt-static -C link-self-contained=no" \
+  cargo build --release --target aarch64-unknown-linux-musl -p nova-video )
+install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-musl/release/nova-video" \
+    "$RF/usr/bin/nova-video-bin"
 
 # VQE shell: the only launcher UI (VQGraphies engine, no LVGL).
 mkdir -p "$RF/usr/share/fonts" "$RF/usr/share/doc/nova"
@@ -327,7 +365,7 @@ chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join" \
 
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-shell usr/bin/gptnames \
-         usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/zip \
+         usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/nova-video-bin usr/bin/zip \
          usr/bin/qeaf-run usr/bin/qeaf-install \
          usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
          usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music \

@@ -18,11 +18,12 @@ enum {
      * otherwise hijack them (they previously landed inside the timezone
      * range, so tapping a widget changed the timezone instead). */
     A_WEATHER_REFRESH, A_CALENDAR_OPEN, A_FOLDER_WIDGET,
+    A_FOLDERW_BASE,
     /* Strided bases: the range checks in vq_action() dispatch by range, so
      * each group needs as many slots as it has rows (dev options, BT
      * devices, timezones, widget toggles). Without the strides the widget
      * actions landed inside the timezone range and toggled the TZ. */
-    A_DEV_BASE,
+    A_DEV_BASE = A_FOLDERW_BASE + 16,
     A_BTDEV_BASE = A_DEV_BASE + 16,
     A_TZ_BASE = A_BTDEV_BASE + 16,
     A_WIDGET_BASE = A_TZ_BASE + 32
@@ -178,6 +179,19 @@ void vq_folder_rename_key(char c);
 void vq_folder_rename_back(void);
 void vq_folder_rename_done(void);
 int  vq_folder_pin_set(int fi);
+int  vq_folder_widget_list(int *out, int max);
+int  vq_folder_widget_is_pinned(int fi);
+int  vq_folder_widget_toggle(int fi);
+void vq_folder_widget_save_order(int *idxs, int n);
+int  vq_folder_sorted(int *out, int max);
+int  vq_widget_folder_slot_at(int x, int y);
+int  vq_widget_dragging(void);
+void vq_widget_drag_begin(int slot, int x, int y);
+void vq_widget_drag_move(int x, int y);
+void vq_widget_drag_end(int x, int y);
+int  vq_folder_kb_page(void);
+void vq_folder_kb_reset_pin(void);
+void vq_folder_kb_key(const struct kb_key *k);
 void vq_folder_set_pin(int fi, const char *pin);
 int  vq_folder_check_pin(int fi, const char *pin);
 void vq_folder_tap(vqe_node_t *n, void *u);

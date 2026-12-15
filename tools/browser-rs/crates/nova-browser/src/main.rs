@@ -448,6 +448,12 @@ fn gesture(st: &mut App, kind: i32) -> Option<Cmd> {
                 st.dirty = true;
                 return None;
             }
+            // Local-video app mode is a single-purpose player: Back exits
+            // the app (Files regains the display) instead of navigating
+            // the page history.
+            if app::video_mode() {
+                return Some(Cmd::Exit);
+            }
             if !st.is_home() {
                 st.back();
                 return None;

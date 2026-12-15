@@ -12,6 +12,11 @@ static YOUTUBE_MODE: AtomicBool = AtomicBool::new(false);
 pub fn set_youtube_mode(on: bool) { YOUTUBE_MODE.store(on, Ordering::Relaxed); }
 pub fn youtube_mode() -> bool { YOUTUBE_MODE.load(Ordering::Relaxed) }
 
+static VIDEO_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_video_mode(on: bool) { VIDEO_MODE.store(on, Ordering::Relaxed); }
+pub fn video_mode() -> bool { VIDEO_MODE.load(Ordering::Relaxed) }
+
 pub struct Tab {
     pub conn: Arc<Conn>,
     pub target: String,
@@ -80,6 +85,8 @@ pub struct App {
     pub ctx_y: i32,
     pub last_gesture: i32,
     pinch_base: i32,
+    video_zoom: f32,
+    video_start_zoom: f32,
     pinch_start_zoom: f32,
     icon_tx: Sender<(u64, Vec<u8>, i32, i32)>,
     icon_rx: Receiver<(u64, Vec<u8>, i32, i32)>,
@@ -119,7 +126,11 @@ pub fn content_y() -> i32 {
     browser_ui::status_h() + if youtube_mode() { 0 } else { toolbar_h() }
 }
 pub fn content_h() -> i32 {
-    (h() - browser_ui::status_h() - toolbar_h()).max(1)
+    // Local-video app mode owns the whole content area (no app bar strip);
+    // YouTube mode keeps reserving the bottom bar strip.
+    (h() - browser_ui::status_h()
+        - if video_mode() { 0 } else { toolbar_h() })
+        .max(1)
 }
 
 impl App {
@@ -127,10 +138,11 @@ impl App {
         let (tx, rx) = browser_engine::events();
         let (icon_tx, icon_rx) = std::sync::mpsc::channel();
         let store = Store::load();
-        let youtube = std::env::var("NOVA_APP_MODE")
-            .map(|v| v == "youtube")
-            .unwrap_or(false);
-        set_youtube_mode(youtube);
+        let app_mode = std::env::var("NOVA_APP_MODE").unwrap_or_default();
+        let youtube = app_mode == "youtube";
+        let video = app_mode == "video";
+        set_youtube_mode(youtube || video);
+        set_video_mode(video);
         let start_url = std::env::var("NOVA_URL")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -171,6 +183,8 @@ impl App {
             ctx_y: 0,
             last_gesture: 0,
             pinch_base: 0,
+            video_zoom: 1.0,
+            video_start_zoom: 1.0,
             pinch_start_zoom: 1.0,
             icon_tx,
             icon_rx,
@@ -698,6 +712,7 @@ impl App {
             || self.kb != KbTarget::None
             || self.is_home()
             || self.is_fullscreen()
+            || video_mode()
         {
             return;
         }
@@ -827,6 +842,36 @@ impl App {
     /// Two-finger pinch. The spread ratio is relative to the gesture start,
     /// so the start zoom is latched whenever a new gesture begins.
     pub fn pinch(&mut self) {
+        // Local-video app mode: zoom is a CSS transform on the <video>
+        // element itself, driven by the page (window.__nvSetZoom). The
+        // compositor re-scales the decoded frame texture, so zoom stays
+        // smooth instead of pixelating like a page bitmap upscale would.
+        if video_mode() {
+            let d2 = browser_ui::pinch_dist2();
+            let base = browser_ui::pinch_base_dist2();
+            if d2 <= 0 || base <= 0 {
+                return;
+            }
+            if base != self.pinch_base {
+                self.pinch_base = base;
+                self.video_start_zoom = self.video_zoom;
+            }
+            let f = (d2 as f32 / base as f32).sqrt();
+            let z = (self.video_start_zoom * f).clamp(1.0, 4.0);
+            if (z - self.video_zoom).abs() >= 0.02 {
+                self.video_zoom = z;
+                if let Some(t) = self.active_tab() {
+                    t.conn.notify(
+                        "Runtime.evaluate",
+                        serde_json::json!({
+                            "expression": format!(
+                                "window.__nvSetZoom&&window.__nvSetZoom({:.3})", z)
+                        }),
+                    );
+                }
+            }
+            return;
+        }
         // Pinch must not zoom the page behind a fullscreen video.
         if self.is_fullscreen() {
             return;

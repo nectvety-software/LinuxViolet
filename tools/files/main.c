@@ -2789,8 +2789,10 @@ static void input_key(const struct kb_key *k)
 		return;
 	if (k->code == K_CHAR) {
 		char c = k->label[0];
-		if (c >= 'a' && c <= 'z' && kb_shift)
+		if (c >= 'a' && c <= 'z' && kb_shift) {
 			c -= 32;
+			kb_shift = 0;	/* one-shot shift, like the browser */
+		}
 		size_t n = strlen(inp_text);
 		if (n + 1 < sizeof(inp_text)) {
 			inp_text[n] = c;
