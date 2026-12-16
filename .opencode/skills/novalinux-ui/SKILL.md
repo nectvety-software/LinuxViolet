@@ -43,6 +43,30 @@ short constraint list before editing.
   canvas letterboxed.
 - OS status bar is shown by default on every app.
 
+## OS services contract (keyboard / clipboard / font size)
+
+- **One keyboard, never a private one.** All text entry uses the shared
+  `tools/ui-kit/nova-kb.{c,h}` layout/geometry/Telex (`kb_draw` for
+  nova-ui apps, `vq_kb_draw_geo` in shell-vq). Do not add per-screen key
+  tables; PIN pads are auth keypads, not text keyboards. Spec:
+  `docs/keyboard.md`; engine prompt in
+  `D:\desktop-webapps\VQEAFEngine\docs\KEYBOARD_PROMPT.md`.
+- **One clipboard.** Copy/paste goes through
+  `tools/ui-kit/nova-clipboard.{c,h}` (`nv_clip_*`): persistent
+  multi-entry history in `/opt/state/clipboard.d` (TEXT/FILE/IMAGE/URI,
+  max 24, dedup-to-front, legacy `/opt/state/clipboard` mirrored). Apps
+  must not keep a private in-RAM clipboard as the source of truth.
+  Long-press menus (Files rows/editor/reader/image, browser context
+  sheets) are the copy/paste entry points; Rust browser uses the
+  `vui_clip_*` FFI. Spec: `docs/clipboard.md`. Password/PIN content
+  never goes to the clipboard.
+- **One font size.** Settings → Accessibility cycles 85/100/115/130/150%
+  in `/opt/state/font_scale`; `nv_text`/`nv_textw` and `shell_font`
+  scale by it. Apps keep using their usual size parameter for geometry —
+  do not hard-code a second zoom factor. QEAF apps follow
+  `qeaf_font_scale_percent()` once implemented (see
+  `D:\desktop-webapps\VQEAFEngine\docs\OS_SERVICES_PROMPT.md`).
+
 ## Gesture contract
 
 | Gesture | Result |

@@ -46,6 +46,19 @@ Canonical prompt nằm ở VQEAFEngine: `docs/KEYBOARD_PROMPT.md`. Tóm tắt:
 - Ví dụ Code Editor (`examples/codeeditor-qeapp/src/qeaf_keyboard.h`) là
   trường hợp cần chuyển đổi theo prompt trên.
 
+## Clipboard và cỡ chữ (cùng hạ tầng hệ thống)
+
+- Mọi app dùng chung clipboard hệ thống nhiều mục (`docs/clipboard.md`,
+  `tools/ui-kit/nova-clipboard.{c,h}`): nhấn giữ để hiện menu Sao chép/Dán
+  ở Files (tệp/thư mục/ảnh), editor (văn bản), trình đọc và ảnh; browser
+  C/Rust ghi văn bản, liên kết và ảnh vào cùng kho. Không app nào tự giữ
+  clipboard riêng trong bộ nhớ — trạng thái nằm ở
+  `/opt/state/clipboard.d`, sống qua app-switch và reboot.
+- Cỡ chữ hệ thống ở Cài đặt → Trợ năng (`/opt/state/font_scale`, phần
+  trăm): `nv_text`/`nv_textw` (nova-ui) và `shell_font` (shell VQE) tự
+  nhân theo mức này; app không hard-code cỡ chữ riêng ngoài các mức
+  geometry quen thuộc. Chi tiết ở `docs/clipboard.md` § Cỡ chữ hệ thống.
+
 ## Giới hạn đã biết
 
 - Socket IME hiện do launcher cũ phục vụ; shell VQE chưa phục vụ socket
