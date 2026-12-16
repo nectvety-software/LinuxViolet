@@ -94,7 +94,18 @@ net_up() {
 	ip link set "$NETIF" up 2>/dev/null
 	ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
 	sed "s/^interface .*/interface $NETIF/" /etc/udhcpd.conf > /run/udhcpd.conf
-	killall udhcpd 2>/dev/null
+	# busybox-extras keeps comm=busybox-extras for the udhcpd applet, so
+	# killall udhcpd misses old servers after a deep-sleep rebind. Stop
+	# every instance by cmdline and drop the stale lease so Windows gets
+	# a fresh 192.168.42.2 address.
+	for p in /proc/[0-9]*; do
+		cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
+		case "$cmd" in
+		"/bin/busybox-extras udhcpd "*) kill "${p##*/}" 2>/dev/null ;;
+		esac
+	done
+	sleep 0.2
+	rm -f /run/udhcpd.leases
 	/bin/busybox-extras udhcpd /run/udhcpd.conf >/tmp/udhcpd.log 2>&1 &
 	i=0
 	while [ ! -c /dev/ttyGS0 ] && [ "$i" -lt 20 ]; do
@@ -136,9 +147,12 @@ if [ "$mode" = debug ]; then
 	fi
 fi
 
-# init builds the RNDIS gadget before /opt exists; nothing to redo then
+# init builds the RNDIS gadget before /opt exists; nothing to redo then. If
+# the UDC is unbound (deep sleep releases it before suspend), rebuild it.
 if [ "$boot" = 1 ] && [ "$mode" = tether ]; then
-	exit 0
+	BOUND=$(cat "$G/UDC" 2>/dev/null)
+	[ -n "$BOUND" ] && exit 0
+	log "tether gadget unbound; rebuilding"
 fi
 
 grep -q " /sys/kernel/config " /proc/mounts 2>/dev/null || \

@@ -697,6 +697,13 @@ Hai cơ chế tách biệt:
   - *Deep Sleep*: nếu bật, sau 5 phút màn hình tắt launcher ghi `mem` vào
     `/sys/power/state` (kernel hỗ trợ `freeze mem`, `s2idle`/`deep`). Đây là
     tuỳ chọn **thử nghiệm** vì wake-up source chưa được kiểm chứng đầy đủ.
+    Trước khi suspend, shell gỡ UDC khỏi gadget USB (DWC3 không suspend được
+    khi gadget còn bind); sau khi wake nó gọi `usb-mode boot`. `usb-mode boot`
+    kiểm tra UDC: nếu đã bind thì giữ nguyên, nếu đang trống (do deep sleep)
+    thì dựng lại gadget tether, dừng mọi `udhcpd` cũ theo cmdline và xoá lease
+    cũ để Windows nhận lại `192.168.42.2`. Đã kiểm chứng trên violet bằng cách
+    gỡ UDC rồi chạy `usb-mode boot` (UDC bind lại `a600000.dwc3`, RNDIS DHCP
+    và SSH 192.168.42.1 hoạt động trở lại).
 - **Bedtime Mode (hỗ trợ giấc ngủ cho người dùng)**: bật ở Settings → Sleep &
   display (hoặc lưu ở `/opt/state/bedtime`). Khi bật: độ sáng bị hạ về 800/4095
   (lưu mức cũ ở `/opt/state/bright_saved`), bật DND, và màn khoá hiện

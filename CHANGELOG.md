@@ -99,6 +99,17 @@ cập nhật ứng dụng hệ thống. Ngày theo định dạng `YYYY-MM-DD`.
   màn hình trước đó, threshold/velocity mới, chặn ghost touch; multi-touch
   drop, gesture strip cho browser fullscreen; volume async, brightness clamp,
   torch fallback, BT hard-block, rotation retry/revert, giải phóng DRM buffer.
+- **Sửa lỗi phát hiện khi test máy thật (2026-12-16)**: `usb-mode boot` trước
+  đây thoát ngay khi mode tether nên sau deep sleep (đã gỡ UDC) USB không trở
+  lại. Nay `usb-mode boot` dựng lại gadget tether nếu UDC trống, dừng mọi
+  `udhcpd` cũ (applet có comm `busybox-extras`) và xoá lease cũ để Windows
+  nhận lại DHCP `192.168.42.2`. Đã rebuild rootfs/boot+recovery, flash qua
+  recovery (`VERIFIED`) và kiểm chứng trên violet: unlock/Home, Control Center
+  mở/đóng bằng vuốt, slider sáng/âm lượng, theme, đèn pin, xoay 4 hướng,
+  Settings + cỡ chữ 100→115→100%, CodeEditor ABI v8 (bàn phím OS gõ `qw`,
+  Enter chèn, lưu `.qep`; nhấn giữ Copy `from` vào clipboard dùng chung rồi
+  Paste thay từ khác), ABI8 probe (clipboard/font 150%/IME headless), app
+  Files vào/thoát bằng home gesture, USB unbind→rebind + DHCP/SSH trở lại.
 
 ### Tài liệu
 
