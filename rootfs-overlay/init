@@ -170,9 +170,15 @@ if grep -q ' /opt ' /proc/mounts 2>/dev/null; then
 fi
 
 # Bluetooth: attach the HCI line discipline on the BT UART, then unblock
-# the radio (rfkill entries appear once the HCI device exists)
+# the radio (rfkill entries appear once the HCI device exists).
+# NOTE: the WCN3990 controller firmware download currently fails in the
+# CAF driver, so btattach spins at 100% CPU forever resetting it. Run it
+# ONCE without a retry loop: if it exits, leave BT down with zero CPU
+# cost instead of burning a core (that spin alone kept the SoC at max
+# clocks and drained ~1A at idle). Re-enable the loop when the btqca
+# mainline port lands.
 if [ -x /usr/bin/btattach ] && [ -c /dev/ttyHS0 ]; then
-    ( while true; do /usr/bin/btattach /dev/ttyHS0; sleep 5; done ) &
+    /usr/bin/btattach /dev/ttyHS0 >/tmp/btattach.log 2>&1 &
     sleep 2
 fi
 for r in /sys/class/rfkill/rfkill*; do
@@ -216,8 +222,12 @@ fi
 # local AI assistant: the GGUF model lives on userdata (/opt/model, too big
 # for the 64 MiB boot image); the runtime ships in the ROM. The assistant app
 # talks to 127.0.0.1:8080 by default when this server is up.
+# Off by default: the idle server holds ~3 GB RSS and its threads keep
+# the clusters awake (~1A idle drain measured on-device). Enable by
+# creating /opt/state/ai_enabled (Settings toggle writes it) and the
+# server starts at boot; without the file it never launches.
 AI_MODEL=$(ls /opt/model/*.gguf 2>/dev/null | head -1)
-if [ -x /usr/bin/llama-server ] && [ -n "$AI_MODEL" ]; then
+if [ -x /usr/bin/llama-server ] && [ -n "$AI_MODEL" ] && [ -f /opt/state/ai_enabled ]; then
     mkdir -p /opt/state
     [ -f /opt/state/ai_endpoint ] || echo 127.0.0.1:8080 > /opt/state/ai_endpoint
     ( while true; do

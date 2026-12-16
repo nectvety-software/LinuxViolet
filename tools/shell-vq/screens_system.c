@@ -1864,6 +1864,7 @@ void shell_rebuild(void)
     case S_OOBE:     vq_build_oobe(ns);     break;
     case S_APPINFO:  vq_build_appinfo(ns);  break;
     case S_FOLDER:   vq_build_folder(ns);   break;
+    case S_POWER:    vq_build_power(ns);    break;
     default:         vq_build_home(ns);     break;
     }
 
@@ -1875,6 +1876,10 @@ void shell_rebuild(void)
     int ww = 0, wh = 0;
     switch(shell_screen) {
     case S_SETTINGS:
+        ns->style.bg = pal()->sheet;
+        ns->style.bg_opa = 255;
+        break;
+    case S_POWER:
         ns->style.bg = pal()->sheet;
         ns->style.bg_opa = 255;
         break;

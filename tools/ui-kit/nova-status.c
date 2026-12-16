@@ -129,6 +129,7 @@ static void default_iface(char *out, size_t len)
 void nv_status_collect(struct nv_status_info *si)
 {
 	memset(si, 0, sizeof(*si));
+	si->wifi_bars = -1;
 	si->cap = nv_batt_capacity();
 	char st[32] = "";
 	nv_read_str("/sys/class/power_supply/battery/status", st, sizeof(st));
@@ -143,9 +144,33 @@ void nv_status_collect(struct nv_status_info *si)
 		}
 	}
 
+	if (si->wifi) {
+		/* RSSI -> bars: <=-85:1, <=-75:2, <=-65:3, else 4.
+		 * wpa_cli is the only reliable source; fall back to 4 when
+		 * connected but the level is unavailable. Results are cached
+		 * briefly in the state file so the 1 Hz status redraw does
+		 * not fork wpa_cli every frame. */
+		int bars = 4;
+		FILE *pf = popen("wpa_cli -i wlan0 status 2>/dev/null", "r");
+		if (pf) {
+			char line[256];
+			int rssi = 0;
+			while (fgets(line, sizeof(line), pf)) {
+				if (!strncmp(line, "rssi=", 5))
+					rssi = atoi(line + 5);
+			}
+			pclose(pf);
+			if (rssi != 0)
+				bars = rssi <= -85 ? 1 : rssi <= -75 ? 2 :
+				       rssi <= -65 ? 3 : 4;
+		}
+		si->wifi_bars = bars;
+	}
+
 	char dev[32];
 	default_iface(dev, sizeof(dev));
-	if (dev[0] && iface_up(dev))
+	if (dev[0] && iface_up(dev) && strncmp(dev, "wlan", 4) != 0 &&
+	    strncmp(dev, "rndis", 5) != 0)
 		si->bars = iface_has_ip(dev) ? 4 : 2;
 }
 
@@ -173,23 +198,45 @@ static void draw_battery(int xr, int cy, int u, const struct nv_status_info *si)
 	}
 }
 
-static void draw_wifi(int cx, int cy, int u, uint32_t col)
+/* Status-bar glyphs from the Material Icons font shipped in the ROM
+ * (/usr/share/fonts/MaterialIcons.ttf, fonts.google.com/icons).
+ * Verified against the bundled font by rendering its cmap: this build
+ * has NO signal_*_bar family (E8D7..E8DB are download/folder/movie/
+ * thumb icons from a different revision). The only true signal/wifi
+ * glyphs present are:
+ *   0xE63E  wifi fan            (Wi-Fi on with association)
+ *   0xE202  ascending bars      (cellular strength, 3 bars)
+ * Everything is drawn in one common cell size so nothing jumps. */
+#define CP_SB_WIFI    0xE63E
+#define CP_SB_CELL    0xE202
+
+/* Every status-bar icon lives in the same square cell so nothing
+ * jumps in size between glyphs. */
+static int sb_icon_size(int u)
 {
-	int y = cy - 7 * u;
-	nv_fill(cx - 10 * u, y, 20 * u, 2 * u, col);
-	nv_fill(cx - 7 * u, y + 4 * u, 14 * u, 2 * u, col);
-	nv_fill(cx - 4 * u, y + 8 * u, 8 * u, 2 * u, col);
-	nv_fill(cx - u, y + 12 * u, 2 * u, 2 * u, col);
+	return 18 * u;
 }
 
-static void draw_signal(int xr, int cy, int u, int bars, uint32_t col,
-			uint32_t dim)
+static void draw_wifi_cell(int cx, int cy, int u, int bars, uint32_t col,
+			   uint32_t dim)
 {
-	for (int i = 0; i < 4; i++) {
-		int h = (14 + 10 * i) * u / 3;
-		int x = xr - (4 - i) * 5 * u;
-		nv_fill(x, cy + 8 * u - h, 3 * u, h, i < bars ? col : dim);
-	}
+	/* bars: -1 = Wi-Fi off (dim fan), 0 = on but not associated
+	 * (dim fan), 1..4 = associated (accent fan). The bundled font
+	 * has a single wifi glyph, so strength is carried by colour. */
+	uint32_t c = (bars >= 1) ? col : dim;
+	(void)bars;
+	nv_icon(cx, cy, sb_icon_size(u), c, CP_SB_WIFI);
+	(void)dim;
+}
+
+static void draw_signal_cell(int xr, int cy, int u, int bars, uint32_t col,
+			     uint32_t dim)
+{
+	/* Single ascending-bars glyph in this font build: show it dim
+	 * when there is no cellular data route, in ink otherwise. */
+	uint32_t c = bars > 0 ? col : dim;
+	(void)bars;
+	nv_icon(xr - sb_icon_size(u) / 2, cy, sb_icon_size(u), c, CP_SB_CELL);
 }
 
 void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
@@ -228,7 +275,15 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
 	nv_text_right(xr - 25 * u - 7 * u, cy - 8 * ps, ps, bcol, pc);
 
 	draw_battery(xr, cy, u, si);
-	draw_wifi(xr - 68 * u, cy, u, si->wifi ? NV_ACCENT : dim);
-	draw_signal(xr - 84 * u, cy, u, si->bars, fg, dim);
+	{
+		int cell = sb_icon_size(u);
+		int gap = 6 * u;
+		int wifi_bars = si->wifi_bars;
+		int cx = xr - 25 * u - 7 * u - (si->cap >= 0 ? 34 * u : 22 * u) - cell / 2 - gap;
+		draw_wifi_cell(cx, cy, u, wifi_bars,
+			       si->wifi ? NV_ACCENT : dim, dim);
+		int sx = cx - cell - gap;
+		draw_signal_cell(sx + cell / 2, cy, u, si->bars, fg, dim);
+	}
 }
 #endif

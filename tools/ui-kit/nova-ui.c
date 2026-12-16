@@ -25,6 +25,9 @@
 #ifndef NOVA_FONT_FILE
 #define NOVA_FONT_FILE "/usr/share/fonts/Roboto.ttf"
 #endif
+#ifndef NOVA_ICON_FONT_FILE
+#define NOVA_ICON_FONT_FILE "/usr/share/fonts/MaterialIcons.ttf"
+#endif
 #define STBTT_STATIC
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "vendor/stb_truetype.h"
@@ -764,6 +767,75 @@ int nv_textw(int s, const char *str)
 void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
 {
 	ttf_text(x, y, s, rgb, str);
+}
+
+/* ---------- Material Icons (separate stb_truetype face) ---------- */
+#ifndef NOVA_UI_NO_TTF
+static stbtt_fontinfo icon_ttf;
+static unsigned char *icon_data;
+static int icon_state;		/* 0 untried, 1 ok, -1 failed */
+
+static int icon_load(void)
+{
+	if (icon_state)
+		return icon_state > 0;
+	icon_state = -1;
+	const char *path = getenv("NOVA_ICON_FONT_FILE");
+	if (!path || !*path)
+		path = NOVA_ICON_FONT_FILE;
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return 0;
+	fseek(f, 0, SEEK_END);
+	long len = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (len <= 0 || len > 8 * 1024 * 1024) {
+		fclose(f);
+		return 0;
+	}
+	icon_data = (unsigned char *)malloc((size_t)len);
+	if (!icon_data) {
+		fclose(f);
+		return 0;
+	}
+	if (fread(icon_data, 1, (size_t)len, f) != (size_t)len ||
+	    !stbtt_InitFont(&icon_ttf, icon_data, 0)) {
+		free(icon_data);
+		icon_data = NULL;
+		fclose(f);
+		return 0;
+	}
+	fclose(f);
+	icon_state = 1;
+	return 1;
+}
+#endif
+
+void nv_icon(int cx, int cy, int size, uint32_t rgb, unsigned cp)
+{
+#ifndef NOVA_UI_NO_TTF
+	if (size <= 0 || !icon_load())
+		return;
+	int gi = stbtt_FindGlyphIndex(&icon_ttf, (int)cp);
+	if (!gi)
+		return;
+	float scale = stbtt_ScaleForMappingEmToPixels(&icon_ttf, (float)size);
+	int w = 0, h = 0, xoff = 0, yoff = 0;
+	unsigned char *bm = stbtt_GetGlyphBitmap(&icon_ttf, 0, scale, gi,
+						&w, &h, &xoff, &yoff);
+	if (!bm)
+		return;
+	int x0 = cx - w / 2, y0 = cy - h / 2;
+	for (int j = 0; j < h; j++) {
+		const unsigned char *row = bm + (size_t)j * w;
+		for (int i = 0; i < w; i++)
+			if (row[i])
+				ttf_blend(x0 + i, y0 + j, rgb, row[i]);
+	}
+	stbtt_FreeBitmap(bm, NULL);
+#else
+	(void)cx; (void)cy; (void)size; (void)rgb; (void)cp;
+#endif
 }
 
 void nv_text_center(int y, int s, uint32_t rgb, const char *str)

@@ -108,6 +108,11 @@ void nv_text(int x, int y, int s, uint32_t rgb, const char *str);
 int  nv_textw(int s, const char *str);
 void nv_text_center(int y, int s, uint32_t rgb, const char *str);
 void nv_text_right(int xr, int y, int s, uint32_t rgb, const char *str);
+
+/* Google Material Icons glyph, centred in a size x size box.  `cp` is the
+ * icon's codepoint (e.g. 0xE043 shuffle).  Loaded from
+ * /usr/share/fonts/MaterialIcons.ttf; a no-op when the font is absent. */
+void nv_icon(int cx, int cy, int size, uint32_t rgb, unsigned cp);
 void nv_backlight(int level);
 
 /* ---------- shared system status bar ----------
@@ -117,7 +122,8 @@ struct nv_status_info {
 	int cap;        /* battery 0..100, -1 unknown */
 	int charging;
 	int wifi;       /* a wlan0..3 interface is up */
-	int bars;       /* default-route signal 0..4 */
+	int wifi_bars;  /* 0..4 from RSSI, -1 = Wi-Fi off */
+	int bars;       /* cellular/default-route signal 0..4 */
 };
 
 int  nv_status_height(void);

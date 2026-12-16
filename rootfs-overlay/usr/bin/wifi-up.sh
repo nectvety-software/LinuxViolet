@@ -7,6 +7,17 @@ T0=$(date +%s 2>/dev/null || echo 0)
 step() { echo "[$(( $(date +%s 2>/dev/null || echo 0) - T0 ))s] $*"; }
 step "wifi-up start"
 
+# Single instance: a second run (from the Wi-Fi screen while the boot run
+# is still waiting on WLFW) used to interleave into the same log and
+# fight over /dev/wlan. Bail out cleanly instead.
+PIDF=/run/wifi-up.pid
+if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+    step "another wifi-up (pid $(cat "$PIDF")) is already running, exiting"
+    exit 0
+fi
+echo $$ > "$PIDF"
+trap 'rm -f "$PIDF"' EXIT INT TERM
+
 mkdir -p /dev/disk/by-partlabel
 ln -sf /dev/mmcblk0p64 /dev/disk/by-partlabel/modemst1
 ln -sf /dev/mmcblk0p65 /dev/disk/by-partlabel/modemst2

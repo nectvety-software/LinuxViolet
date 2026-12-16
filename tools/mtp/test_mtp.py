@@ -190,6 +190,41 @@ def main():
         s.xfer(GET_STORAGE_IDS, ncont=2)  # flush: responder is sequential
         check((root / "up2.txt").read_bytes() == payload, "second upload matches")
 
+        # Windows folder creation: SendObjectInfo with folder format,
+        # no SendObject/data phase at all
+        r = s.xfer(SEND_OBJECT_INFO, STORAGE, 1,
+                   data=object_info("newdir", 0, fmt=0x3001), ncont=1)[0]
+        check(r[1] == 0x2001, "folder SendObjectInfo OK")
+        dir_handle = struct.unpack("<III", r[3])[2]
+        check((root / "newdir").is_dir(), "folder created on disk")
+        s.xfer(GET_STORAGE_IDS, ncont=2)  # flush: responder is sequential
+        d, r = s.xfer(GET_OBJECT_HANDLES, STORAGE, 0, dir_handle)
+        n = struct.unpack("<I", d[3][:4])[0]
+        check(n == 0, "new folder lists empty")
+        check(r[1] == 0x2001, "GetObjectHandles on new folder OK")
+
+        # uploading into the newly created folder must work too
+        r = s.xfer(SEND_OBJECT_INFO, STORAGE, dir_handle,
+                   data=object_info("inner.txt", len(payload), parent=dir_handle),
+                   ncont=1)[0]
+        check(r[1] == 0x2001, "SendObjectInfo into new folder OK")
+        tid = s.send(SEND_OBJECT)
+        r = s.recv()
+        check(r[1] == 0x2001, "SendObject into new folder accepted")
+        s.wf.write(s._container(CT_DATA, SEND_OBJECT, tid, b"", payload))
+        s.xfer(GET_STORAGE_IDS, ncont=2)  # flush
+        check((root / "newdir" / "inner.txt").read_bytes() == payload,
+              "file inside new folder matches")
+
+        # Some drivers still send SendObject for the just-created folder
+        r = s.xfer(SEND_OBJECT_INFO, STORAGE, 1,
+                   data=object_info("newdir2", 0, fmt=0x3001), ncont=1)[0]
+        check(r[1] == 0x2001, "second folder SendObjectInfo OK")
+        dir2_handle = struct.unpack("<III", r[3])[2]
+        check(s.xfer(SEND_OBJECT, dir2_handle, ncont=1)[0][1] == 0x2001,
+              "SendObject for folder accepted")
+        check((root / "newdir2").is_dir(), "second folder on disk")
+
         # PC-supplied names must stay inside the shared tree
         r = s.xfer(SEND_OBJECT_INFO, STORAGE, 1,
                    data=object_info("../evil.txt", 4), ncont=1)[0]

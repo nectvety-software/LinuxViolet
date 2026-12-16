@@ -125,6 +125,10 @@ static int ffs_ep0 = -1, ffs_out = -1, ffs_in = -1, ffs_evt = -1;
 
 static uint8_t rxbuf[262144];
 static int rxlen, rxpos;
+/* set when the endpoint itself died (ENODEV/EIO from read): the
+ * dispatcher must then close the endpoints instead of keeping the
+ * session, so the next host ENABLE reopens them cleanly. */
+static volatile int ep_gone;
 
 /* Wait until an endpoint is ready for the given operation.
  * Returns 1 ready, 0 timeout, -1 error. A hung FunctionFS write must
@@ -176,6 +180,8 @@ static int io_read(void *buf, int n)
 						if (errno == EINTR)
 							continue;
 						mlog("io_read: read=%d errno=%d", r, errno);
+						if (errno == ENODEV || errno == EIO)
+							ep_gone = 1;
 						return done ? done : -1;
 					}
 					if (r == 0) {
@@ -760,6 +766,38 @@ static void op_send_object_info(uint32_t storage, uint32_t parent, uint32_t tid,
 		return;
 	}
 	path_join(pending_path, sizeof(pending_path), dir, name);
+
+	/* Folder creation: Windows creates a folder with SendObjectInfo
+	 * alone (format 0x3001, size 0) and no SendObject data phase.
+	 * Create the directory NOW and return its handle; treating it as
+	 * a pending file made the following SendObject fail and Windows
+	 * reported the whole device unreachable. */
+	uint16_t fmt = get16(d + 4); /* ObjectInfo.objectFormat (after StorageID) */
+	if (fmt == FMT_FOLDER) {
+		struct stat st;
+		if (stat(pending_path, &st) == 0) {
+			if (!S_ISDIR(st.st_mode)) {
+				respond(RC_INVALID_PARAM, tid, NULL, 0);
+				return;
+			}
+			/* already exists: idempotent success */
+		} else if (mkdir(pending_path, 0755) != 0) {
+			mlog("sendobj-info: mkdir failed path=%s errno=%d",
+			     pending_path, errno);
+			respond(RC_ACCESS_DENIED, tid, NULL, 0);
+			return;
+		}
+		uint32_t fh = handle_for(pending_path, 1);
+		if (!fh) {
+			respond(RC_GENERAL_ERROR, tid, NULL, 0);
+			return;
+		}
+		pending_ok = 0;
+		uint32_t rp[3] = { storage, parent, fh };
+		respond(RC_OK, tid, rp, 3);
+		return;
+	}
+
 	pending_handle = handle_for(pending_path, 0);
 	pending_ok = 1;
 	uint32_t rp[3] = { storage, parent, pending_handle };
@@ -953,7 +991,20 @@ static int dispatch(uint16_t op, uint32_t tid, const uint32_t *p, int np)
 			 * by SendObjectInfo and the driver expects the responder
 			 * to use that pending handle. Accept both forms. */
 			uint32_t handle = np >= 1 ? p[0] : pending_handle;
+			struct mobj *target = handle ? obj_by_handle(handle) : NULL;
 			if (!pending_ok || handle != pending_handle) {
+				/* Some drivers still issue SendObject right after
+				 * a folder SendObjectInfo (no data phase in spec,
+				 * but observed in practice). The folder already
+				 * exists; accept and drain an empty phase
+				 * instead of poisoning the session. */
+				if (target && target->isdir) {
+					mlog("sendobj: folder handle=%u accepted without pending file", handle);
+					respond(RC_OK, tid, NULL, 0);
+					return 0;
+				}
+				mlog("sendobj: invalid handle=%u pending=%u ok=%d",
+				     handle, pending_handle, pending_ok);
 				respond(RC_INVALID_HANDLE, tid, NULL, 0);
 				return 0;
 			}
@@ -1188,12 +1239,20 @@ static int ffs_run(const char *dir)
 				     pf[1].revents);
 				ffs_close_eps();
 			} else if (mtp_step() != 0) {
-				/* Transient read failure (e.g. a ZLP burst or a
-				 * raced packet boundary) must not tear the
-				 * session down: log and keep serving. The
-				 * host will either send the next command or
-				 * close the session itself. */
-				mlog("mtp: step error, keeping session");
+				if (ep_gone) {
+					/* Endpoint died (host went away): close so
+					 * the next ENABLE reopens cleanly. */
+					mlog("mtp: endpoint died, closing");
+					ep_gone = 0;
+					ffs_close_eps();
+				} else {
+					/* Transient read failure (e.g. a ZLP burst
+					 * or a raced packet boundary) must not
+					 * tear the session down: log and keep
+					 * serving. The host will either send the
+					 * next command or close it itself. */
+					mlog("mtp: step error, keeping session");
+				}
 			}
 		}
 	}

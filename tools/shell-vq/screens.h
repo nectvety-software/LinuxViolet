@@ -78,6 +78,7 @@ vqe_node_t *vq_app_cell(vqe_node_t *parent, int i, int x, int y,
 
 vqe_node_t *vq_build_lock(vqe_node_t *root);
 vqe_node_t *vq_build_home(vqe_node_t *root);
+vqe_node_t *vq_build_power(vqe_node_t *root);
 vqe_node_t *vq_build_apps(vqe_node_t *root);
 vqe_node_t *vq_build_control(vqe_node_t *root);
 vqe_node_t *vq_build_recents(vqe_node_t *root);

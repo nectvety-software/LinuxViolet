@@ -15,7 +15,7 @@
 
 #include "vqe.h"
 
-enum { S_LOCK, S_HOME, S_APPS, S_CONTROL, S_RECENTS, S_SETTINGS, S_OOBE, S_APPINFO, S_FOLDER };
+enum { S_LOCK, S_HOME, S_APPS, S_CONTROL, S_RECENTS, S_SETTINGS, S_OOBE, S_APPINFO, S_FOLDER, S_POWER };
 
 #define MAX_APPS   64
 #define MAX_RECENT 8
@@ -132,6 +132,7 @@ void shell_volume_step(int delta);
 void shell_clock_adjust(int secs);
 void shell_time_save(void);
 void shell_poweroff(void);
+void shell_reboot(void);
 void shell_toast(const char *fmt, ...);
 const char *shell_toast_msg(void);
 

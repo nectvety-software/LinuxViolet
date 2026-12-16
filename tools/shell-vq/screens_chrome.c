@@ -2,6 +2,7 @@
 #include "screens.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1144,24 +1145,30 @@ static void battery_icon(vqe_node_t *root, int xr, int cy, int u,
     }
 }
 
-static void wifi_glyph(vqe_node_t *root, int cx, int cy, int u, vqe_color_t col)
+/* Status-bar glyphs from the bundled Material Icons font
+ * (/usr/share/fonts/MaterialIcons.ttf). Verified by rendering the
+ * font cmap: this build has NO signal_*_bar family (E8D7..E8DB are
+ * download/folder/movie/thumb icons). The only true signal/wifi
+ * glyphs present are the wifi fan (0xE63E) and ascending bars
+ * (0xE202). Every icon uses the same cell size. */
+#define CP_SB_WIFI     0xE63E
+#define CP_SB_CELL     0xE202
+
+static int sb_cell(int u) { return 18 * u; }
+
+static void wifi_glyph2(vqe_node_t *root, int cx, int cy, int u,
+                        int wifi_bars, vqe_color_t col, vqe_color_t dim)
 {
-    int y = cy - 7 * u;
-    vq_fill(root, cx - 10 * u, y, 20 * u, 2 * u, col, 255, u);
-    vq_fill(root, cx - 7 * u, y + 4 * u, 14 * u, 2 * u, col, 255, u);
-    vq_fill(root, cx - 4 * u, y + 8 * u, 8 * u, 2 * u, col, 255, u);
-    vq_fill(root, cx - u, y + 12 * u, 2 * u, 2 * u, col, 255, u);
+    /* -1 off / 0 unassociated: dim fan. >=1 associated: accent fan. */
+    vq_icon(root, CP_SB_WIFI, cx - sb_cell(u) / 2, cy - sb_cell(u) / 2,
+            sb_cell(u), wifi_bars >= 1 ? col : dim);
 }
 
-static void signal_bars(vqe_node_t *root, int xr, int cy, int u, int bars,
-                        vqe_color_t col, vqe_color_t dim)
+static void signal_glyph(vqe_node_t *root, int cx, int cy, int u, int bars,
+                         vqe_color_t col, vqe_color_t dim)
 {
-    for(int i = 0; i < 4; i++) {
-        int h = (14 + 10 * i) * u / 3;
-        int x = xr - (4 - i) * 5 * u;
-        vq_fill(root, x, cy + 8 * u - h, 3 * u, h, i < bars ? col : dim,
-                255, u / 2);
-    }
+    vq_icon(root, CP_SB_CELL, cx - sb_cell(u) / 2, cy - sb_cell(u) / 2,
+            sb_cell(u), bars > 0 ? col : dim);
 }
 
 static int status_bar_common(vqe_node_t *root, int dark_ink, const char *left)
@@ -1203,8 +1210,14 @@ static int status_bar_common(vqe_node_t *root, int dark_ink, const char *left)
                16 * ps, VQE_TEXT_RIGHT);
 
     battery_icon(root, xr, cy, u, ink, dim, si.cap, si.charging);
-    wifi_glyph(root, xr - 68 * u, cy, u, si.wifi ? P->accent : dim);
-    signal_bars(root, xr - 84 * u, cy, u, si.bars, ink, dim);
+    {
+        int cell = sb_cell(u);
+        int gap = 6 * u;
+        int wifi_cx = xr - 25 * u - 7 * u - (si.cap >= 0 ? 34 * u : 22 * u)
+                      - cell / 2 - gap;
+        wifi_glyph2(root, wifi_cx, cy, u, si.wifi_bars, P->accent, dim);
+        signal_glyph(root, wifi_cx - cell - gap, cy, u, si.bars, ink, dim);
+    }
 
     return h;
 }
@@ -1332,4 +1345,131 @@ vqe_node_t *vq_app_cell(vqe_node_t *parent, int i, int x, int y,
 
     vqe_node_set_tap(cell, vq_app_tap, (void *)(intptr_t)i);
     return cell;
+}
+
+/* ---------- power menu (long-press power key) ---------- */
+
+static void power_off_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    shell_vibrate(20);
+    shell_poweroff(); /* does not return on device; host shows toast */
+    shell_dirty = 1;
+}
+
+static void power_reboot_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    shell_vibrate(20);
+    shell_reboot(); /* does not return on device; host shows toast */
+    shell_dirty = 1;
+}
+
+static void power_cancel_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    shell_vibrate(12);
+    shell_screen = S_HOME;
+    shell_dirty = 1;
+}
+
+static void power_sleep_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    shell_vibrate(16);
+    /* Suspend now: unbind the UDC first (DWC3 refuses suspend at -16
+     * while a gadget is bound), then enter mem suspend. Resume
+     * rebinds only if the UDC stayed unbound. */
+    {
+        int ufd = open("/sys/kernel/config/usb_gadget/g1/UDC", O_WRONLY);
+        if(ufd >= 0) {
+            (void)!write(ufd, "", 0);
+            close(ufd);
+        }
+    }
+    sync();
+    {
+        int pfd = open("/sys/power/state", O_WRONLY);
+        if(pfd >= 0) {
+            ssize_t wr = write(pfd, "mem", 3);
+            (void)wr;
+            close(pfd);
+        }
+    }
+    {
+        char udcbuf[64] = "";
+        (void)nv_read_str("/sys/kernel/config/usb_gadget/g1/UDC",
+                          udcbuf, sizeof(udcbuf));
+        if(!udcbuf[0])
+            system("sh /usr/bin/usb-mode boot >/dev/null 2>&1 &");
+    }
+    shell_screen = S_LOCK;
+    shell_dirty = 1;
+}
+
+static void power_recovery_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    shell_vibrate(20);
+    /* Bootloader control on violet is the misc-partition BCB:
+     * "boot-recovery" in the first bytes boots recovery; there is no
+     * separate fastboot entry point from the running OS. */
+    {
+        static const char cmd[] =
+            "dd if=/dev/zero of=/tmp/bcb.bin bs=2048 count=1 2>/dev/null; "
+            "printf 'boot-recovery' | dd of=/tmp/bcb.bin bs=1 count=13 conv=notrunc 2>/dev/null; "
+            "dd if=/tmp/bcb.bin of=/dev/mmcblk0p50 bs=512 count=4 conv=notrunc 2>/dev/null; "
+            "sync";
+        (void)!system(cmd);
+    }
+    shell_reboot();
+    shell_dirty = 1;
+}
+
+static void power_button(vqe_node_t *root, int x, int y, int w, int h,
+                         const char *label, int danger,
+                         void (*fn)(vqe_node_t *, void *))
+{
+    const shell_pal_t *P = pal();
+    vqe_color_t bgc = danger ? P->danger : P->card;
+    vqe_color_t ink = danger ? C(0xFFFFFF) : P->ink;
+    vqe_node_t *btn = vq_nd(root);
+    vq_box(btn, x, y, w, h);
+    vq_fill(btn, x, y, w, h, bgc, 255, SDP(16));
+    vqe_node_t *l = vq_lab(btn, label, SDP(16), ink, VQE_TEXT_CENTER);
+    if(l) vq_text_in(l, x, y + SDP(2), w, h - SDP(6), VQE_TEXT_CENTER);
+    vqe_node_set_tap(btn, fn, NULL);
+}
+
+vqe_node_t *vq_build_power(vqe_node_t *root)
+{
+    const shell_pal_t *P = pal();
+    int cw = SW() - SDP(48);
+    int x = SDP(24);
+    int bw = cw;
+    int bh = SDP(56);
+    int y = SH() / 2 - SDP(196);
+
+    vqe_node_t *t = vq_lab(root, "Nguồn điện", SDP(20), P->ink2,
+                            VQE_TEXT_CENTER);
+    if(t) vq_text_in(t, 0, y - SDP(52), SW(), SDP(28), VQE_TEXT_CENTER);
+
+    power_button(root, x, y, bw, bh, "Tắt nguồn", 1, power_off_tap);
+    power_button(root, x, y + bh + SDP(12), bw, bh, "Khởi động lại", 0,
+                 power_reboot_tap);
+    power_button(root, x, y + 2 * (bh + SDP(12)), bw, bh, "Ngủ", 0,
+                 power_sleep_tap);
+    power_button(root, x, y + 3 * (bh + SDP(12)), bw, bh,
+                 "Recovery / Fastboot", 0, power_recovery_tap);
+    power_button(root, x, y + 4 * (bh + SDP(12)), bw, bh, "Huỷ", 0,
+                 power_cancel_tap);
+
+    vqe_node_t *hint = vq_lab(root,
+        "Recovery/Fastboot khởi động lại vào recovery.",
+        SDP(12), P->ink3, VQE_TEXT_CENTER);
+    if(hint) vq_text_in(hint, x, y + 5 * bh + SDP(48), bw, SDP(18),
+                        VQE_TEXT_CENTER);
+
+    vq_toast(root);
+    return root;
 }

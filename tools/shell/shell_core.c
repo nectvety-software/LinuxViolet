@@ -832,10 +832,24 @@ void shell_poweroff(void)
     reboot(RB_POWER_OFF);
     for(;;) pause();
 }
+
+void shell_reboot(void)
+{
+    nv_backlight(0);
+    sync();
+    nv_ui_release();
+    reboot(RB_AUTOBOOT);
+    for(;;) pause();
+}
 #else
 void shell_poweroff(void)
 {
     shell_toast("poweroff (host preview)");
+}
+
+void shell_reboot(void)
+{
+    shell_toast("reboot (host preview)");
 }
 #endif
 

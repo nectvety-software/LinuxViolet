@@ -1008,15 +1008,10 @@ static void handle_event(int ev, int x, int y)
     }
     else if(ev == NV_EV_KEY) {
         if(x == 116) {
-            if(screen_off) {
-                screen_off = 0;
-                nv_backlight(shell_bright);
-            } else {
-                screen_off = 1;
-                nv_backlight(0);
-            }
-            apply_capture();
-            shell_dirty = 1;
+            /* Short power press toggles the screen; a long press
+             * (>= 2 s, measured in the main loop) opens the power
+             * menu instead. The press-down instant is stamped in
+             * the loop below, so nothing happens here yet. */
         } else if(x == 115 || x == 114) {
             /* Handled inside nv_poll() now (the shared OS volume HUD in
              * nova-ui); nothing reaches the shell for volume keys. */
@@ -1273,11 +1268,57 @@ int main(void)
         if(ev) {
             last_input_ms = nowt;
             if(screen_off) {
-                screen_off = 0;
-                nv_backlight(shell_bright);
+                /* A power-key press while blanked must NOT be swallowed
+                 * here: it is the wake-up press (and the start of a
+                 * possible long-press). Let it through to the timing
+                 * logic below. */
+                if(!(ev == NV_EV_KEY && x == 116)) {
+                    screen_off = 0;
+                    nv_backlight(shell_bright);
+                    shell_dirty = 1;
+                    if(!(ev == NV_EV_KEY && (x == 114 || x == 115)))
+                        ev = 0;
+                }
+            }
+        }
+
+        /* Power-key timing: stamp key-down, open the power menu after
+         * a 2 s hold, and only toggle the screen on a short release.
+         * Previously every key-down toggled the backlight instantly,
+         * so a long press could never reach a power menu (and holding
+         * the key ran into the PMIC hard-off at ~10 s, which looks
+         * exactly like "reboots instead of powering off"). */
+        {
+            static int64_t pwr_down_ms;
+            static int pwr_menu_open;
+            static int pwr_was_off;
+            if(ev == NV_EV_KEY && x == 116) {
+                pwr_down_ms = nowt;
+                pwr_menu_open = 0;
+                pwr_was_off = screen_off;
+                if(screen_off) {
+                    screen_off = 0;
+                    nv_backlight(shell_bright);
+                    shell_dirty = 1;
+                }
+            } else if(pwr_down_ms && ev == NV_EV_KEYUP && x == 116) {
+                int held = (int)(nowt - pwr_down_ms >= 2000);
+                pwr_down_ms = 0;
+                /* A wake-up press (started while blanked) must not
+                 * toggle the screen straight back off on release. */
+                if(!held && !pwr_menu_open && !pwr_was_off) {
+                    screen_off = !screen_off;
+                    nv_backlight(screen_off ? 0 : shell_bright);
+                    apply_capture();
+                    shell_dirty = 1;
+                }
+            }
+            if(pwr_down_ms && !pwr_menu_open &&
+               nowt - pwr_down_ms >= 2000 && !screen_off) {
+                pwr_menu_open = 1;
+                shell_screen = S_POWER;
+                shell_vibrate(25);
                 shell_dirty = 1;
-                if(!(ev == NV_EV_KEY && (x == 114 || x == 115)))
-                    ev = 0;
             }
         }
 
@@ -1328,15 +1369,36 @@ int main(void)
         }
 
         now = time(NULL);
-        /* Optional suspend after the screen blanks ("Ngủ sâu" in Settings). */
+        /* Optional suspend after the screen blanks ("Ngủ sâu" in Settings).
+         * DWC3 refuses to suspend while a gadget is bound (-16, seen in
+         * /tmp/shell.log as `a600000.ssusb failed to suspend`), so unbind
+         * the UDC first and rebind the saved USB mode after resume. */
         static int slept;
         if(screen_off && shell_deepsleep && !slept) {
             slept = 1;
-            int pfd = open("/sys/power/state", O_WRONLY);
-            if(pfd >= 0) {
-                ssize_t wr = write(pfd, "mem", 3);
-                (void)wr;
-                close(pfd);
+            if(access("/sys/kernel/config/usb_gadget/g1/UDC", F_OK) == 0) {
+                int ufd = open("/sys/kernel/config/usb_gadget/g1/UDC",
+                               O_WRONLY);
+                if(ufd >= 0) {
+                    (void)!write(ufd, "", 0);
+                    close(ufd);
+                }
+            }
+            {
+                int pfd = open("/sys/power/state", O_WRONLY);
+                if(pfd >= 0) {
+                    ssize_t wr = write(pfd, "mem", 3);
+                    (void)wr;
+                    close(pfd);
+                }
+            }
+            /* resume: only rebind if the UDC was actually unbound */
+            {
+                char udcbuf[64] = "";
+                (void)nv_read_str("/sys/kernel/config/usb_gadget/g1/UDC",
+                                  udcbuf, sizeof(udcbuf));
+                if(!udcbuf[0])
+                    system("sh /usr/bin/usb-mode boot >/dev/null 2>&1 &");
             }
         } else if(!screen_off) {
             slept = 0;
