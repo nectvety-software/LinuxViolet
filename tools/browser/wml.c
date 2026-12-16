@@ -122,6 +122,117 @@ static void image_source_pick(const char *lazy, const char *set, const char *src
   attr_decode(out);
 }
 
+/* Read one attribute from a raw opening tag (case-insensitive key, quoted or
+ * bare value). Used for <meta>/<link>, whose attributes tag_scan does not
+ * expose. Values are HTML-entity decoded in place. */
+static void tag_attr(const char *s, size_t n, const char *key, char *out, size_t cap)
+{
+  out[0] = 0;
+  size_t klen = strlen(key);
+  for (size_t p = 0; p < n;) {
+    while (p < n && (isspace((unsigned char)s[p]) || s[p] == '<' || s[p] == '/')) p++;
+    size_t ks = p;
+    while (p < n && !isspace((unsigned char)s[p]) && s[p] != '=' &&
+           s[p] != '>' && s[p] != '/') p++;
+    if (p >= n || s[p] != '=') {
+      /* bare key: let the outer loop skip this space and read the next attr;
+       * only consume a self-closing slash / tag end so we always progress. */
+      if (p < n && (s[p] == '/' || s[p] == '>')) p++;
+      continue;
+    }
+    size_t kl = p - ks;
+    p++;
+    while (p < n && isspace((unsigned char)s[p])) p++;
+    char q = (p < n && (s[p] == '"' || s[p] == '\'')) ? s[p] : 0;
+    if (q) p++;
+    size_t vs = p;
+    if (q) while (p < n && s[p] != q) p++;
+    else   while (p < n && !isspace((unsigned char)s[p]) && s[p] != '>') p++;
+    size_t ve = p;
+    if (q && p < n && s[p] == q) p++;
+    if (kl == klen && !strncasecmp(s + ks, key, klen) && ve > vs) {
+      size_t l = ve - vs;
+      if (l >= cap) l = cap - 1;
+      memcpy(out, s + vs, l);
+      out[l] = 0;
+      attr_decode(out);
+      return;
+    }
+  }
+}
+
+/* Store head metadata. First declaration wins so a site's own description is
+ * not overwritten by a later twitter card of the same value. */
+static void meta_store(Doc *d, const char *key, const char *val, const char *rel)
+{
+  if (!val[0]) return;
+  if (!strcasecmp(key, "og:title") || !strcasecmp(key, "twitter:title")) {
+    if (!d->og_title[0]) {
+      size_t l = strlen(val);
+      if (l >= sizeof d->og_title) l = sizeof d->og_title - 1;
+      memcpy(d->og_title, val, l); d->og_title[l] = 0;
+    }
+  } else if (!strcasecmp(key, "description") ||
+             !strcasecmp(key, "og:description") ||
+             !strcasecmp(key, "twitter:description")) {
+    if (!d->description[0]) {
+      size_t l = strlen(val);
+      if (l >= sizeof d->description) l = sizeof d->description - 1;
+      memcpy(d->description, val, l); d->description[l] = 0;
+    }
+  } else if (!strcasecmp(key, "og:image") || !strcasecmp(key, "twitter:image")) {
+    if (!d->og_image[0]) {
+      size_t l = strlen(val);
+      if (l >= sizeof d->og_image) l = sizeof d->og_image - 1;
+      memcpy(d->og_image, val, l); d->og_image[l] = 0;
+    }
+  } else if (!strcasecmp(key, "theme-color") && val[0] == '#' &&
+             strlen(val) == 7 && !d->theme_color[0]) {
+    snprintf(d->theme_color, sizeof d->theme_color, "%s", val);
+  } else if (strstr(rel, "icon") && !d->favicon[0]) {
+    size_t l = strlen(val);
+    if (l >= sizeof d->favicon) l = sizeof d->favicon - 1;
+    memcpy(d->favicon, val, l); d->favicon[l] = 0;
+  }
+}
+
+/* Chrome-like favicon candidate ranking: prefer a real icon of a size we can
+ * draw, skip the monochrome Safari mask icon and SVG faces the C renderer
+ * cannot decode. Highest score wins; the first equal candidate stays. */
+static void meta_link(Doc *d, const char *rel, const char *href,
+                      const char *sizes, const char *type)
+{
+  if (!href[0]) return;
+  char r[64], s[64], t[64], h[128];
+  snprintf(r, sizeof r, "%s", rel);
+  snprintf(s, sizeof s, "%s", sizes);
+  snprintf(t, sizeof t, "%s", type);
+  snprintf(h, sizeof h, "%s", href);
+  for (char *p = r; *p; p++) *p = (char)tolower((unsigned char)*p);
+  for (char *p = s; *p; p++) *p = (char)tolower((unsigned char)*p);
+  for (char *p = t; *p; p++) *p = (char)tolower((unsigned char)*p);
+  for (char *p = h; *p; p++) *p = (char)tolower((unsigned char)*p);
+  if (strstr(r, "mask-icon")) return;
+  int score;
+  if (strstr(r, "apple-touch-icon")) score = 60;
+  else if (!strcmp(r, "icon") || strstr(r, "shortcut icon")) score = 100;
+  else if (strstr(r, "icon")) score = 40;
+  else return;
+  if (strstr(t, "svg") || strstr(h, ".svg")) score -= 40;
+  else if (strstr(t, "png") || strstr(h, ".png")) score += 20;
+  else if (strstr(t, "ico") || strstr(h, ".ico")) score += 5;
+  if (strstr(s, "32x32") || strstr(s, "48x48")) score += 20;
+  else if (strstr(s, "16x16")) score += 10;
+  else if (strstr(s, "any")) score += 5;
+  if (score > d->fav_score) {
+    size_t l = strlen(href);
+    if (l >= sizeof d->favicon) l = sizeof d->favicon - 1;
+    memcpy(d->favicon, href, l);
+    d->favicon[l] = 0;
+    d->fav_score = score;
+  }
+}
+
 // tach ten the + thuoc tinh href/title. Tra ve 1=the mo, -1=the dong/comment, 0=khong phai the
 static int tag_scan(const char *s, size_t n, size_t *i, char *name, int ncap,
                     char *href, int hcap, char *title, int tcap,
@@ -455,6 +566,9 @@ bool doc_parse(Doc *d, const char *src, size_t n) {
   D = d;
   d->len = 0; d->nlines = 0; d->nlinks = 0; d->nimages = 0;
   d->title[0] = 0; d->is_wml = false;
+  d->favicon[0] = d->description[0] = d->og_title[0] = 0;
+  d->og_image[0] = d->theme_color[0] = 0;
+  d->fav_score = 0;
   cur_off = 0; cur_chars = 0; cur_px = 0; cur_style = 0; open_link = -1; current_image = -1;
   cur_block = 0; next_block = 1;
   pending_space = false; in_title = false; title_space = false;
@@ -508,6 +622,7 @@ bool doc_parse(Doc *d, const char *src, size_t n) {
     if (c == '<') {
       if (wi) { word[wi]=0; put_word(word, wi); wi = 0; }
       size_t j = i;
+      size_t ts = i;   /* raw tag text for meta/link attributes */
       int r = tag_scan(src, n, &j, name, sizeof name, href, sizeof href, title, sizeof title,
                        alt, sizeof alt, src_url, sizeof src_url,
                        lazy_url, sizeof lazy_url, srcset_url, sizeof srcset_url);
@@ -516,6 +631,25 @@ bool doc_parse(Doc *d, const char *src, size_t n) {
       if (skip_depth > 0) {
         if (r == 1 && !strcmp(name, skip_name)) skip_depth++;
         else if (r == -2 && !strcmp(name, skip_name) && --skip_depth == 0) skip_name[0] = 0;
+        continue;
+      }
+      /* Head metadata never becomes visible page text. */
+      if (r == 1 && (!strcmp(name, "meta") || !strcmp(name, "link"))) {
+        char key[64] = "", val[512] = "", rel[64] = "";
+        if (!strcmp(name, "meta")) {
+          tag_attr(src + ts, j - ts, "property", key, sizeof key);
+          if (!key[0]) tag_attr(src + ts, j - ts, "name", key, sizeof key);
+          tag_attr(src + ts, j - ts, "content", val, sizeof val);
+        } else {
+          char sizes[32] = "", type[32] = "";
+          tag_attr(src + ts, j - ts, "rel", rel, sizeof rel);
+          tag_attr(src + ts, j - ts, "href", val, sizeof val);
+          tag_attr(src + ts, j - ts, "sizes", sizes, sizeof sizes);
+          tag_attr(src + ts, j - ts, "type", type, sizeof type);
+          meta_link(D, rel, val, sizes, type);
+          continue;
+        }
+        meta_store(D, key, val, rel);
         continue;
       }
       // ---- Feed mode branch ----

@@ -18,5 +18,21 @@ tools/launcher/preview.log
 
 # host build scratch
 .hostbuild/
-tools/browser-rs/target/debug/
+tools/browser-rs/target/
+tools/media-rs/target/
 tmp/
+
+# root-level host preview screenshots
+/*.ppm
+/*.png
+tools/browser/context-*.png
+
+# local agent state
+.workbuddy-ai/
+
+# generated QEAF host test fixtures/logs
+tools/qeaf/test/abi7/
+tools/qeaf/test/abi8/
+tools/qeaf/test/abi8-state/
+tools/qeaf/test/abi7*.log
+tools/qeaf/test/abi8*.log

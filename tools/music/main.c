@@ -68,6 +68,9 @@ static int player_was_stopped;
 static int64_t player_t0;
 static int cur = -1;
 static int audio_ok = 1;
+static int64_t played_ms, play_since;
+static int shuffle_on, repeat_on;
+static int player_view;
 
 static int ends_ci(const char *s, const char *suf)
 {
@@ -148,6 +151,29 @@ static int audio_present(void)
 
 static void player_start(int i);
 
+static int next_index(int delta)
+{
+	if (nsong <= 0)
+		return -1;
+	if (shuffle_on && nsong > 1) {
+		unsigned h = (unsigned)time(NULL) ^ (unsigned)(now_ms() >> 2) | 1u;
+		int nx = cur;
+		for (int t = 0; t < 8 && nx == cur; t++) {
+			h = h * 1664525u + 1013904223u;
+			nx = (int)((h >> 16) % (unsigned)nsong);
+		}
+		if (nx == cur)
+			nx = (cur + 1) % nsong;
+		return nx;
+	}
+	int i = cur < 0 ? (delta >= 0 ? 0 : nsong - 1) : cur + delta;
+	if (i < 0)
+		i = nsong - 1;
+	if (i >= nsong)
+		i = 0;
+	return i;
+}
+
 static void player_reap(void)
 {
 	if (player_pid <= 0)
@@ -168,11 +194,13 @@ static void player_reap(void)
 	if (paused)
 		return;
 	if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-		/* natural end: advance */
-		if (nsong > 1 && cur >= 0) {
-			int nx = (cur + 1) % nsong;
-			cur = nx;
-			player_start(cur);
+		/* natural end: advance (or repeat-one) */
+		if ((nsong > 1 || repeat_on) && cur >= 0) {
+			int nx = repeat_on ? cur : next_index(1);
+			if (nx >= 0) {
+				cur = nx;
+				player_start(cur);
+			}
 		}
 		return;
 	}
@@ -227,6 +255,8 @@ void player_start(int i)
 	player_paused = 0;
 	player_was_stopped = 0;
 	player_t0 = now_ms();
+	played_ms = 0;
+	play_since = player_t0;
 	cur = i;
 }
 
@@ -241,7 +271,9 @@ static void player_toggle(void)
 	if (player_paused) {
 		kill(player_pid, SIGCONT);
 		player_paused = 0;
+		play_since = now_ms();
 	} else {
+		played_ms += now_ms() - play_since;
 		kill(player_pid, SIGSTOP);
 		player_paused = 1;
 	}
@@ -251,15 +283,27 @@ static void player_step(int delta)
 {
 	if (!nsong)
 		return;
-	int i = cur < 0 ? 0 : cur + delta;
-	if (i < 0)
-		i = nsong - 1;
-	if (i >= nsong)
-		i = 0;
-	player_start(i);
+	int i = next_index(delta);
+	if (i >= 0)
+		player_start(i);
 }
 
 /* ---------------- drawing ---------------- */
+
+#define IC_SEARCH 0xE8B6
+#define IC_MORE 0xE5D4
+#define IC_BACK 0xE5C4
+#define IC_NOTE 0xE405
+#define IC_PLAY 0xE037
+#define IC_PAUSE 0xE034
+#define IC_PREV 0xE045
+#define IC_NEXT 0xE044
+#define IC_SHUFFLE 0xE043
+#define IC_REPEAT 0xE040
+#define IC_QUEUE 0xE03D
+#define IC_LYRICS 0xEC0B
+#define IC_EQUALIZER 0xE01D
+#define IC_CHEVRON 0xE5CC
 
 static const char *trunc_text(const char *s, int maxw, int scale)
 {
@@ -268,14 +312,6 @@ static const char *trunc_text(const char *s, int maxw, int scale)
 	while (out[0] && nv_textw(scale, out) > maxw)
 		out[strlen(out) - 1] = 0;
 	return out;
-}
-
-static void note_glyph(int x, int y, int sz, uint32_t col)
-{
-	int r = sz / 5;
-	nv_fill(x + r, y + sz - r, r + dp(2), r, col);
-	nv_fill(x + sz / 2, y + r, sz / 10, sz - 2 * r, col);
-	nv_fill(x + sz / 2, y + r, sz / 2, sz / 8, col);
 }
 
 static void circle(int cx, int cy, int r, uint32_t col)
@@ -290,88 +326,173 @@ static void circle(int cx, int cy, int r, uint32_t col)
 	}
 }
 
-static void draw_top(void)
+static void mic(int cx, int cy, int size, uint32_t cp, uint32_t col)
+{
+	nv_icon(cx, cy, size, col, cp);
+}
+
+static uint32_t hue_color(unsigned h, int sat, int val)
+{
+	int c = val * sat / 100;
+	int hp = (int)(h % 120);
+	int x = c * (hp < 60 ? hp : 120 - hp) / 60;
+	int m = val - c;
+	int r, g, b;
+	switch (h / 60) {
+	case 0: r = c; g = x; b = 0; break;
+	case 1: r = x; g = c; b = 0; break;
+	case 2: r = 0; g = c; b = x; break;
+	case 3: r = 0; g = x; b = c; break;
+	case 4: r = x; g = 0; b = c; break;
+	default: r = c; g = 0; b = x; break;
+	}
+	return ((uint32_t)(r + m) << 16) | ((uint32_t)(g + m) << 8) |
+	       (uint32_t)(b + m);
+}
+
+static uint32_t color_hash(const char *s)
+{
+	unsigned h = 2166136261u;
+	for (; *s; s++) {
+		h ^= (unsigned char)*s;
+		h *= 16777619u;
+	}
+	return hue_color(h % 360, 58, 66);
+}
+
+static void split_song(const char *name, char *title, int tn, char *artist,
+		       int an)
+{
+	char tmp[160];
+	snprintf(tmp, sizeof(tmp), "%s", name);
+	char *dot = strrchr(tmp, '.');
+	if (dot && dot != tmp)
+		*dot = 0;
+	char *sep = strstr(tmp, " - ");
+	if (sep) {
+		*sep = 0;
+		snprintf(artist, an, "%s", tmp);
+		snprintf(title, tn, "%s", sep + 3);
+	} else {
+		snprintf(title, tn, "%s", tmp);
+		snprintf(artist, an, "Chưa rõ nghệ sĩ");
+	}
+}
+
+static int64_t current_elapsed(void)
+{
+	if (player_pid > 0 && !player_paused)
+		return played_ms + (now_ms() - play_since);
+	return played_ms;
+}
+
+static void fmt_elapsed(int64_t ms, char *out, int n)
+{
+	if (ms < 0)
+		ms = 0;
+	snprintf(out, n, "%lld:%02lld", (long long)(ms / 60000),
+		 (long long)((ms / 1000) % 60));
+}
+
+static int song_playing(void)
+{
+	return cur >= 0 && cur < nsong && player_pid > 0 && !player_paused;
+}
+
+static void draw_header(void)
 {
 	nv_fill(0, 0, W(), top_h(), NV_BG);
-	nv_fill(0, top_h() - dp(1), W(), dp(1), NV_DIVIDER);
 	struct nv_status_info si;
 	nv_status_collect(&si);
 	nv_status_bar(&si, NV_TEXT, NV_DIM);
-	int bd = dp(40);
-	int bx = margin, by = sbh + dp(6);
-	nv_rrect(bx, by, bd, bd, bd / 2, NV_PANEL2);
-	nv_text(bx + dp(11), by + dp(4), 3, NV_TEXT, "<");
-	int tx = bx + bd + dp(12);
-	nv_text(tx, sbh + dp(2), 2, NV_TEXT, "Music");
-	char sub[96];
-	if (nsong)
-		snprintf(sub, sizeof(sub), "%d bài · %s", nsong, MUSIC_DIR);
-	else
-		snprintf(sub, sizeof(sub), "Chưa có tệp nhạc");
-	nv_text(tx, sbh + dp(30), 1, NV_DIM, sub);
+	int iy = sbh + dp(30);
+	mic(margin + dp(12), iy, dp(34), IC_BACK, NV_TEXT);
+	nv_text(margin + dp(56), sbh + dp(10), 5, NV_TEXT, "Âm nhạc");
+	mic(W() - margin - dp(74), iy, dp(34), IC_SEARCH, NV_DIM);
+	mic(W() - margin - dp(24), iy, dp(34), IC_MORE, NV_DIM);
 }
 
-static void draw_bar(void)
+static void draw_mini_bar(void)
 {
 	int bh = bar_h();
 	int by = H() - bh;
-	nv_fill(0, by, W(), bh, NV_PANEL);
-	nv_fill(0, by, W(), dp(1), NV_DIVIDER);
-
-	int bs = dp(44);
 	int cy = by + bh / 2;
+	nv_fill(0, by, W(), bh, NV_PANEL);
+	nv_fill(0, by, W(), 1, NV_DIVIDER);
+	uint32_t ac = cur >= 0 && cur < nsong ? color_hash(songs[cur].path)
+					      : (uint32_t)NV_ACCENT;
+	int d = dp(48);
+	int tx = margin + dp(4);
+	nv_rrect(tx, cy - d / 2, d, d, dp(14), nv_mix(ac, 0x000000, 80));
+	mic(tx + d / 2, cy, dp(24), IC_NOTE, 0xFFFFFF);
 
-	/* prev */
-	int px = margin + dp(6);
-	nv_rrect(px, cy - bs / 2, bs, bs, bs / 2, NV_PANEL2);
-	nv_fill(px + dp(12), cy - dp(6), dp(8), dp(12), NV_TEXT);
-	nv_fill(px + dp(24), cy - dp(6), dp(8), dp(12), NV_TEXT);
-
-	/* play / pause */
-	int mx = W() / 2 - bs / 2;
-	int playing = player_pid > 0 && !player_paused;
-	nv_rrect(mx, cy - bs / 2, bs, bs, bs / 2, NV_ACCENT);
-	if (playing) {
-		nv_fill(mx + dp(14), cy - dp(8), dp(5), dp(16), NV_ON_ACCENT);
-		nv_fill(mx + dp(24), cy - dp(8), dp(5), dp(16), NV_ON_ACCENT);
+	int play_x = W() - margin - dp(72);
+	int next_x = W() - margin - dp(20);
+	int text_x = tx + d + dp(14);
+	int maxw = play_x - dp(30) - text_x - dp(10);
+	char title[128], artist[128];
+	if (cur >= 0 && cur < nsong) {
+		split_song(songs[cur].name, title, sizeof(title), artist,
+			   sizeof(artist));
+		nv_text(text_x, cy - dp(24), 3, NV_TEXT,
+			trunc_text(title, maxw, 3));
+		nv_text(text_x, cy + dp(8), 2, NV_DIM,
+			trunc_text(song_playing() ? "Đang phát" : player_paused ?
+				   "Tạm dừng" : "Sẵn sàng", maxw, 2));
 	} else {
-		int t = dp(8);
-		for (int i = 0; i < t; i++)
-			nv_fill(mx + dp(16) + i, cy - t + i, 1, 2 * (t - i),
-				NV_ON_ACCENT);
+		nv_text(text_x, cy - dp(24), 3, NV_TEXT,
+			trunc_text("Chọn một bài hát", maxw, 3));
+		nv_text(text_x, cy + dp(8), 2, NV_DIM,
+			trunc_text(nsong ? "Nhấn để phát" : "Chưa có nhạc", maxw, 2));
 	}
 
-	/* next */
-	int nx = W() - margin - dp(6) - bs;
-	nv_rrect(nx, cy - bs / 2, bs, bs, bs / 2, NV_PANEL2);
-	nv_fill(nx + dp(13), cy - dp(6), dp(8), dp(12), NV_TEXT);
-	nv_fill(nx + dp(25), cy - dp(6), dp(8), dp(12), NV_TEXT);
-
-	/* title */
-	int tx0 = px + bs + dp(12);
-	int tw = nx - tx0 - dp(16);
-	const char *label = cur >= 0 && cur < nsong ? songs[cur].name :
-			    "Chọn một bài hát";
-	nv_text(tx0, cy - dp(18), 2, NV_TEXT, trunc_text(label, tw, 2));
-	const char *st = playing ? "Đang phát" :
-			 player_paused ? "Tạm dừng" :
-			 cur >= 0 ? "Sẵn sàng" : "Chưa phát";
-	nv_text(tx0, cy + dp(8), 1,
-		playing ? NV_DONE : NV_DIM, st);
-	if (!audio_ok) {
-		nv_text(tx0, cy + dp(24), 1, NV_WARN,
-			"không có thiết bị âm thanh");
-	}
+	circle(play_x, cy, dp(24), NV_ACCENT);
+	mic(play_x, cy, dp(26),
+	    song_playing() ? IC_PAUSE : IC_PLAY, NV_ON_ACCENT);
+	mic(next_x, cy, dp(28), IC_NEXT, NV_TEXT);
 }
 
-static void draw_list(void)
+static void draw_library(void)
 {
 	nv_fill(0, 0, W(), H(), NV_BG);
-	draw_top();
+	draw_header();
+	int y = top_h() + dp(4);
 
-	int ly = top_h() + dp(4);
-	int lh = H() - bar_h() - ly - dp(6);
-	int rh = dp(60);
+	/* chips */
+	const char *chips[] = { "Bài hát", "Gần đây", "Yêu thích" };
+	int x = margin;
+	for (int i = 0; i < 3; i++) {
+		int cw = nv_textw(2, chips[i]) + dp(30);
+		nv_rrect(x, y, cw, dp(36), dp(18),
+			 i == 0 ? NV_ACCENT_SOFT : NV_PANEL);
+		nv_text(x + dp(15), y + (dp(36) - 32) / 2, 2,
+			i == 0 ? NV_ACCENT : NV_TEXT, chips[i]);
+		x += cw + dp(10);
+	}
+	y += dp(44);
+
+	/* feature banner */
+	int bh = dp(112);
+	uint32_t base = nsong ? color_hash(songs[0].path) : (uint32_t)NV_ACCENT;
+	nv_rrect(margin, y, W() - 2 * margin, bh, dp(22),
+		 nv_mix(base, 0x000000, 70));
+	circle(W() - margin - dp(90), y + dp(55), dp(50),
+	       nv_mix(base, 0xFFFFFF, 60));
+	circle(W() - margin - dp(44), y + bh - dp(30), dp(30),
+	       nv_mix(base, 0x000000, 30));
+	nv_text(margin + dp(20), y + dp(20), 4, 0xFFFFFF, "Nghe tất cả");
+	char sub[96];
+	snprintf(sub, sizeof(sub), "%d bài hát · /opt/music", nsong);
+	nv_text(margin + dp(20), y + dp(68), 2, 0xE8E8EC, sub);
+	circle(W() - margin - dp(46), y + bh / 2, dp(24), 0xFFFFFF);
+	mic(W() - margin - dp(46), y + bh / 2, dp(28), IC_PLAY, 0x101014);
+	y += bh + dp(12);
+
+	nv_text(margin, y, 3, NV_TEXT, "Bài hát");
+	y += dp(46);
+	int ly = y;
+	int lh = H() - bar_h() - ly;
+	int rh = dp(74);
 	int maxs = nsong * rh - lh;
 	if (maxs < 0)
 		maxs = 0;
@@ -380,58 +501,155 @@ static void draw_list(void)
 	if (scroll_px < 0)
 		scroll_px = 0;
 
-	for (int i = scroll_px / rh; i < nsong; i++) {
-		int y = ly + i * rh - scroll_px;
-		if (y >= ly + lh)
+	for (int i = 0; i < nsong; i++) {
+		int ry = ly + i * rh - scroll_px;
+		if (ry + rh > ly + lh)
 			break;
-		if (y + rh <= ly)
+		if (ry + rh <= ly)
 			continue;
-		if (i == cur)
-			nv_fill(0, y, W(), rh, NV_ACCENT_SOFT);
-		else if (i & 1)
-			nv_fill(0, y, W(), rh, NV_PANEL);
-		int ps = dp(38);
-		int pxx = margin + dp(4);
-		int pyy = y + (rh - ps) / 2;
-		nv_rrect(pxx, pyy, ps, ps, ps / 2, NV_PANEL2);
-		note_glyph(pxx + dp(8), pyy + dp(8), ps - dp(16), NV_ACCENT2);
-
-		char meta[32];
-		snprintf(meta, sizeof(meta), "%.1f MB",
+		int cy = ry + dp(4);
+		int chh = dp(66);
+		uint32_t row_bg = i == cur ? (uint32_t)NV_ACCENT_SOFT
+					   : (uint32_t)NV_PANEL;
+		nv_rrect(margin, cy, W() - 2 * margin, chh, dp(18), row_bg);
+		uint32_t ac = color_hash(songs[i].path);
+		int d = dp(48);
+		int tx = margin + dp(14);
+		nv_rrect(tx, cy + (chh - d) / 2, d, d, dp(14),
+			 nv_mix(ac, 0x000000, 70));
+		mic(tx + d / 2, cy + chh / 2, dp(24), IC_NOTE, 0xFFFFFF);
+		char title[128], artist[128];
+		split_song(songs[i].name, title, sizeof(title), artist,
+			   sizeof(artist));
+		char sub2[96];
+		const char *ext = ends_ci(songs[i].name, ".wav") ? "WAV" : "MP3";
+		snprintf(sub2, sizeof(sub2), "%s · %s · %.1f MB", artist, ext,
 			 (double)songs[i].size / 1e6);
-		int tw = W() - (pxx + ps + dp(12)) - margin - dp(110);
-		nv_text(pxx + ps + dp(12), y + dp(6), 2, NV_TEXT,
-			trunc_text(songs[i].name, tw, 2));
-		nv_text_right(W() - margin, y + dp(22), 1, NV_FAINT, meta);
-		nv_fill(margin, y + rh - dp(1), W() - 2 * margin, dp(1),
-			NV_DIVIDER);
+		int text_x = tx + d + dp(14);
+		int maxw = W() - margin - dp(62) - text_x;
+		nv_text(text_x, cy + dp(16), 3,
+			i == cur ? NV_ACCENT : NV_TEXT,
+			trunc_text(title, maxw, 3));
+		nv_text(text_x, cy + dp(46), 2, NV_DIM,
+			trunc_text(sub2, maxw, 2));
+		mic(W() - margin - dp(28), cy + chh / 2, dp(26),
+		    i == cur ? IC_EQUALIZER : IC_MORE,
+		    i == cur ? NV_ACCENT : NV_DIM);
 	}
 
 	if (!nsong) {
-		nv_text_center(H() / 2 - dp(30), 2, NV_DIM,
-			       "Chưa có nhạc trong /opt/music");
-		nv_text_center(H() / 2 + dp(10), 1, NV_FAINT,
+		mic(W() / 2, ly + dp(110), dp(70), IC_NOTE, NV_FAINT);
+		nv_text_center(ly + dp(170), 3, NV_TEXT, "Chưa có nhạc");
+		nv_text_center(ly + dp(208), 2, NV_DIM,
 			       "Chép tệp .mp3 hoặc .wav vào /opt/music");
 	}
-	if (maxs > 0) {
-		int sb_h = lh * lh / (nsong * rh);
-		if (sb_h < dp(30))
-			sb_h = dp(30);
-		int sb_y = ly + scroll_px * (lh - sb_h) / maxs;
-		nv_rrect(W() - dp(5), sb_y, dp(3), sb_h, dp(2), NV_BORDER);
+	draw_mini_bar();
+}
+
+static void draw_player(void)
+{
+	int i = cur;
+	uint32_t ac = i >= 0 && i < nsong ? color_hash(songs[i].path)
+					  : (uint32_t)0x2ED573;
+	uint32_t top = nv_mix(ac, 0x000000, 42);
+	uint32_t bot = nv_mix(ac, 0x07070A, 196);
+	for (int y = 0; y < H(); y++)
+		nv_fill(0, y, W(), 1, nv_mix(top, bot, y * 255 / (H() - 1)));
+
+	struct nv_status_info si;
+	nv_status_collect(&si);
+	nv_status_bar(&si, 0xFFFFFF, 0xFFE8DC);
+	int ty = sbh + dp(28);
+	mic(margin + dp(12), ty, dp(34), IC_BACK, 0xFFFFFF);
+	int nw = nv_textw(3, "ĐANG PHÁT");
+	nv_text((W() - nw) / 2, sbh + dp(12), 3, 0xECECEF, "ĐANG PHÁT");
+	mic(W() - margin - dp(16), ty, dp(32), IC_MORE, 0xFFFFFF);
+
+	int ax = margin + dp(8);
+	int ay = sbh + dp(60);
+	int aw = W() - 2 * ax;
+	int ah = aw;
+	nv_rrect(ax - dp(2), ay + dp(8), aw + dp(4), ah, dp(28), 0x07070A);
+	nv_rrect(ax, ay, aw, ah, dp(28), nv_mix(ac, 0xFFFFFF, 50));
+	circle(ax + aw / 2, ay + ah / 2, aw / 3, nv_mix(ac, 0xFFFFFF, 90));
+	mic(ax + aw / 2, ay + ah / 2, dp(110), IC_NOTE,
+	    nv_mix(ac, 0x000000, 95));
+
+	char title[128], artist[128], title2[128], artist2[128];
+	if (i >= 0 && i < nsong) {
+		split_song(songs[i].name, title, sizeof(title), artist,
+			   sizeof(artist));
+		snprintf(title2, sizeof(title2), "%s", title);
+		snprintf(artist2, sizeof(artist2), "%s", artist);
+	} else {
+		snprintf(title2, sizeof(title2), "Chưa phát bài nào");
+		snprintf(artist2, sizeof(artist2), "Chọn một bài hát trong thư viện");
 	}
-	draw_bar();
+	int yy = ay + ah + dp(26);
+	nv_text(ax, yy, 5, 0xFFFFFF, trunc_text(title2, aw, 5));
+	yy += 16 * 5 + dp(6);
+	nv_text(ax, yy, 3, 0xE0E0E6, trunc_text(artist2, aw, 3));
+
+	int py = yy + dp(44);
+	nv_fill(ax, py, aw, dp(3), 0x56565D);
+	int seg = aw / 4;
+	int pos = (int)((now_ms() / 12) % (aw + seg)) - seg;
+	int sx = pos < 0 ? 0 : pos;
+	int sw = seg;
+	if (sx + sw > aw)
+		sw = aw - sx;
+	if (sw > 0)
+		nv_fill(ax + sx, py, sw, dp(3), 0xFFFFFF);
+	char et[24];
+	fmt_elapsed(current_elapsed(), et, sizeof(et));
+	nv_text(ax, py + dp(12), 2, 0xE8E8CE, et);
+	const char *st = song_playing() ? "Đang phát" :
+			 player_paused ? "Tạm dừng" : "Sẵn sàng";
+	int sw2 = nv_textw(2, st);
+	nv_text(ax + aw - sw2, py + dp(12), 2, 0xE0E0E6, st);
+
+	int tcy = py + dp(72);
+	int pcx = W() / 2;
+	mic(ax + dp(6), tcy, dp(24), IC_SHUFFLE,
+	    shuffle_on ? ac : 0xC3C7CE);
+	mic(W() - margin - dp(10), tcy, dp(24), IC_REPEAT,
+	    repeat_on ? ac : 0xC3C7CE);
+	circle(pcx - dp(86), tcy, dp(26), 0x24242B);
+	mic(pcx - dp(86), tcy, dp(24), IC_PREV, 0xFFFFFF);
+	circle(pcx + dp(86), tcy, dp(26), 0x24242B);
+	mic(pcx + dp(86), tcy, dp(24), IC_NEXT, 0xFFFFFF);
+	circle(pcx, tcy, dp(40), 0xFFFFFF);
+	mic(pcx, tcy, dp(34), song_playing() ? IC_PAUSE : IC_PLAY, 0x101014);
+
+	/* bottom destination bar, matching the standalone player */
+	int ny = H() - dp(78);
+	nv_fill(0, ny, W(), dp(78), 0x141416);
+	nv_fill(0, ny, W(), 1, 0x3A3A40);
+	static const unsigned ncp[3] = { IC_NOTE, IC_QUEUE, IC_LYRICS };
+	static const char *nlabels[3] = { "Đang phát", "Danh sách", "Lời bài hát" };
+	for (int k = 0; k < 3; k++) {
+		int cx = W() / 6 + k * (W() / 3);
+		uint32_t c = k == 0 ? 0xFFFFFF : 0x8D9199;
+		mic(cx, ny + dp(28), dp(28), ncp[k], c);
+		int lw = nv_textw(2, nlabels[k]);
+		nv_text(cx - lw / 2, ny + dp(50), 2, c, nlabels[k]);
+	}
 }
 
 static void draw_toast(void)
 {
 	if (!toast_until || now_ms() >= toast_until)
 		return;
-	int h = dp(40);
-	int y = H() - bar_h() - h - dp(16);
-	int w = W() - 2 * margin;
-	nv_rrect(margin, y, w, h, dp(8), NV_PANEL2);
-	nv_text_center(y + (h - dp(17)) / 2, 2, NV_TEXT, toast_msg);
+	int h = dp(42);
+	int y = player_view ? H() - dp(130) : H() - bar_h() - dp(48);
+	int tw = nv_textw(2, toast_msg);
+	int w = tw + dp(36);
+	if (w > W() - 2 * margin)
+		w = W() - 2 * margin;
+	int x = (W() - w) / 2;
+	nv_rrect(x, y, w, h, h / 2, NV_PANEL2);
+	nv_text(x + dp(18), y + (h - 32) / 2, 2, NV_TEXT,
+		trunc_text(toast_msg, w - dp(36), 2));
 }
 
 #define DBG_DIR "/opt/state/debug"
@@ -476,7 +694,10 @@ static void debug_frame(void)
 
 static void draw(void)
 {
-	draw_list();
+	if (player_view)
+		draw_player();
+	else
+		draw_library();
 	draw_toast();
 	nv_present();
 	debug_frame();
@@ -484,50 +705,148 @@ static void draw(void)
 
 /* ---------------- input ---------------- */
 
-static int in_top_back(int x, int y)
+static int list_y(void)
 {
-	int bd = dp(40);
-	return y >= sbh && y < sbh + bd + dp(12) && x >= margin &&
-	       x < margin + bd + dp(4);
+	return top_h() + dp(218);
+}
+
+static int player_tcy(void)
+{
+	int ax = margin + dp(8);
+	int aw = W() - 2 * ax;
+	int ay = sbh + dp(60);
+	return ay + aw + dp(26) + 16 * 5 + dp(6) + dp(44) + dp(72);
 }
 
 static void tap(int x, int y)
 {
 	player_reap();
-	if (in_top_back(x, y)) {
-		running = 0;
+	if (player_view) {
+		if (y < sbh + dp(56) && x < margin + dp(56)) {
+			player_view = 0;
+			return;
+		}
+		int tcy = player_tcy();
+		int dx = x - W() / 2;
+		int dy = y - tcy;
+		if (dx * dx + dy * dy <= dp(46) * dp(46)) {
+			player_toggle();
+			return;
+		}
+		dx = x - (W() / 2 - dp(86));
+		if (dx * dx + dy * dy <= dp(40) * dp(40)) {
+			player_step(-1);
+			return;
+		}
+		dx = x - (W() / 2 + dp(86));
+		if (dx * dx + dy * dy <= dp(40) * dp(40)) {
+			player_step(1);
+			return;
+		}
+		dx = x - (margin + dp(14));
+		if (dx * dx + dy * dy <= dp(34) * dp(34)) {
+			shuffle_on = !shuffle_on;
+			toast(shuffle_on ? "Phát ngẫu nhiên: Bật"
+					 : "Phát ngẫu nhiên: Tắt");
+			return;
+		}
+		dx = x - (W() - margin - dp(10));
+		if (dx * dx + dy * dy <= dp(34) * dp(34)) {
+			repeat_on = !repeat_on;
+			toast(repeat_on ? "Lặp lại: Bật" : "Lặp lại: Tắt");
+			return;
+		}
+		if (y >= H() - dp(78)) {
+			int slot = x / (W() / 3);
+			if (slot == 1) {
+				player_view = 0;
+			} else if (slot == 2) {
+				toast("Chưa có lời bài hát");
+			}
+		}
 		return;
 	}
-	int bh = bar_h();
-	if (y >= H() - bh) {
-		int bs = dp(44);
-		int cy = H() - bh + bh / 2;
-		int dx;
-		dx = x - (margin + dp(6) + bs / 2);
-		if (dx * dx + (y - cy) * (y - cy) <= bs * bs)
-			player_step(-1);
-		dx = x - W() / 2;
-		if (dx * dx + (y - cy) * (y - cy) <= bs * bs)
-			player_toggle();
-		dx = x - (W() - margin - dp(6) - bs / 2);
-		if (dx * dx + (y - cy) * (y - cy) <= bs * bs)
-			player_step(1);
-		if (y >= H() - bh)
+
+	if (y < top_h()) {
+		if (x < margin + dp(56)) {
+			running = 0;
 			return;
+		}
+		if (x > W() - margin - dp(100) &&
+		    x < W() - margin - dp(48)) {
+			toast("Tìm kiếm đang phát triển");
+			return;
+		}
+		if (x >= W() - margin - dp(48)) {
+			toast("Đang phát từ /opt/music");
+			return;
+		}
+		return;
 	}
-	int ly = top_h() + dp(4);
+	if (y >= H() - bar_h()) {
+		int play_x = W() - margin - dp(72);
+		int dx = x - play_x;
+		if (dx * dx <= dp(34) * dp(34)) {
+			if (cur < 0 && nsong > 0)
+				player_start(0);
+			else
+				player_toggle();
+			return;
+		}
+		if (x >= W() - margin - dp(48)) {
+			player_step(1);
+			return;
+		}
+		if (cur >= 0)
+			player_view = 1;
+		return;
+	}
+
+	int y0 = top_h() + dp(4);
+	if (y >= y0 && y < y0 + dp(36)) {
+		if (x >= W() - margin - dp(100) &&
+		    x < W() - margin - dp(48)) {
+			toast("Tìm kiếm đang phát triển");
+			return;
+		}
+		toast("Bộ lọc đang phát triển");
+		return;
+	}
+	int by = y0 + dp(44);
+	int bh = dp(112);
+	if (y >= by && y < by + bh) {
+		if (nsong > 0) {
+			player_start(0);
+			player_view = 1;
+		} else {
+			toast("Chưa có nhạc trong /opt/music");
+		}
+		return;
+	}
+	int ly = list_y();
 	if (y < ly)
 		return;
-	int i = (y - ly + scroll_px) / dp(60);
-	if (i >= 0 && i < nsong)
-		player_start(i);
+	int rh = dp(74);
+	int i = (y - ly + scroll_px) / rh;
+	if (i >= 0 && i < nsong) {
+		int ry = ly + i * rh - scroll_px;
+		if (y >= ry + dp(4) && y < ry + dp(70)) {
+			player_start(i);
+			player_view = 1;
+		}
+	}
 }
 
 static void gesture(int kind)
 {
 	switch (kind) {
-	case NV_GESTURE_HOME:
 	case NV_GESTURE_BACK:
+		if (player_view)
+			player_view = 0;
+		else
+			running = 0;
+		break;
+	case NV_GESTURE_HOME:
 		running = 0;
 		break;
 	case NV_GESTURE_RECENTS: {
@@ -539,9 +858,19 @@ static void gesture(int kind)
 		running = 0;
 		break;
 	}
+	case NV_GESTURE_PAGE_NEXT:
+		if (player_view)
+			player_step(1);
+		break;
+	case NV_GESTURE_PAGE_PREV:
+		if (player_view)
+			player_step(-1);
+		break;
 	case NV_GESTURE_SCROLL_UP: {
-		int lh = H() - bar_h() - top_h() - dp(10);
-		int maxs = nsong * dp(60) - lh;
+		if (player_view)
+			break;
+		int lh = H() - bar_h() - list_y();
+		int maxs = nsong * dp(74) - lh;
 		if (maxs < 0)
 			maxs = 0;
 		scroll_px += lh / 2;
@@ -550,8 +879,9 @@ static void gesture(int kind)
 		break;
 	}
 	case NV_GESTURE_SCROLL_DOWN: {
-		int lh = H() - bar_h() - top_h() - dp(10);
-		scroll_px -= lh / 2;
+		if (player_view)
+			break;
+		scroll_px -= (H() - bar_h() - list_y()) / 2;
 		if (scroll_px < 0)
 			scroll_px = 0;
 		break;
@@ -593,7 +923,9 @@ int main(void)
 	if (ui_u < 1)
 		ui_u = 1;
 	margin = dp(16);
-	sbh = dp(24);
+	sbh = nv_status_height();
+	if (sbh < dp(20))
+		sbh = dp(24);
 
 	audio_ok = audio_present();
 	scan_all();
@@ -614,7 +946,6 @@ int main(void)
 		} else if (ev == NV_EV_KEY && x == 116) {
 			running = 0;
 		} else if (player_pid > 0) {
-			/* playing: keep the status label fresh */
 			nv_wait(150);
 			draw();
 		} else if (toast_until && now_ms() >= toast_until) {

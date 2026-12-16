@@ -1,10 +1,12 @@
 # QEAF runtime trên NovaLinux
 
 `qeaf-run` chạy ứng dụng QEAF native (`.qen`) đã đóng gói bằng SDK
-`D:\desktop-webapps\VQEAFEngine` trên violet: không libc, không LVGL, không
-Android. Module ARM64 freestanding giao tiếp với runtime qua bảng
-`qeaf_app_api_v7` (có timer + storage) hoặc bảng v6/v2-v5 tương thích ngược.
-Runtime chọn bảng theo `abi_version` của module.
+`D:\desktop-webapps\VQEAFEngine` (**VQEAF SDK 0.1.0**) trên violet: không libc,
+không LVGL, không Android. Module ARM64 freestanding giao tiếp với runtime qua
+bảng `qeaf_app_api_v8` (dịch vụ OS dùng chung), `qeaf_app_api_v7` (timer +
+storage), hoặc bảng v6/v2–v5 tương thích ngược. Runtime chọn bảng theo
+`abi_version` của module (v2–v6 → v6, v7 → v7, v8 → v8). Nhật ký theo phiên
+bản: [../CHANGELOG.md](../CHANGELOG.md).
 
 Nguồn: `tools/qeaf/` (README gốc: `tools/qeaf/README.md`).
 
@@ -18,7 +20,11 @@ Nguồn: `tools/qeaf/` (README gốc: `tools/qeaf/README.md`).
 
 Giới hạn runtime kiểm tra khi đóng gói (`qecompile.py`):
 
-- Tối đa **32 entry** trong ZIP, tổng **≤ 512 KiB**.
+- Tối đa **32 entry** trong ZIP, tổng **≤ 512 KiB** mặc định. Có thể nâng trần
+  bằng biến môi trường `VQEAF_QEAPP_MAX_BYTES` (ví dụ DOOM ~4.8 MiB); installer
+  và runtime vẫn kiểm tra kích thước/kết quả giải nén.
+- `read_file` của runtime có trần **32 MiB** (đủ cho WAD/media lớn); package
+  vẫn giới hạn bởi entry/kích thước ở trên.
 - Đường dẫn entry < 128 byte (giới hạn của runtime violet).
 - `assets/icon.rgba` bắt buộc: 64×64 BGRA = **16384 byte**.
 - Tổng output `print` của app ≤ **511 byte**.
@@ -31,7 +37,7 @@ Giới hạn runtime kiểm tra khi đóng gói (`qecompile.py`):
 {
   "format": "qeapp",
   "format_version": 2,
-  "abi_version": 6,
+  "abi_version": 8,
   "runtime": "native",
   "id": "org.novalinux.hello",
   "name": "Hello QEAF",
@@ -79,7 +85,7 @@ Header cố định **64 byte, little-endian** (định nghĩa bởi SDK
 |---|---|---|
 | 0 | 9 | magic `"QEAF-QEN1"` |
 | 9 | 1 | module_version = 1 |
-| 10 | 1 | abi_version (2–7) |
+| 10 | 1 | abi_version (2–8) |
 | 11 | 1 | arch: 1 = arm64, 2 = x86_64 |
 | 12 | 1 | flags = 0 |
 | 13 | 2 | header_size = 64 |
@@ -102,13 +108,18 @@ Payload nối tiếp theo thứ tự: `code | rodata | data | imports | exports`
   `qeaf_app_api_vN`; loader từ chối tên import khác hoặc ABI không khớp máy.
 - exports: bản ghi `tên\0 + offset u32`. Bắt buộc có `create`; `start`,
   `stop`, `destroy` cần thiết; `pause`/`resume` và `on_input` tuỳ chọn.
-- Giới hạn: module ≤ 8 MiB; chỉ chấp nhận relocation PC-relative
-  (`-fPIC`), không có libc, không bảng nhảy (`-fno-jump-tables`).
+- Giới hạn: module ≤ 8 MiB; code vẫn phải PIC PC-relative (`-fPIC`), không có
+  libc, không bảng nhảy (`-fno-jump-tables`).
+- **Fixed image base `0x40000000`**: `qen_loader.c` map module tại đúng địa chỉ
+  này; SDK `qenlink.py` (hằng `QEN_IMAGE_BASE = 0x40000000`) cộng base cho
+  relocation `R_AARCH64_ABS64`/`R_X86_64_64` trong vùng **data** (bảng con trỏ
+  dữ liệu) và từ chối ABS64 trong code. Nhờ vậy module có thể giữ bảng con trỏ
+  tĩnh tới dữ liệu (DOOM WAD palette/state) mà không cần relocation runtime.
 
-Loader map toàn bộ module bằng một `mmap` RWX, rồi `mprotect` phần code
-thành RX (kể cả khi code nhỏ hơn một page — bug NX từng gặp trên host) và
-flush cache. `arch` được so với kiến trúc runtime (`__aarch64__` = 1,
-`__x86_64__` = 2), sai thì từ chối.
+Loader map toàn bộ module bằng một `mmap` RWX, chép `code|rodata|data`, zero
+`bss`, rồi `mprotect` phần code thành RX (kể cả khi code nhỏ hơn một page — bug
+NX từng gặp trên host) và flush cache. `arch` được so với kiến trúc runtime
+(`__aarch64__` = 1, `__x86_64__` = 2), sai thì từ chối.
 
 ## 3. ABI v6
 
@@ -174,6 +185,47 @@ int on_tick(void *handle, uint64_t now_ms, uint32_t dt_ms);
 `storage.read`; path `..`/absolute/bị chặn, write tối đa 1 MiB, temp+rename.
 `qeaf-install` giữ `data/` khi cài lại. `QEAF_TEST_TICKS`/`QEAF_TICK_MS` chỉ
 dùng cho test headless.
+
+### ABI v8 — dịch vụ hệ thống dùng chung
+
+`qeaf_app_api_v8` giữ nguyên 19 field v7 (bảng arm64 224 byte) và thêm 10 con
+trỏ:
+
+```c
+    /* clipboard hệ thống dùng chung (TEXT/FILE/IMAGE/URI, tối đa 24 mục) */
+    int  (*clip_set_text)(const char *utf8);
+    int  (*clip_set_uri)(const char *uri);
+    int  (*clip_set_file)(const char *sandbox_or_abs_path);
+    int  (*clip_peek)(int want_kind, char *out, size_t cap);
+    int  (*clip_count)(void);
+    void (*clip_clear)(void);
+    /* bàn phím hệ thống (IME overlay) */
+    int  (*ime_request)(qeaf_ime_kind_t kind, const char *initial_utf8);
+    int  (*ime_poll)(char *out, size_t cap);   /* 0 chờ, 1 xong, -1 huỷ/lỗi */
+    void (*ime_cancel)(void);
+    /* cỡ chữ hệ thống, 85..150 */
+    int  (*font_scale_percent)(void);
+```
+
+- Module ABI 8 nhận bảng v8; ABI 7 nhận v7; ABI 2–6 vẫn nhận bảng v6.
+- Clipboard đọc/ghi `/opt/state/clipboard.d` qua `nova-clipboard`
+  (`clip_set_file` cần quyền `storage.read`); trả 0 thành công, -1 rỗng/lỗi;
+  `clip_peek` trả kind > 0, 0 trống/không khớp, -1 lỗi. Cùng kho với
+  Files/browser/launcher/shell và panel Clipboard của bàn phím hệ thống
+  (`kb_clip_*` trong `nova-kb.c`).
+- IME cần quyền `input.receive` và là **overlay cục bộ của `qeaf-run`**
+  (`qeaf_host.c` + `qeaf-run.c`), vẽ bằng đúng `nova-kb` sau khung hình app;
+  không dùng Unix socket `/run/nova-ime.sock` cho app QEAF. `ime_request/poll`
+  với TEXT (Telex VI), NUMERIC (trang số), PASSWORD (không Telex/clipboard/log);
+  `ime_poll` trả 0 chờ / 1 xong / -1 huỷ. Host headless trả `-1` khi request.
+  Toolbar bàn phím có nút Clipboard mở lịch sử 24 mục và dán vào ô IME (chỉ
+  TEXT). App không tự vẽ bàn phím — xem `docs/KEYBOARD.md` bên VQEAFEngine.
+- `font_scale_percent` đọc `/opt/state/font_scale`, kẹp 85–150 (mặc định 100).
+- Wrapper C: `framework/application_api/qeaf_os_services.h`; Rust:
+  `ApiV8` trong `sdk/rust/src/api.rs`. Trên runtime v6/v7 wrapper suy giảm rõ
+  ràng (`-1`/0/100%).
+- `qeaf-sim.exe` prebuilt vẫn v6-only; simulator build từ source tối đa v7, nên
+  module v8 chạy bằng `qeaf-run-host` hoặc thiết bị.
 
 Canvas và font:
 
@@ -277,7 +329,7 @@ Các bước:
    nào thiếu bit thì trả lỗi; đường dẫn `storage.*` bị sandbox trong thư mục
    app (`..` và đường dẫn tuyệt đối bị từ chối).
 6. **Nạp module** — `qen_load()` kiểm header 64 byte: magic `QEAF-QEN1`,
-   module_version 1, ABI 2–6, `arch = arm64`, kích thước section, FNV-1a32
+   module_version 1, ABI 2–8, `arch = arm64`, kích thước section, FNV-1a32
    payload, bảng imports/exports; bắt buộc import đúng `qeaf_app_api_vN`.
    Loader `mmap` RWX, copy `code|rodata|data`, zero `bss`, flush icache,
    `mprotect` phần code thành RX, rồi tra export `create`, `start`, `stop`,
@@ -285,7 +337,7 @@ Các bước:
 7. **Nhận display** — nếu không đặt `QEAF_HEADLESS`, `nv_ui_init()` mở
    `/dev/dri/card0`, modeset, đọc `/opt/state/rotation`, mở evdev; launcher
    đã nhả master nên không tranh chấp.
-8. **Tạo app** — `create(&qeaf_app_api_v6)` trả handle; `start(handle)` dựng
+8. **Tạo app** — `create()` nhận bảng khớp ABI (v6/v7/v8) và trả handle; `start(handle)` dựng
    frame đầu; `qeaf_host_present()` scale 1.5× canvas 720×1560 sang
    XRGB8888 (letterbox nếu màn ngang) rồi `nv_present()` page-flip.
 9. **Vòng sự kiện** — `select()` trên evdev; toạ độ thô được map qua rotation

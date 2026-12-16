@@ -35,6 +35,7 @@ int qeaf_host_canvas_h(void);
 
 const qeaf_app_api_v6 *qeaf_host_api_v6(void);
 const qeaf_app_api_v7 *qeaf_host_api_v7(void);
+const qeaf_app_api_v8 *qeaf_host_api_v8(void);
 
 /* Clears the canvas to the module's starting background. */
 void qeaf_host_clear(void);
@@ -47,5 +48,12 @@ void qeaf_host_present(void);
 
 /* Writes the canvas as a binary PPM (P6 720x1560) for offline verification. */
 int qeaf_host_snapshot(const char *path);
+
+/* System keyboard overlay (ABI v8 qeaf_ime_*). qeaf-run enables the UI
+ * backend when a display is owned; headless host preview leaves it disabled
+ * so qeaf_ime_request() returns -1. Touch coordinates are panel pixels. */
+void qeaf_host_ime_set_ui(int enabled);
+int  qeaf_host_ime_active(void);
+int  qeaf_host_ime_touch(int x, int y);
 
 #endif

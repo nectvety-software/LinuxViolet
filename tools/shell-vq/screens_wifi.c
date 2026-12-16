@@ -548,13 +548,17 @@ static void wifi_kb_tap(vqe_node_t *n, void *u);
 static void wifi_kb_geo(struct kb_geo *g)
 {
     memset(g, 0, sizeof(*g));
+    int toolbar = vq_settings_sub != 4;   /* never paste into a password */
     g->kbm = kb_x0() + KB_KBM;
     g->gap = KB_GAP;
     g->half = (kb_width() - 2 * KB_KBM + KB_GAP) / 20;
     g->key_h = kb_keyh();
     g->row_gap = KB_RGAP;
+    g->tool_h = toolbar ? SDP(36) : 0;
+    int extra = toolbar ? g->tool_h + SDP(6) : 0;
     g->row_y0 = kb_top();
-    g->y = kb_land() ? kb_top() - SDP(16) : kb_top() - SDP(8);
+    g->y = (kb_land() ? kb_top() - SDP(16) : kb_top() - SDP(8)) - extra;
+    g->tool_y = g->y + SDP(4);
     g->h = SH() - g->y;
 }
 
@@ -663,12 +667,37 @@ static void wifi_kb_submit(vqe_node_t *n, void *u)
     shell_dirty = 1;
 }
 
+static void wifi_clip_apply(const char *text)
+{
+    if(vq_settings_sub == 4) return;
+    char *buf = kb_buf();
+    int *len = kb_lenp();
+    int cap = kb_cap();
+    for(const char *p = text; p && *p; p++) {
+        char c = *p;
+        if(c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if((unsigned char)c < 32) continue;
+        if(*len < cap) { buf[*len] = c; buf[++*len] = 0; }
+    }
+    shell_dirty = 1;
+}
+
 static void wifi_kb_tap(vqe_node_t *n, void *u)
 {
     (void)n;
     int enc = (int)(intptr_t)u;
     int row = (enc >> 4) & 0xF;
     int idx = enc & 0xF;
+    if(row == 15) {
+        if(idx == 5) {
+            if(vq_settings_sub == 4)
+                shell_toast("Không dán vào mật khẩu");
+            else
+                vq_clip_picker_open(wifi_clip_apply);
+        }
+        return;
+    }
+    if(row < 0 || row >= 4) return;
     const struct kb_row *r = &kb_rows(wifi_page)[row];
     if(idx >= r->n) return;
     const struct kb_key *k = &r->keys[idx];

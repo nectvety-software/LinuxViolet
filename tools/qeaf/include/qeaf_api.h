@@ -423,6 +423,83 @@ static inline const qeaf_app_api_v7 *qeaf_api_v7(const qeaf_app_api_v6 *api)
     return qeaf_api_supports_v7(api) ? (const qeaf_app_api_v7 *)api : NULL;
 }
 
+/* Framework API v8: shared OS services. Strict superset of v7; v2-v7
+ * layouts and module imports remain frozen. New modules import
+ * qeaf_app_api_v8 and receive this table only when they declare ABI 8. */
+#define VQEAF_APP_API_V8_VERSION 8u
+
+typedef enum {
+    QEAF_CLIP_TEXT = 1,
+    QEAF_CLIP_FILE = 2,
+    QEAF_CLIP_IMAGE = 3,
+    QEAF_CLIP_URI = 4
+} qeaf_clip_kind_t;
+
+typedef enum {
+    QEAF_IME_TEXT = 0,
+    QEAF_IME_NUMERIC = 1,
+    QEAF_IME_PASSWORD = 2
+} qeaf_ime_kind_t;
+
+typedef int (QEAF_APP_CALL *qeaf_clip_set_text_fn)(const char *utf8);
+typedef int (QEAF_APP_CALL *qeaf_clip_set_uri_fn)(const char *uri);
+typedef int (QEAF_APP_CALL *qeaf_clip_set_file_fn)(const char *sandbox_or_abs_path);
+typedef int (QEAF_APP_CALL *qeaf_clip_peek_fn)(int want_kind, char *out, size_t cap);
+typedef int (QEAF_APP_CALL *qeaf_clip_count_fn)(void);
+typedef void (QEAF_APP_CALL *qeaf_clip_clear_fn)(void);
+typedef int (QEAF_APP_CALL *qeaf_ime_request_fn)(qeaf_ime_kind_t kind,
+                                                  const char *initial_utf8);
+typedef int (QEAF_APP_CALL *qeaf_ime_poll_fn)(char *out, size_t cap);
+typedef void (QEAF_APP_CALL *qeaf_ime_cancel_fn)(void);
+typedef int (QEAF_APP_CALL *qeaf_font_scale_percent_fn)(void);
+
+typedef struct {
+    /* v2-v7 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    /* v8 shared OS services. */
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+} qeaf_app_api_v8;
+
+static inline int qeaf_api_supports_v8(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v8) &&
+           head[1] >= VQEAF_APP_API_V8_VERSION;
+}
+
+static inline const qeaf_app_api_v8 *qeaf_api_v8(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v8(api) ? (const qeaf_app_api_v8 *)api : NULL;
+}
+
 /* Lifecycle exports. create returns an app handle (NULL on failure);
  * start/pause/resume/stop return 0 on success; destroy returns void. */
 typedef void *(QEAF_APP_CALL *qeapp_create_fn)(const qeaf_app_api_v2 *api);

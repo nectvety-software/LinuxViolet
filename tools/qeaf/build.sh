@@ -10,6 +10,7 @@ $CC -static -Os -s -std=gnu11 -Wall -Wextra \
     -I"$HERE/include" -I"$HERE/../ui-kit" -I"$HERE/../vqg/engine" \
     -o "$OUT" \
     "$HERE/src/qeaf-run.c" "$HERE/src/qeaf_host.c" "$HERE/src/qen_loader.c" \
-    "$HERE/../ui-kit/nova-ui.c" "$HERE/../ui-kit/nova-status.c" -lm
+    "$HERE/../ui-kit/nova-ui.c" "$HERE/../ui-kit/nova-status.c" \
+    "$HERE/../ui-kit/nova-clipboard.c" "$HERE/../ui-kit/nova-kb.c" -lm
 
 ls -l "$OUT"

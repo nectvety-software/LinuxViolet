@@ -5,6 +5,7 @@
 
 #include "nova-ui.h"
 #include "nova-kb.h"
+#include "nova-clipboard.h"
 
 static int W(void) { return nv_fb()->w; }
 static int H(void) { return nv_fb()->h; }
@@ -115,7 +116,10 @@ void kb_draw_toolbar(const struct kb_geo *g, kb_icon_fn icon)
 	if (!g->tool_h)
 		return;
 	static const char *tools[7] = { "search", "play", "gallery", "apps",
-					"settings", "files", "mic" };
+					"settings", "clipboard", "mic" };
+	static const unsigned cps[7] = {
+		0xE8B6, 0xE037, 0xE3B0, 0xE5C3, 0xE8B8, 0xE14F, 0xE029
+	};
 	int u = ui_unit();
 	int slot = (W() - 2 * g->kbm) / 7;
 	int td = 28 * u;
@@ -126,6 +130,8 @@ void kb_draw_toolbar(const struct kb_geo *g, kb_icon_fn icon)
 		if (icon)
 			icon(cx - td / 2, cy - td / 2, td, td, tools[i],
 			     NV_DIM, NV_PANEL);
+		else
+			nv_icon(cx, cy, td * 2 / 3, NV_DIM, cps[i]);
 	}
 }
 
@@ -222,6 +228,121 @@ int kb_tool_hit(const struct kb_geo *g, int x, int y)
 			return i;
 	}
 	return -1;
+}
+
+/* ---------- shared clipboard history panel (keyboard toolbar) ---------- */
+
+int kb_clip_total(void) { return nv_clip_count(); }
+
+int kb_clip_index(int visible) { return visible; }
+
+int kb_clip_rows(const struct kb_geo *g)
+{
+	int u = ui_unit();
+	int top = g->y + 44 * u;
+	int bottom = g->h > 0 ? g->y + g->h : H();
+	int rows = (bottom - top) / (48 * u);
+	if (rows > 5) rows = 5;
+	if (rows < 1) rows = 1;
+	return rows;
+}
+
+int kb_clip_payload(int idx, char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return -1;
+	out[0] = 0;
+	int kind = nv_clip_kind(idx);
+	if (kind == NV_CLIP_TEXT || kind == NV_CLIP_URI)
+		return nv_clip_text(idx, out, cap) < 0 ? -1 : 0;
+	if (kind == NV_CLIP_FILE || kind == NV_CLIP_IMAGE) {
+		char paths[4096];
+		if (nv_clip_paths(idx, paths, sizeof(paths)) != 0)
+			return -1;
+		char *nl = strchr(paths, '\n');
+		if (nl) *nl = 0;
+		snprintf(out, cap, "%s", paths);
+		return out[0] ? 0 : -1;
+	}
+	return -1;
+}
+
+void kb_clip_draw(const struct kb_geo *g, int offset)
+{
+	int u = ui_unit();
+	int total = kb_clip_total();
+	int row_h = 48 * u;
+	int top = g->y + 44 * u;
+	int rows = kb_clip_rows(g);
+	nv_fill(0, g->y, W(), g->h, NV_BG);
+	nv_text(g->kbm, g->y + 8 * u, 3, NV_TEXT, "Clipboard");
+	nv_text(g->kbm, g->y + 26 * u, 1, NV_DIM,
+		total ? "Chạm để dán" : "Chưa sao chép gì");
+	if (offset > total - rows)
+		offset = total > rows ? total - rows : 0;
+	if (offset < 0)
+		offset = 0;
+	for (int r = 0; r < rows && offset + r < total; r++) {
+		int idx = kb_clip_index(offset + r);
+		char label[NV_CLIP_LABEL_CAP];
+		if (idx < 0 || nv_clip_label(idx, label, sizeof(label)) != 0)
+			continue;
+		int y = top + r * row_h;
+		nv_rrect(g->kbm, y, W() - 2 * g->kbm, row_h - 4 * u, 8 * u,
+			 NV_PANEL);
+		int maxw = W() - 2 * g->kbm - 24 * u;
+		if (nv_textw(2, label) > maxw) {
+			int cut = maxw / (16 * u);
+			if (cut > 3 && cut < (int)sizeof(label))
+				label[cut] = 0;
+		}
+		nv_text(g->kbm + 10 * u, y + 8 * u, 2, NV_TEXT, label);
+		int kind = nv_clip_kind(idx);
+		const char *badge = kind == NV_CLIP_URI ? "LINK" :
+				    kind == NV_CLIP_FILE ? "FILE" :
+				    kind == NV_CLIP_IMAGE ? "IMAGE" : "TEXT";
+		nv_text(g->kbm + 10 * u, y + 26 * u, 1, NV_DIM, badge);
+	}
+	nv_text_right(W() - g->kbm, g->y + 8 * u, 2, NV_ACCENT, "x");
+	nv_text_right(W() - g->kbm - 28 * u, g->y + 8 * u, 2, NV_ACCENT,
+		      offset + rows < total ? ">" : " ");
+	nv_text_right(W() - g->kbm - 56 * u, g->y + 8 * u, 2, NV_ACCENT,
+		      offset > 0 ? "<" : " ");
+}
+
+int kb_clip_tap(const struct kb_geo *g, int offset, int x, int y)
+{
+	int u = ui_unit();
+	int total = kb_clip_total();
+	int row_h = 48 * u;
+	int top = g->y + 44 * u;
+	int rows = kb_clip_rows(g);
+	if (offset > total - rows)
+		offset = total > rows ? total - rows : 0;
+	if (offset < 0)
+		offset = 0;
+	if (y < top) {
+		int rx = W() - g->kbm;
+		if (x >= rx - 18 * u)
+			return KB_CLIP_CLOSE;
+		if (x >= rx - 44 * u) {
+			if (offset + rows < total) return KB_CLIP_NEXT;
+			return KB_CLIP_NONE;
+		}
+		if (x >= rx - 72 * u) {
+			if (offset > 0) return KB_CLIP_PREV;
+			return KB_CLIP_NONE;
+		}
+		return KB_CLIP_NONE;
+	}
+	int row = (y - top) / row_h;
+	if (row < 0 || row >= rows || offset + row >= total)
+		return KB_CLIP_NONE;
+	int idx = kb_clip_index(offset + row);
+	char lbl[NV_CLIP_LABEL_CAP];
+	if (idx < 0 || nv_clip_label(idx, lbl, sizeof(lbl)) != 0)
+		return KB_CLIP_NONE;
+	return idx;
 }
 
 /* ---------- Vietnamese Telex ----------

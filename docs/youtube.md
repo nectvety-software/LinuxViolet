@@ -5,6 +5,10 @@ ffmpeg CLI, hardware video decoder or Widevine. It does have a real Chromium
 engine in `/opt/chromeroot`, controlled by `nova-browser` over CDP, with an
 ALSA path and working Wi-Fi/TLS.
 
+> Ảnh OS đầy đủ mới nhất (Browser Vivaldi-style + download manager, Gallery,
+> Music, ABI v8) và hash hiện hành nằm ở [../CHANGELOG.md](../CHANGELOG.md).
+> Các hash YouTube bên dưới là mốc build 2026-12-15.
+
 The YouTube app is therefore a **dedicated YouTube mode of the Chromium-backed
 browser**, not a stream extractor and not a QEAPP:
 
@@ -91,15 +95,15 @@ writes `/root/build/out/boot-novalinux.img` (stage a copy under `out/`).
 
 | Image | Size (bytes) | SHA-256 |
 |---|---|---|
-| `out/boot-novalinux.youtube.img` | 45,215,744 | `99b46f79dd60c50996e8e6da013d4aa7d411ac60315532656c9f75976f344bb9` |
-| `out/recovery-novalinux.youtube.img` | 24,584,192 | `9d3bfc917e4027defa9f6d811524171b867b3c621817763fa08f57e5ee4e39da` |
+| `out/boot-novalinux.youtube.img` | 45,379,584 | `023ed3d19c82a76bca0bb64e663cd01b3407251c5b3f8c9d2c395aaa615f780c` |
+| `out/recovery-novalinux.youtube.img` | 24,584,192 | `d3f044481b8018c42c30e71c37337b5765fc097d8405521598a425a570e7444e` |
 
 The boot image contains a verified initramfs: `nova-youtube` is mode `0755`,
 `nova-browser` is the YouTube-mode build (SHA-256
 `6b6ec0e5b41d9d618aa592153e6e654cf5d446bdd02873f00b0ed0e89508c546`), and
 `/etc/shadow` has a `root:$6$...` hash for the documented password. The
 recovery initramfs passes `gzip -t` and pins the boot hash in
-`/etc/recovery.conf` (`NOVA_BOOT_SHA=99b46f79...`); rebuild recovery after any
+`/etc/recovery.conf` (`NOVA_BOOT_SHA=023ed3d1...`); rebuild recovery after any
 boot rebuild or its UI will refuse the new boot image.
 
 

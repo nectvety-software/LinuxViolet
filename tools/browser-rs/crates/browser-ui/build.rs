@@ -19,6 +19,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ui_kit.join("nova-gesture.c").display());
     println!("cargo:rerun-if-changed={}", ui_kit.join("nova-kb.c").display());
     println!("cargo:rerun-if-changed={}", ui_kit.join("nova-kb.h").display());
+    println!("cargo:rerun-if-changed={}", ui_kit.join("nova-clipboard.c").display());
+    println!("cargo:rerun-if-changed={}", ui_kit.join("nova-clipboard.h").display());
 
     if !target.starts_with("aarch64") {
         return;
@@ -30,6 +32,7 @@ fn main() {
         (ui_kit.join("nova-ui.c"), Vec::<String>::new()),
         (ui_kit.join("nova-gesture.c"), Vec::<String>::new()),
         (ui_kit.join("nova-kb.c"), Vec::<String>::new()),
+        (ui_kit.join("nova-clipboard.c"), Vec::<String>::new()),
         (ui_kit.join("nova-status.c"), Vec::<String>::new()),
     ] {
         let obj = out.join(format!(

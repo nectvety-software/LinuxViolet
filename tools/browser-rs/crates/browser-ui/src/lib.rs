@@ -19,6 +19,7 @@ extern "C" {
     );
     fn vui_text(x: c_int, y: c_int, s: c_int, c: c_uint, t: *const c_char);
     fn vui_textw(s: c_int, t: *const c_char) -> c_int;
+    fn vui_icon(cx: c_int, cy: c_int, size: c_int, cp: c_uint, c: c_uint);
     fn vui_text_center(y: c_int, s: c_int, c: c_uint, t: *const c_char);
     fn vui_blit(
         x: c_int, y: c_int, w: c_int, h: c_int,
@@ -39,6 +40,8 @@ extern "C" {
     fn vui_drag_origin(x: *mut c_int, y: *mut c_int);
     fn vui_drag_velocity(x: *mut c_int, y: *mut c_int);
     fn vui_back_strip() -> c_int;
+    fn vui_status_strip() -> c_int;
+    fn vui_gesture_strip() -> c_int;
     fn vui_read_int(p: *const c_char, d: c_int) -> c_int;
     fn vui_read_str(p: *const c_char, b: *mut c_char, n: c_int) -> c_int;
     fn vui_dark() -> c_int;
@@ -57,7 +60,65 @@ extern "C" {
     fn vui_jpeg(buf: *const c_uchar, len: c_int, w: *mut c_int, h: *mut c_int) -> *mut c_uchar;
     fn vui_jpeg_free(p: *mut std::os::raw::c_void);
     fn vui_dump_ppm(path: *const c_char);
+    fn vui_clip_add_text(t: *const c_char) -> c_int;
+    fn vui_clip_add_uri(t: *const c_char) -> c_int;
+    fn vui_clip_add_file(t: *const c_char) -> c_int;
+    fn vui_clip_latest_text(out: *mut c_char, cap: c_int) -> c_int;
+    fn vui_clip_count() -> c_int;
+    fn vui_clip_kind(idx: c_int) -> c_int;
+    fn vui_clip_label(idx: c_int, out: *mut c_char, cap: c_int) -> c_int;
+    fn vui_clip_text(idx: c_int, out: *mut c_char, cap: c_int) -> c_int;
+    fn vui_clip_paths(idx: c_int, out: *mut c_char, cap: c_int) -> c_int;
 }
+
+/// Shared OS clipboard (nova-clipboard.c): one persistent multi-entry
+/// history for the whole OS. Returns true on success.
+pub fn clip_add_text(t: &str) -> bool {
+    let cs = cstr(t);
+    unsafe { vui_clip_add_text(cs.as_ptr()) == 0 }
+}
+pub fn clip_add_uri(t: &str) -> bool {
+    let cs = cstr(t);
+    unsafe { vui_clip_add_uri(cs.as_ptr()) == 0 }
+}
+pub fn clip_add_file(path: &str) -> bool {
+    let cs = cstr(path);
+    unsafe { vui_clip_add_file(cs.as_ptr()) == 0 }
+}
+/// Newest clipboard TEXT entry ("" when the clipboard has no text).
+pub fn clip_latest_text() -> String {
+    let mut buf = vec![0u8; 8192];
+    let n = unsafe { vui_clip_latest_text(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
+    if n <= 0 {
+        return String::new();
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+pub fn clip_count() -> i32 { unsafe { vui_clip_count() } }
+pub fn clip_kind(index: i32) -> i32 { unsafe { vui_clip_kind(index) } }
+pub fn clip_label(index: i32) -> String {
+    let mut buf = vec![0u8; 160];
+    let n = unsafe { vui_clip_label(index, buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
+    if n < 0 { return String::new(); }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+pub fn clip_text(index: i32) -> Option<String> {
+    let mut buf = vec![0u8; 256 * 1024 + 1];
+    let n = unsafe { vui_clip_text(index, buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
+    if n < 0 { return None; }
+    let len = (n as usize).min(buf.len() - 1);
+    Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+}
+pub fn clip_paths(index: i32) -> Option<String> {
+    let mut buf = vec![0u8; 8192];
+    let n = unsafe { vui_clip_paths(index, buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
+    if n < 0 { return None; }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+}
+pub fn kb_tool_hit(x: i32, y: i32) -> i32 { unsafe { vui_kb_tool_hit(x, y) } }
 
 pub const EV_TAP: i32 = 1;
 pub const EV_KEY: i32 = 2;
@@ -118,6 +179,12 @@ pub fn text(x: i32, y: i32, s: i32, c: u32, t: &str) {
     let cs = cstr(t);
     unsafe { vui_text(x, y, text_s(s), c, cs.as_ptr()) }
 }
+pub fn icon(cx: i32, cy: i32, size: i32, cp: u32, c: u32) {
+    unsafe {
+        vui_icon(cx, cy, size, cp, c);
+    }
+}
+
 pub fn textw(s: i32, t: &str) -> i32 {
     let cs = cstr(t);
     unsafe { vui_textw(text_s(s), cs.as_ptr()) }
@@ -167,8 +234,14 @@ extern "C" {
     fn vui_kb_height() -> c_int;
     fn vui_kb_top() -> c_int;
     fn vui_kb_draw(page: c_int, shift: c_int, vi: c_int);
+    fn vui_kb_tool_hit(x: c_int, y: c_int) -> c_int;
     fn vui_kb_hit(page: c_int, x: c_int, y: c_int, code: *mut c_int,
                   label: *mut c_char, cap: c_int) -> c_int;
+    fn vui_kb_clip_draw(offset: c_int);
+    fn vui_kb_clip_tap(offset: c_int, x: c_int, y: c_int) -> c_int;
+    fn vui_kb_clip_total() -> c_int;
+    fn vui_kb_clip_rows() -> c_int;
+    fn vui_kb_clip_payload(idx: c_int, out: *mut c_char, cap: c_int) -> c_int;
 }
 
 /// Lay the OS keyboard out at the bottom of the screen.
@@ -179,6 +252,21 @@ pub fn kb_height() -> i32 { unsafe { vui_kb_height() } }
 pub fn kb_top() -> i32 { unsafe { vui_kb_top() } }
 pub fn kb_draw(page: u8, shift: bool, vi: bool) {
     unsafe { vui_kb_draw(page as c_int, shift as c_int, vi as c_int) }
+}
+pub fn kb_clip_draw(offset: i32) { unsafe { vui_kb_clip_draw(offset as c_int) } }
+pub fn kb_clip_tap(offset: i32, x: i32, y: i32) -> i32 {
+    unsafe { vui_kb_clip_tap(offset as c_int, x as c_int, y as c_int) }
+}
+pub fn kb_clip_total() -> i32 { unsafe { vui_kb_clip_total() } }
+pub fn kb_clip_rows() -> i32 { unsafe { vui_kb_clip_rows() } }
+pub fn kb_clip_payload(idx: i32, out: &mut [u8]) -> bool {
+    if out.is_empty() { return false; }
+    out[0] = 0;
+    let r = unsafe {
+        vui_kb_clip_payload(idx as c_int, out.as_mut_ptr() as *mut c_char,
+                            out.len() as c_int)
+    };
+    r == 0
 }
 pub fn kb_hit(page: u8, x: i32, y: i32) -> KbKey {
     let mut code = -1i32;
@@ -221,6 +309,8 @@ pub fn drag_velocity() -> (i32, i32) {
     (x, y)
 }
 pub fn back_strip() -> i32 { unsafe { vui_back_strip() } }
+pub fn status_strip() -> i32 { unsafe { vui_status_strip() } }
+pub fn gesture_strip() -> i32 { unsafe { vui_gesture_strip() } }
 pub fn read_int(path: &str, def: i32) -> i32 {
     let cs = cstr(path);
     unsafe { vui_read_int(cs.as_ptr(), def) }

@@ -8,6 +8,7 @@
 
 #include "nova-ui.h"
 #include "nova-kb.h"
+#include "nova-clipboard.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -33,6 +34,10 @@ void vui_text(int x, int y, int s, uint32_t c, const char *t)
 	nv_text(x, y, s, c, t);
 }
 int vui_textw(int s, const char *t) { return nv_textw(s, t); }
+void vui_icon(int cx, int cy, int size, unsigned cp, uint32_t c)
+{
+	nv_icon(cx, cy, size, c, cp);
+}
 void vui_text_center(int y, int s, uint32_t c, const char *t)
 {
 	nv_text_center(y, s, c, t);
@@ -90,6 +95,8 @@ void vui_capture(int x, int y, int w, int h) { nv_capture_region(x, y, w, h); }
 void vui_drag_origin(int *x, int *y) { nv_drag_origin(x, y); }
 void vui_drag_velocity(int *x, int *y) { nv_drag_velocity(x, y); }
 int vui_back_strip(void) { return nv_back_strip_width(); }
+int vui_status_strip(void) { return nv_status_strip_height(); }
+int vui_gesture_strip(void) { return nv_gesture_strip_height(); }
 int vui_read_int(const char *p, int d) { return nv_read_int(p, d); }
 int vui_read_str(const char *p, char *b, int n) { return nv_read_str(p, b, n); }
 int vui_dark(void) { return nv_theme_is_dark(); }
@@ -98,6 +105,29 @@ int vui_pinch_base_dist2(void) { return nv_pinch_base_dist2(); }
 
 /* ---- suspend/resume helpers (nova-ui.c) ---- */
 void vui_drain(void) { nv_drain_input(); }
+
+/* ---- shared OS clipboard (nova-clipboard.c) ---- */
+int vui_clip_add_text(const char *t) { return nv_clip_add_text(t); }
+int vui_clip_add_uri(const char *t) { return nv_clip_add_uri(t); }
+int vui_clip_add_file(const char *t) { return nv_clip_add_file(t); }
+int vui_clip_latest_text(char *out, int cap)
+{
+	return nv_clip_latest_text(out, cap > 0 ? (size_t)cap : 0);
+}
+int vui_clip_count(void) { return nv_clip_count(); }
+int vui_clip_kind(int idx) { return nv_clip_kind(idx); }
+int vui_clip_label(int idx, char *out, int cap)
+{
+	return nv_clip_label(idx, out, cap > 0 ? (size_t)cap : 0);
+}
+int vui_clip_text(int idx, char *out, int cap)
+{
+	return nv_clip_text(idx, out, cap > 0 ? (size_t)cap : 0);
+}
+int vui_clip_paths(int idx, char *out, int cap)
+{
+	return nv_clip_paths(idx, out, cap > 0 ? (size_t)cap : 0);
+}
 
 /* ---- system volume overlay (nova-ui.c) ---- */
 int vui_volume_level(void) { return nv_volume_level(); }
@@ -123,6 +153,22 @@ void vui_os_palette(uint32_t *out)
 
 /* ---- shared OS keyboard (nova-kb.c) ---- */
 static struct kb_geo vui_kb_geo;
+static int vui_kb_icon(int x, int y, int w, int h, const char *name,
+                       uint32_t fg, uint32_t bg)
+{
+	(void)bg;
+	unsigned cp = 0;
+	if (!strcmp(name, "search")) cp = 0xE8B6;
+	else if (!strcmp(name, "play")) cp = 0xE037;
+	else if (!strcmp(name, "gallery")) cp = 0xE3B0;
+	else if (!strcmp(name, "apps")) cp = 0xE5C3;
+	else if (!strcmp(name, "settings")) cp = 0xE8B8;
+	else if (!strcmp(name, "clipboard")) cp = 0xE14F;
+	else if (!strcmp(name, "mic")) cp = 0xE029;
+	if (!cp) return 0;
+	nv_icon(x + w / 2, y + h / 2, (w < h ? w : h) * 2 / 3, fg, cp);
+	return 1;
+}
 
 void vui_kb_layout(int page, int bottom, int toolbar)
 {
@@ -134,7 +180,26 @@ int vui_kb_top(void) { return vui_kb_geo.y; }
 void vui_kb_draw(int page, int shift, int vi)
 {
 	nv_fill(0, vui_kb_geo.y, nv_fb()->w, vui_kb_geo.h, NV_BG);
-	kb_draw(&vui_kb_geo, page, shift, vi, NULL);
+	kb_draw_toolbar(&vui_kb_geo, vui_kb_icon);
+	kb_draw(&vui_kb_geo, page, shift, vi, vui_kb_icon);
+}
+int vui_kb_tool_hit(int x, int y)
+{
+	return kb_tool_hit(&vui_kb_geo, x, y);
+}
+void vui_kb_clip_draw(int offset)
+{
+	kb_clip_draw(&vui_kb_geo, offset);
+}
+int vui_kb_clip_tap(int offset, int x, int y)
+{
+	return kb_clip_tap(&vui_kb_geo, offset, x, y);
+}
+int vui_kb_clip_total(void) { return kb_clip_total(); }
+int vui_kb_clip_rows(void) { return kb_clip_rows(&vui_kb_geo); }
+int vui_kb_clip_payload(int idx, char *out, int cap)
+{
+	return kb_clip_payload(idx, out, cap > 0 ? (size_t)cap : 0);
 }
 
 /* Returns the K_* code, or -1 when the point misses every key. */

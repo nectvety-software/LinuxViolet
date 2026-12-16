@@ -7,9 +7,22 @@ Hai thư viện C dùng chung cho app native:
 | `tools/media/nova-music-player.h` | `nova-music-player.c` | mpg123 remote (MP3), aplay PCM (WAV) |
 | `tools/media/nova-video-player.h` | `nova-video-player.c` | Chromium trong `/opt/chromeroot` |
 
-App UI đã dùng chúng: `tools/media/music-player-main.c` (`nova-music-player`)
-và `tools/media/nova-video-main.c` (`nova-video`). `build/make_rootfs.sh`
-build cả hai binary.
+App UI đang dùng:
+
+- **`/usr/bin/nova-music-player`** — Rust (`tools/media-rs/crates/nova-music-player`,
+  thư viện `nova-media`), giao diện YouTube Music-style, cover/fallback màu,
+  Material Icons; mở từ Files khi chạm file nhạc.
+- **`/usr/bin/nova-music`** — C (`tools/music/main.c`), app thư viện
+  `/opt/music`: thư viện kiểu YouTube Music + màn hình now-playing full-bleed,
+  mini player, shuffle/repeat, elapsed time; backend `mpg123`/`aplay` như
+  trước. Chưa đọc cover ID3 (dùng màu hash + bìa note).
+- **`/usr/bin/nova-video`** — phát MP4/WebM qua Chromium (`tools/media-rs`
+  `nova-video` + wrapper/source C hiện hành).
+- **`/usr/bin/nova-gallery`** — C (`tools/gallery/main.c`), giao diện Google
+  Photos-style cho ảnh/screenshot (không phải media player).
+
+`build/make_rootfs.sh` build các binary này. Font `MaterialIcons.ttf` được
+cài vào `/usr/share/fonts/` và dùng qua `nv_icon()` trong `nova-ui`.
 
 ## Music
 
@@ -74,5 +87,5 @@ sh tools/media/test-video-player.sh
 - Video là app fullscreen qua Chromium, không phải surface nhúng; không chạy
   đồng thời với browser khác (cùng CDP 9222/profile). 1080p software decode
   nặng; 360p/720p an toàn hơn.
-- QEAPP ABI v7 không có audio: thư viện QEAF tương ứng chỉ là QVF video và
-  model/UI music (xem `VQEAFEngine/docs/MEDIA_LIBRARIES.md`).
+- QEAPP ABI v7/v8 không có audio: thư viện QEAF tương ứng chỉ là QVF video
+  và model/UI music (xem `VQEAFEngine/docs/MEDIA_LIBRARIES.md`).

@@ -16,7 +16,7 @@ $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
     "$ROOT/tools/browser/vendor/quickjs.c" "$ROOT/tools/browser/vendor/dtoa.c" \
     "$ROOT/tools/browser/vendor/libregexp.c" "$ROOT/tools/browser/vendor/libunicode.c" \
     "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-status.c" \
-    "$ROOT/tools/ui-kit/nova-kb.c" -lm
+    "$ROOT/tools/ui-kit/nova-kb.c" "$ROOT/tools/ui-kit/nova-clipboard.c" -lm
 $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
     -I"$ROOT/tools/camera" \
     -o "$OUT/nova-camera" \
@@ -28,7 +28,8 @@ for app in files gallery music; do
         -I"$ROOT/tools/camera" \
         -o "$OUT/nova-$app" \
         "$ROOT/tools/$app/main.c" \
-        "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-status.c" -lm
+        "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-status.c" \
+        "$ROOT/tools/ui-kit/nova-kb.c" "$ROOT/tools/ui-kit/nova-clipboard.c" -lm
 done
 # VQE shell (vendored VQGraphies + QEAF, TTF type, no LVGL)
 VQGDIR=$ROOT/tools/vqgraphies
@@ -46,10 +47,13 @@ $CC -static -Os -s -std=gnu99 \
     "$ROOT/tools/shell-vq/screens_chrome.c" \
     "$ROOT/tools/shell-vq/screens_wifi.c" \
     "$ROOT/tools/shell-vq/screens_oobe.c" \
+    "$ROOT/tools/shell-vq/folders.c" \
     "$ROOT/tools/shell/shell_core.c" "$ROOT/tools/shell/shell_icons.c" \
     "$VQGDIR"/src/*.c \
     "$VQGDIR/engine/vqe.c" "$VQGDIR/engine/vqe_draw.c" \
     "$VQGDIR/engine/vqe_font.c" "$VQGDIR/engine/vqe_display.c" \
     "$VQGDIR/engine/vqe_path.c" \
-    "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-status.c" -lm
+    "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-gesture.c" \
+    "$ROOT/tools/ui-kit/nova-kb.c" "$ROOT/tools/ui-kit/nova-clipboard.c" \
+    "$ROOT/tools/ui-kit/nova-status.c" -lm
 ls -la "$OUT"

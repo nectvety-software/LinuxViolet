@@ -25,59 +25,94 @@ tồn tại **bên trong chroot**: `/opt/state` được bind vào chroot bởi
 Đừng trỏ download vào `/tmp` hay thư mục ngoài chroot - tệp sẽ mất hoặc không
 mở được từ app.
 
-## 2. App dùng Chromium (CDP)
+## 2. Thư viện `browser-download`
 
-Ngay sau khi mở tab (browser gọi trong `start_screencast`):
-
-```rust
-let _ = conn.call_t(
-    "Page.setDownloadBehavior",
-    json!({ "behavior": "allow", "downloadPath": dir }),  // dir = /opt/state/...
-    1500,
-);
-// Chromium mới hơn: Browser domain (Page.setDownloadBehavior bị bỏ)
-let _ = conn.call_t(
-    "Browser.setDownloadBehavior",
-    json!({ "behavior": "allow", "downloadPath": dir, "eventsEnabled": true }),
-    1500,
-);
-```
-
-- Đổi vị trí lưu thì gọi lại hai lệnh trên với `dir` mới (browser làm trong
-  `App::dl_dir_cycle`).
-- Chromium ghi tệp tạm `.crdownload` rồi đổi tên khi xong - bỏ qua tệp có hậu
-  tố này khi liệt kê.
-
-## 3. Phát hiện tệp mới và thông báo
-
-Chưa có download manager chung, nên app quét thư mục (browser:
-`App::poll_downloads`, tối đa 1 lần/giây):
+Browser dùng crate `tools/browser-rs/crates/browser-download` làm **download
+manager** dùng chung, tách khỏi UI và engine:
 
 ```rust
-let names: Vec<String> = list_downloads(&dir).into_iter().map(|(n, _)| n).collect();
-for n in &names {
-    if !self.known.contains(n) { self.toast(&format!("Đã tải xuống: {}", n)); }
+pub enum DownloadState { InProgress, Completed, Canceled, Failed }
+pub struct Download {
+    pub guid: String, pub url: String, pub filename: String, pub path: String,
+    pub tab: u64, pub received_bytes: u64, pub total_bytes: u64,
+    pub state: DownloadState,
 }
-self.known = names;
+pub struct DownloadManager { /* items: Vec<Download> */ }
 ```
 
-Lưu danh sách đã biết lúc khởi động để không thông báo lại tệp cũ.
+API chính:
 
-## 4. UI liệt kê
+| Hàm | Việc |
+|---|---|
+| `begin(tab, guid, url, filename)` | nhận `downloadWillBegin`; tạo/ cập nhật row (không tua lùi row đã xong) |
+| `progress(guid, total, received, state)` | cập nhật byte/trạng thái theo `inProgress`/`completed`/`canceled`/`failed` |
+| `complete_file(filename, path, size)` | đồng bộ file đã có trên đĩa (folderscan/ảnh), gộp với row active/completed |
+| `cancel_index(idx)` | đánh dấu huỷ và trả `(tab, guid)` để engine gọi `Browser.cancelDownload` |
+| `remove_index` / `remove_filename` | xoá row khỏi danh sách |
+| `clear_finished()` | bỏ các row đã xong khỏi danh sách (không xoá file) |
+| `ordered_indices()` | active trước, rồi completed/canceled mới nhất trước |
+| `Download::fraction()/percent()` | tiến trình 0..1 / 0..100% |
 
-Mẫu trong browser (`views::draw_downloads`, overlay `Overlay::Downloads`):
+Unit test: `cargo test -p browser-download` (5 test: begin/progress/complete,
+duplicate guid, folder sync/dedupe, cancel, clear finished).
 
-- Mỗi dòng: icon, tên tệp (truncate theo bề rộng), kích thước (`KB`/`MB`),
-  nút × để xoá.
-- Sắp xếp mới nhất trước (dùng `mtime`).
-- Nút × gọi `fs::remove_file` - kiểm tra lại đường dẫn là tệp con của thư mục
-  tải xuống, không nối chuỗi tên từ mạng vào lệnh shell.
-- Menu/Cài đặt có mục mở danh sách và mục đổi vị trí lưu.
+## 3. Engine: bật download và nhận sự kiện
 
-Ứng dụng Tệp (`nova-files`) có tab **Tải xuống** trong thanh điều hướng
-(đọc thư mục lưu từ cài đặt của browser) và tự ghim các thư mục tải xuống vào
-mục Yêu thích (`seed_download_fav` trong `tools/files/main.c`) để người dùng
-mở tệp ngay.
+Browser tạo **hai** đường CDP trong `browser-engine`:
+
+- Page connection (mỗi tab): `Page.enable`, `Page.setDownloadBehavior`.
+- Browser-level connection (`Conn::connect_browser`, `/json/version`
+  `webSocketDebuggerUrl`): `Browser.setDownloadBehavior` với
+  `eventsEnabled: true` — đây cũng là connection gọi `Browser.cancelDownload`.
+
+```rust
+// Page (tab)
+Page.setDownloadBehavior { behavior: "allow", downloadPath: dl_dir }
+// Browser-level
+Browser.setDownloadBehavior { behavior: "allow", downloadPath: dl_dir,
+                              eventsEnabled: true }
+```
+
+Engine chuyển tiếp cả hai họ sự kiện về app:
+
+| Sự kiện CDP | `EngEvent` | Dữ liệu |
+|---|---|---|
+| `Page.downloadWillBegin` / `Browser.downloadWillBegin` | `DownloadBegin` | `tab, guid, url, filename` |
+| `Page.downloadProgress` / `Browser.downloadProgress` | `DownloadProgress` | `tab, guid, total, received, state, path` (Browser có `filePath`) |
+
+- Row được tạo khi nhận `begin`; mọi `progress` cập nhật `received/total` và
+  trạng thái. Sự kiện trùng từ Page + Browser được gộp theo `guid` (không toast
+  hoàn tất hai lần).
+- Khi hoàn tất, `path` ưu tiên `filePath` của Browser; nếu trống thì resolve
+  theo `dl_dir/filename` và fallback tên file bị Chromium đổi khi trùng tên.
+- Huỷ: app gọi `Browser.cancelDownload { guid }` trên browser-level connection;
+  state chuyển `Canceled`, file tạm `.crdownload` do Chromium dọn.
+- Đổi thư mục lưu (`App::dl_dir_cycle`) áp lại `Page.setDownloadBehavior` cho
+  mọi tab và `Browser.setDownloadBehavior` cho browser connection.
+
+## 4. Đồng bộ thư mục và UI Tải xuống
+
+Ngoài sự kiện CDP, `App::poll_downloads` quét thư mục tối đa 1 lần/giây để bắt
+file hoàn tất (kể cả ảnh tải thủ công qua `ctx_save_image`) và gọi
+`DownloadManager::complete_file`; nhờ đó file có trước khi app khởi động cũng
+được nạp vào danh sách lúc `App::new`.
+
+Màn hình `views::draw_downloads` (`Overlay::Downloads`):
+
+- **Đang tải**: tên file, `đã nhận / tổng · %` (hoặc “Đang tải...”), thanh tiến
+  trình accent + knob; nút tròn bên phải gọi `DlCancel(idx)`.
+- **Hoàn tất**: dung lượng, chạm row để mở file (`.qeapp`/`.vqea` chạy
+  `qeaf-install`), nút tròn bên phải gọi `DlDel(idx)` (xoá file thật + row).
+- **Đã huỷ/Lỗi**: hiện trạng thái, nút xoá bỏ row.
+- Nút “Xoá khỏi danh sách” (`DlClear`) chỉ bỏ các row đã xong, không xoá file.
+- Tối đa 6 row hiển thị; footer hiện thư mục lưu hiện tại.
+
+Luồng áp dụng cho app khác: dùng `browser-download` cho state/UI, gọi
+`Browser.setDownloadBehavior` trên browser-level CDP, lắng nghe hai họ sự kiện
+`downloadWillBegin`/`downloadProgress`, và gọi `Browser.cancelDownload` để huỷ.
+CDP hiện **không** cung cấp pause/resume download (`pauseDownload`/
+`resumeDownload` không có trong protocol Chromium 158), nên manager chỉ hỗ trợ
+huỷ.
 
 ## 5. Bảo mật
 

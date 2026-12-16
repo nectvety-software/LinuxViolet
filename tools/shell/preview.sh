@@ -25,6 +25,10 @@ for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi s
 done
 $CC -I"$ROOT/tools/ui-kit" -DNOVA_STATUS_NO_DRAW \
     -c "$ROOT/tools/ui-kit/nova-status.c" -o "$B/nova-status.o"
+$CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
+    -c "$ROOT/tools/ui-kit/nova-kb.c" -o "$B/nova-kb.o"
+$CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
+    -c "$ROOT/tools/ui-kit/nova-clipboard.c" -o "$B/nova-clipboard.o"
 $CC $INC -c "$ROOT/tools/shell/host_shim.c" -o "$B/host_shim.o"
 gcc -O2 "$B"/*.o -lm -o "$B/nova-shell"
 for sc in lock home apps control recents settings; do

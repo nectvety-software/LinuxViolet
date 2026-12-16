@@ -204,6 +204,29 @@ int main(int argc, char **argv)
 	tabs[0].nf = 1;
 	snprintf(tabs[0].fwd[0], sizeof(tabs[0].fwd[0]), "https://shopee.vn/");
 
+	/* Seed the ICON cache (not page URLs) so the host preview never touches
+	 * the network and exercises the same lookup as the real browser. */
+	static const char *fav_urls[] = {
+		"https://youtube.com/favicon.ico", "https://facebook.com/favicon.ico",
+		"https://vnexpress.net/favicon.ico", "https://shopee.vn/favicon.ico",
+		"https://wikipedia.org/favicon.ico", "https://www.google.com/favicon.ico",
+		"https://canva.com/favicon.ico", "https://nova.test/favicon-32.png",
+	};
+	for (size_t k = 0; k < sizeof(fav_urls) / sizeof(fav_urls[0]); k++) {
+		struct favicon *f = &favs[fav_next++];
+		snprintf(f->url, sizeof(f->url), "%s", fav_urls[k]);
+		f->w = f->h = 32;
+		f->px = malloc(32 * 32 * 3);
+		for (int y = 0; y < 32; y++)
+			for (int x = 0; x < 32; x++) {
+				unsigned char *p = f->px + ((size_t)y * 32 + x) * 3;
+				p[0] = (unsigned char)(40 + k * 25 + x);
+				p[1] = (unsigned char)(90 + k * 12 + y);
+				p[2] = (unsigned char)(160 + k * 8);
+			}
+		f->state = 1;
+	}
+
 	view = V_HOME;
 	draw(); dump("home.ppm");
 
@@ -217,7 +240,16 @@ int main(int argc, char **argv)
 
 	/* a small article through the real parser */
 	static const char *sample =
-		"<html><title>Nova Browser</title><body>"
+		"<html><head><title>Nova Browser</title>"
+		"<meta name=\"description\" content=\"Trinh duyet NovaLinux: tab, bookmark, lich su, cache.\">"
+		"<meta property=\"og:title\" content=\"Nova Browser - Metadata preview\">"
+		"<meta property=\"og:image\" content=\"https://nova.test/og.png\">"
+		"<meta name=\"theme-color\" content=\"#1A73E8\">"
+		"<link rel=\"mask-icon\" href=\"https://nova.test/mask.svg\" color=\"#1A73E8\">"
+		"<link rel=\"icon\" type=\"image/svg+xml\" href=\"https://nova.test/icon.svg\">"
+		"<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"https://nova.test/apple.png\">"
+		"<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"https://nova.test/favicon-32.png\">"
+		"</head><body>"
 		"<h1>Nova Browser 2.0</h1>"
 		"<p>Trang nay duoc ve theo tung pixel: cuon bang cach keo ngon tay, "
 		"co thanh dia chi kieu Chrome, tab, bookmark, lich su va cache.</p>"
@@ -268,7 +300,19 @@ int main(int argc, char **argv)
 		"page; leaving the bottom strip keeps system gestures working.</p>"
 		"</body></html>";
 	parse_page(sample, strlen(sample));
+	printf("meta: favicon=%s og=%s desc=%s theme=%s\n",
+	       doc.favicon, doc.og_title, doc.description, doc.theme_color);
 	snprintf(cur_url, sizeof(cur_url), "https://nova.test/");
+	snprintf(img_base, sizeof(img_base), "%s", cur_url);
+	snprintf(tabs[0].url, sizeof(tabs[0].url), "%s", cur_url);
+	snprintf(tabs[0].title, sizeof(tabs[0].title), "Nova Browser");
+	snprintf(tabs[0].favicon, sizeof(tabs[0].favicon), "%s", doc.favicon);
+
+	/* Current tab must carry the same icon the toolbar just picked. */
+	list_kind = 2;
+	view = V_LIST;
+	draw(); dump("tabs-meta.ppm");
+
 	view = V_PAGE;
 	scroll = 0;
 	draw(); dump("page.ppm");
@@ -283,6 +327,89 @@ int main(int argc, char **argv)
 	scroll = 0;
 	draw(); dump("menu.ppm");
 	menu_open = 0;
+
+	/* Long press on an inline image: the sheet offers "Tải hình ảnh".
+	 * Feed the image pipeline synthetic pixels so the hit test and the
+	 * menu are exercised without a network fetch on the host. */
+	{
+		int ii = doc.nimages++;
+		snprintf(doc.images[ii].url, sizeof(doc.images[ii].url),
+			 "%s", "https://nova.test/photos/sunset.jpg");
+		snprintf(doc.images[ii].alt, sizeof(doc.images[ii].alt),
+			 "%s", "Sunset");
+		int dim = 96;
+		unsigned char *px = malloc((size_t)dim * dim * 3);
+		for (int y = 0; y < dim; y++)
+			for (int x = 0; x < dim; x++) {
+				unsigned char *p = px + ((size_t)y * dim + x) * 3;
+				p[0] = (unsigned char)(180 + x / 3);
+				p[1] = (unsigned char)(60 + y / 2);
+				p[2] = (unsigned char)(120 + (x + y) / 4);
+			}
+		img_px[ii] = px;
+		img_w[ii] = img_h[ii] = dim;
+		img_ok[ii] = 1;
+		int li = doc.nlines++;
+		memset(&doc.lines[li], 0, sizeof(doc.lines[li]));
+		doc.lines[li].image = (int16_t)ii;
+		doc.lines[li].link = -1;
+		line_y[li] = page_h;
+		int dw, dh, dx;
+		page_h += img_geom(ii, &dw, &dh, &dx) + dp(8);
+		scroll = line_y[li] - dp(16);
+		scroll_clamp();
+		ctx_img = ii;
+		ctx_x = dx + dw / 2;
+		ctx_y = content_y() - scroll + line_y[li] + IMG_VPAD + dh / 2;
+		ctx_open = 1;
+		draw(); dump("context-image.ppm");
+		printf("ctx: img=%d x=%d y=%d line=%d scroll=%d\n",
+		       ii, ctx_x, ctx_y, li, scroll);
+		ctx_close();
+	}
+
+	/* Long press on a hyperlink: four Chrome-style tab actions. */
+	{
+		int li = -1;
+		for (int i = 0; i < doc.nlines; i++)
+			if (doc.lines[i].link >= 0) { li = i; break; }
+		if (li >= 0) {
+			resolve_url("https://nova.test/", doc.links[doc.lines[li].link].url,
+				    ctx_link, sizeof(ctx_link));
+			ctx_img = -1;
+			ctx_build();
+			scroll = line_y[li] - content_y() - dp(160);
+			scroll_clamp();
+			ctx_x = W() / 2;
+			ctx_y = content_y() + dp(180);
+			ctx_open = 1;
+			draw(); dump("context-link.ppm");
+			printf("link ctx: %s rows=%d\n", ctx_link, ctx_n);
+			ctx_close();
+		}
+	}
+
+	/* Long press on plain text: copy / Google search. */
+	{
+		int li = -1;
+		for (int i = 0; i < doc.nlines; i++)
+			if (doc.lines[i].n > 0 && doc.lines[i].link < 0 &&
+			    doc.lines[i].image < 0) { li = i; break; }
+		if (li >= 0) {
+			scroll = line_y[li] - content_y() - dp(120);
+			scroll_clamp();
+			snprintf(ctx_text, sizeof(ctx_text), "%s", "NovaLinux");
+			ctx_img = -1;
+			ctx_link[0] = 0;
+			ctx_build();
+			ctx_x = W() / 2;
+			ctx_y = content_y() + dp(140);
+			ctx_open = 1;
+			draw(); dump("context-text.ppm");
+			printf("text ctx: rows=%d\n", ctx_n);
+			ctx_close();
+		}
+	}
 
 	/* light-theme pass: every role must still separate the same way */
 	nv_theme_set_dark(0);

@@ -57,6 +57,7 @@ static const char *import_for_abi(uint32_t abi)
     case 5: return "qeaf_app_api_v5";
     case 6: return "qeaf_app_api_v6";
     case 7: return "qeaf_app_api_v7";
+    case 8: return "qeaf_app_api_v8";
     default: return NULL;
     }
 }
@@ -179,9 +180,17 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
     long pagesize = sysconf(_SC_PAGESIZE);
     if (pagesize <= 0) pagesize = 4096;
     size_t map_len = (total + (size_t)pagesize - 1) & ~((size_t)pagesize - 1);
-    uint8_t *map = mmap(NULL, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+    /* .qen modules that contain data pointer tables are linked against this
+     * fixed base; PIC-only modules work at any address but map here too. */
+    void *want = (void *)(uintptr_t)0x40000000u;
+    uint8_t *map = mmap(want, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (map == MAP_FAILED) { set_err(err, errlen, "mmap failed"); goto bad; }
+    if (map == MAP_FAILED || map != want) {
+        if (map != MAP_FAILED)
+            munmap(map, map_len);
+        set_err(err, errlen, "cannot map module at 0x40000000");
+        goto bad;
+    }
     memcpy(map, payload, code_size);
     memcpy(map + code_size, payload + code_size, rodata_size);
     memcpy(map + code_size + rodata_size, payload + code_size + rodata_size, data_size);

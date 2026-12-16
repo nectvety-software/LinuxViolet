@@ -83,9 +83,11 @@ Lớn 115% / Rất lớn 130% / Cực lớn 150%, lưu phần trăm ở
   ngay cho shell ("Đang dùng" đổi sau khi mở lại app nova-ui).
 - Shell VQE: `shell_font()` nhân cỡ theo cùng file; cache font khoá theo
   cỡ hiệu dụng nên đổi mức áp dụng ngay khi vẽ lại màn hình.
-- App QEAF: canvas dùng phông 8×8 cố định của runtime; việc tôn trọng
-  font-scale hệ thống là yêu cầu trong prompt cho VQEAFEngine
-  (`docs/OS_SERVICES_PROMPT.md` bên repo đó), chưa có API runtime.
+- App QEAF: runtime `qeaf-run` ánh xạ font-scale xuống API ABI v8
+  `font_scale_percent` (đọc `/opt/state/font_scale`, kẹp 85–150); app nhân
+  cỡ chữ Material của mình theo `qeaf_font_scale_percent()` (xem
+  VQEAFEngine `docs/OS_SERVICES.md`). `examples/codeeditor-qeapp` đã dùng
+  đúng dịch vụ này.
 
 Lưu ý giới hạn: layout cố định (hàng cao cố định) không reflow — ở mức
 130–150% chữ dài có thể tràn ô như các hệ thống font-scale đơn giản khác.
@@ -93,9 +95,13 @@ Lưu ý giới hạn: layout cố định (hàng cao cố định) không reflow
 ## Bàn phím
 
 Vẫn đúng `docs/keyboard.md`: một bàn phím hệ thống (`nova-kb.c`). Các app
-không có nút Dán riêng trên bàn phím; điểm dán nằm ở trường nhập của từng
-app (nút Dán trong editor/hộp nhập của Files, nhấn giữ ô địa chỉ ở
-browser). Quy tắc cấm tự vẽ bàn phím và đặc tả `qeaf_ime_*`/clipboard cho
-VQEAFEngine nằm ở `D:\desktop-webapps\VQEAFEngine\docs\KEYBOARD_PROMPT.md`
-và `docs/OS_SERVICES_PROMPT.md`; skill agent ở
-`ai/skills/qeafengine-agent/references/os-services.md`.
+nova-ui có nút Dán riêng ở trường nhập (editor/hộp nhập của Files, nhấn giữ
+ô địa chỉ ở browser); ngoài ra thanh công cụ bàn phím dùng chung có nút
+Clipboard mở lịch sử 24 mục để dán (Files/browser/launcher/shell VQE qua
+picker riêng, runtime QEAF `qeaf-run` tự vẽ overlay bằng `kb_clip_*`).
+Quy tắc cấm tự vẽ bàn phím và đặc tả `qeaf_ime_*`/clipboard cho VQEAFEngine
+nằm ở `D:\desktop-webapps\VQEAFEngine\docs\KEYBOARD.md`,
+`docs/OS_SERVICES.md`, `docs/KEYBOARD_PROMPT.md` và
+`docs/OS_SERVICES_PROMPT.md`; skill agent ở
+`ai/skills/qeafengine-agent/references/os-services.md` (đã đồng bộ sang
+`.agents/skills/qeafengine-agent/`).

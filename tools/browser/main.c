@@ -20,8 +20,10 @@
 
 #include "nova-ui.h"
 #include "nova-kb.h"
+#include "nova-clipboard.h"
 #include "browser.h"
 #include "js.h"
+#include "icons_material.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -73,6 +75,36 @@ static void rrect(int x, int y, int w, int h, int r, uint32_t col)
 	disc(x + w - r - 1, y + r, r, col);
 	disc(x + r, y + h - r - 1, r, col);
 	disc(x + w - r - 1, y + h - r - 1, r, col);
+}
+
+/* Material Icons (Google Fonts) alpha mask from icons_material.h. The nearest
+ * scale keeps the rasterised glyph crisp at any dp size. */
+static void material_icon(const char *name, int x, int y, int size, uint32_t col)
+{
+	const unsigned char *px = NULL;
+	for (size_t i = 0; i < sizeof(material_icons) / sizeof(material_icons[0]); i++)
+		if (!strcmp(material_icons[i].name, name)) {
+			px = material_icons[i].px;
+			break;
+		}
+	if (!px || size < 4)
+		return;
+	/* Horizontal runs: a glyph costs a handful of fills per row instead
+	 * of one framebuffer call per pixel (important during page drags). */
+	for (int j = 0; j < size; j++) {
+		int sy = j * MATERIAL_ICON_H / size;
+		int run = -1;
+		for (int i = 0; i <= size; i++) {
+			int on = i < size &&
+				 px[sy * MATERIAL_ICON_W + i * MATERIAL_ICON_W / size];
+			if (on && run < 0)
+				run = i;
+			if (!on && run >= 0) {
+				nv_fill(x + run, y + j, i - run, 1, col);
+				run = -1;
+			}
+		}
+	}
 }
 
 /* Truncate to a pixel width using the real advance widths, and step back to
@@ -159,6 +191,8 @@ static int editing;          /* keyboard visible */
 static int kb_page;          /* 0 letters, 1 numbers */
 static int kb_shift;
 static int kb_vi;            /* Vietnamese Telex, shared with the launcher */
+static int kb_clip_open;     /* keyboard toolbar clipboard history panel */
+static int kb_clip_offset;
 static struct kb_telex tl;
 static int scroll;           /* page scroll offset in pixels */
 static int line_y[MAX_LINES];    /* top of each parsed line, in doc pixels */
@@ -172,12 +206,16 @@ static int page_cached;          /* last load was served from the disk cache */
 struct tab {
 	char url[192];
 	char title[64];
+	char favicon[192];       /* <link rel=icon> from the last successful load */
 	int off, nb, nf;
+	int group;               /* 0 = none, >0 = tab group id */
+	int incognito;           /* private tab: no history entry */
 	char back[MAX_STEPS][192];
 	char fwd[MAX_STEPS][192];
 };
 static struct tab tabs[MAX_TABS];
 static int ntabs = 1, cur_tab;
+static int next_group = 1;
 
 /* visited pages, persisted in /opt/state/nova-history */
 #define MAX_VISITS 80
@@ -207,6 +245,20 @@ static int list_kind;        /* 0 bookmarks, 1 history, 2 tabs */
 static int list_from = V_HOME;   /* where Back from a list returns to */
 static int list_off;             /* first visible list row */
 static int menu_open;
+/* long-press context sheet: inline image and/or link under the finger */
+#define CTX_MAX 10
+enum { CX_NONE, CX_SAVE_IMG, CX_COPY_IMG, CX_LINK_BG, CX_LINK_GROUP,
+       CX_LINK_SWITCH, CX_LINK_INCOGNITO, CX_COPY_LINK,
+       CX_COPY_TEXT, CX_SEARCH_TEXT };
+static int ctx_open;
+static int ctx_img = -1;        /* index into doc.images */
+static char ctx_link[192];
+static char ctx_text[192];
+static int ctx_x, ctx_y;
+static const char *ctx_label[CTX_MAX];
+static const char *ctx_icon[CTX_MAX];
+static int ctx_action[CTX_MAX];
+static int ctx_n;
 static int list_count(void);
 static void list_clamp(void);
 
@@ -461,6 +513,8 @@ static int sanitize_html(const char *in, char *out, int outlen)
 /* the parser writes its text pool into Doc.buf (caller-owned) */
 static void img_load_all(void);
 static int line_h_at(int i);
+static void tab_new(void);
+static void tab_switch(int i);
 
 static void layout_page(void)
 {
@@ -577,7 +631,9 @@ static void render_js_dom(void)
 	int on = js_page_serialize(out, sizeof(out));
 	if (on > 0)
 		parse_page(out, (size_t)on);
-	if (doc.title[0])
+	if (doc.og_title[0])
+		snprintf(page_title_txt, sizeof(page_title_txt), "%.63s", doc.og_title);
+	else if (doc.title[0])
 		snprintf(page_title_txt, sizeof(page_title_txt), "%s", doc.title);
 }
 
@@ -604,6 +660,46 @@ static void toast(const char *msg)
 {
 	snprintf(toast_msg, sizeof(toast_msg), "%s", msg ? msg : "");
 	toast_until = now_ms() + 3000;
+}
+
+/* ---------------- clipboard ----------------
+ * Shared OS clipboard (nova-clipboard.c): one persistent multi-entry
+ * history for the whole OS, so a copy in Files or the Rust browser can be
+ * pasted here and vice versa. The legacy /opt/state/clipboard file stays
+ * in sync for older readers. */
+static void clipboard_set(const char *s)
+{
+	if (!s || !s[0])
+		return;
+	if (nv_clip_add_text(s) == 0)
+		toast("Đã sao chép");
+}
+
+static void clipboard_get(char *out, size_t cap)
+{
+	out[0] = 0;
+	if (cap)
+		nv_clip_latest_text(out, cap);
+}
+
+static void clipboard_paste_url(void)
+{
+	char txt[256];
+	clipboard_get(txt, sizeof(txt));
+	if (!txt[0]) {
+		toast("Bảng nhớ trống");
+		return;
+	}
+	size_t used = strlen(url_edit);
+	size_t left = sizeof(url_edit) - 1 - used;
+	if (left == 0) {
+		toast("Địa chỉ đã đầy");
+		return;
+	}
+	strncpy(url_edit + used, txt, left);
+	url_edit[sizeof(url_edit) - 1] = 0;
+	url_len = (int)strlen(url_edit);
+	toast("Đã dán");
 }
 
 /* ---------------- disk cache ---------------- */
@@ -878,6 +974,569 @@ static int line_h_at(int i)
 	return line_height(ln->style);
 }
 
+/* ---------------- long-press image menu ---------------- */
+
+#define DL_DIR "/opt/state/Downloads"
+#define FAV_DIR CACHE_DIR "/favicon"
+
+static void ctx_close(void)
+{
+	ctx_open = 0;
+	ctx_img = -1;
+	ctx_link[0] = 0;
+	ctx_text[0] = 0;
+	ctx_n = 0;
+}
+
+/* Page line under a screen point, or -1. Links and inline images both use
+ * this, so the long-press hit test matches exactly what draw_page() painted. */
+static int line_at(int x, int y)
+{
+	(void)x;   /* hit test is row-based; x is kept in the signature for callers */
+	if (view != V_PAGE)
+		return -1;
+	int yy = content_y() - scroll;
+	for (int i = 0; i < doc.nlines; i++) {
+		int ly = yy + line_y[i];
+		int h = line_h_at(i);
+		if (y >= ly && y < ly + h)
+			return i;
+	}
+	return -1;
+}
+
+static int image_at(int x, int y)
+{
+	int li = line_at(x, y);
+	if (li < 0 || doc.lines[li].image < 0)
+		return -1;
+	int dw, dh, dx;
+	if (img_geom(doc.lines[li].image, &dw, &dh, &dx) <= 0)
+		return -1;
+	int ly = content_y() - scroll + line_y[li];
+	if (x >= dx && x < dx + dw &&
+	    y >= ly + IMG_VPAD && y < ly + IMG_VPAD + dh)
+		return doc.lines[li].image;
+	return -1;
+}
+
+/* Resolved link URL under a point, empty when there is none. */
+static void link_at(int x, int y, char *out, size_t cap)
+{
+	out[0] = 0;
+	int li = line_at(x, y);
+	if (li < 0)
+		return;
+	struct Line *ln = &doc.lines[li];
+	if (ln->link < 0 || ln->link >= doc.nlinks)
+		return;
+	resolve_url(cur_url, doc.links[ln->link].url, out, cap);
+	if (!strncmp(out, "javascript:", 11) || !strncmp(out, "mailto:", 7) ||
+	    !strncmp(out, "tel:", 4))
+		out[0] = 0;
+}
+
+/* Word under a point inside a rendered line. Widths use the same font scale
+ * as draw_page(), so the copied word matches the glyph under the finger. */
+static void word_at(int x, int y, char *out, size_t cap)
+{
+	out[0] = 0;
+	int li = line_at(x, y);
+	if (li < 0)
+		return;
+	struct Line *ln = &doc.lines[li];
+	if (ln->n <= 0)
+		return;
+	const char *s = doc.buf + ln->off;
+	int px = margin, pos = -1;
+	for (int k = 0; k < ln->n; k++) {
+		unsigned char c = (unsigned char)s[k];
+		int cl = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+		if (k + cl > ln->n)
+			cl = 1;
+		char one[5];
+		memcpy(one, s + k, (size_t)cl);
+		one[cl] = 0;
+		int tw = nv_textw(2, one);
+		if (x >= px && x < px + tw) {
+			pos = k;
+			break;
+		}
+		px += tw;
+		k += cl - 1;
+	}
+	if (pos < 0)
+		return;
+	int a = pos, b = pos;
+	while (a > 0 && s[a - 1] != ' ' && s[a - 1] != '\t') a--;
+	while (b < ln->n && s[b] != ' ' && s[b] != '\t') b++;
+	if (b > a) {
+		size_t l = (size_t)(b - a);
+		if (l >= cap) l = cap - 1;
+		memcpy(out, s + a, l);
+		out[l] = 0;
+	}
+}
+
+static void ctx_add(const char *label, const char *icon, int action)
+{
+	if (ctx_n >= CTX_MAX)
+		return;
+	ctx_label[ctx_n] = label;
+	ctx_icon[ctx_n] = icon;
+	ctx_action[ctx_n] = action;
+	ctx_n++;
+}
+
+static void ctx_build(void)
+{
+	ctx_n = 0;
+	if (ctx_link[0]) {
+		ctx_add("Mở trong thẻ mới", "add", CX_LINK_BG);
+		ctx_add("Mở trong nhóm thẻ mới", "folder", CX_LINK_GROUP);
+		ctx_add("Mở trong thẻ mới và chuyển đến", "open_in_new", CX_LINK_SWITCH);
+		ctx_add("Mở trong thẻ ẩn danh", "visibility_off", CX_LINK_INCOGNITO);
+		ctx_add("Sao chép liên kết", "copy", CX_COPY_LINK);
+	}
+	if (ctx_text[0]) {
+		ctx_add("Sao chép", "copy", CX_COPY_TEXT);
+		ctx_add("Tìm kiếm bằng Google", "search", CX_SEARCH_TEXT);
+	}
+	if (ctx_img >= 0) {
+		ctx_add("Sao chép ảnh", "copy", CX_COPY_IMG);
+		ctx_add("Tải hình ảnh", "download", CX_SAVE_IMG);
+	}
+}
+
+static void ctx_geom(int *x, int *y, int *w, int *h)
+{
+	int rw = dp(48);
+	*w = dp(268);
+	*h = ctx_n * rw + dp(12);
+	*x = ctx_x - *w / 2;
+	if (*x < margin) *x = margin;
+	if (*x + *w > W() - margin) *x = W() - margin - *w;
+	*y = ctx_y - *h / 2;
+	int top = content_y() + dp(4);
+	int bot = content_bottom() - dp(4);
+	if (bot - top < *h) bot = top + *h;
+	if (*y < top) *y = top;
+	if (*y > bot - *h) *y = bot - *h;
+}
+
+static void draw_ctx(void)
+{
+	int x, y, w, h;
+	ctx_geom(&x, &y, &w, &h);
+	rrect(x, y, w, h, dp(12), NV_PANEL2);
+	nv_rrect_outline(x, y, w, h, dp(12), 1, NV_BORDER);
+	int rw = dp(48);
+	for (int i = 0; i < ctx_n; i++) {
+		int ry = y + dp(6) + i * rw;
+		if (i > 0)
+			nv_fill(x + dp(12), ry, w - dp(24), 1, NV_DIVIDER);
+		material_icon(ctx_icon[i], x + dp(14), ry + dp(14), dp(20), NV_ACCENT);
+		nv_text(x + dp(46), ry + (rw - 16 * 2) / 2, 2, NV_TEXT,
+			ctx_label[i]);
+	}
+}
+
+/* Known image formats by URL suffix; used to name the saved file. */
+static int img_ext_ok(const char *e)
+{
+	static const char *ext[] = { ".png", ".jpg", ".jpeg", ".gif", ".webp",
+				     ".bmp", ".svg", ".avif", ".ico" };
+	for (size_t i = 0; i < sizeof(ext) / sizeof(ext[0]); i++)
+		if (!strcasecmp(e, ext[i]))
+			return 1;
+	return 0;
+}
+
+/* Sniff the cached bytes so extension-less URLs still get a real suffix. */
+static const char *img_sniff_ext(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return ".img";
+	unsigned char b[12];
+	size_t n = fread(b, 1, sizeof(b), f);
+	fclose(f);
+	if (n >= 8 && !memcmp(b, "\x89PNG\r\n\x1a\n", 8)) return ".png";
+	if (n >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) return ".jpg";
+	if (n >= 6 && (!memcmp(b, "GIF87a", 6) || !memcmp(b, "GIF89a", 6))) return ".gif";
+	if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4)) return ".webp";
+	if (n >= 2 && b[0] == 'B' && b[1] == 'M') return ".bmp";
+	return ".img";
+}
+
+/* ---------------- site favicons ---------------- */
+
+#define FAV_MAX 16
+struct favicon {
+	char url[192];
+	unsigned char *px;
+	int w, h;
+	int state;                 /* 0 unused, 1 decoded, -1 failed */
+};
+static struct favicon favs[FAV_MAX];
+static int fav_next;
+
+static int favicon_url_ok(const char *u)
+{
+	if (!u || !u[0] || !img_url_safe(u))
+		return 0;
+	/* Only schemes wget can fetch. data:/blob: icons would need another
+	 * decoder, and about:/javascript:/mail/tel are not resources at all. */
+	return strncmp(u, "about:", 6) && strncmp(u, "mtt:", 4) &&
+	       strncmp(u, "javascript:", 11) && strncmp(u, "mailto:", 7) &&
+	       strncmp(u, "tel:", 4) && strncmp(u, "data:", 5) &&
+	       strncmp(u, "blob:", 5) && strncmp(u, "file:", 5);
+}
+
+/* stb_image cannot open an .ico container. Chrome sites still mostly serve
+ * one, and the payload is usually a PNG (or a BMP DIB) — pull that out and
+ * hand the bytes to stbi_load_from_memory(). */
+static unsigned char *favicon_decode(const char *path, int *w, int *h)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	fseek(f, 0, SEEK_END);
+	long len = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (len < 8 || len > 2 * 1024 * 1024) {
+		fclose(f);
+		return NULL;
+	}
+	unsigned char *buf = malloc((size_t)len);
+	if (!buf || fread(buf, 1, (size_t)len, f) != (size_t)len) {
+		free(buf); fclose(f); return NULL;
+	}
+	fclose(f);
+	int ch = 0;
+	unsigned char *img = NULL;
+	if (!memcmp(buf, "\x89PNG\r\n\x1a\n", 8)) {
+		img = stbi_load_from_memory(buf, (int)len, w, h, &ch, 3);
+	} else if (!memcmp(buf, "\x00\x00\x01\x00", 4)) {
+		int count = buf[4] | (buf[5] << 8);
+		int best = -1, bestarea = 0, best_h = 0;
+		unsigned bestoff = 0, bestsz = 0;
+		for (int i = 0; i < count && 6 + 16 * i + 16 <= len; i++) {
+			const unsigned char *e = buf + 6 + 16 * i;
+			int iw = e[0] ? e[0] : 256, ih = e[1] ? e[1] : 256;
+			unsigned sz = (unsigned)e[8] | ((unsigned)e[9] << 8) |
+				      ((unsigned)e[10] << 16) | ((unsigned)e[11] << 24);
+			unsigned off = (unsigned)e[12] | ((unsigned)e[13] << 8) |
+				       ((unsigned)e[14] << 16) | ((unsigned)e[15] << 24);
+			if (!sz || off + sz > (unsigned)len || iw > 64 || ih > 64)
+				continue;
+			if (iw * ih > bestarea) {
+				bestarea = iw * ih; best = i;
+				best_h = ih; bestoff = off; bestsz = sz;
+			}
+		}
+		if (best >= 0) {
+			const unsigned char *p = buf + bestoff;
+			if (bestsz >= 8 && !memcmp(p, "\x89PNG\r\n\x1a\n", 8)) {
+				img = stbi_load_from_memory(p, (int)bestsz, w, h, &ch, 3);
+			} else if (bestsz > 40 && p[0] == 0x28) {
+				/* ICO stores a bare DIB. Give it a BMP file header; the
+				 * ICO directory height excludes the AND mask that the DIB
+				 * height doubles, so restore it before decoding. */
+				size_t total = 14 + bestsz;
+				unsigned char *bmp = malloc(total);
+				if (bmp) {
+					memset(bmp, 0, 14);
+					bmp[0] = 'B'; bmp[1] = 'M';
+					for (int k = 0; k < 4; k++)
+						bmp[2 + k] = (unsigned char)(total >> (8 * k));
+					bmp[10] = 14;
+					memcpy(bmp + 14, p, bestsz);
+					for (int k = 0; k < 4; k++)
+						bmp[14 + 8 + k] =
+							(unsigned char)(best_h >> (8 * k));
+					img = stbi_load_from_memory(bmp, (int)total,
+								    w, h, &ch, 3);
+					free(bmp);
+				}
+			}
+		}
+	}
+	free(buf);
+	return img;
+}
+
+static void origin_favicon(const char *u, char *out, size_t cap)
+{
+	out[0] = 0;
+	const char *p = strstr(u, "://");
+	if (!p)
+		return;
+	const char *host = p + 3;
+	const char *end = host;
+	while (*end && *end != '/' && *end != '?' && *end != '#')
+		end++;
+	size_t hl = (size_t)(end - host);
+	size_t ol = (size_t)(end - u);   /* keep "https://" — a bare host would
+	                                 * be resolved as a relative path */
+	if (!hl || ol + 13 >= cap)
+		return;
+	snprintf(out, cap, "%.*s/favicon.ico", (int)ol, u);
+}
+
+/* Cache is keyed by ICON url, not by page url. A page that once used the
+ * origin /favicon.ico must still pick up a later <link rel=icon> after a
+ * fresh parse; keying by page would keep returning the stale fallback. */
+static struct favicon *favicon_icon_get(const char *raw)
+{
+	char u[192];
+	if (!raw || !raw[0])
+		return NULL;
+	if (strstr(raw, "://"))
+		snprintf(u, sizeof(u), "%s", raw);
+	else
+		resolve_url(img_base, raw, u, sizeof(u));
+	if (!favicon_url_ok(u))
+		return NULL;
+	for (int i = 0; i < FAV_MAX; i++)
+		if (favs[i].state && !strcmp(favs[i].url, u))
+			return favs[i].state == 1 ? &favs[i] : NULL;
+	int slot = -1;
+	for (int i = 0; i < FAV_MAX; i++)
+		if (!favs[i].state) { slot = i; break; }
+	if (slot < 0) {
+		slot = fav_next++ % FAV_MAX;
+		if (favs[slot].px) {
+			stbi_image_free(favs[slot].px);
+			favs[slot].px = NULL;
+		}
+	}
+	struct favicon *f = &favs[slot];
+	memset(f, 0, sizeof(*f));
+	snprintf(f->url, sizeof(f->url), "%s", u);
+	f->state = -1;
+
+	static int dir_ready;
+	if (!dir_ready) {
+		(void)system("mkdir -p " FAV_DIR " 2>/dev/null");
+		dir_ready = 1;
+	}
+	char path[192];
+	snprintf(path, sizeof(path), FAV_DIR "/%016llx",
+		 (unsigned long long)fnv64(u));
+	if (access(path, R_OK) != 0) {
+		char env[160] = "", proxy[96];
+		if (vpn_enabled() && vpn_config(proxy, sizeof(proxy))) {
+			if (!strstr(proxy, "://"))
+				snprintf(env, sizeof(env),
+					 "http_proxy='http://%s' https_proxy='http://%s' ",
+					 proxy, proxy);
+			else
+				snprintf(env, sizeof(env),
+					 "http_proxy='%s' https_proxy='%s' ", proxy, proxy);
+		}
+		char cmd[1024];
+		snprintf(cmd, sizeof(cmd),
+			 "%swget -q -T 5 -t 1 -O '%s' '%s' 2>/dev/null",
+			 env, path, u);
+		if (system(cmd) != 0 || access(path, R_OK) != 0)
+			return NULL;
+	}
+	int w = 0, h = 0;
+	unsigned char *p = favicon_decode(path, &w, &h);
+	if (!p || w < 8 || h < 8 || w > 256 || h > 256) {
+		if (p) stbi_image_free(p);
+		return NULL;
+	}
+	f->px = p;
+	f->w = w;
+	f->h = h;
+	f->state = 1;
+	return f;
+}
+
+/* Chrome-like lookup: the current page uses the best <link rel=icon> chosen
+ * by wml.c; every other page (bookmarks, history, tabs) falls back to the
+ * origin /favicon.ico because its metadata is no longer in Doc. */
+static struct favicon *favicon_for_page(const char *page_url)
+{
+	char cand[192] = "";
+	if (!favicon_url_ok(page_url))
+		return NULL;
+	if (!strcmp(page_url, cur_url) && doc.favicon[0]) {
+		if (strstr(doc.favicon, "://"))
+			snprintf(cand, sizeof(cand), "%s", doc.favicon);
+		else
+			resolve_url(img_base, doc.favicon, cand, sizeof(cand));
+	}
+	if (!favicon_url_ok(cand))
+		origin_favicon(page_url, cand, sizeof(cand));
+	if (!favicon_url_ok(cand))
+		return NULL;
+	return favicon_icon_get(cand);
+}
+
+/* Tabs keep their own chosen icon so the tab switcher shows the same face as
+ * the toolbar after navigating away. Relative hrefs resolve against the
+ * tab's own URL, not whichever page happens to be current. */
+static struct favicon *favicon_for_tab(struct tab *t)
+{
+	char cand[192] = "";
+	if (!t)
+		return NULL;
+	if (t->favicon[0]) {
+		if (strstr(t->favicon, "://"))
+			snprintf(cand, sizeof(cand), "%s", t->favicon);
+		else
+			resolve_url(t->url, t->favicon, cand, sizeof(cand));
+		if (favicon_url_ok(cand))
+			return favicon_icon_get(cand);
+	}
+	if (!favicon_url_ok(t->url))
+		return NULL;
+	origin_favicon(t->url, cand, sizeof(cand));
+	if (!favicon_url_ok(cand))
+		return NULL;
+	return favicon_icon_get(cand);
+}
+
+static void favicon_draw(struct favicon *f, int x, int y, int size)
+{
+	if (!f || f->state != 1 || size < 4)
+		return;
+	nv_blit_rgb(x, y, size, size, f->px, f->w, f->h, 0, 0, W(), H());
+}
+
+/* Copy the long-pressed image to the OS clipboard: remote images as a URI
+ * entry (pasteable into text fields, and Files can download them later),
+ * local file:// images as an image-file entry. */
+static void ctx_copy_image(void)
+{
+	int ii = ctx_img;
+	ctx_close();
+	if (ii < 0 || ii >= doc.nimages)
+		return;
+	const char *u = doc.images[ii].url;
+	if (!u[0] || !strncmp(u, "javascript:", 11)) {
+		toast("Không thể sao chép hình ảnh");
+		return;
+	}
+	if (!strncmp(u, "data:", 5)) {
+		if (nv_clip_add_uri(u) == 0)
+			toast("Đã sao chép ảnh");
+		else
+			toast("Không thể sao chép hình ảnh");
+		return;
+	}
+	char absu[512];
+	if (strstr(u, "://"))
+		snprintf(absu, sizeof(absu), "%s", u);
+	else
+		resolve_url(img_base, u, absu, sizeof(absu));
+	if (!strncmp(absu, "file://", 7)) {
+		if (nv_clip_add_file(absu + 7) == 0)
+			toast("Đã sao chép ảnh");
+		else
+			toast("Không thể sao chép hình ảnh");
+		return;
+	}
+	if (nv_clip_add_uri(absu) == 0)
+		toast("Đã sao chép ảnh");
+	else
+		toast("Không thể sao chép hình ảnh");
+}
+
+static void ctx_save_image(void)
+{
+	int ii = ctx_img;
+	ctx_close();
+	if (ii < 0 || ii >= doc.nimages)
+		return;
+	const char *u = doc.images[ii].url;
+	if (!u[0] || !strncmp(u, "data:", 5) || !strncmp(u, "javascript:", 11)) {
+		toast("Không thể tải hình ảnh");
+		return;
+	}
+	char absu[512];
+	if (strstr(u, "://"))
+		snprintf(absu, sizeof(absu), "%s", u);
+	else
+		resolve_url(img_base, u, absu, sizeof(absu));
+	if (!img_url_safe(absu)) {
+		toast("Không thể tải hình ảnh");
+		return;
+	}
+
+	char src[512];
+	int is_file = !strncmp(absu, "file://", 7);
+	if (is_file)
+		snprintf(src, sizeof(src), "%s", absu + 7);
+	else
+		snprintf(src, sizeof(src), IMG_DIR "/%016llx",
+			 (unsigned long long)fnv64(absu));
+	if (access(src, R_OK) != 0) {
+		char env[160] = "", proxy[96];
+		if (vpn_enabled() && vpn_config(proxy, sizeof(proxy))) {
+			if (!strstr(proxy, "://"))
+				snprintf(env, sizeof(env),
+					 "http_proxy='http://%s' https_proxy='http://%s' ",
+					 proxy, proxy);
+			else
+				snprintf(env, sizeof(env),
+					 "http_proxy='%s' https_proxy='%s' ", proxy, proxy);
+		}
+		char cmd[1280];
+		snprintf(cmd, sizeof(cmd),
+			 "%swget -q -T 8 -t 1 -O '%s' '%s' 2>/dev/null",
+			 env, src, absu);
+		if (system(cmd) != 0 || access(src, R_OK) != 0) {
+			toast("Không thể tải hình ảnh");
+			return;
+		}
+	}
+
+	/* Build a safe file name from the last URL segment. */
+	char name[96] = "image";
+	const char *base = strrchr(absu, '/');
+	if (base && base[1])
+		base++;
+	else
+		base = "image";
+	size_t n = 0;
+	for (const char *p = *base ? base : "image"; *p && n < sizeof(name) - 16; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (c == '?' || c == '#') break;
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')
+			name[n++] = (char)c;
+	}
+	name[n] = 0;
+	const char *dot = strrchr(name, '.');
+	if (!dot || !img_ext_ok(dot)) {
+		size_t l = strlen(name);
+		const char *e = img_sniff_ext(src);
+		if (l + strlen(e) >= sizeof(name))
+			name[sizeof(name) - strlen(e) - 1] = 0;
+		strcat(name, e);
+	}
+	(void)system("mkdir -p " DL_DIR " 2>/dev/null");
+	char dest[192];
+	for (int k = 0; k < 100; k++) {
+		if (k)
+			snprintf(dest, sizeof(dest), DL_DIR "/%d-%s", k, name);
+		else
+			snprintf(dest, sizeof(dest), DL_DIR "/%s", name);
+		if (access(dest, F_OK) != 0)
+			break;
+	}
+	char cmd[512];
+	snprintf(cmd, sizeof(cmd), "cp '%s' '%s' 2>/dev/null", src, dest);
+	if (system(cmd) == 0)
+		toast("Đã tải hình ảnh");
+	else
+		toast("Không thể tải hình ảnh");
+}
+
 /* ---------------- URL helpers ---------------- */
 
 static int url_is_direct(const char *in)
@@ -975,6 +1634,25 @@ static void tab_new(void)
 	tab_save();
 	cur_tab = ntabs++;
 	tab_reset();
+}
+
+/* Background tab: the link is loaded when the user switches to it. */
+static void tab_open_bg(const char *url, int incognito, int group)
+{
+	if (ntabs >= MAX_TABS) {
+		toast("Tab limit reached");
+		return;
+	}
+	if (!url[0])
+		return;
+	tab_save();
+	struct tab *t = &tabs[ntabs++];
+	memset(t, 0, sizeof(*t));
+	snprintf(t->url, sizeof(t->url), "%s", url);
+	t->incognito = incognito;
+	t->group = group;
+	toast(incognito ? "Đã mở trong thẻ ẩn danh" :
+	      group ? "Đã mở trong nhóm thẻ mới" : "Đã mở trong thẻ mới");
 }
 
 static void tab_switch(int i)
@@ -1081,6 +1759,7 @@ static int fetch_url(const char *url, int force, char *buf, int cap)
 
 static void navigate(const char *url_in, int how)
 {
+	ctx_close();
 	char url[192];
 	if (!url_is_direct(url_in)) {
 		char q[192];
@@ -1104,6 +1783,7 @@ static void navigate(const char *url_in, int how)
 	}
 
 	struct tab *t = &tabs[cur_tab];
+	t->favicon[0] = 0;
 	if (how == NAV_BACK) {
 		if (t->nb == 0)
 			return;
@@ -1122,7 +1802,8 @@ static void navigate(const char *url_in, int how)
 
 	int restore_off = how == NAV_RESTORE ? t->off :
 			  how == NAV_RELOAD ? scroll : 0;
-	if (how != NAV_RESTORE && how != NAV_RELOAD)
+	if (how != NAV_RESTORE && how != NAV_RELOAD &&
+	    !tabs[cur_tab].incognito)
 		history_add(url);
 
 	snprintf(t->url, sizeof(t->url), "%s", url);
@@ -1152,10 +1833,15 @@ static void navigate(const char *url_in, int how)
 		static char clean[2097152];
 		int cn = sanitize_html(html, clean, sizeof(clean));
 		parse_page(clean, (size_t)cn);
-		if (doc.title[0])
+		if (doc.og_title[0])
+			snprintf(page_title_txt, sizeof(page_title_txt), "%.63s",
+				 doc.og_title);
+		else if (doc.title[0])
 			snprintf(page_title_txt, sizeof(page_title_txt), "%s",
 				 doc.title);
 	}
+	if (doc.favicon[0])
+		snprintf(t->favicon, sizeof(t->favicon), "%s", doc.favicon);
 	if (!page_title_txt[0])
 		title_from_url(url, page_title_txt, sizeof(page_title_txt));
 	snprintf(t->title, sizeof(t->title), "%s", page_title_txt);
@@ -1175,14 +1861,19 @@ static void load_url(const char *url_in)
  * with exactly the same key grid as the launcher. */
 static void kb_geo(struct kb_geo *g)
 {
-	kb_layout(kb_page, dp(24), 0, g);
+	kb_layout(kb_page, dp(24), 1, g);
 }
 
 static void draw_keyboard(void)
 {
 	struct kb_geo g;
 	kb_geo(&g);
+	if (kb_clip_open) {
+		kb_clip_draw(&g, kb_clip_offset);
+		return;
+	}
 	nv_fill(0, g.y, W(), g.h, NV_BG);
+	kb_draw_toolbar(&g, NULL);
 	kb_draw(&g, kb_page, kb_shift, kb_vi, NULL);
 }
 
@@ -1207,6 +1898,36 @@ static void kb_tap(int x, int y)
 {
 	struct kb_geo g;
 	kb_geo(&g);
+	if (kb_clip_open) {
+		int rows = kb_clip_rows(&g);
+		int r = kb_clip_tap(&g, kb_clip_offset, x, y);
+		if (r >= 0) {
+			char payload[4096];
+			if (kb_clip_payload(r, payload, sizeof(payload)) == 0) {
+				kb_telex_end(&tl);
+				for (const char *p = payload; *p; p++)
+					text_add(*p);
+			}
+			kb_clip_open = 0;
+		} else if (r == KB_CLIP_PREV) {
+			kb_clip_offset = kb_clip_offset > rows
+				? kb_clip_offset - rows : 0;
+		} else if (r == KB_CLIP_NEXT) {
+			if (kb_clip_offset + rows < kb_clip_total())
+				kb_clip_offset += rows;
+		} else if (r == KB_CLIP_CLOSE) {
+			kb_clip_open = 0;
+		}
+		return;
+	}
+	int tool = kb_tool_hit(&g, x, y);
+	if (tool >= 0) {
+		if (tool == 5) {
+			kb_clip_open = 1;
+			kb_clip_offset = 0;
+		}
+		return;
+	}
 	const struct kb_key *k = kb_hit(&g, kb_page, x, y);
 	if (!k)
 		return;
@@ -1256,72 +1977,6 @@ static void kb_tap(int x, int y)
 	}
 }
 
-/* ---------------- small vector icons ---------------- */
-
-static void ic_search(int cx, int cy, int r, int t, uint32_t col, uint32_t bg)
-{
-	int ox = cx - r / 3, oy = cy - r / 3;
-	disc(ox, oy, r, col);
-	disc(ox, oy, r - t, bg);
-	for (int i = 0; i < r; i++)
-		nv_fill(ox + r + i * 2 / 3, oy + r + i * 2 / 3, t, t, col);
-}
-
-static void ic_mic(int cx, int cy, int s, uint32_t col)
-{
-	rrect(cx - s / 2, cy - s, s, 2 * s, s / 3, col);
-	nv_fill(cx - s, cy, s / 3, s, col);
-	nv_fill(cx + s - s / 3, cy, s / 3, s, col);
-	nv_fill(cx - s, cy + s - s / 3, 2 * s, s / 3, col);
-	nv_fill(cx - s / 6, cy + s + s / 2, s / 3, s / 2, col);
-	nv_fill(cx - s / 2, cy + s + s, s, s / 3, col);
-}
-
-static void ic_scan(int cx, int cy, int s, int t, uint32_t col)
-{
-	int x0 = cx - s, y0 = cy - s, x1 = cx + s, y1 = cy + s;
-	nv_fill(x0, y0, s, t, col);  nv_fill(x0, y0, t, s, col);
-	nv_fill(x1 - s, y0, s, t, col);  nv_fill(x1 - t, y0, t, s, col);
-	nv_fill(x0, y1 - t, s, t, col);  nv_fill(x0, y1 - s, t, s, col);
-	nv_fill(x1 - s, y1 - t, s, t, col);  nv_fill(x1 - t, y1 - s, t, s, col);
-}
-
-static void ic_home(int cx, int cy, int s, uint32_t col, uint32_t bg)
-{
-	for (int j = 0; j <= s; j++)
-		nv_fill(cx - j, cy - s + j, 2 * j + 1, 1, col);
-	nv_fill(cx - s * 2 / 3, cy, s * 4 / 3, s, col);
-	nv_fill(cx - s / 5, cy + s / 2, s * 2 / 5, s / 2, bg);
-}
-
-static void ic_bookmark(int cx, int cy, int s, uint32_t col, uint32_t bg)
-{
-	nv_fill(cx - s / 2, cy - s, s, 2 * s, col);
-	for (int j = 0; j < s / 2; j++)
-		nv_fill(cx - s / 2 + j, cy + s - j, s - 2 * j, 1, bg);
-}
-
-static void ic_plus(int cx, int cy, int s, uint32_t col)
-{
-	nv_fill(cx - s / 6, cy - s, s / 3, 2 * s, col);
-	nv_fill(cx - s, cy - s / 6, 2 * s, s / 3, col);
-}
-
-static void ic_tabs(int cx, int cy, int s, uint32_t col, uint32_t bg)
-{
-	int t = 3;
-	rrect(cx - s, cy - s, s + s / 2, s + s / 2, s / 5, col);
-	rrect(cx - s + t, cy - s + t, s + s / 2 - 2 * t, s + s / 2 - 2 * t, s / 6, bg);
-	rrect(cx - s / 2, cy - s / 2, s + s / 2, s + s / 2, s / 5, col);
-	rrect(cx - s / 2 + t, cy - s / 2 + t, s + s / 2 - 2 * t, s + s / 2 - 2 * t, s / 6, bg);
-}
-
-static void ic_menu(int cx, int cy, int s, uint32_t col)
-{
-	for (int i = 0; i < 3; i++)
-		nv_fill(cx - s, cy - s + i * s, 2 * s, s / 3 + 1, col);
-}
-
 /* ---------------- navigation bar ---------------- */
 
 struct nav_geo {
@@ -1330,7 +1985,7 @@ struct nav_geo {
 
 static void nav_geo(struct nav_geo *g)
 {
-	g->h = dp(56);
+	g->h = dp(52);
 	g->y = H() - dp(24) - g->h;
 	g->item = W() / 5;
 }
@@ -1342,6 +1997,8 @@ static void draw_nav(void)
 	nv_fill(0, g.y, W(), g.h, NV_PANEL);
 	nv_fill(0, g.y, W(), dp(1), NV_DIVIDER);
 	static const char *labels[5] = { "Home", "Saved", "", "Tabs", "Menu" };
+	static const char *glyphs[5] = { "home", "bookmark", "add", "tabs",
+					 "more_vert" };
 	for (int i = 0; i < 5; i++) {
 		int cx = g.item / 2 + i * g.item;
 		int active = (i == 0 && view == V_HOME) ||
@@ -1349,35 +2006,28 @@ static void draw_nav(void)
 			     (i == 3 && view == V_LIST && list_kind == 2);
 		if (i == 2) {
 			/* New tab: the one raised target in the bar. */
-			disc(cx, g.y + dp(26), dp(21), NV_ACCENT);
-			ic_plus(cx, g.y + dp(26), dp(10), NV_ON_ACCENT);
+			disc(cx, g.y + dp(23), dp(20), NV_ACCENT);
+			material_icon("add", cx - dp(9), g.y + dp(23) - dp(9),
+				      dp(18), NV_ON_ACCENT);
 			continue;
 		}
 		uint32_t col = active ? NV_ACCENT : NV_DIM;
-		uint32_t behind = active ? NV_ACCENT_SOFT : NV_PANEL;
-		int ph = dp(26);
-		int py = g.y + dp(5);
+		int ph = dp(24);
+		int py = g.y + dp(4);
 		if (active)
-			rrect(cx - dp(28), py, dp(56), ph, ph / 2, NV_ACCENT_SOFT);
+			rrect(cx - dp(27), py, dp(54), ph, ph / 2, NV_ACCENT_SOFT);
 		int icy = py + ph / 2;
-		if (i == 0) {
-			ic_home(cx, icy, dp(9), col, behind);
-		} else if (i == 1) {
-			ic_bookmark(cx, icy, dp(8), col, behind);
-		} else if (i == 3) {
-			ic_tabs(cx, icy, dp(7), col, behind);
-			if (ntabs > 1) {
-				char b[12];
-				snprintf(b, sizeof(b), "%d", ntabs);
-				disc(cx + dp(10), icy - dp(9), dp(8), NV_TEXT);
-				nv_text(cx + dp(10) - nv_textw(1, b) / 2,
-					icy - dp(9) - 8, 1, NV_PANEL, b);
-			}
-		} else {
-			ic_menu(cx, icy, dp(8), col);
+		material_icon(glyphs[i], cx - dp(9), icy - dp(9), dp(18), col);
+		if (i == 3 && ntabs > 1) {
+			char b[12];
+			snprintf(b, sizeof(b), "%d", ntabs);
+			int bw = nv_textw(1, b) + dp(8);
+			rrect(cx + dp(6), icy - dp(10), bw, dp(14), dp(7), NV_TEXT);
+			nv_text(cx + dp(6) + (bw - nv_textw(1, b)) / 2,
+				icy - dp(10) + dp(2), 1, NV_PANEL, b);
 		}
 		int tw = nv_textw(2, labels[i]);
-		nv_text(cx - tw / 2, g.y + dp(35), 2, col, labels[i]);
+		nv_text(cx - tw / 2, g.y + dp(32), 2, col, labels[i]);
 	}
 }
 
@@ -1399,16 +2049,16 @@ static void home_geo(struct home_geo *g)
 {
 	int t = sbh;
 	g->search_y = t + dp(8);
-	g->search_h = dp(48);
-	g->chips_y = g->search_y + g->search_h + dp(12);
-	g->chip_h = dp(34);
-	g->greet_y = g->chips_y + g->chip_h + dp(20);
-	g->grid_title_y = g->greet_y + 16 * 4 + dp(12) + dp(16);
+	g->search_h = dp(44);
+	g->chips_y = g->search_y + g->search_h + dp(10);
+	g->chip_h = dp(32);
+	g->greet_y = g->chips_y + g->chip_h + dp(16);
+	g->grid_title_y = g->greet_y + 16 * 4 + dp(10) + dp(12);
 	g->grid_y = g->grid_title_y + dp(28) + dp(4);
 	g->gap = dp(12);
 	g->tile = (W() - 2 * margin - 3 * g->gap) / 4;
 	g->icon = dp(56);
-	g->row_pitch = g->icon + dp(8) + dp(20) + dp(16);
+	g->row_pitch = g->icon + dp(8) + dp(20) + dp(12);
 	g->recent_title_y = g->grid_y + 2 * g->row_pitch + dp(16);
 	g->recent_y = g->recent_title_y + dp(28) + dp(4);
 	g->recent_row = dp(56);
@@ -1424,14 +2074,21 @@ static void sect_head(const char *label, int y, const char *action)
 
 /* Brand colour in a 56 dp squircle. The hue stays the site's own; only the
  * label under it takes a theme role, so the grid works in both themes. */
-static void draw_shortcut(int x, int y, int cell, const char *name, uint32_t col)
+static void draw_shortcut(int x, int y, int cell, const char *name, uint32_t col,
+			  const char *url)
 {
 	int ic = dp(56);
 	int ix = x + (cell - ic) / 2;
 	rrect(ix, y, ic, ic, dp(16), col);
-	char l[2] = { name[0], 0 };
-	if (l[0] >= 'a' && l[0] <= 'z') l[0] -= 32;
-	txtc(ix, y, ic, ic, 4, 0xffffff, l);
+	struct favicon *f = favicon_for_page(url);
+	if (f) {
+		int fs = dp(40);
+		favicon_draw(f, ix + (ic - fs) / 2, y + (ic - fs) / 2, fs);
+	} else {
+		char l[2] = { name[0], 0 };
+		if (l[0] >= 'a' && l[0] <= 'z') l[0] -= 32;
+		txtc(ix, y, ic, ic, 4, 0xffffff, l);
+	}
 	char nm[24];
 	trunc_txt(nm, sizeof(nm), name, cell - dp(4), 2);
 	txtc(x, y + ic + dp(8), cell, dp(20), 2, NV_DIM, nm);
@@ -1447,24 +2104,25 @@ static void draw_home_view(void)
 	 * gradient-ringed "ask AI" field, both of which opened the same
 	 * keyboard. */
 	int sh = g.search_h;
-	rrect(margin, g.search_y, w, sh, dp(12), NV_PANEL);
-	nv_rrect_outline(margin, g.search_y, w, sh, dp(12), 1, NV_BORDER);
-	ic_search(margin + dp(24), g.search_y + sh / 2, dp(6), dp(2), NV_FAINT,
-		  NV_PANEL);
-	nv_text(margin + dp(48), g.search_y + (sh - 48) / 2, 3, NV_FAINT,
+	rrect(margin, g.search_y, w, sh, sh / 2, NV_PANEL);
+	nv_rrect_outline(margin, g.search_y, w, sh, sh / 2, 1, NV_BORDER);
+	material_icon("search", margin + dp(14), g.search_y + (sh - dp(20)) / 2,
+		      dp(20), NV_DIM);
+	nv_text(margin + dp(44), g.search_y + (sh - 48) / 2, 3, NV_FAINT,
 		"Search or type a web address");
-	ic_mic(W() - margin - dp(26), g.search_y + sh / 2 - dp(2), dp(5), NV_FAINT);
+	material_icon("mic", W() - margin - dp(34), g.search_y + (sh - dp(20)) / 2,
+		      dp(20), NV_DIM);
 
 	/* Destinations as a segmented row: the same control the file manager
 	 * uses for its type filter, so the two apps share one pattern. */
 	static const char *chips[4] = { "Explore", "News", "Saved", "Tabs" };
 	int sw = (w - dp(4)) / 4;
-	rrect(margin, g.chips_y, w, g.chip_h, dp(10), NV_PANEL3);
+	rrect(margin, g.chips_y, w, g.chip_h, g.chip_h / 2, NV_PANEL3);
 	for (int i = 0; i < 4; i++) {
 		int cx = margin + dp(2) + i * sw;
 		if (i == 0)
-			rrect(cx, g.chips_y + dp(2), sw, g.chip_h - dp(4), dp(8),
-			      NV_PANEL);
+			rrect(cx, g.chips_y + dp(2), sw, g.chip_h - dp(4),
+			      (g.chip_h - dp(4)) / 2, NV_PANEL);
 		char l[16];
 		trunc_txt(l, sizeof(l), chips[i], sw - dp(8), 2);
 		txtc(cx, g.chips_y, sw, g.chip_h, 2,
@@ -1491,11 +2149,13 @@ static void draw_home_view(void)
 		int x = margin + col * (g.tile + g.gap);
 		int y = g.grid_y + row * g.row_pitch;
 		if (i < nbmarks && i < 7) {
-			draw_shortcut(x, y, g.tile, bmarks[i].name, bmarks[i].col);
+			draw_shortcut(x, y, g.tile, bmarks[i].name, bmarks[i].col,
+				      bmarks[i].url);
 		} else if (i == 7) {
 			int ix = x + (g.tile - g.icon) / 2;
 			rrect(ix, y, g.icon, g.icon, dp(16), NV_PANEL2);
-			ic_plus(ix + g.icon / 2, y + g.icon / 2, dp(9), NV_DIM);
+			material_icon("add", ix + (g.icon - dp(20)) / 2,
+				      y + (g.icon - dp(20)) / 2, dp(20), NV_DIM);
 			txtc(x, y + g.icon + dp(8), g.tile, dp(20), 2, NV_DIM,
 			     "More");
 		}
@@ -1517,8 +2177,12 @@ static void draw_home_view(void)
 		int ts = dp(36);
 		int ty = y + (g.recent_row - ts) / 2;
 		rrect(margin + dp(16), ty, ts, ts, dp(8), NV_PANEL2);
-		ic_tabs(margin + dp(16) + ts / 2, ty + ts / 2, dp(5), NV_FAINT,
-			NV_PANEL2);
+		struct favicon *fv = favicon_for_page(v->url);
+		if (fv)
+			favicon_draw(fv, margin + dp(20), ty + dp(4), ts - dp(8));
+		else
+			material_icon("history", margin + dp(16) + (ts - dp(18)) / 2,
+				      ty + (ts - dp(18)) / 2, dp(18), NV_DIM);
 		int lx = margin + dp(16) + ts + dp(16);
 		int rw = W() - margin - dp(16) - lx;
 		char ttl[96], host[96];
@@ -1540,65 +2204,13 @@ static void draw_home_view(void)
 
 /* ---------------- page and list views ---------------- */
 
-static void ic_chevron(int cx, int cy, int s, int t, uint32_t col, int dir)
-{
-	for (int i = 0; i <= s; i++) {
-		int x = cx + (dir > 0 ? i : -i);
-		nv_fill(x, cy - s + i, t, t, col);
-		nv_fill(x, cy + s - i, t, t, col);
-	}
-}
-
-static void ic_lock(int cx, int cy, int s, uint32_t col)
-{
-	int t = s / 3;
-	if (t < 2) t = 2;
-	nv_fill(cx - s + t, cy - s, t, s + t, col);        /* shackle arms */
-	nv_fill(cx + s - 2 * t, cy - s, t, s + t, col);
-	nv_fill(cx - s + t, cy - s, 2 * s - 2 * t, t, col); /* shackle top */
-	rrect(cx - s, cy, 2 * s + 1, 2 * s, s / 3, col);    /* body */
-}
-
-static void ic_reload(int cx, int cy, int r, int t, uint32_t col, uint32_t bg)
-{
-	disc(cx, cy, r, col);
-	disc(cx, cy, r - t, bg);
-	for (int i = 0; i < r; i++)                           /* gap */
-		nv_fill(cx + i, cy - r + i, t, t, bg);
-	nv_fill(cx + r - 3 * t, cy - r + t, 3 * t, t, col);   /* arrow tip */
-	nv_fill(cx + r - t, cy - r + t, t, 3 * t, col);
-}
-
-static void ic_dots(int cx, int cy, int r, uint32_t col)
-{
-	disc(cx, cy - 2 * r - 1, r, col);
-	disc(cx, cy, r, col);
-	disc(cx, cy + 2 * r + 1, r, col);
-}
-
-static void ic_close(int cx, int cy, int s, int t, uint32_t col)
-{
-	for (int i = -s; i <= s; i++) {
-		nv_fill(cx + i, cy + i, t, t, col);
-		nv_fill(cx + i, cy - i, t, t, col);
-	}
-}
-
-static void ic_clock(int cx, int cy, int r, int t, uint32_t col, uint32_t bg)
-{
-	disc(cx, cy, r, col);
-	disc(cx, cy, r - t, bg);
-	nv_fill(cx - t / 2, cy - r / 2, t, r / 2, col);
-	nv_fill(cx, cy - t / 2, r / 2, t, col);
-}
-
 /* Chrome-style toolbar: back, forward, address pill (lock + reload), tabs, menu */
 struct tb_geo {
 	int y, h, cy;
 	int pill_x, pill_w, pill_y, pill_h, rel_x;
 };
 
-#define TB_H 56
+#define TB_H 48
 static void tb_geo(struct tb_geo *g)
 {
 	g->y = sbh;
@@ -1606,31 +2218,72 @@ static void tb_geo(struct tb_geo *g)
 	g->cy = g->y + g->h / 2;
 	g->pill_x = dp(92);
 	g->pill_w = W() - 2 * dp(92);
-	g->pill_h = dp(40);
+	g->pill_h = dp(36);
 	g->pill_y = g->y + (g->h - g->pill_h) / 2;
 	g->rel_x = g->pill_x + g->pill_w - dp(24);
+}
+
+/* Chrome-style address: host in the primary ink, path muted. */
+static void draw_address(int x, int y, int maxw, const char *text)
+{
+	char tr[200];
+	trunc_txt(tr, sizeof(tr), text, maxw, 2);
+	const char *slash = strchr(tr, '/');
+	if (!slash || editing) {
+		nv_text(x, y, 2, editing ? NV_TEXT : NV_DIM, tr);
+		return;
+	}
+	int hostw = (int)(slash - tr);
+	char host[200];
+	memcpy(host, tr, (size_t)hostw);
+	host[hostw] = 0;
+	nv_text(x, y, 2, NV_TEXT, host);
+	nv_text(x + nv_textw(2, host), y, 2, NV_DIM, slash);
 }
 
 static void draw_title_bar(void)
 {
 	struct tb_geo g;
 	tb_geo(&g);
-	nv_fill(0, g.y, W(), g.h, NV_PANEL);
+	uint32_t tbar = NV_PANEL;
+	if (doc.theme_color[0] && strlen(doc.theme_color) == 7 &&
+	    doc.theme_color[0] == '#') {
+		char hx[8];
+		memcpy(hx, doc.theme_color + 1, 6);
+		hx[6] = 0;
+		uint32_t tc = (uint32_t)strtoul(hx, NULL, 16);
+		tbar = nv_mix(NV_PANEL, 0xff000000u | tc, 14);
+	}
+	nv_fill(0, g.y, W(), g.h, tbar);
 	nv_fill(0, g.y + g.h - dp(1), W(), dp(1), NV_DIVIDER);
 	struct tab *t = &tabs[cur_tab];
-	uint32_t dim = NV_FAINT;
-	ic_chevron(dp(24), g.cy, dp(7), dp(2), t->nb ? NV_TEXT : dim, -1);
-	ic_chevron(dp(68), g.cy, dp(7), dp(2), t->nf ? NV_TEXT : dim, 1);
+	material_icon("arrow_back", dp(14), g.cy - dp(10), dp(20),
+		      t->nb ? NV_TEXT : NV_FAINT);
+	material_icon("arrow_forward", dp(58), g.cy - dp(10), dp(20),
+		      t->nf ? NV_TEXT : NV_FAINT);
 
-	/* The address is a field, not a pill: 12 dp radius matches the search
-	 * field on the start page and the file manager's controls. */
-	rrect(g.pill_x, g.pill_y, g.pill_w, g.pill_h, dp(12), NV_PANEL2);
-	nv_rrect_outline(g.pill_x, g.pill_y, g.pill_w, g.pill_h, dp(12), 1,
+	int rr = g.pill_h / 2;
+	rrect(g.pill_x, g.pill_y, g.pill_w, g.pill_h, rr, NV_PANEL2);
+	nv_rrect_outline(g.pill_x, g.pill_y, g.pill_w, g.pill_h, rr, 1,
 			 editing ? NV_ACCENT : NV_BORDER);
 	int secure = !strncmp(cur_url, "https://", 8);
-	if (!editing)
-		ic_lock(g.pill_x + dp(18), g.pill_y + g.pill_h / 2, dp(5),
-			secure ? NV_DONE : NV_WARN);
+	int tx = g.pill_x + dp(34);
+	if (!editing) {
+		int iy = g.pill_y + (g.pill_h - dp(18)) / 2;
+		material_icon(secure ? "lock" : "public", g.pill_x + dp(10),
+			      iy, dp(18), secure ? NV_DONE : NV_WARN);
+		int ix = g.pill_x + dp(28);
+		struct favicon *fv = favicon_for_tab(t);
+		if (fv) {
+			favicon_draw(fv, ix, iy, dp(18));
+			ix += dp(22);
+			tx += dp(22);
+		}
+		if (t->incognito) {
+			material_icon("visibility_off", ix, iy, dp(18), NV_ACCENT);
+			tx += dp(22);
+		}
+	}
 	char shown[200];
 	if (editing) {
 		snprintf(shown, sizeof(shown), "%s_", url_edit);
@@ -1640,27 +2293,28 @@ static void draw_title_bar(void)
 		else if (!strncmp(u, "http://", 7)) u += 7;
 		snprintf(shown, sizeof(shown), "%s", u);
 	}
-	char tr[200];
-	trunc_txt(tr, sizeof(tr), shown, g.pill_w - dp(72), 2);
-	nv_text(g.pill_x + dp(36), g.pill_y + (g.pill_h - 32) / 2, 2,
-		editing ? NV_TEXT : NV_DIM, tr);
+	draw_address(tx, g.pill_y + (g.pill_h - 32) / 2,
+		     g.pill_w - (tx - g.pill_x) - dp(40), shown);
 	if (!editing)
-		ic_reload(g.rel_x, g.pill_y + g.pill_h / 2, dp(7), dp(2), NV_DIM,
-			  NV_PANEL2);
+		material_icon("refresh", g.rel_x - dp(9),
+			      g.pill_y + (g.pill_h - dp(18)) / 2, dp(18), NV_DIM);
 
 	int tabs_x = W() - dp(92);
-	ic_tabs(tabs_x + dp(16), g.cy, dp(7), NV_DIM, NV_PANEL);
+	material_icon("tabs", tabs_x + dp(2), g.cy - dp(10), dp(20), NV_DIM);
 	char cnt[8];
 	snprintf(cnt, sizeof(cnt), "%d", ntabs);
-	nv_text(tabs_x + dp(30), g.cy - dp(10), 2, NV_ACCENT, cnt);
-	ic_dots(W() - dp(24), g.cy, dp(3), NV_TEXT);
+	int cw = nv_textw(1, cnt) + dp(10);
+	rrect(tabs_x + dp(22), g.cy - dp(8), cw, dp(16), dp(8), NV_ACCENT_SOFT);
+	nv_text(tabs_x + dp(22) + (cw - nv_textw(1, cnt)) / 2, g.cy - dp(8) + dp(3),
+		1, NV_ACCENT, cnt);
+	material_icon("more_vert", W() - dp(34), g.cy - dp(10), dp(20), NV_TEXT);
 }
 
 static void draw_list_bar(void)
 {
 	nv_fill(0, sbh, W(), dp(56), NV_PANEL);
 	nv_fill(0, sbh + dp(56) - dp(1), W(), dp(1), NV_DIVIDER);
-	ic_chevron(dp(24), sbh + dp(28), dp(7), dp(2), NV_TEXT, -1);
+	material_icon("arrow_back", dp(10), sbh + dp(14), dp(20), NV_TEXT);
 	const char *t = list_kind == 0 ? "Bookmarks" :
 			list_kind == 1 ? "History" : "Tabs";
 	nv_text(margin + dp(28), sbh + (dp(56) - 64) / 2, 4, NV_TEXT, t);
@@ -1861,22 +2515,38 @@ static void draw_list_view(void)
 			snprintf(meta, sizeof(meta), "%s", hs ? hs + 3 : t->url);
 			if (!meta[0])
 				snprintf(meta, sizeof(meta), "New tab");
+			size_t ml = strlen(meta);
+			if (t->incognito)
+				snprintf(meta + ml, sizeof(meta) - ml, " · Ẩn danh");
+			else if (t->group > 0)
+				snprintf(meta + ml, sizeof(meta) - ml, " · Nhóm %d", t->group);
 		}
 
 		/* Tile first, glyph after: drawing the clock before its own
 		 * background painted it out entirely. */
 		rrect(tx, y + ty_off, tsz, tsz, dp(8), tcol);
-		if (list_kind == 0) {
+		const char *furl = list_kind == 0 ? bmarks[i].url :
+				   list_kind == 1 ? visits[nvisits - 1 - i].url :
+				   tabs[i].url;
+		struct favicon *fv = list_kind == 2 ? favicon_for_tab(&tabs[i]) :
+					     favicon_for_page(furl);
+		if (fv && list_kind != 1) {
+			favicon_draw(fv, tx + dp(4), y + ty_off + dp(4), tsz - dp(8));
+		} else if (list_kind == 0) {
 			char l[2] = { bmarks[i].name[0], 0 };
 			if (l[0] >= 'a' && l[0] <= 'z')
 				l[0] -= 32;
 			txtc(tx, y + ty_off, tsz, tsz, 3, ink, l);
 		} else if (list_kind == 1) {
-			ic_clock(tx + tsz / 2, y + ty_off + tsz / 2, dp(7), dp(2),
-				 ink, tcol);
+			if (fv)
+				favicon_draw(fv, tx + dp(4), y + ty_off + dp(4),
+					     tsz - dp(8));
+			else
+				material_icon("history", tx + (tsz - dp(18)) / 2,
+					      y + ty_off + (tsz - dp(18)) / 2, dp(18), ink);
 		} else {
-			ic_tabs(tx + tsz / 2, y + ty_off + tsz / 2, dp(6), ink,
-				tcol);
+			material_icon("tabs", tx + (tsz - dp(18)) / 2,
+				      y + ty_off + (tsz - dp(18)) / 2, dp(18), ink);
 		}
 
 		int ry = list_line_y(y, 3, 2);
@@ -1887,8 +2557,8 @@ static void draw_list_view(void)
 		nv_text(lx, ry + 16 * 3 + dp(4), 2, NV_FAINT, mm);
 
 		if (list_kind != 1)
-			ic_close(W() - margin - dp(24), y + rh / 2, dp(6), dp(2),
-				 NV_FAINT);
+			material_icon("close", W() - margin - dp(28),
+				      y + rh / 2 - dp(9), dp(18), NV_FAINT);
 
 		if (r + 1 < vis)
 			list_hairline(lx, y + rh - dp(1), lw);
@@ -1899,9 +2569,9 @@ static void draw_list_view(void)
 
 /* ---------------- overflow menu ---------------- */
 
-#define MENU_ROWS 8
+#define MENU_ROWS 9
 
-static int menu_rh(void) { return dp(48); }
+static int menu_rh(void) { return dp(44); }
 
 static int menu_y(void)
 {
@@ -1934,19 +2604,25 @@ static void draw_menu(void)
 		"Reload",
 		"Clear cache",
 		vpn,
+		"Copy URL",
 		"Exit",
 	};
+	static const char *icons[MENU_ROWS] = {
+		"add", "star", "bookmark", "history", "refresh", "delete",
+		"public", "copy", "close"
+	};
 	for (int i = 0; i < MENU_ROWS; i++) {
-		/* Row 7 is Exit (always danger); row 6 is the VPN toggle and
+		/* Row 8 is Exit (always danger); row 6 is the VPN toggle and
 		 * greys out when no proxy is configured. */
-		uint32_t col = i == 7 ? NV_DANGER : NV_TEXT;
+		uint32_t col = i == 8 ? NV_DANGER : NV_TEXT;
 		if (i == 6 && !proxy[0])
 			col = NV_FAINT;
 		int ly = y + dp(4) + i * rh;
-		/* 0.927 em ascender: centre the em box in the 48 dp row. */
-		nv_text(margin + dp(20), ly + (rh - 16 * 3) / 2, 3, col, labels[i]);
+		material_icon(icons[i], margin + dp(14), ly + (rh - dp(18)) / 2,
+			      dp(18), col);
+		nv_text(margin + dp(48), ly + (rh - 16 * 3) / 2, 3, col, labels[i]);
 		if (i < MENU_ROWS - 1)
-			nv_fill(margin + dp(20), ly + rh, w - dp(40), dp(1),
+			nv_fill(margin + dp(14), ly + rh, w - dp(28), dp(1),
 				NV_DIVIDER);
 	}
 }
@@ -1994,6 +2670,8 @@ static void draw(void)
 	}
 	if (menu_open)
 		draw_menu();
+	if (ctx_open)
+		draw_ctx();
 	draw_toast();
 	nv_present();
 }
@@ -2007,6 +2685,7 @@ static void url_begin(void)
 		 !strncmp(cur_url, "about:", 6) ? "" : cur_url);
 	url_len = (int)strlen(url_edit);
 	kb_page = 0;
+	kb_clip_open = 0;
 }
 
 static int list_count(void)
@@ -2024,6 +2703,7 @@ static void list_clamp(void)
 
 static void open_list(int kind)
 {
+	ctx_close();
 	tab_save();
 	if (view != V_LIST)
 		list_from = view;
@@ -2057,6 +2737,67 @@ static void tap(int x, int y)
 {
 	if (y < sbh)
 		return;   /* status bar */
+
+	if (ctx_open) {
+		int cx, cy, cw, ch;
+		ctx_geom(&cx, &cy, &cw, &ch);
+		int act = CX_NONE;
+		if (x >= cx && x < cx + cw && y >= cy && y < cy + ch) {
+			int mi = (y - cy - dp(6)) / dp(48);
+			if (mi >= 0 && mi < ctx_n)
+				act = ctx_action[mi];
+		}
+		char url[192], text[192];
+		snprintf(url, sizeof(url), "%s", ctx_link);
+		snprintf(text, sizeof(text), "%s", ctx_text);
+		int img = ctx_img;
+		if (act == CX_SAVE_IMG) {
+			ctx_img = img;
+			ctx_save_image();
+		} else if (act == CX_COPY_IMG) {
+			ctx_img = img;
+			ctx_copy_image();
+		} else {
+			ctx_close();
+			switch (act) {
+			case CX_LINK_BG:
+				tab_open_bg(url, 0, 0);
+				break;
+			case CX_LINK_GROUP:
+				tab_open_bg(url, 0, next_group++);
+				break;
+			case CX_LINK_SWITCH:
+				tab_new();
+				tabs[cur_tab].group = 0;
+				tabs[cur_tab].incognito = 0;
+				navigate(url, NAV_PUSH);
+				break;
+			case CX_LINK_INCOGNITO:
+				tab_new();
+				tabs[cur_tab].group = 0;
+				tabs[cur_tab].incognito = 1;
+				navigate(url, NAV_PUSH);
+				break;
+			case CX_COPY_LINK:
+				clipboard_set(url);
+				break;
+			case CX_COPY_TEXT:
+				clipboard_set(text);
+				break;
+			case CX_SEARCH_TEXT: {
+				char q[256], surl[320];
+				url_encode(text, q, sizeof(q));
+				snprintf(surl, sizeof(surl),
+					 "https://www.google.com/search?q=%s", q);
+				navigate(surl, NAV_PUSH);
+				break;
+			}
+			default:
+				break;
+			}
+		}
+		return;
+	}
 
 	if (menu_open) {
 		int rh = menu_rh(), my = menu_y() + dp(12);
@@ -2094,6 +2835,10 @@ static void tap(int x, int y)
 			vpn_toggle();
 			break;
 		case 7:
+			clipboard_set(cur_url);
+			menu_open = 0;
+			break;
+		case 8:
 			running = 0;
 			break;
 		}
@@ -2299,6 +3044,7 @@ static void shell_suspend(const char *dest)
 
 static void gesture(int kind)
 {
+	ctx_close();
 	if (view == V_LIST &&
 	    (kind == NV_GESTURE_SCROLL_UP || kind == NV_GESTURE_SCROLL_DOWN ||
 	     kind == NV_GESTURE_PAGE_NEXT || kind == NV_GESTURE_PAGE_PREV)) {
@@ -2517,8 +3263,38 @@ int main(void)
 			drag_v = 0;
 			tap(x, y);
 			draw();
+		} else if (ev == NV_EV_LONG) {
+			flinging = 0;
+			drag_y = -1;
+			drag_v = 0;
+			if (editing && view == V_PAGE) {
+				/* Android-style long press on the field = Paste. */
+				struct tb_geo tg;
+				tb_geo(&tg);
+				if (y >= tg.y && y < tg.y + tg.h) {
+					clipboard_paste_url();
+					draw();
+				}
+			} else if (view == V_PAGE && !menu_open) {
+				ctx_img = image_at(x, y);
+				link_at(x, y, ctx_link, sizeof(ctx_link));
+				if (ctx_img < 0 && !ctx_link[0])
+					word_at(x, y, ctx_text, sizeof(ctx_text));
+				else
+					ctx_text[0] = 0;
+				ctx_build();
+				if (ctx_n > 0) {
+					ctx_x = x;
+					ctx_y = y;
+					ctx_open = 1;
+					draw();
+				} else {
+					ctx_close();
+				}
+			}
 		} else if (ev == NV_EV_DRAG) {
 			flinging = 0;
+			ctx_close();
 			if (view == V_PAGE && !editing && !menu_open) {
 				int64_t t = now_ms();
 				if (drag_y >= 0) {

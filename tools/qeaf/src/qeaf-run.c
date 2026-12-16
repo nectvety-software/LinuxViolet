@@ -847,6 +847,11 @@ static void handle_events(struct input_ctx *ctx, int fd)
                 /* The status band belongs to the system, not the app. */
                 if (g_ty < nv_status_height())
                     g_swallow = 1;
+                /* The system keyboard overlay owns touches below its top. */
+                if (!g_swallow && qeaf_host_ime_touch(g_tx, g_ty)) {
+                    g_swallow = 1;
+                    ctx->dirty = 1;
+                }
                 if (!g_swallow) {
                     emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
                                to_canvas_y(g_ty), 1u);
@@ -975,10 +980,14 @@ static int run_app(const char *dir)
             rotated = 1;
         }
     }
+    /* Headless host preview has no system keyboard: qeaf_ime_request fails. */
+    qeaf_host_ime_set_ui(!headless);
 
-    const void *api = mod.abi_version >= 7
-                          ? (const void *)qeaf_host_api_v7()
-                          : (const void *)qeaf_host_api_v6();
+    const void *api = mod.abi_version >= 8
+                          ? (const void *)qeaf_host_api_v8()
+                          : mod.abi_version >= 7
+                                ? (const void *)qeaf_host_api_v7()
+                                : (const void *)qeaf_host_api_v6();
     void *handle = create((const qeaf_app_api_v2 *)api);
     if (handle == NULL) {
         fprintf(stderr, "qeaf-run: create() returned NULL\n");
@@ -1083,6 +1092,7 @@ static int run_app(const char *dir)
 
     if (stop != NULL) stop(handle);
     destroy(handle);
+    qeaf_host_ime_set_ui(0);
     qen_unload(&mod);
     if (!headless) {
         nv_ui_release();

@@ -12,14 +12,15 @@
 #include <dirent.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <math.h>
 
 #include "nova-ui.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
 
 #define MAX_IMG   512
-#define THUMB_SLOTS 18
-#define THUMB_PX   360
+#define THUMB_SLOTS 24
+#define THUMB_PX   400
 #define DBG_DIR "/opt/state/debug"
 
 static int ui_u;
@@ -29,7 +30,8 @@ static int running = 1;
 static int dp(int v) { return v * ui_u; }
 static int W(void) { return nv_fb()->w; }
 static int H(void) { return nv_fb()->h; }
-static int top_h(void) { return sbh + dp(52); }
+static int top_h(void) { return sbh + dp(68); }
+static int bottom_h(void) { return dp(64); }
 
 struct photo {
 	char path[512];
@@ -48,6 +50,11 @@ static int cur;
 static unsigned char *full_img;
 static int fw, fh;
 static int chrome = 1;
+static int tab;             /* 0 Photos, 1 Search, 2 Library */
+static unsigned char fav[MAX_IMG];
+static int viewer_info;
+static char toast_msg[160];
+static int64_t toast_until;
 
 struct thumb {
 	int idx;
@@ -242,6 +249,28 @@ static void load_full(int i)
 
 /* ---------------- drawing ---------------- */
 
+#define COLS 4
+#define IC_PHOTO_LIBRARY 0xE413
+#define IC_PHOTO 0xE410
+#define IC_SEARCH 0xE8B6
+#define IC_ADD 0xE145
+#define IC_COLLECTIONS 0xE3B6
+#define IC_CAMERA 0xE412
+#define IC_BACK 0xE5C4
+#define IC_ACCOUNT 0xE853
+#define IC_FAVORITE 0xE87D
+#define IC_FAVORITE_BORDER 0xE87E
+#define IC_SHARE 0xE80D
+#define IC_EDIT 0xE3C9
+#define IC_INFO 0xE88E
+#define IC_MORE 0xE5D4
+#define IC_IMAGE 0xE3F4
+#define IC_CHEVRON 0xE5CC
+#define IC_PEOPLE 0xE7FB
+#define IC_PLACE 0xE55F
+#define IC_LABEL 0xE892
+#define IC_HISTORY 0xE889
+
 static void circle(int cx, int cy, int r, uint32_t col)
 {
 	if (r < 1)
@@ -252,6 +281,24 @@ static void circle(int cx, int cy, int r, uint32_t col)
 			dx++;
 		nv_fill(cx - dx, cy + dy, 2 * dx + 1, 1, col);
 	}
+}
+
+static void mic(int cx, int cy, int size, uint32_t cp, uint32_t col)
+{
+	nv_icon(cx, cy, size, col, cp);
+}
+
+static int64_t now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void toast(const char *msg)
+{
+	snprintf(toast_msg, sizeof(toast_msg), "%s", msg);
+	toast_until = now_ms() + 2200;
 }
 
 static void draw_rgb_rect(int x, int y, int w, int h,
@@ -296,6 +343,78 @@ static void draw_rgb_rect(int x, int y, int w, int h,
 	}
 }
 
+static int corner_inset(int dy, int h, int rad)
+{
+	if (rad <= 0 || dy < 0 || dy >= h)
+		return 0;
+	int cy;
+	if (dy < rad)
+		cy = rad - dy;
+	else if (dy >= h - rad)
+		cy = dy - (h - rad) + 1;
+	else
+		return 0;
+	if (cy < 0)
+		cy = 0;
+	if (cy > rad)
+		cy = rad;
+	return rad - (int)sqrt((double)(rad * rad - cy * cy));
+}
+
+/* Center-cropped square thumbnail with rounded corners, clipped vertically
+ * to the scrolling grid area. */
+static void draw_rgb_cover(int x, int y, int w, int h,
+			   const unsigned char *rgb, int sw, int sh,
+			   int rad, int clip_y0, int clip_y1)
+{
+	if (!rgb || w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
+		return;
+	const struct nv_fb *fb = nv_fb();
+	double scale = (double)w / sw > (double)h / sh ? (double)w / sw
+							: (double)h / sh;
+	int cw = (int)(w / scale);
+	int ch = (int)(h / scale);
+	if (cw < 1) cw = 1;
+	if (ch < 1) ch = 1;
+	int ox = (sw - cw) / 2;
+	int oy = (sh - ch) / 2;
+	for (int dy = 0; dy < h; dy++) {
+		int yy = y + dy;
+		if (yy < clip_y0 || yy >= clip_y1 || yy < 0 || yy >= fb->h)
+			continue;
+		int ins = corner_inset(dy, h, rad);
+		int sy = oy + (int)((long)dy * ch / h);
+		if (sy < 0) sy = 0;
+		if (sy >= sh) sy = sh - 1;
+		const unsigned char *s = rgb + (size_t)sy * sw * 3;
+		if (fb->rgb565) {
+			uint16_t *row = (uint16_t *)(fb->mem +
+				(size_t)yy * fb->stride);
+			for (int dx = ins; dx < w - ins; dx++) {
+				int xx = x + dx;
+				if (xx < 0 || xx >= fb->w)
+					continue;
+				int sx = ox + (int)((long)dx * cw / w);
+				const unsigned char *p = s + (size_t)sx * 3;
+				row[xx] = (uint16_t)(((p[0] >> 3) << 11) |
+						   ((p[1] >> 2) << 5) | (p[2] >> 3));
+			}
+		} else {
+			uint32_t *row = (uint32_t *)(fb->mem +
+				(size_t)yy * fb->stride);
+			for (int dx = ins; dx < w - ins; dx++) {
+				int xx = x + dx;
+				if (xx < 0 || xx >= fb->w)
+					continue;
+				int sx = ox + (int)((long)dx * cw / w);
+				const unsigned char *p = s + (size_t)sx * 3;
+				row[xx] = ((uint32_t)p[0] << 16) |
+					 ((uint32_t)p[1] << 8) | p[2];
+			}
+		}
+	}
+}
+
 static const char *trunc_text(const char *s, int maxw, int scale)
 {
 	static char out[256];
@@ -305,113 +424,318 @@ static const char *trunc_text(const char *s, int maxw, int scale)
 	return out;
 }
 
-static void fmt_date(time_t t, char *out, int n)
+static int same_day(time_t a, time_t b)
+{
+	struct tm ta, tb;
+	localtime_r(&a, &ta);
+	localtime_r(&b, &tb);
+	return ta.tm_year == tb.tm_year && ta.tm_yday == tb.tm_yday;
+}
+
+static void date_label(time_t t, char *out, int n)
+{
+	time_t now = time(NULL);
+	if (same_day(t, now)) {
+		snprintf(out, n, "Hôm nay");
+		return;
+	}
+	if (same_day(t, now - 86400)) {
+		snprintf(out, n, "Hôm qua");
+		return;
+	}
+	struct tm tm;
+	localtime_r(&t, &tm);
+	snprintf(out, n, "%d thg %d, %d", tm.tm_mday, tm.tm_mon + 1,
+		 tm.tm_year + 1900);
+}
+
+static void date_full(time_t t, char *out, int n)
 {
 	struct tm tm;
 	localtime_r(&t, &tm);
-	snprintf(out, n, "%02d/%02d/%04d %02d:%02d",
-		 tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900,
-		 tm.tm_hour, tm.tm_min);
+	snprintf(out, n, "%d thg %d, %d · %02d:%02d", tm.tm_mday,
+		 tm.tm_mon + 1, tm.tm_year + 1900, tm.tm_hour, tm.tm_min);
 }
 
-static void draw_top(const char *title, const char *sub)
+static int grid_gap(void) { return dp(2); }
+static int grid_cell(void)
+{
+	int g = grid_gap();
+	return (W() - 5 * g) / COLS;
+}
+
+static int grid_total_h(void)
+{
+	int y = 0, i = 0;
+	int cell = grid_cell(), gap = grid_gap();
+	while (i < nphoto) {
+		int j = i + 1;
+		while (j < nphoto && same_day(photos[i].mtime, photos[j].mtime))
+			j++;
+		y += dp(38);
+		int rows = (j - i + COLS - 1) / COLS;
+		y += rows * (cell + gap);
+		i = j;
+	}
+	return y + dp(8);
+}
+
+static int grid_max_scroll(void)
+{
+	int gh = H() - top_h() - bottom_h();
+	int maxs = grid_total_h() - gh;
+	return maxs > 0 ? maxs : 0;
+}
+
+static void draw_header(const char *title)
 {
 	nv_fill(0, 0, W(), top_h(), NV_BG);
-	nv_fill(0, top_h() - dp(1), W(), dp(1), NV_DIVIDER);
 	struct nv_status_info si;
 	nv_status_collect(&si);
 	nv_status_bar(&si, NV_TEXT, NV_DIM);
-	int bd = dp(40);
-	int bx = margin, by = sbh + dp(6);
-	nv_rrect(bx, by, bd, bd, bd / 2, NV_PANEL2);
-	nv_text(bx + dp(11), by + dp(4), 3, NV_TEXT, "<");
-	int tx = bx + bd + dp(12);
-	nv_text(tx, sbh + dp(2), 2, NV_TEXT, title);
-	if (sub)
-		nv_text(tx, sbh + dp(30), 1, NV_DIM, sub);
+	nv_text(margin, sbh + dp(10), 5, NV_TEXT, title);
+	int iy = sbh + dp(30);
+	mic(W() - margin - dp(74), iy, dp(34), IC_SEARCH, NV_DIM);
+	mic(W() - margin - dp(24), iy, dp(34), IC_ACCOUNT, NV_DIM);
+}
+
+static void draw_bottom(void)
+{
+	int by = H() - bottom_h();
+	nv_fill(0, by, W(), bottom_h(), NV_BG);
+	nv_fill(0, by, W(), 1, NV_DIVIDER);
+	static const unsigned cp[4] = {
+		IC_PHOTO_LIBRARY, IC_SEARCH, IC_ADD, IC_COLLECTIONS
+	};
+	static const char *labels[4] = { "Ảnh", "Tìm kiếm", "", "Thư viện" };
+	for (int i = 0; i < 4; i++) {
+		int cx = W() / 8 + i * (W() / 4);
+		if (i == 2) {
+			circle(cx, by + dp(32), dp(22), NV_ACCENT);
+			mic(cx, by + dp(32), dp(32), IC_ADD, NV_ON_ACCENT);
+			continue;
+		}
+		int active = (tab == 0 && i == 0) || (tab == 1 && i == 1) ||
+			     (tab == 2 && i == 3);
+		uint32_t col = active ? NV_ACCENT : NV_DIM;
+		mic(cx, by + dp(24), dp(32), cp[i], col);
+		int lw = nv_textw(2, labels[i]);
+		nv_text(cx - lw / 2, by + dp(42), 2, col, labels[i]);
+	}
+}
+
+static void draw_toast(void)
+{
+	if (!toast_msg[0] || now_ms() > toast_until)
+		return;
+	int tw = nv_textw(2, toast_msg);
+	int bw = tw + dp(28);
+	if (bw > W() - dp(24))
+		bw = W() - dp(24);
+	int bh = dp(38);
+	int x = (W() - bw) / 2;
+	int y = viewer ? H() - dp(100) : H() - bottom_h() - dp(52);
+	uint32_t bgc = nv_mix(NV_TEXT, NV_BG, 72);
+	nv_rrect(x, y, bw, bh, bh / 2, bgc);
+	nv_text(x + dp(14), y + (bh - 16 * 2) / 2, 2, NV_BG,
+		trunc_text(toast_msg, bw - dp(28), 2));
 }
 
 static void draw_grid(void)
 {
 	nv_fill(0, 0, W(), H(), NV_BG);
-	char sub[64];
-	if (nphoto)
-		snprintf(sub, sizeof(sub), "%d mục · mới nhất trước", nphoto);
-	else
-		snprintf(sub, sizeof(sub), "Chưa có ảnh");
-	draw_top("Gallery", sub);
+	draw_header("Ảnh");
+	int gy = top_h();
+	int gh = H() - top_h() - bottom_h();
+	int cell = grid_cell(), gap = grid_gap();
+	int maxs = grid_max_scroll();
+	if (grid_scroll > maxs) grid_scroll = maxs;
+	if (grid_scroll < 0) grid_scroll = 0;
 
-	int gy = top_h() + dp(4);
-	int gh = H() - gy - dp(8);
-	int gap = dp(6);
-	int cell = (W() - 2 * margin - 2 * gap) / 3;
-	int ch = cell + dp(8);
-	int rows = (nphoto + 2) / 3;
-	int maxs = rows * ch - gh;
-	if (maxs < 0)
-		maxs = 0;
-	if (grid_scroll > maxs)
-		grid_scroll = maxs;
-	if (grid_scroll < 0)
-		grid_scroll = 0;
-
-	int first_row = grid_scroll / ch;
-	int tw = 0, th = 0;
-	for (int i = first_row * 3; i < nphoto; i++) {
-		int r = i / 3, c = i % 3;
-		int x = margin + c * (cell + gap);
-		int y = gy + r * ch - grid_scroll;
-		if (y >= gy + gh)
-			break;
-		if (y + ch <= gy)
-			continue;
-		unsigned char *t = thumb_for(i, &tw, &th);
-		if (t && tw > 0 && th > 0) {
-			int dw = cell, dh = cell;
-			if (tw >= th)
-				dh = th * cell / tw;
-			else
-				dw = tw * cell / th;
-			if (dh < 1)
-				dh = 1;
-			if (dw < 1)
-				dw = 1;
-			int ox = x + (cell - dw) / 2;
-			int oy = y + (cell - dh) / 2;
-			nv_rrect(x, y, cell, cell, dp(6), NV_PANEL2);
-			draw_rgb_rect(ox, oy, dw, dh, t, tw, th,
-				      x, y, x + cell, y + cell);
-		} else {
-			nv_rrect(x, y, cell, cell, dp(6), NV_PANEL2);
-			circle(x + cell / 2, y + cell / 2, cell / 6, NV_BORDER);
+	int y = gy - grid_scroll;
+	int i = 0;
+	while (i < nphoto) {
+		int j = i + 1;
+		while (j < nphoto && same_day(photos[i].mtime, photos[j].mtime))
+			j++;
+		int hh = dp(38);
+		if (y >= gy && y < gy + gh) {
+			char lbl[64];
+			date_label(photos[i].mtime, lbl, sizeof(lbl));
+			nv_text(margin, y + dp(7), 3, NV_TEXT, lbl);
 		}
-		char idxs[24];
-		snprintf(idxs, sizeof(idxs), "%d", i + 1);
-		nv_text(x + dp(3), y + cell - dp(18), 1, 0xffffff, idxs);
+		y += hh;
+		int k = i;
+		while (k < j) {
+			if (y < gy + gh && y + cell > gy) {
+				for (int c = 0; c < COLS && k + c < j; c++) {
+					int x = gap + c * (cell + gap);
+					int tw = 0, th = 0;
+					unsigned char *t = thumb_for(k + c, &tw, &th);
+					if (t && tw > 0 && th > 0) {
+						draw_rgb_cover(x, y, cell, cell, t,
+							       tw, th, dp(8), gy, gy + gh);
+					} else {
+						nv_rrect(x, y, cell, cell, dp(8), NV_PANEL2);
+						mic(x + cell / 2, y + cell / 2,
+						    dp(30), IC_IMAGE, NV_DIM);
+					}
+				}
+			}
+			y += cell + gap;
+			k += COLS;
+		}
+		i = j;
 	}
 	if (!nphoto) {
-		nv_text_center(H() / 2 - dp(20), 2, NV_DIM,
-			       "Chưa có ảnh trong DCIM");
-		nv_text_center(H() / 2 + dp(12), 1, NV_FAINT,
+		mic(W() / 2, gy + dp(130), dp(70), IC_PHOTO_LIBRARY, NV_FAINT);
+		nv_text_center(gy + dp(190), 3, NV_TEXT, "Chưa có ảnh");
+		nv_text_center(gy + dp(228), 2, NV_DIM,
 			       "Ảnh chụp từ Camera và ảnh chụp màn hình");
 	}
-	if (maxs > 0) {
-		int sb_h = gh * gh / (rows * ch);
-		if (sb_h < dp(30))
-			sb_h = dp(30);
-		int sb_y = gy + grid_scroll * (gh - sb_h) / maxs;
-		nv_rrect(W() - dp(5), sb_y, dp(3), sb_h, dp(2), NV_BORDER);
+	draw_bottom();
+}
+
+static int count_screenshots(void)
+{
+	int n = 0;
+	for (int i = 0; i < nphoto; i++)
+		if (strstr(photos[i].path, "Screenshot") ||
+		    strstr(photos[i].path, "screenshot"))
+			n++;
+	return n;
+}
+
+static int count_camera(void)
+{
+	int n = 0;
+	for (int i = 0; i < nphoto; i++)
+		if (strstr(photos[i].path, "/DCIM"))
+			n++;
+	return n;
+}
+
+static void draw_search_tab(void)
+{
+	nv_fill(0, 0, W(), H(), NV_BG);
+	draw_header("Tìm kiếm");
+	int y = top_h() + dp(2);
+	int sx = margin, sy = y, sw = W() - 2 * margin, sh = dp(52);
+	nv_rrect(sx, sy, sw, sh, sh / 2, NV_PANEL2);
+	mic(sx + dp(24), sy + sh / 2, dp(30), IC_SEARCH, NV_DIM);
+	nv_text(sx + dp(54), sy + (sh - 16 * 3) / 2, 3, NV_DIM,
+		"Tìm ảnh của bạn");
+	y += sh + dp(18);
+
+	const char *chips[] = { "Mọi ảnh", "Ảnh chụp màn hình", "Máy ảnh" };
+	int x = margin;
+	for (int i = 0; i < 3; i++) {
+		int cw = nv_textw(2, chips[i]) + dp(30);
+		if (x + cw > W() - margin)
+			break;
+		nv_rrect(x, y, cw, dp(38), dp(19),
+			 i == 0 ? NV_ACCENT_SOFT : NV_PANEL);
+		nv_text(x + dp(15), y + (dp(38) - 32) / 2, 2,
+			i == 0 ? NV_ACCENT : NV_TEXT, chips[i]);
+		x += cw + dp(10);
 	}
+	y += dp(38) + dp(26);
+
+	nv_text(margin, y, 3, NV_TEXT, "Khám phá");
+	y += dp(44);
+	static const unsigned icp[3] = { IC_PEOPLE, IC_PLACE, IC_LABEL };
+	static const char *titles[3] = {
+		"Mọi người & thú cưng", "Địa điểm", "Chủ đề"
+	};
+	static const char *subs[3] = {
+		"Tìm ảnh theo khuôn mặt", "Tìm ảnh theo nơi chụp",
+		"Phân loại theo nội dung"
+	};
+	for (int i = 0; i < 3; i++) {
+		int h = dp(76);
+		nv_rrect(margin, y, W() - 2 * margin, h, dp(18), NV_PANEL);
+		circle(margin + dp(36), y + h / 2, dp(24), NV_PANEL2);
+		mic(margin + dp(36), y + h / 2, dp(28), icp[i], NV_ACCENT);
+		nv_text(margin + dp(76), y + dp(12), 3, NV_TEXT, titles[i]);
+		nv_text(margin + dp(76), y + dp(44), 2, NV_DIM, subs[i]);
+		mic(W() - margin - dp(24), y + h / 2, dp(24), IC_CHEVRON, NV_DIM);
+		y += h + dp(10);
+	}
+	draw_bottom();
+}
+
+static void draw_library_tab(void)
+{
+	nv_fill(0, 0, W(), H(), NV_BG);
+	draw_header("Thư viện");
+	int y = top_h() + dp(4);
+	int w = W() - 2 * margin;
+
+	/* Photos card */
+	int h = dp(86);
+	nv_rrect(margin, y, w, h, dp(18), NV_PANEL);
+	circle(margin + dp(40), y + h / 2, dp(28), NV_ACCENT_SOFT);
+	mic(margin + dp(40), y + h / 2, dp(30), IC_PHOTO_LIBRARY, NV_ACCENT);
+	nv_text(margin + dp(84), y + dp(14), 3, NV_TEXT, "Ảnh");
+	char sub[64];
+	snprintf(sub, sizeof(sub), "%d mục", nphoto);
+	nv_text(margin + dp(84), y + dp(48), 2, NV_DIM, sub);
+	mic(W() - margin - dp(28), y + h / 2, dp(26), IC_CHEVRON, NV_DIM);
+	y += h + dp(20);
+
+	nv_text(margin, y, 3, NV_TEXT, "Album");
+	y += dp(44);
+	int shots = count_screenshots();
+	int cams = count_camera();
+	const char *names[2] = { "Ảnh chụp màn hình", "Máy ảnh" };
+	int counts[2] = { shots, cams > shots ? cams - shots : cams };
+	static const unsigned aicp[2] = { IC_PHOTO, IC_CAMERA };
+	for (int i = 0; i < 2; i++) {
+		int rh = dp(74);
+		nv_rrect(margin, y, w, rh, dp(16), NV_PANEL);
+		circle(margin + dp(36), y + rh / 2, dp(22), NV_PANEL2);
+		mic(margin + dp(36), y + rh / 2, dp(26), aicp[i], NV_DIM);
+		nv_text(margin + dp(72), y + dp(10), 3, NV_TEXT, names[i]);
+		char cbuf[48];
+		snprintf(cbuf, sizeof(cbuf), "%d ảnh", counts[i]);
+		nv_text(margin + dp(72), y + dp(42), 2, NV_DIM, cbuf);
+		mic(W() - margin - dp(24), y + rh / 2, dp(24), IC_CHEVRON, NV_DIM);
+		y += rh + dp(10);
+	}
+	draw_bottom();
+}
+
+static void draw_info_panel(void)
+{
+	if (!viewer_info || cur < 0 || cur >= nphoto)
+		return;
+	int w = W() - 2 * margin;
+	int h = dp(180);
+	int x = margin;
+	int y = H() - dp(78) - dp(18) - h;
+	nv_rrect(x, y, w, h, dp(18), NV_PANEL);
+	nv_text(x + dp(20), y + dp(16), 3, NV_TEXT,
+		trunc_text(photos[cur].name, w - dp(40), 3));
+	char line[128];
+	snprintf(line, sizeof(line), "%dx%d  ·  %.2f MB", fw, fh,
+		 (double)photos[cur].size / 1e6);
+	nv_text(x + dp(20), y + dp(56), 2, NV_DIM, line);
+	char df[96];
+	date_full(photos[cur].mtime, df, sizeof(df));
+	nv_text(x + dp(20), y + dp(86), 2, NV_DIM, df);
+	nv_text(x + dp(20), y + dp(116), 2, NV_DIM,
+		trunc_text(photos[cur].path, w - dp(40), 2));
+	nv_text(x + dp(20), y + dp(146), 2, NV_ACCENT, "Thông tin ảnh");
 }
 
 static void draw_viewer(void)
 {
 	nv_fill(0, 0, W(), H(), 0x000000);
 	if (full_img && cur >= 0 && cur < nphoto) {
-		int dw = W(), dh = W() * fh / fw;
+		int dw = W(), dh = W() * fh / (fw ? fw : 1);
 		if (dh > H()) {
 			dh = H();
-			dw = H() * fw / fh;
+			dw = H() * fw / (fh ? fh : 1);
 		}
 		int ox = (W() - dw) / 2;
 		int oy = (H() - dh) / 2;
@@ -422,40 +746,52 @@ static void draw_viewer(void)
 	if (!chrome)
 		return;
 
-	nv_fill(0, 0, W(), top_h(), 0x0f1317);
-	nv_fill(0, top_h() - dp(1), W(), dp(1), NV_DIVIDER);
-	int bd = dp(40);
-	int bx = margin, by = sbh + dp(6);
-	nv_rrect(bx, by, bd, bd, bd / 2, NV_PANEL2);
-	nv_text(bx + dp(11), by + dp(4), 3, NV_TEXT, "<");
+	int topb = sbh + dp(64);
+	nv_fill(0, 0, W(), topb, 0x080808);
+	struct nv_status_info si;
+	nv_status_collect(&si);
+	nv_status_bar(&si, 0xFFFFFF, 0xB8B8BC);
+	mic(margin + dp(8), sbh + dp(30), dp(34), IC_BACK, 0xFFFFFF);
 	if (cur >= 0 && cur < nphoto) {
-		nv_text(bx + bd + dp(12), sbh + dp(2), 1, NV_TEXT,
-			trunc_text(photos[cur].name, W() - 2 * margin -
-				   bd - dp(120), 1));
-		char meta[96];
-		char hz[32];
-		if (photos[cur].size >= 1000000)
-			snprintf(hz, sizeof(hz), "%.1f MB",
-				 (double)photos[cur].size / 1e6);
-		else
-			snprintf(hz, sizeof(hz), "%.1f KB",
-				 (double)photos[cur].size / 1e3);
-		snprintf(meta, sizeof(meta), "%d/%d · %dx%d · %s", cur + 1,
-			 nphoto, fw, fh, hz);
-		nv_text(bx + bd + dp(12), sbh + dp(26), 1, NV_DIM, meta);
+		char d[64];
+		date_full(photos[cur].mtime, d, sizeof(d));
+		int dw = nv_textw(2, d);
+		nv_text((W() - dw) / 2, sbh + dp(8), 2, 0xFFFFFF, d);
+		int namew = W() - 2 * margin - dp(150);
+		mic(W() - margin - dp(76), sbh + dp(30), dp(32),
+		    fav[cur] ? IC_FAVORITE : IC_FAVORITE_BORDER,
+		    fav[cur] ? 0xFF6B6B : 0xFFFFFF);
+		mic(W() - margin - dp(24), sbh + dp(30), dp(32),
+		    IC_MORE, 0xFFFFFF);
+		int nw = nv_textw(2, photos[cur].name);
+		int nx = (W() - nw) / 2;
+		if (nx < margin + dp(48))
+			nx = margin + dp(48);
+		nv_text(nx, sbh + dp(34), 2, 0xC8C8CE,
+			trunc_text(photos[cur].name, namew, 2));
 	}
-	/* bottom hint */
-	int hy = H() - dp(44);
-	nv_fill(0, hy, W(), dp(44), 0x1a1f26);
-	char hint[128];
-	char d[40];
-	if (cur >= 0 && cur < nphoto) {
-		fmt_date(photos[cur].mtime, d, sizeof(d));
-		snprintf(hint, sizeof(hint), "%s · vuốt để chuyển ảnh", d);
-	} else {
-		snprintf(hint, sizeof(hint), "vuốt để chuyển ảnh");
+
+	int by = H() - dp(78);
+	nv_fill(0, by, W(), dp(78), 0x080808);
+	static const unsigned cp[4] = {
+		IC_SHARE, IC_EDIT, IC_FAVORITE, IC_INFO
+	};
+	static const char *labels[4] = {
+		"Chia sẻ", "Sửa", "Yêu thích", "Thông tin"
+	};
+	for (int i = 0; i < 4; i++) {
+		int cx = W() / 8 + i * (W() / 4);
+		int isfav = i == 2 && cur >= 0 && cur < nphoto && fav[cur];
+		int isinfo = i == 3 && viewer_info;
+		uint32_t col = isfav ? 0xFF6B6B : (isinfo ? NV_ACCENT : 0xFFFFFF);
+		unsigned c = i == 2 && cur >= 0 && cur < nphoto && fav[cur]
+				     ? IC_FAVORITE
+				     : cp[i];
+		mic(cx, by + dp(26), dp(30), c, col);
+		int lw = nv_textw(2, labels[i]);
+		nv_text(cx - lw / 2, by + dp(50), 2, col, labels[i]);
 	}
-	nv_text_center(hy + dp(13), 1, 0xcfd8df, hint);
+	draw_info_panel();
 }
 
 static void debug_frame(void)
@@ -500,19 +836,22 @@ static void draw(void)
 {
 	if (viewer)
 		draw_viewer();
+	else if (tab == 1)
+		draw_search_tab();
+	else if (tab == 2)
+		draw_library_tab();
 	else
 		draw_grid();
+	draw_toast();
 	nv_present();
 	debug_frame();
 }
 
 /* ---------------- input ---------------- */
 
-static int in_top_back(int x, int y)
+static int in_rect(int x, int y, int rx, int ry, int rw, int rh)
 {
-	int bd = dp(40);
-	return y >= sbh && y < sbh + bd + dp(12) && x >= margin &&
-	       x < margin + bd + dp(4);
+	return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 }
 
 static void open_viewer(int i)
@@ -521,6 +860,7 @@ static void open_viewer(int i)
 		return;
 	cur = i;
 	chrome = 1;
+	viewer_info = 0;
 	load_full(cur);
 	viewer = 1;
 }
@@ -538,43 +878,148 @@ static void viewer_step(int delta)
 		return;
 	cur = i;
 	chrome = 1;
+	viewer_info = 0;
 	load_full(cur);
+}
+
+static void viewer_tap(int x, int y)
+{
+	int topb = sbh + dp(64);
+	int by = H() - dp(78);
+	if (!chrome) {
+		chrome = 1;
+		return;
+	}
+	if (y < topb) {
+		if (x < margin + dp(52)) {
+			viewer = 0;
+			viewer_info = 0;
+			return;
+		}
+		if (x > W() - margin - dp(100) && x < W() - margin - dp(50)) {
+			if (cur >= 0 && cur < nphoto) {
+				fav[cur] = !fav[cur];
+				toast(fav[cur] ? "Đã thêm vào yêu thích"
+					       : "Đã bỏ yêu thích");
+			}
+			return;
+		}
+		if (x >= W() - margin - dp(48)) {
+			viewer_info = !viewer_info;
+			return;
+		}
+		return;
+	}
+	if (y >= by) {
+		int slot = x / (W() / 4);
+		if (slot < 0) slot = 0;
+		if (slot > 3) slot = 3;
+		if (slot == 0) {
+			toast("Chưa hỗ trợ chia sẻ");
+		} else if (slot == 1) {
+			toast("Chưa hỗ trợ chỉnh sửa");
+		} else if (slot == 2) {
+			if (cur >= 0 && cur < nphoto) {
+				fav[cur] = !fav[cur];
+				toast(fav[cur] ? "Đã thêm vào yêu thích"
+					       : "Đã bỏ yêu thích");
+			}
+		} else {
+			viewer_info = !viewer_info;
+		}
+		return;
+	}
+	if (viewer_info) {
+		viewer_info = 0;
+		return;
+	}
+	chrome = !chrome;
 }
 
 static void tap(int x, int y)
 {
 	if (viewer) {
-		if (in_top_back(x, y)) {
-			viewer = 0;
+		viewer_tap(x, y);
+		return;
+	}
+	if (y >= H() - bottom_h()) {
+		int slot = x / (W() / 4);
+		if (slot < 0) slot = 0;
+		if (slot > 3) slot = 3;
+		if (slot == 0)
+			tab = 0;
+		else if (slot == 1)
+			tab = 1;
+		else if (slot == 2)
+			toast("Chưa hỗ trợ thêm ảnh");
+		else
+			tab = 2;
+		return;
+	}
+	if (y < top_h()) {
+		if (x > W() - margin - dp(100) && x < W() - margin - dp(48)) {
+			tab = 1;
 			return;
 		}
-		chrome = !chrome;
 		return;
 	}
-	if (in_top_back(x, y)) {
-		running = 0;
+	if (tab == 1) {
+		if (y < top_h() + dp(60))
+			toast("Tìm kiếm theo tên đang phát triển");
+		else
+			toast("Tìm kiếm đang phát triển");
 		return;
 	}
-	int gy = top_h() + dp(4);
-	if (y < gy)
+	if (tab == 2) {
+		if (y < top_h() + dp(100))
+			tab = 0;
+		else
+			toast("Album đang phát triển");
 		return;
-	int gap = dp(6);
-	int cell = (W() - 2 * margin - 2 * gap) / 3;
-	int ch = cell + dp(8);
-	int r = (y - gy + grid_scroll) / ch;
-	int col = (x - margin) / (cell + gap);
-	if (col > 2 || x < margin)
+	}
+
+	int gy = top_h();
+	int cell = grid_cell(), gap = grid_gap();
+	if (x < gap || y < gy || y >= H() - bottom_h())
 		return;
-	int i = r * 3 + col;
-	if (i >= 0 && i < nphoto)
-		open_viewer(i);
+	int sy = y - gy + grid_scroll;
+	int yrel = 0, i = 0;
+	while (i < nphoto) {
+		int j = i + 1;
+		while (j < nphoto && same_day(photos[i].mtime, photos[j].mtime))
+			j++;
+		if (sy < yrel + dp(38))
+			return;
+		yrel += dp(38);
+		int k = i;
+		while (k < j) {
+			if (sy < yrel + cell) {
+				int col = (x - gap) / (cell + gap);
+				if (col >= 0 && col < COLS && k + col < j)
+					open_viewer(k + col);
+				return;
+			}
+			yrel += cell + gap;
+			k += COLS;
+		}
+		i = j;
+	}
 }
 
 static void gesture(int kind)
 {
 	switch (kind) {
-	case NV_GESTURE_HOME:
 	case NV_GESTURE_BACK:
+		if (viewer) {
+			viewer = 0;
+			viewer_info = 0;
+		} else if (tab != 0) {
+			tab = 0;
+		} else {
+			running = 0;
+		}
+		break;
+	case NV_GESTURE_HOME:
 		running = 0;
 		break;
 	case NV_GESTURE_RECENTS: {
@@ -595,13 +1040,10 @@ static void gesture(int kind)
 			viewer_step(-1);
 		break;
 	case NV_GESTURE_SCROLL_UP:
-		if (!viewer) {
-			int gh = H() - top_h() - dp(12);
-			int gap = dp(6);
-			int cell = (W() - 2 * margin - 2 * gap) / 3;
-			int ch = cell + dp(8);
-			int maxs = ((nphoto + 2) / 3) * ch - gh;
+		if (!viewer && tab == 0) {
+			int gh = H() - top_h() - bottom_h();
 			grid_scroll += gh / 2;
+			int maxs = grid_max_scroll();
 			if (grid_scroll > maxs)
 				grid_scroll = maxs;
 			if (grid_scroll < 0)
@@ -609,13 +1051,10 @@ static void gesture(int kind)
 		}
 		break;
 	case NV_GESTURE_SCROLL_DOWN:
-		if (!viewer) {
-			int gh = H() - top_h() - dp(12);
-			int gap = dp(6);
-			int cell = (W() - 2 * margin - 2 * gap) / 3;
-			int ch = cell + dp(8);
-			int maxs = ((nphoto + 2) / 3) * ch - gh;
+		if (!viewer && tab == 0) {
+			int gh = H() - top_h() - bottom_h();
 			grid_scroll -= gh / 2;
+			int maxs = grid_max_scroll();
 			if (grid_scroll > maxs)
 				grid_scroll = maxs;
 			if (grid_scroll < 0)
@@ -659,7 +1098,9 @@ int main(void)
 	if (ui_u < 1)
 		ui_u = 1;
 	margin = dp(16);
-	sbh = dp(24);
+	sbh = nv_status_height();
+	if (sbh < dp(20))
+		sbh = dp(24);
 	for (int i = 0; i < THUMB_SLOTS; i++)
 		thumbs[i].idx = -1;
 
@@ -681,6 +1122,10 @@ int main(void)
 			nv_wait(40);
 			debug_cmd();
 			debug_frame();
+			if (toast_msg[0] && now_ms() > toast_until) {
+				toast_msg[0] = 0;
+				draw();
+			}
 		}
 	}
 	free(full_img);

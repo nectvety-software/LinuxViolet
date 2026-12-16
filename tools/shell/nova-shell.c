@@ -607,6 +607,7 @@ int main(void)
             nv_present();
             last_input = now;
         }
+        shell_async_tick();
         int timeout_s = nv_read_int("/opt/state/screentimeout", 60);
         if(!screen_off && timeout_s > 0 && now - last_input >= timeout_s) {
             screen_off = 1;

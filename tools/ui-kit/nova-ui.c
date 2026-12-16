@@ -35,8 +35,64 @@
 
 static struct nv_fb fb = { .fd = -1 };
 static int use_drm;
+static int ui_live;
 static int g_rot;          /* requested rotation, degrees */
 #define ROT_FILE "/opt/state/rotation"
+
+/* DRM dumb buffers created by drm_init(); tracked so nv_ui_release() can
+ * unmap, RMFB and DESTROY_DUMB them instead of leaking kernel objects on
+ * every app handoff/rotation. */
+struct ui_drm_buf {
+	uint8_t *map;
+	size_t size;
+	uint32_t handle;
+	uint32_t fb_id;
+};
+static struct ui_drm_buf ui_bufs[4];
+static int ui_nbufs;
+
+static void drm_track_buf(uint8_t *map, size_t size, uint32_t handle)
+{
+	if (ui_nbufs >= (int)(sizeof(ui_bufs) / sizeof(ui_bufs[0])))
+		return;
+	struct ui_drm_buf *b = &ui_bufs[ui_nbufs++];
+	b->map = map;
+	b->size = size;
+	b->handle = handle;
+	b->fb_id = 0;
+}
+
+static struct ui_drm_buf *drm_buf_handle(uint32_t handle)
+{
+	for (int i = 0; i < ui_nbufs; i++)
+		if (ui_bufs[i].handle == handle)
+			return &ui_bufs[i];
+	return NULL;
+}
+
+static void drm_free_bufs(int fd)
+{
+	for (int i = 0; i < ui_nbufs; i++) {
+		struct ui_drm_buf *b = &ui_bufs[i];
+		if (b->fb_id && fd >= 0) {
+			unsigned id = b->fb_id;
+			ioctl(fd, DRM_IOCTL_MODE_RMFB, &id);
+		}
+		if (b->map && b->map != MAP_FAILED)
+			munmap(b->map, b->size);
+		if (b->handle && fd >= 0) {
+			struct drm_mode_destroy_dumb dd;
+			memset(&dd, 0, sizeof(dd));
+			dd.handle = b->handle;
+			ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		}
+		b->map = NULL;
+		b->size = 0;
+		b->handle = 0;
+		b->fb_id = 0;
+	}
+	ui_nbufs = 0;
+}
 
 static const char *bl_paths[] = {
 	"/sys/class/backlight/panel0-backlight/brightness",
@@ -71,6 +127,12 @@ void nv_touch_map(int *x, int *y)
 		*x = fb.w - 1 - ry;
 		*y = rx;
 		break;
+	}
+	if (fb.w > 0 && fb.h > 0) {
+		if (*x < 0) *x = 0;
+		if (*x >= fb.w) *x = fb.w - 1;
+		if (*y < 0) *y = 0;
+		if (*y >= fb.h) *y = fb.h - 1;
 	}
 }
 
@@ -560,6 +622,52 @@ static void vn_marks(int x, int y, int s, uint32_t rgb, int mod, int tone,
 	}
 }
 
+/* ---------- system font size ----------
+ * /opt/state/font_scale holds a percent (70..200, default 100). Both the
+ * TTF and bitmap text paths scale by it, and nv_textw() always measures
+ * with the same scale nv_text() draws, so centring stays correct. */
+#define NV_FONT_SCALE_FILE "/opt/state/font_scale"
+static int g_font_pct;
+
+int nv_font_scale_percent(void)
+{
+	if (g_font_pct > 0)
+		return g_font_pct;
+	int pct = nv_read_int(NV_FONT_SCALE_FILE, 100);
+	if (pct < 70)
+		pct = 70;
+	if (pct > 200)
+		pct = 200;
+	g_font_pct = pct;
+	return pct;
+}
+
+void nv_font_scale_set(int pct)
+{
+	if (pct < 70)
+		pct = 70;
+	if (pct > 200)
+		pct = 200;
+	g_font_pct = pct;
+	FILE *f = fopen(NV_FONT_SCALE_FILE, "w");
+	if (f) {
+		fprintf(f, "%d\n", pct);
+		fclose(f);
+	}
+}
+
+static int bitmap_eff(int s)
+{
+	int e = (s * nv_font_scale_percent() + 50) / 100;
+	return e < 1 ? 1 : e;
+}
+
+static int ttf_px(int s)
+{
+	int px = (16 * s * nv_font_scale_percent() + 50) / 100;
+	return px < 6 ? 6 : px;
+}
+
 static int bitmap_textw(int s, const char *str)
 {
 	int n = 0;
@@ -571,11 +679,12 @@ static int bitmap_textw(int s, const char *str)
 		else
 			n += (int)strlen(xlit(cp));
 	}
-	return n * 8 * s;
+	return n * 8 * bitmap_eff(s);
 }
 
 static void bitmap_text(int x, int y, int s, uint32_t rgb, const char *str)
 {
+	s = bitmap_eff(s);
 	while (*str) {
 		int cp = utf8_next(&str);
 		if (cp < 128) {
@@ -715,7 +824,7 @@ static int ttf_textw(int s, const char *str)
 {
 	if (!ttf_load())
 		return bitmap_textw(s, str);
-	int px = 16 * s;
+	int px = ttf_px(s);
 	int x = 0;
 	while (*str) {
 		int cp = utf8_next(&str);
@@ -730,7 +839,7 @@ static void ttf_text(int x, int y, int s, uint32_t rgb, const char *str)
 		bitmap_text(x, y, s, rgb, str);
 		return;
 	}
-	int px = 16 * s;
+	int px = ttf_px(s);
 	float scale = stbtt_ScaleForPixelHeight(&ttf, (float)px);
 	int asc = 0, desc = 0, gap = 0;
 	stbtt_GetFontVMetrics(&ttf, &asc, &desc, &gap);
@@ -852,15 +961,62 @@ void nv_text_right(int xr, int y, int s, uint32_t rgb, const char *str)
 	nv_text(x, y, s, rgb, str);
 }
 
+/* Backlight scale comes from the panel's max_brightness (4095 on violet's
+ * panel0-backlight, but other kernels expose 0..255). Shell state always
+ * speaks the 0..4095 scale; nv_backlight() scales and clamps to the actual
+ * hardware maximum and skips duplicate writes. */
+static int bl_max = -1;
+static int bl_last_raw = -1;
+
+static int backlight_max_for(const char *path)
+{
+	char mp[256];
+	const char *slash = strrchr(path, '/');
+	if (!slash)
+		return 4095;
+	snprintf(mp, sizeof(mp), "%.*s/max_brightness",
+		 (int)(slash - path), path);
+	FILE *f = fopen(mp, "r");
+	int mx = 0;
+	if (f) {
+		if (fscanf(f, "%d", &mx) != 1)
+			mx = 0;
+		fclose(f);
+	}
+	return mx > 0 ? mx : 4095;
+}
+
 void nv_backlight(int level)
 {
-	char b[16];
-	int n = snprintf(b, sizeof(b), "%d", level);
+	if (level < 0)
+		level = 0;
+	if (level > 4095)
+		level = 4095;
+	if (bl_max < 0) {
+		bl_max = 4095;
+		for (int i = 0; bl_paths[i]; i++) {
+			if (access(bl_paths[i], F_OK) == 0) {
+				bl_max = backlight_max_for(bl_paths[i]);
+				break;
+			}
+		}
+	}
+	long scaled = (long)level * (long)bl_max / 4095;
+	if (scaled < 0)
+		scaled = 0;
+	if (scaled > bl_max)
+		scaled = bl_max;
+	if (scaled == bl_last_raw)
+		return;
+	char b[24];
+	int n = snprintf(b, sizeof(b), "%ld", scaled);
 	for (int i = 0; bl_paths[i]; i++) {
 		int f = open(bl_paths[i], O_WRONLY);
 		if (f < 0) continue;
-		write(f, b, n);
+		ssize_t wr = write(f, b, (size_t)n);
 		close(f);
+		if (wr == n)
+			bl_last_raw = (int)scaled;
 		return;
 	}
 }
@@ -1107,6 +1263,7 @@ static int drm_init(void)
 	cd.bpp = 32;
 	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0)
 		goto fail;
+	drm_track_buf(NULL, cd.size, cd.handle);
 
 	stage = 4;
 	struct drm_mode_map_dumb md;
@@ -1118,6 +1275,10 @@ static int drm_init(void)
 	uint8_t *mem = mmap(NULL, cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, md.offset);
 	if (mem == MAP_FAILED)
 		goto fail;
+	{
+		struct ui_drm_buf *b = drm_buf_handle(cd.handle);
+		if (b) b->map = mem;
+	}
 
 	stage = 6;
 	struct drm_mode_fb_cmd2 f;
@@ -1129,6 +1290,10 @@ static int drm_init(void)
 	f.pitches[0] = cd.pitch;
 	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &f) < 0)
 		goto fail;
+	{
+		struct ui_drm_buf *b = drm_buf_handle(cd.handle);
+		if (b) b->fb_id = f.fb_id;
+	}
 
 	/* second buffer so page flips never draw into the scanned-out fb */
 	struct drm_mode_create_dumb cd2;
@@ -1140,19 +1305,28 @@ static int drm_init(void)
 	struct drm_mode_fb_cmd2 f2;
 	memset(&f2, 0, sizeof(f2));
 	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd2) == 0) {
+		drm_track_buf(NULL, cd2.size, cd2.handle);
 		struct drm_mode_map_dumb md2;
 		memset(&md2, 0, sizeof(md2));
 		md2.handle = cd2.handle;
 		if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md2) == 0)
 			mem2 = mmap(NULL, cd2.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, md2.offset);
 		if (mem2 == MAP_FAILED) mem2 = NULL;
+		if (mem2) {
+			struct ui_drm_buf *b = drm_buf_handle(cd2.handle);
+			if (b) b->map = mem2;
+		}
 		f2.width = cd2.width;
 		f2.height = cd2.height;
 		f2.pixel_format = DRM_FORMAT_XRGB8888;
 		f2.handles[0] = cd2.handle;
 		f2.pitches[0] = cd2.pitch;
-		if (!mem2 || ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &f2) < 0)
+		if (!mem2 || ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &f2) < 0) {
 			mem2 = NULL;
+		} else {
+			struct ui_drm_buf *b = drm_buf_handle(cd2.handle);
+			if (b) b->fb_id = f2.fb_id;
+		}
 	}
 
 	/* rotation needs a separate logical canvas in the rotated dimensions */
@@ -1167,18 +1341,23 @@ static int drm_init(void)
 		cd3.bpp = 32;
 		struct drm_mode_map_dumb md3;
 		memset(&md3, 0, sizeof(md3));
-		if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd3) == 0) {
-			md3.handle = cd3.handle;
-			if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md3) != 0)
-				goto fail;
-			lmem = mmap(NULL, cd3.size, PROT_READ | PROT_WRITE,
-				    MAP_SHARED, fd, md3.offset);
-			if (lmem == MAP_FAILED)
-				goto fail;
-			llen = cd3.size;
-			lpitch = cd3.pitch;
-		} else {
+		if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd3) != 0)
 			goto fail;
+		drm_track_buf(NULL, cd3.size, cd3.handle);
+		md3.handle = cd3.handle;
+		if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md3) != 0)
+			goto fail;
+		lmem = mmap(NULL, cd3.size, PROT_READ | PROT_WRITE,
+			    MAP_SHARED, fd, md3.offset);
+		if (lmem == MAP_FAILED) {
+			lmem = NULL;
+			goto fail;
+		}
+		llen = cd3.size;
+		lpitch = cd3.pitch;
+		{
+			struct ui_drm_buf *b = drm_buf_handle(cd3.handle);
+			if (b) b->map = lmem;
 		}
 	}
 
@@ -1245,13 +1424,14 @@ static int drm_init(void)
 fail:
 	fprintf(stderr, "drm: init fail stage=%d errno=%d (%s)\n", stage, errno,
 		strerror(errno));
+	drm_free_bufs(fd);
 	close(fd);
 	return -2;
 }
 
 static int fbdev_init(void)
 {
-	fb.fd = open("/dev/fb0", O_RDWR);
+	fb.fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
 	if (fb.fd < 0)
 		return -1;
 	struct fb_var_screeninfo var;
@@ -1269,8 +1449,13 @@ static int fbdev_init(void)
 			ioctl(fb.fd, FBIOBLANK, 0);
 			return 0;
 		}
+		if (fb.mem && fb.mem != MAP_FAILED)
+			munmap(fb.mem, fb.len);
 	}
 	close(fb.fd);
+	fb.fd = -1;
+	fb.mem = NULL;
+	fb.len = 0;
 	return -1;
 }
 
@@ -1278,6 +1463,7 @@ static int fbdev_init(void)
 #define MAX_FD 8
 static int in_fd[MAX_FD];
 static int in_n;
+static int ax_min[MAX_FD], ax_max[MAX_FD], ay_min[MAX_FD], ay_max[MAX_FD];
 static int tcur_x, tcur_y, tactive;
 static int cur_slot;
 
@@ -1387,23 +1573,74 @@ static long long now_ms(void)
 	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static void read_abs_range(int fd, int code, int *mn, int *mx)
+{
+	struct input_absinfo ai;
+	memset(&ai, 0, sizeof(ai));
+	if (ioctl(fd, EVIOCGABS(code), &ai) == 0 && ai.maximum > ai.minimum) {
+		*mn = ai.minimum;
+		*mx = ai.maximum;
+	} else {
+		*mn = 0;
+		*mx = 0;
+	}
+}
+
+static void input_close(void)
+{
+	for (int i = 0; i < in_n; i++) {
+		close(in_fd[i]);
+		in_fd[i] = -1;
+	}
+	in_n = 0;
+}
+
 static void input_scan(void)
 {
-	for (int i = 0; i < in_n; i++)
-		close(in_fd[i]);
-	in_n = 0;
+	input_close();
 	for (int i = 0; i < 10 && in_n < MAX_FD; i++) {
 		char path[64];
 		snprintf(path, sizeof(path), "/dev/input/event%d", i);
-		int fd = open(path, O_RDONLY | O_NONBLOCK);
+		int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0) continue;
 		char name[128] = "";
 		if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) {
 			close(fd); continue;
 		}
-		in_fd[in_n] = fd;
+		int k = in_n;
+		read_abs_range(fd, ABS_MT_POSITION_X, &ax_min[k], &ax_max[k]);
+		if (ax_max[k] <= ax_min[k])
+			read_abs_range(fd, ABS_X, &ax_min[k], &ax_max[k]);
+		read_abs_range(fd, ABS_MT_POSITION_Y, &ay_min[k], &ay_max[k]);
+		if (ay_max[k] <= ay_min[k])
+			read_abs_range(fd, ABS_Y, &ay_min[k], &ay_max[k]);
+		in_fd[k] = fd;
 		in_n++;
 	}
+}
+
+/* The touch panel may report raw axes in its own range (typically
+ * 0..1079/0..2339, sometimes 0..4095). Scale into physical panel pixels
+ * before nv_touch_map() rotates it into the logical canvas. */
+static int axis_scale(int v, int mn, int mx, int out_sz)
+{
+	if (mx <= mn || out_sz <= 1) return v;
+	if (v < mn) v = mn;
+	if (v > mx) v = mx;
+	return (int)(((long long)(v - mn) * (out_sz - 1) +
+		      (mx - mn) / 2) / (mx - mn));
+}
+
+static void panel_dims(int *pw, int *ph)
+{
+	int w = fb.pw > 0 ? fb.pw
+		: ((fb.rot == 90 || fb.rot == 270) ? fb.h : fb.w);
+	int h = fb.ph > 0 ? fb.ph
+		: ((fb.rot == 90 || fb.rot == 270) ? fb.w : fb.h);
+	if (w <= 0) w = 1080;
+	if (h <= 0) h = 2340;
+	*pw = w;
+	*ph = h;
 }
 
 /* region where touches stream as drags (sliders) */
@@ -1422,6 +1659,32 @@ static int in_capture(int x, int y)
 {
 	return g_cap_w > 0 && x >= g_cap_x && x < g_cap_x + g_cap_w &&
 	       y >= g_cap_y && y < g_cap_y + g_cap_h;
+}
+
+static void input_reset_state(void)
+{
+	for (int i = 0; i < MAX_SLOTS; i++) {
+		slot_x[i] = slot_y[i] = slot_on[i] = 0;
+		raw_x[i] = raw_y[i] = 0;
+	}
+	for (int i = 0; i < MAX_FD; i++)
+		ax_min[i] = ax_max[i] = ay_min[i] = ay_max[i] = 0;
+	tcur_x = tcur_y = 0;
+	tactive = 0;
+	cur_slot = 0;
+	multi_touch = three_track = three_fired = 0;
+	three_sx = three_sy = 0;
+	pinch_on = pinch_d2 = pinch_d0 = pinch_last = 0;
+	g_down = 0;
+	g_sx = g_sy = 0;
+	g_cross = 0;
+	g_kind = NV_GESTURE_NONE;
+	g_long = 0;
+	g_t0 = 0;
+	g_lastx = g_lasty = 0;
+	g_cap_x = g_cap_y = g_cap_w = g_cap_h = 0;
+	g_capture = 0;
+	vel_reset();
 }
 
 static void gesture_begin(void)
@@ -1499,6 +1762,9 @@ static int finish_touch(void)
 			g_vel_x = g_vel_y = 0;
 	}
 	if (multi_touch) {     /* multi-finger contact never presses anything */
+		/* If a drag was already streaming (slider/sheet/scroll), release
+		 * it cleanly instead of leaving the app stuck mid-drag. */
+		int was_drag = g_capture || g_long;
 		multi_touch = 0;
 		three_track = 0;
 		three_fired = 0;
@@ -1507,7 +1773,7 @@ static int finish_touch(void)
 		g_capture = 0;
 		tactive = 0;
 		ng_set_multitouch(1);
-		return 0;
+		return was_drag ? NV_EV_DROP : 0;
 	}
 	if (g_capture) {       /* scroll/slider: drags stream, still tap if still */
 		int dx = tcur_x - g_sx, dy = tcur_y - g_sy;
@@ -1524,18 +1790,26 @@ static int finish_touch(void)
 		return NV_EV_DROP;
 	}
 	int kind = gesture_classify(tcur_x, tcur_y);
+	int dx = tcur_x - g_sx, dy = tcur_y - g_sy;
+	int moved = dx * dx + dy * dy >= NV_DRAG_SLOP * NV_DRAG_SLOP;
 	g_down = 0;
 	tactive = 0;
 	if (kind != NV_GESTURE_NONE) {
 		g_kind = kind;
 		return NV_EV_GESTURE;
 	}
+	/* A finger that moved past the slop without completing a navigation
+	 * gesture (e.g. a short failed top-edge pull) is not a tap. */
+	if (moved)
+		return 0;
 	return NV_EV_TAP;
 }
 
 static int nv_poll_raw(int *cx, int *cy)
 {
 	int got = 0;
+	int pw = 1080, ph = 2340;
+	panel_dims(&pw, &ph);
 	for (int i = 0; i < in_n; i++) {
 		struct input_event ev;
 		while (read(in_fd[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
@@ -1547,7 +1821,10 @@ static int nv_poll_raw(int *cx, int *cy)
 				} else if (ev.code == ABS_MT_TRACKING_ID) {
 					if (ev.value == -1) {
 						slot_on[cur_slot] = 0;
-						if (tactive) {
+						/* Only end the touch once every finger
+						 * is up; a secondary finger lifting must
+						 * not abort an ongoing gesture. */
+						if (tactive && active_fingers() == 0) {
 							*cx = tcur_x; *cy = tcur_y;
 							got = finish_touch();
 						}
@@ -1556,15 +1833,19 @@ static int nv_poll_raw(int *cx, int *cy)
 						tactive = 1;
 					}
 				} else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
-					raw_x[cur_slot] = ev.value;
+					raw_x[cur_slot] = axis_scale(ev.value,
+						ax_min[i], ax_max[i], pw);
 					slot_x[cur_slot] = raw_x[cur_slot];
 					slot_y[cur_slot] = raw_y[cur_slot];
 					nv_touch_map(&slot_x[cur_slot], &slot_y[cur_slot]);
 					tcur_x = slot_x[cur_slot];
 					tcur_y = slot_y[cur_slot];
 					if (ev.code == ABS_X) tactive = 1;
+					if (g_down)
+						ng_move(tcur_x, tcur_y, now_ms());
 				} else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
-					raw_y[cur_slot] = ev.value;
+					raw_y[cur_slot] = axis_scale(ev.value,
+						ay_min[i], ay_max[i], ph);
 					slot_x[cur_slot] = raw_x[cur_slot];
 					slot_y[cur_slot] = raw_y[cur_slot];
 					nv_touch_map(&slot_x[cur_slot], &slot_y[cur_slot]);
@@ -1677,8 +1958,9 @@ static int nv_poll_raw(int *cx, int *cy)
 
 	/* a held finger becomes a drag; evaluated even without new events.
 	 * Two-finger contact is a pinch, never a long press or drag. */
-	if (!got && g_down && g_capture && !pinch_on) {
-		/* slider: stream every move, no long-press needed */
+	if (!got && g_down && g_capture && !pinch_on && !multi_touch &&
+	    active_fingers() <= 1) {
+		/* slider/sheet: stream every move, no long-press needed */
 		if (tcur_x != g_lastx || tcur_y != g_lasty) {
 			g_lastx = tcur_x;
 			g_lasty = tcur_y;
@@ -1688,7 +1970,8 @@ static int nv_poll_raw(int *cx, int *cy)
 		}
 		return got;
 	}
-	if (!got && g_down && !pinch_on) {
+	if (!got && g_down && !pinch_on && !multi_touch &&
+	    active_fingers() <= 1) {
 		long long now = now_ms();
 		int adx = tcur_x - g_sx, ady = tcur_y - g_sy;
 		if (adx < 0) adx = -adx;
@@ -1743,10 +2026,20 @@ void nv_drain_input(void)
 
 int nv_ui_init(void)
 {
+	if (ui_live)
+		nv_ui_release();
 	nv_theme_init();
+	memset(&fb, 0, sizeof(fb));
+	fb.fd = -1;
+	use_drm = 0;
 	g_rot = rot_norm(nv_read_int(ROT_FILE, 0));
-	if (fbdev_init() < 0 && drm_init() < 0)
+	if (fbdev_init() < 0 && drm_init() < 0) {
+		memset(&fb, 0, sizeof(fb));
+		fb.fd = -1;
+		use_drm = 0;
 		return -1;
+	}
+	ui_live = 1;
 	ng_set_screen(fb.w, fb.h);
 	input_scan();
 	return 0;
@@ -1754,39 +2047,62 @@ int nv_ui_init(void)
 
 void nv_ui_release(void)
 {
-	if (fb.drm && fb.fd >= 0)
+	if (fb.drm && fb.fd >= 0) {
+		drm_free_bufs(fb.fd);
 		ioctl(fb.fd, DRM_IOCTL_DROP_MASTER, 0);
-	if (fb.scan[0])
-		munmap(fb.scan[0], fb.scan_len);
-	if (fb.scan[1] && fb.scan[1] != fb.scan[0])
-		munmap(fb.scan[1], fb.scan_len);
-	if (fb.mem && fb.mem != MAP_FAILED)
+	} else if (fb.mem && fb.mem != MAP_FAILED) {
 		munmap(fb.mem, fb.len);
-	if (fb.mem2)
-		munmap(fb.mem2, fb.len);
+	}
 	if (fb.fd >= 0)
 		close(fb.fd);
+	input_close();
+	input_reset_state();
 	memset(&fb, 0, sizeof(fb));
 	fb.fd = -1;
 	use_drm = 0;
+	ui_live = 0;
 }
 
-void nv_set_rotation(int deg)
+static void rot_write(int deg)
 {
-	deg = rot_norm(deg);
 	mkdir("/opt/state", 0755);
 	FILE *f = fopen(ROT_FILE, "w");
 	if (f) {
 		fprintf(f, "%d\n", deg);
 		fclose(f);
 	}
+}
+
+void nv_set_rotation(int deg)
+{
+	deg = rot_norm(deg);
+	int old = g_rot;
+	rot_write(deg);
 	if (deg == g_rot && fb.fd >= 0)
 		return;
 	g_rot = deg;
-	if (fb.fd >= 0) {
-		nv_ui_release();
-		nv_ui_init();
+	if (fb.fd < 0)
+		return;
+	nv_ui_release();
+	int ok = -1;
+	for (int i = 0; i < 4 && ok < 0; i++) {
+		ok = nv_ui_init();
+		if (ok < 0)
+			usleep(50000);
 	}
+	if (ok < 0) {
+		fprintf(stderr, "drm: rotation %d failed, reverting to %d\n",
+			deg, old);
+		rot_write(old);
+		g_rot = old;
+		for (int i = 0; i < 4; i++) {
+			if (nv_ui_init() == 0)
+				break;
+			usleep(50000);
+		}
+	}
+	if (ui_live)
+		nv_drain_input();
 }
 
 int nv_read_int(const char *path, int def)

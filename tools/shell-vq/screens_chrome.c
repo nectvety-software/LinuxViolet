@@ -1,5 +1,6 @@
 #include "shell_vq.h"
 #include "screens.h"
+#include "nova-clipboard.h"
 
 #include <ctype.h>
 #include <fcntl.h>
@@ -449,11 +450,10 @@ static int usb_current_mode(void)
 
 static void usb_apply(const char *mode)
 {
-    char cmd[160];
-    snprintf(cmd, sizeof(cmd), "sh /usr/bin/usb-mode %s >/tmp/usb-mode-sheet.log 2>&1 &",
-             mode);
-    int rc = system(cmd);
-    (void)rc;
+    char cmd[200];
+    snprintf(cmd, sizeof(cmd),
+             "sh /usr/bin/usb-mode %s >/tmp/usb-mode-sheet.log 2>&1", mode);
+    shell_run_bg(cmd);
 }
 
 static void usb_sheet_geo(int *y0, int *row_h)
@@ -687,6 +687,10 @@ void vq_shell_overlays(vqe_node_t *root)
 {
     if(!root)
         return;
+    if(vq_clip_picker_active()) {
+        vq_clip_picker_draw(root);
+        return;
+    }
     if(vq_usb_sheet_open || vq_usb_rsa_open) {
         if(vq_usb_sheet_open)
             usb_draw_sheet(root);
@@ -789,10 +793,14 @@ void vq_action(vqe_node_t *n, void *u)
     case A_ROTATE:
         shell_rotate();
         break;
-    case A_TORCH:
-        shell_torch(!torch_on());
+    case A_TORCH: {
+        int want = !torch_on();
+        shell_torch(want);
+        if(want && !torch_on())
+            shell_toast("Không có đèn pin");
         shell_dirty = 1;
         break;
+    }
     case A_CAMERA:
         pending_launch = app_find("camera");
         if(pending_launch < 0)
@@ -968,6 +976,9 @@ void vq_action(vqe_node_t *n, void *u)
         shell_set_haptics(!shell_haptics);
         shell_dirty = 1;
         break;
+    case A_ACC_FONT:
+        vq_font_cycle();
+        break;
     case A_ACC_LONG: {
         int lp = nv_read_int("/opt/state/long_press_ms", 500);
         lp = lp <= 300 ? 500 : lp == 500 ? 800 : 250;
@@ -998,7 +1009,7 @@ void vq_action(vqe_node_t *n, void *u)
         shell_dirty = 1;
         break;
     case A_BT_SCAN:
-        system("bluetoothctl --timeout 6 scan on >/tmp/btscan.log 2>&1 &");
+        shell_run_bg("bluetoothctl --timeout 6 scan on >/tmp/btscan.log 2>&1");
         shell_toast("Đang quét thiết bị Bluetooth");
         shell_dirty = 1;
         break;
@@ -1021,11 +1032,9 @@ void vq_action(vqe_node_t *n, void *u)
         int on = shell_wifi_on() != 1;
         if(shell_wifi_set(on) == 0) {
             shell_toast(on ? "Wi-Fi: bật" : "Wi-Fi: tắt");
-            if(on) {
-                int drc = system("(sleep 2; udhcpc -i wlan0 -n -q -t 8 -T 1) "
-                                 ">/dev/null 2>&1 </dev/null &");
-                (void)drc;
-            }
+            if(on)
+                shell_run_bg("sleep 2; udhcpc -i wlan0 -n -q -t 8 -T 1 "
+                             ">/dev/null 2>&1 </dev/null");
         } else {
             shell_toast("Không có thiết bị Wi-Fi");
         }
@@ -1238,9 +1247,166 @@ void vq_toast(vqe_node_t *root)
     if(!msg) return;
 
     int w = SW() - SDP(120), h = SDP(46);
-    vq_fill(root, SDP(60), SH() - SDP(150), w, h, C(0x000000), 180, SDP(23));
+    if(w > SDP(340)) w = SDP(340);
+    int x = (SW() - w) / 2;
+    int y = SH() - SDP(150);
+    vq_fill(root, x, y, w, h, C(0x000000), 180, SDP(23));
     vqe_node_t *t = vq_lab(root, msg, SDP(14), C(0xFFFFFF), VQE_TEXT_CENTER);
-    vq_text_in(t, SDP(60), SH() - SDP(150), w, h, VQE_TEXT_CENTER);
+    vq_text_in(t, x, y, w, h, VQE_TEXT_CENTER);
+}
+
+/* ---------- shared VQE clipboard history picker ---------- */
+static void (*clip_apply)(const char *text);
+static int clip_open, clip_offset;
+#define VQ_CLIP_ROWS 4
+
+static void clip_panel_geo(int *top, int *row_h)
+{
+    *row_h = SDP(54);
+    int h = SDP(48) + VQ_CLIP_ROWS * *row_h + SDP(20);
+    *top = SH() - SDP(24) - h;
+    if(*top < 0) *top = 0;
+}
+
+static int clip_entry_payload(int idx, char *out, size_t cap)
+{
+    if(!out || cap == 0) return -1;
+    out[0] = 0;
+    int kind = nv_clip_kind(idx);
+    if(kind == NV_CLIP_TEXT || kind == NV_CLIP_URI)
+        return nv_clip_text(idx, out, cap) < 0 ? -1 : 0;
+    if(kind == NV_CLIP_FILE || kind == NV_CLIP_IMAGE) {
+        char paths[4096];
+        if(nv_clip_paths(idx, paths, sizeof(paths)) != 0) return -1;
+        char *nl = strchr(paths, '\n');
+        if(nl) *nl = 0;
+        snprintf(out, cap, "%s", paths);
+        return out[0] ? 0 : -1;
+    }
+    return -1;
+}
+
+void vq_clip_picker_open(void (*apply)(const char *text))
+{
+    clip_apply = apply;
+    clip_open = 1;
+    clip_offset = 0;
+    shell_dirty = 1;
+}
+
+void vq_clip_picker_close(void)
+{
+    clip_open = 0;
+    clip_apply = NULL;
+    shell_dirty = 1;
+}
+
+int vq_clip_picker_active(void) { return clip_open; }
+
+void vq_clip_picker_draw(vqe_node_t *root)
+{
+    if(!clip_open) return;
+    const shell_pal_t *P = pal();
+    int top, row_h;
+    clip_panel_geo(&top, &row_h);
+    int total = nv_clip_count();
+    if(clip_offset > total - VQ_CLIP_ROWS)
+        clip_offset = total > VQ_CLIP_ROWS ? total - VQ_CLIP_ROWS : 0;
+    if(clip_offset < 0) clip_offset = 0;
+
+    vq_fill(root, 0, 0, SW(), SH(), C(0x000000), 120, 0);
+    int x = SDP(16), w = SW() - 2 * SDP(16);
+    int h = SH() - SDP(24) - top;
+    vq_fill(root, x, top, w, h, shell_theme_dark ? C(0x1C1C1E) : P->card,
+            255, SDP(24));
+    vqe_node_t *t = vq_lab(root, "Clipboard", SDP(16), P->ink,
+                           VQE_TEXT_LEFT);
+    vq_text_in(t, x + SDP(18), top + SDP(8), w - SDP(150), SDP(32),
+               VQE_TEXT_LEFT);
+    vqe_node_t *sub = vq_lab(root,
+        total ? "Chạm một mục để dán" : "Chưa sao chép gì",
+        SDP(12), P->ink3, VQE_TEXT_LEFT);
+    vq_text_in(sub, x + SDP(18), top + SDP(28), w - SDP(150), SDP(18),
+               VQE_TEXT_LEFT);
+    if(total > VQ_CLIP_ROWS) {
+        vq_icon(root, 0xE5C4, x + w - SDP(116), top + SDP(12), SDP(20),
+                clip_offset > 0 ? P->accent : P->ink3);
+        vq_icon(root, 0xE5CC, x + w - SDP(78), top + SDP(12), SDP(20),
+                clip_offset + VQ_CLIP_ROWS < total ? P->accent : P->ink3);
+    }
+    vq_icon(root, shell_icon_cp("back"), x + w - SDP(40), top + SDP(12),
+            SDP(20), P->ink2);
+    int ry = top + SDP(48);
+    for(int r = 0; r < VQ_CLIP_ROWS; r++) {
+        int y = ry + r * row_h;
+        if(clip_offset + r >= total) break;
+        int idx = clip_offset + r;
+        char label[NV_CLIP_LABEL_CAP] = "";
+        nv_clip_label(idx, label, sizeof(label));
+        vq_fill(root, x + SDP(10), y, w - SDP(20), row_h - SDP(6),
+                shell_theme_dark ? C(0x2C2C2E) : P->card_hi, 255, SDP(14));
+        vqe_node_t *l = vq_lab(root, label, SDP(14), P->ink,
+                               VQE_TEXT_LEFT);
+        vq_text_in(l, x + SDP(24), y + SDP(4), w - SDP(48), SDP(26),
+                   VQE_TEXT_LEFT);
+        int kind = nv_clip_kind(idx);
+        const char *badge = kind == NV_CLIP_URI ? "LINK" :
+                            kind == NV_CLIP_FILE ? "FILE" :
+                            kind == NV_CLIP_IMAGE ? "IMAGE" : "TEXT";
+        vqe_node_t *b = vq_lab(root, badge, SDP(10), P->ink3,
+                               VQE_TEXT_LEFT);
+        vq_text_in(b, x + SDP(24), y + SDP(27), w - SDP(48), SDP(14),
+                   VQE_TEXT_LEFT);
+    }
+    if(total > VQ_CLIP_ROWS) {
+        vq_icon(root, 0xE5C4, x + w - SDP(116), top + SDP(12), SDP(20),
+                clip_offset > 0 ? P->accent : P->ink3);
+        vq_icon(root, 0xE5CC, x + w - SDP(78), top + SDP(12), SDP(20),
+                clip_offset + VQ_CLIP_ROWS < total ? P->accent : P->ink3);
+    }
+}
+
+int vq_clip_picker_tap(int x, int y)
+{
+    if(!clip_open) return 0;
+    int top, row_h;
+    clip_panel_geo(&top, &row_h);
+    int total = nv_clip_count();
+    if(clip_offset > total - VQ_CLIP_ROWS)
+        clip_offset = total > VQ_CLIP_ROWS ? total - VQ_CLIP_ROWS : 0;
+    if(clip_offset < 0) clip_offset = 0;
+    int margin = SDP(16), w = SW() - 2 * margin;
+    if(x < margin || x >= margin + w || y < top || y >= SH() - SDP(24)) {
+        clip_open = 0;
+        clip_apply = NULL;
+        shell_dirty = 1;
+        return 1;
+    }
+    if(y < top + SDP(44)) {
+        if(x >= margin + w - SDP(62)) {
+            clip_open = 0;
+            clip_apply = NULL;
+        } else if(x >= margin + w - SDP(102)) {
+            if(clip_offset + VQ_CLIP_ROWS < total)
+                clip_offset += VQ_CLIP_ROWS;
+        } else if(x >= margin + w - SDP(142)) {
+            if(clip_offset > 0) clip_offset -= VQ_CLIP_ROWS;
+        }
+        shell_dirty = 1;
+        return 1;
+    }
+    int row = (y - (top + SDP(48))) / row_h;
+    int idx = (row >= 0 && row < VQ_CLIP_ROWS) ? clip_offset + row : -1;
+    if(idx >= 0 && idx < total) {
+        static char payload[NV_CLIP_TEXT_MAX + 1];
+        if(clip_entry_payload(idx, payload, sizeof(payload)) == 0 &&
+           clip_apply && payload[0])
+            clip_apply(payload);
+    }
+    clip_open = 0;
+    clip_apply = NULL;
+    shell_dirty = 1;
+    return 1;
 }
 
 /* ---------- shared OS keyboard ----------
@@ -1255,6 +1421,31 @@ void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
     const shell_pal_t *P = pal();
     vq_fill(root, 0, g->y, SW(), g->h,
             shell_theme_dark ? C(0x111318) : C(0xE9ECF0), 255, 0);
+    if(g->tool_h > 0) {
+        int kx0 = g->kbm;
+        int kw = 20 * g->half - g->gap;
+        if(kw > SW() - 2 * g->kbm) kw = SW() - 2 * g->kbm;
+        int pill_w = SDP(150);
+        if(pill_w > kw) pill_w = kw;
+        int px = kx0 + (kw - pill_w) / 2;
+        int py = g->tool_y + SDP(3);
+        int ph = g->tool_h - SDP(6);
+        if(ph < SDP(20)) ph = SDP(20);
+        vq_fill(root, px, py, pill_w, ph,
+                shell_theme_dark ? C(0x23272F) : C(0xFFFFFF), 255, ph / 2);
+        vq_icon(root, shell_icon_cp("clipboard"), px + SDP(10),
+                py + (ph - SDP(18)) / 2, SDP(18), P->ink);
+        vqe_node_t *l = vq_lab(root, "Clipboard", SDP(12), P->ink,
+                               VQE_TEXT_LEFT);
+        vq_text_in(l, px + SDP(34), py, pill_w - SDP(42), ph,
+                   VQE_TEXT_LEFT);
+        if(tap_fn) {
+            vqe_node_t *hit = vq_nd(root);
+            vq_box(hit, px, py, pill_w, ph);
+            hit->style.radius = ph / 2;
+            vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 5));
+        }
+    }
     for(int r = 0; r < 4; r++) {
         const struct kb_row *row = &kb_rows(page)[r];
         for(int i = 0; i < row->n; i++) {
@@ -1401,7 +1592,7 @@ static void power_sleep_tap(vqe_node_t *n, void *u)
         (void)nv_read_str("/sys/kernel/config/usb_gadget/g1/UDC",
                           udcbuf, sizeof(udcbuf));
         if(!udcbuf[0])
-            system("sh /usr/bin/usb-mode boot >/dev/null 2>&1 &");
+            shell_run_bg("sh /usr/bin/usb-mode boot >/dev/null 2>&1");
     }
     shell_screen = S_LOCK;
     shell_dirty = 1;
@@ -1435,10 +1626,12 @@ static void power_button(vqe_node_t *root, int x, int y, int w, int h,
     vqe_color_t ink = danger ? C(0xFFFFFF) : P->ink;
     vqe_node_t *btn = vq_nd(root);
     vq_box(btn, x, y, w, h);
-    /* background fill is a sibling at the same absolute rect (vq_fill
-     * positions by absolute coords), the label is a child centred in
-     * the button's own box. */
-    vq_fill(root, x, y, w, h, bgc, 255, SDP(16));
+    /* Fill and label are both children of the button, in that order:
+     * vq_fill() positions relative to its parent, so (0,0,w,h) is the
+     * button's own rect and the label draws on top of the fill. Adding
+     * the fill as a later sibling of the button would paint over the
+     * label (buttons appeared with no title). */
+    vq_fill(btn, 0, 0, w, h, bgc, 255, SDP(16));
     vqe_node_t *l = vq_lab(btn, label, SDP(16), ink, VQE_TEXT_CENTER);
     if(l) vq_text_in(l, 0, 0, w, h, VQE_TEXT_CENTER);
     vqe_node_set_tap(btn, fn, NULL);

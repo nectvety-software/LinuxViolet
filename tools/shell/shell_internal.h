@@ -87,6 +87,11 @@ vqe_color_t C(unsigned rgb);
 const shell_pal_t *pal(void);
 vqe_font_t *shell_font(int px);
 vqe_font_t *shell_icon_font(int px);
+/* System font size percent (/opt/state/font_scale, 70..200, default 100).
+ * shell_font() scales by it; nova-ui apps read the same file. */
+extern int shell_font_scale;
+int  shell_font_scale_percent(void);
+void shell_set_font_scale(int pct);
 
 uint32_t shell_icon_cp(const char *name);
 uint32_t shell_icon_cp_for_app(const char *app_name);
@@ -117,7 +122,7 @@ void shell_anim_close(int cx, int cy);
 void shell_set_brightness(int v);
 void shell_set_theme(int dark);
 void shell_rotate(void);
-void shell_torch(int on);
+int  shell_torch(int on);
 int  torch_on(void);
 int  shell_wifi_set(int on);   /* 0 = changed, -1 = no wlan device */
 int  shell_wifi_on(void);      /* 1 up, 0 down, -1 no wlan device */
@@ -129,6 +134,14 @@ void shell_cycle_cpu(void);
 void shell_set_deepsleep(int on);
 void shell_set_volume(int v);
 void shell_volume_step(int delta);
+/* Update the cached level only (a HUD/other owner already applied hardware). */
+void shell_volume_sync(int v);
+/* Run a shell command detached from the UI loop (fork + /bin/sh, reaped by
+ * shell_async_tick()). */
+void shell_run_bg(const char *cmd);
+/* Reap detached helpers and apply the latest pending volume change with
+ * debounce/throttle. Call once per main-loop iteration; never blocks. */
+void shell_async_tick(void);
 void shell_clock_adjust(int secs);
 void shell_time_save(void);
 void shell_poweroff(void);

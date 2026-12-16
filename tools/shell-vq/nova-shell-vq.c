@@ -39,7 +39,8 @@ static void present(void *user, const vqe_area_t *area, const uint32_t *fb)
     (void)user;
     drawn = (uint32_t *)fb;
     const struct nv_fb *f = nv_fb();
-    if(f->bpp != 32 || f->rgb565) return;
+    if(!f || !f->mem || f->bpp != 32 || f->rgb565 ||
+       f->w <= 0 || f->h <= 0) return;
 
     if(fb != (const uint32_t *)f->mem) {
         int w = SW(), h = SH();
@@ -127,8 +128,10 @@ static void apply_capture(void)
         return;
     }
     if(shell_screen == S_CONTROL) {
-        int bx = nv_back_strip_width();
-        nv_capture_region(bx, 0, SW() - 2 * bx, SH());
+        /* The sheet owns the whole screen while open (including the side
+         * edges) so the brightness/volume knobs near the right edge can be
+         * dragged; edge-back and pull-to-close are handled in handle_event. */
+        nv_capture_region(0, 0, SW(), SH());
     } else if(shell_screen == S_LOCK) {
         /* stream the unlock swipe so it reacts while the finger moves */
         nv_capture_region(0, 0, SW(), SH());
@@ -199,7 +202,8 @@ const uint32_t *shell_cc_backdrop(int *w, int *h)
                     b += k * 4 / 5;
                 }
                 if(y > H * 8 / 10) {
-                    int k = (y - H * 8 / 10) * 26 / (H / 5);
+                    int den = H / 5 > 0 ? H / 5 : 1;
+                    int k = (y - H * 8 / 10) * 26 / den;
                     r -= k;
                     g -= k;
                     b -= k;
@@ -231,7 +235,11 @@ static int cc_opening;   /* finger pulling the sheet down from home */
 static int cc_dragging;  /* finger dragging the open sheet */
 static int cc_anim;      /* settle animation running */
 static int cc_reveal;    /* 0..sheet height */
-static int cc_from, cc_to, cc_t0, cc_dur;
+static int cc_from, cc_to, cc_dur;
+static int64_t cc_t0;
+static int cc_prev_screen = S_HOME;   /* screen to restore when closing */
+#define CC_OPEN_VEL   500   /* px/s: a flick this fast opens the shade */
+#define CC_CLOSE_VEL  500   /* px/s: a flick this fast closes the shade */
 
 static void cc_set(int reveal)
 {
@@ -245,14 +253,19 @@ static void cc_set(int reveal)
 
 static void cc_begin(int reveal)
 {
+    if(shell_screen != S_CONTROL)
+        cc_prev_screen = shell_screen;
     shell_cc_backdrop(NULL, NULL);
     cc_session = 1;
+    cc_opening = 0;
+    cc_dragging = 0;
+    cc_anim = 0;
     shell_screen = S_CONTROL;
     shell_rebuild();
     cc_reveal = reveal;
     vq_cc_set_reveal(reveal);
-    apply_capture();
     redraw();
+    apply_capture();
 }
 
 static void cc_settle(int to)
@@ -262,7 +275,7 @@ static void cc_settle(int to)
     if(to > h) to = h;
     cc_from = cc_reveal;
     cc_to = to;
-    cc_t0 = (int)mono_ms();
+    cc_t0 = mono_ms();
     cc_dur = 200;
     cc_anim = 1;
 }
@@ -279,9 +292,14 @@ static void cc_anim_step(void)
             cc_session = 0;
             cc_opening = 0;
             cc_dragging = 0;
-            shell_screen = S_HOME;
+            int back = cc_prev_screen;
+            if(back == S_CONTROL || back < S_LOCK || back > S_POWER)
+                back = S_HOME;
+            shell_screen = back;
             shell_dirty = 1;
+            apply_capture();
         }
+        redraw();
         return;
     }
     float t = (float)el / (float)cc_dur;
@@ -296,11 +314,9 @@ static void cc_anim_step(void)
 static void cc_open_now(void)
 {
     if(shell_screen == S_CONTROL && !cc_anim) return;
-    if(!cc_session) cc_begin(0);
-    cc_reveal = 0;
-    vq_cc_set_reveal(0);
+    if(shell_screen != S_CONTROL || !cc_session)
+        cc_begin(shell_screen == S_CONTROL ? cc_reveal : 0);
     cc_settle(vq_cc_height());
-    apply_capture();
 }
 
 static void volume_from_x(int x)
@@ -330,10 +346,21 @@ static int y_in_band(int y, int top, int h)
     return y >= top - SDP(6) && y < top + h + SDP(6);
 }
 
+/* A slider gesture must start over that slider's card, not merely at the
+ * same height somewhere else on the sheet (landscape puts tiles beside the
+ * sliders, so a y-only test would hijack taps on those tiles). */
+static int slider_hit(int x, int y, int sx, int sy, int sw, int sh)
+{
+    return y_in_band(y, sy, sh) &&
+           x >= sx - SDP(56) && x < sx + sw + SDP(18);
+}
+
 static void go(int screen)
 {
     if(shell_screen == screen) return;
     if(screen == S_CONTROL) {
+        if(shell_screen != S_CONTROL)
+            cc_prev_screen = shell_screen;
         cc_session = 1;
     } else {
         cc_session = 0;
@@ -746,6 +773,11 @@ static void handle_event(int ev, int x, int y)
     if(ev == NV_EV_TAP) {
         if(vq_usb_tap(x, y))
             return;
+        if(vq_clip_picker_active()) {
+            vq_clip_picker_tap(x, y);
+            shell_dirty = 1;
+            return;
+        }
         unlock_swallowed = 0;
         if(shell_screen == S_OOBE) {
             vq_oobe_tap(x, y);
@@ -757,8 +789,16 @@ static void handle_event(int ev, int x, int y)
             if(r) return;
         }
         if(shell_screen == S_CONTROL) {
-            if(y_in_band(y, bright_y, bright_h)) { brightness_from_x(x); return; }
-            if(y_in_band(y, vol_y, vol_h)) { volume_from_x(x); return; }
+            /* Ignore touches on the clipped/off-screen part of the sheet. */
+            if(cc_anim || !vq_cc_touchable(x, y)) return;
+            if(slider_hit(x, y, bright_x, bright_y, bright_w, bright_h)) {
+                brightness_from_x(x);
+                return;
+            }
+            if(slider_hit(x, y, vol_x, vol_y, vol_w, vol_h)) {
+                volume_from_x(x);
+                return;
+            }
         }
         if(shell_screen == S_FOLDER &&
            (vq_folder_pin_active() || vq_folder_rename_active())) {
@@ -769,8 +809,14 @@ static void handle_event(int ev, int x, int y)
             was_pin = pin_now;
             int page = vq_folder_kb_page();
             struct kb_geo kg;
-            kb_layout(page, SDP(24), 0, &kg);
+            kb_layout(page, SDP(24), vq_folder_rename_active() ? 1 : 0, &kg);
             if(y >= kg.y) {
+                if(vq_folder_rename_active() && kg.tool_h > 0 &&
+                   y < kg.row_y0) {
+                    vq_clip_picker_open(vq_folder_clip_apply);
+                    shell_dirty = 1;
+                    return;
+                }
                 const struct kb_key *k = kb_hit(&kg, page, x, y);
                 if(k)
                     vq_folder_kb_key(k);
@@ -838,6 +884,7 @@ static void handle_event(int ev, int x, int y)
             return;
         }
         if(shell_screen != S_CONTROL) return;
+        if(cc_anim || !vq_cc_touchable(x, y)) return;
         if(x >= wifi_tile_x && x < wifi_tile_x + wifi_tile_w &&
            y >= wifi_tile_y && y < wifi_tile_y + wifi_tile_h) {
             shell_tap_x = x;
@@ -896,21 +943,36 @@ static void handle_event(int ev, int x, int y)
             return;
         }
         if(shell_screen == S_CONTROL) {
-            if(!cc_anim && y_in_band(oy, bright_y, bright_h)) {
+            if(!vq_cc_touchable(ox, oy)) return;
+            if(!cc_anim && slider_hit(ox, oy, bright_x, bright_y,
+                                      bright_w, bright_h)) {
                 brightness_from_x(x);
                 return;
             }
-            if(!cc_anim && y_in_band(oy, vol_y, vol_h)) {
+            if(!cc_anim && slider_hit(ox, oy, vol_x, vol_y,
+                                      vol_w, vol_h)) {
                 volume_from_x(x);
                 return;
             }
             if(cc_anim) return;
+            int dx = x - ox, dy = y - oy;
+            int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+            /* Side-edge swipe (Back) closes the sheet even though the sheet
+             * captures the full screen for its sliders. */
+            int edge = nv_back_strip_width();
+            if(adx >= 220 && adx > 2 * ady &&
+               (ox < edge || ox >= SW() - edge)) {
+                cc_dragging = 0;
+                cc_settle(0);
+                return;
+            }
             cc_dragging = 1;
-            cc_set(vq_cc_height() + (y - oy));
+            cc_set(vq_cc_height() + dy);
         }
         else if(shell_screen == S_HOME && !cc_anim) {
             int dx = x - ox, dy = y - oy;
-            if(dy > 8 && dy > (dx < 0 ? -dx : dx)) {
+            int adx = dx < 0 ? -dx : dx;
+            if(dy > 8 && dy > adx) {
                 if(!cc_session) cc_begin(dy - 8);
                 else cc_set(dy - 8);
                 cc_opening = 1;
@@ -973,13 +1035,17 @@ static void handle_event(int ev, int x, int y)
         if(cc_opening) {
             cc_opening = 0;
             int h = vq_cc_height();
-            cc_settle((cc_reveal > h / 2 || vy > 650) ? h : 0);
+            int open;
+            if(vy < -CC_CLOSE_VEL) open = 0;
+            else if(vy > CC_OPEN_VEL) open = 1;
+            else open = cc_reveal > h * 30 / 100;
+            cc_settle(open ? h : 0);
         } else if(shell_screen == S_CONTROL && cc_dragging) {
             cc_dragging = 0;
             int h = vq_cc_height();
             int open;
-            if(vy < -700) open = 0;
-            else if(vy > 700) open = 1;
+            if(vy < -CC_CLOSE_VEL) open = 0;
+            else if(vy > CC_OPEN_VEL) open = 1;
             else open = cc_reveal > h / 2;
             cc_settle(open ? h : 0);
         } else if((shell_screen == S_APPS || shell_screen == S_SETTINGS)
@@ -1199,6 +1265,7 @@ int main(void)
             recent_push("settings");
         }
         else if(!strcmp(want, "settings")) shell_screen = S_SETTINGS;
+        else if(!strcmp(want, "power")) shell_screen = S_POWER;
         else if(!strcmp(want, "wifi")) {
             shell_screen = S_SETTINGS;
             vq_settings_sub = 1;
@@ -1333,8 +1400,10 @@ int main(void)
          * Center slider in step, and let a volume press wake the screen. */
         if(nv_volume_tick()) {
             shell_volume = nv_volume_level();
+            shell_volume_sync(shell_volume);
             shell_dirty = 1;
         }
+        shell_async_tick();
         if(screen_off && nv_volume_active()) {
             screen_off = 0;
             nv_backlight(shell_bright);
@@ -1363,7 +1432,10 @@ int main(void)
 #ifdef NOVA_SHELL_HOST
             (void)i;
 #else
+            int prev_screen = shell_screen;
             shell_launch(i);
+            if(shell_screen == S_CONTROL && prev_screen != S_CONTROL)
+                cc_prev_screen = prev_screen;
             shell_dirty = 1;
 #endif
         }
@@ -1376,15 +1448,26 @@ int main(void)
         static int slept;
         if(screen_off && shell_deepsleep && !slept) {
             slept = 1;
-            if(access("/sys/kernel/config/usb_gadget/g1/UDC", F_OK) == 0) {
+            char udcbuf[64] = "";
+            (void)nv_read_str("/sys/kernel/config/usb_gadget/g1/UDC",
+                              udcbuf, sizeof(udcbuf));
+            int had_udc = udcbuf[0] != 0;
+            if(had_udc) {
                 int ufd = open("/sys/kernel/config/usb_gadget/g1/UDC",
                                O_WRONLY);
+                /* A zero-length write is a no-op: sysfs only runs the
+                 * unbind store when at least the trailing newline is
+                 * written. Without this the UDC stayed bound and DWC3
+                 * aborted every suspend with -EBUSY (-16). */
                 if(ufd >= 0) {
-                    (void)!write(ufd, "", 0);
+                    (void)!write(ufd, "\n", 1);
                     close(ufd);
                 }
+                udcbuf[0] = 0;
+                (void)nv_read_str("/sys/kernel/config/usb_gadget/g1/UDC",
+                                  udcbuf, sizeof(udcbuf));
             }
-            {
+            if(!had_udc || !udcbuf[0]) {
                 int pfd = open("/sys/power/state", O_WRONLY);
                 if(pfd >= 0) {
                     ssize_t wr = write(pfd, "mem", 3);
@@ -1392,13 +1475,14 @@ int main(void)
                     close(pfd);
                 }
             }
-            /* resume: only rebind if the UDC was actually unbound */
-            {
-                char udcbuf[64] = "";
+            /* Resume: rebind the saved USB mode only when we actually
+             * unbound the UDC (and it is still empty). */
+            if(had_udc) {
+                udcbuf[0] = 0;
                 (void)nv_read_str("/sys/kernel/config/usb_gadget/g1/UDC",
                                   udcbuf, sizeof(udcbuf));
                 if(!udcbuf[0])
-                    system("sh /usr/bin/usb-mode boot >/dev/null 2>&1 &");
+                    shell_run_bg("sh /usr/bin/usb-mode boot >/dev/null 2>&1");
             }
         } else if(!screen_off) {
             slept = 0;
@@ -1408,6 +1492,7 @@ int main(void)
            nowt - last_input_ms >= (int64_t)timeout_s * 1000) {
             screen_off = 1;
             nv_backlight(0);
+            apply_capture();   /* blanked: release every touch to the system */
             if(nv_read_int("/opt/state/home_lockon", 0) && shell_screen != S_LOCK)
                 go(S_LOCK);
         }
@@ -1447,20 +1532,23 @@ int main(void)
          * and its shadow buffer must follow, or frames stay stale-sized. */
         if(disp_w != SW() || disp_h != SH()) {
             int nw = SW(), nh = SH();
-            uint32_t *nb = (uint32_t *)malloc((size_t)nw * (size_t)nh * 4);
-            if(nb) {
-                free(shadow);
-                shadow = nb;
-                drawn = NULL;
-                vqe_display_free(disp);
-                disp = vqe_display_create(nw, nh, shadow);
-                if(disp) {
+            if(nw > 0 && nh > 0) {
+                uint32_t *nb = (uint32_t *)malloc((size_t)nw * (size_t)nh * 4);
+                vqe_display_t *nd = nb ? vqe_display_create(nw, nh, nb) : NULL;
+                if(nd) {
+                    free(shadow);
+                    shadow = nb;
+                    drawn = NULL;
+                    vqe_display_free(disp);
+                    disp = nd;
                     disp_w = nw;
                     disp_h = nh;
                     vqe_display_set_flush(disp, present, NULL);
                     vqe_display_set_clear(disp, false);
                     shell_attach(disp);
                     shell_dirty = 1;
+                } else {
+                    free(nb);
                 }
             }
         }
@@ -1476,8 +1564,11 @@ int main(void)
             if(settings_view) settings_view->scroll_y = keep_sscroll;
             if(shell_screen == S_CONTROL && !cc_anim)
                 cc_reveal = vq_cc_height();
-            apply_capture();
             redraw();
+            /* Layout has just computed apps_view/settings_view bounds, which
+             * apply_capture() needs; calling it before redraw used stale/zero
+             * geometry and disabled scroll/slider capture on those screens. */
+            apply_capture();
             last_draw = now;
         }
 

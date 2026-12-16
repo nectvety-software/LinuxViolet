@@ -1292,3 +1292,76 @@ Assistant, Wi-Fi, Recent`
   bản tổng hợp): nhạc phát/tạm dừng/seek/yêu thích/chuyển bài tự động
   gồm cả WAV; video phát/tạm dừng/seek/nút tốc độ/ẩn điều khiển tự
   động; quit khi đang tạm dừng thoát sạch, Files lấy lại màn hình.
+- Clipboard hệ thống dùng chung (2026-12-16): kho nhiều mục lưu bền ở
+  `/opt/state/clipboard.d` (index + payload, xem `docs/clipboard.md`),
+  thư viện `tools/ui-kit/nova-clipboard.{c,h}`; Files nối Sao chép/Dán
+  tệp-thư mục-ảnh vào menu nhấn giữ + picker dán nhiều đường dẫn, editor
+  có nút Sao chép/Dán và nhấn giữ sao chép dòng, hộp nhập một dòng có nút
+  Dán, trình đọc nhấn giữ sao chép toàn bộ, trình xem ảnh nhấn giữ sao
+  chép ảnh. Browser C/Rust ghi văn bản/liên kết/ảnh vào cùng kho (Rust
+  qua FFI `vui_clip_*`); file legacy `/opt/state/clipboard` được đồng bộ
+  để bản cũ vẫn đọc được.
+- Cỡ chữ hệ thống trong Cài đặt → Trợ năng: 5 mức 85–150% lưu ở
+  `/opt/state/font_scale`; `nv_text`/`nv_textw` và `shell_font` tự nhân
+  theo mức (đổi mức áp dụng ngay cho shell, app nova-ui áp dụng từ lần
+  khởi động sau).
+
+### 15.14 Sửa Control Center: overlay, cử chỉ fullscreen, phần cứng (2026-12-16)
+
+- Control Center được đặt trong viewport clip dưới status bar
+  (`cc_view` trong `screens_system.c`, `vq_cc_set_reveal` đổi chiều cao
+  viewport thay vì trượt node). Sheet bung từ trên xuống đúng chiều, không
+  bao giờ che status bar; `vq_cc_touchable()` chặn chạm vào phần bị clip.
+  Panel có bố cục 2 cột khi xoay ngang, đủ toàn bộ tile/slider/nút; màu
+  chữ sheet dùng ink sáng cố định nên vẫn đọc được ở theme Sáng. Khi đóng,
+  Control Center trả về đúng màn hình mở nó (`cc_prev_screen`), không luôn
+  nhảy về Home.
+- Cử chỉ: vùng capture S_CONTROL phủ toàn màn (kéo được knob sát mép phải),
+  tự xử lý edge-back; `slider_hit()` kiểm tra cả toạ độ X nên tap vào tile
+  cùng hàng (nhất là landscape) không hijack slider. Ngưỡng mở 30% / 500
+  px/s, đóng 50% / 500 px/s; animation hoàn tất có redraw frame cuối và
+  `cc_t0` dùng 64-bit. `apply_capture()` chạy sau `redraw()` để có hình học
+  thật của `apps_view`/`settings_view`.
+- Input layer (`nova-ui.c`): multi-touch kết thúc drag bằng `NV_EV_DROP`
+  thay vì bỏ mất drop; cử chỉ thất bại đã di chuyển > slop không phát tap;
+  theo dõi tracking-id chỉ finish khi hết ngón; scale trục cảm ứng theo
+  `EVIOCGABS`; reset toàn bộ capture/gesture khi `nv_ui_release()`.
+- Browser Rust fullscreen: vùng capture loại trừ strip trên (top-swipe mở
+  Control Center) và strip dưới (Home/Recents) qua FFI mới
+  `vui_status_strip`/`vui_gesture_strip`.
+- Phần cứng: `nv_backlight()` đọc `max_brightness`, scale/clamp 0..4095 và
+  bỏ ghi trùng; volume slider ghi state ngay và apply phần cứng bất đồng bộ
+  qua debounce/throttle (`shell_set_volume`, `shell_async_tick`, timeout 2 s);
+  Wi-Fi/BT scan/USB/deepsleep dùng `shell_run_bg()` thay `system()`;
+  `shell_torch()` fallback LED trắng và không báo bật khi không có LED;
+  `shell_bt_set()` kiểm tra hard-block; rotate retry/revert khi DRM init lỗi;
+  mọi DRM dumb buffer được RMFB/DESTROY_DUMB + munmap khi
+  `nv_ui_release()` (không rò rỉ qua rotation/chuyển app).
+
+### 15.15 Copy/paste toàn hệ thống, bàn phím một nguồn & font scale (2026-12-16)
+
+- **Clipboard nhiều mục dùng chung** (`nova-clipboard.c`, `/opt/state/clipboard.d`,
+  24 mục TEXT/FILE/IMAGE/URI, dedup-to-front, legacy mirror): launcher, Files
+  (tệp/thư mục/ảnh/văn bản), browser C, browser Rust và QEAF runtime cùng đọc
+  ghi một kho. Files/browser C/browser Rust/QEAF mở lịch sử từ nút Clipboard
+  trên toolbar bàn phím (`kb_clip_*` trong `nova-kb.c`); mật khẩu Wi-Fi và PIN
+  không có nút Clipboard và bị chặn dán.
+- **Shell VQE 1**: picker clipboard (`vq_clip_picker_*` trong
+  `screens_chrome.c`) cho Wi-Fi (SSID/IP/mask/gateway/DNS) và đổi tên thư mục;
+  toolbar bàn phím VQE (`vq_kb_draw_geo`) vẽ pill Clipboard, `x` đóng và mũi
+  tên phân trang; tap picker được xử lý trước tap nền trong
+  `nova-shell-vq.c`.
+- **Browser Rust**: giữ lâu trên văn bản/ô nhập/link/ảnh → JS chọn từ hoặc cả
+  ô nhập, app vẽ highlight + 2 handle kéo được + menu `Dán`; Copy/Cut/Paste
+  ghi/đọc kho chung qua `vui_clip_*`/`browser_ui::clip_*`; field password/
+  number không mở clipboard. Browser C có menu nhấn giữ copy link/text/ảnh/URL
+  và dán URL.
+- **QEAF ABI v8**: `qeaf-run` vẽ bàn phím OS overlay cục bộ (`qeaf_host.c`)
+  dùng chung `nova-kb` + clipboard, phục vụ `qeaf_ime_request/poll/cancel`,
+  `qeaf_clip_*`, `qeaf_font_scale_percent`; CodeEditor ABI v8 bỏ bàn phím tự
+  vẽ, dùng toolbar soạn thảo riêng + OS keyboard + clipboard + font scale,
+  nhấn giữ có highlight/2 handle/menu `CUT COPY PASTE ALL`.
+- **Cỡ chữ hệ thống** (`/opt/state/font_scale`, 85–150%): `nv_text/nv_textw`
+  và `shell_font` nhân cỡ; QEAF app nhân theo `qeaf_font_scale_percent()`
+  (CodeEditor tự scale cả grid code và gutter; host preview không có bàn phím
+  hệ thống thì IME request trả -1 và app degrade, không vẽ phím giả).

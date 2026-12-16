@@ -2,6 +2,7 @@
 members = [
     "crates/nova-browser",
     "crates/browser-core",
+    "crates/browser-download",
     "crates/browser-engine",
     "crates/browser-ui",
 ]

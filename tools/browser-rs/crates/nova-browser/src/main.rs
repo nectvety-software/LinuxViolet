@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Instant;
 
 use browser_core as core;
+use browser_download::DownloadState;
 use browser_engine::TabConn;
 use browser_ui as ui;
 
@@ -51,9 +52,14 @@ fn start_boot(st: &mut App, tx: Sender<BootOut>) {
     } else {
         st.store.session.urls.clone()
     };
-    let active = if st.youtube { 0 } else { st.store.session.active };
+    let active = if st.youtube {
+        0
+    } else {
+        st.store.session.active
+    };
     let desktop = st.store.desktop;
     let ev = st.events_tx.clone();
+    st.browser_conn = None;
     st.engine_err.clear();
     st.startup = true;
     st.dirty = true;
@@ -114,8 +120,12 @@ fn render(st: &App) {
             views::draw_youtube_bar(st);
         }
         if st.kb != KbTarget::None {
-            ui::kb_layout(st.kb_page, ui::dp(24), false);
-            ui::kb_draw(st.kb_page, st.kb_shift, st.kb_vi);
+            ui::kb_layout(st.kb_page, ui::dp(24), true);
+            if st.kb_clip_open {
+                ui::kb_clip_draw(st.kb_clip_offset as i32);
+            } else {
+                ui::kb_draw(st.kb_page, st.kb_shift, st.kb_vi);
+            }
         }
         if !st.toast.is_empty() {
             views::draw_toast(st);
@@ -127,13 +137,20 @@ fn render(st: &App) {
         ui::status(p.text, p.text2);
         return;
     }
+    if !fs {
+        let p = st.pal();
+        ui::fill(0, 0, ui::w(), ui::h(), p.bg);
+    }
     if st.is_home() && !fs {
         views::draw_ntp(st);
     } else {
         views::draw_page(st);
     }
-    if !fs && (st.overlay == Overlay::None || st.overlay == Overlay::Menu) {
+    if !fs && !st.is_home() && (st.overlay == Overlay::None || st.overlay == Overlay::Menu) {
         views::draw_chrome(st);
+    }
+    if st.overlay == Overlay::Context {
+        views::draw_selection_handles(st);
     }
     match st.overlay {
         Overlay::Tabs => views::draw_tabs(st),
@@ -150,8 +167,12 @@ fn render(st: &App) {
         views::draw_edit(st);
     }
     if st.kb != KbTarget::None {
-        ui::kb_layout(st.kb_page, ui::dp(24), false);
-        ui::kb_draw(st.kb_page, st.kb_shift, st.kb_vi);
+        ui::kb_layout(st.kb_page, ui::dp(24), true);
+        if st.kb_clip_open {
+            ui::kb_clip_draw(st.kb_clip_offset as i32);
+        } else {
+            ui::kb_draw(st.kb_page, st.kb_shift, st.kb_vi);
+        }
     }
     if !st.toast.is_empty() {
         views::draw_toast(st);
@@ -161,8 +182,14 @@ fn render(st: &App) {
     }
     // The OS volume HUD is painted by nv_present itself (shared with every
     // app); drawing it here too would only paint the same pixels twice.
-    let p = st.pal();
-    ui::status(p.text, p.text2);
+    if st.is_home() {
+        ui::status(0xFFFFFF, 0xFFE8DC);
+    } else if st.overlay != Overlay::None {
+        ui::status(0xFFFFFF, 0xB8B8BC);
+    } else {
+        let p = st.pal();
+        ui::status(p.text, p.text2);
+    }
 }
 
 fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
@@ -170,6 +197,8 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
         Action::None => {}
         Action::Stop => st.stop(),
         Action::Reload => st.reload(),
+        Action::Back => st.back(),
+        Action::Forward => st.forward(),
         Action::YtBack => st.back(),
         Action::YtHome => {
             let home = st.start_url.clone();
@@ -178,11 +207,16 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
         Action::YtReload => st.reload(),
         Action::RestartEngine => start_boot(st, btx.clone()),
         Action::EditOmnibox => {
+            st.overlay = Overlay::None;
             st.kb = KbTarget::Omnibox;
             st.kb_page = 0;
             st.kb_shift = false;
             let cur = st.active_tab().map(|t| t.url.clone()).unwrap_or_default();
-            st.url_text = if cur.starts_with("about:") { String::new() } else { cur };
+            st.url_text = if cur.starts_with("about:") {
+                String::new()
+            } else {
+                cur
+            };
             st.dirty = true;
         }
         Action::EditClear => {
@@ -231,7 +265,10 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
             st.activate(i);
         }
         Action::TabClose(i) => st.close_tab(i),
-        Action::NewTab => st.new_tab(),
+        Action::NewTab => {
+            st.overlay = Overlay::None;
+            st.new_tab();
+        }
         Action::CloseOverlay => {
             st.overlay = Overlay::None;
             st.dirty = true;
@@ -307,7 +344,11 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
         Action::SetSuggest => {
             st.store.suggest = !st.store.suggest;
             st.store.save_settings();
-            st.toast(if st.store.suggest { "Đã bật gợi ý" } else { "Đã tắt gợi ý" });
+            st.toast(if st.store.suggest {
+                "Đã bật gợi ý"
+            } else {
+                "Đã tắt gợi ý"
+            });
         }
         Action::About => {
             st.overlay = Overlay::About;
@@ -340,7 +381,16 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
             ui::KbKey::Globe => st.toast("Chỉ hỗ trợ tiếng Anh và tiếng Việt"),
             ui::KbKey::None => {}
         },
+        Action::KbTool(i) => {
+            if i == 5 {
+                st.kb_clip_toggle();
+            }
+        }
+        Action::KbClip(code) => st.kb_clip_action(code),
+        Action::CtxPaste => st.ctx_paste(),
         Action::CtxNewTab => st.ctx_new_tab(),
+        Action::CtxSaveImage => st.ctx_save_image(),
+        Action::CtxCopyImage => st.ctx_copy_image(),
         Action::CtxCopy => {
             st.ctx_copy();
             st.overlay = Overlay::None;
@@ -357,24 +407,32 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
         Action::CtxBookmark => {
             st.overlay = Overlay::None;
             st.toggle_bookmark();
-        },
+        }
         Action::MenuDownloads => {
             st.overlay = Overlay::Downloads;
             st.dirty = true;
         }
         Action::DlDel(i) => {
-            let name = app::list_downloads(&st.store.dl_dir)
+            let removable = st
+                .downloads
                 .get(i)
-                .map(|(n, _)| n.clone())
-                .unwrap_or_default();
-            if !name.is_empty() {
-                st.dl_delete(&name);
+                .map(|d| !d.state.is_active())
+                .unwrap_or(false);
+            if removable {
+                st.dl_delete_index(i);
             }
         }
         Action::DlOpen(i) => {
-            let file = app::list_downloads(&st.store.dl_dir).get(i).cloned();
-            if let Some((name, _)) = file {
-                let path = format!("{}/{}", st.store.dl_dir, name);
+            let done = st
+                .downloads
+                .get(i)
+                .map(|d| d.state == DownloadState::Completed)
+                .unwrap_or(false);
+            if !done {
+                return None;
+            }
+            let name = st.downloads.get(i).unwrap().filename.clone();
+            if let Some(path) = st.dl_path_of(i) {
                 if name.ends_with(".qeapp") || name.ends_with(".vqea") {
                     let msg = match std::process::Command::new("/usr/bin/qeaf-install")
                         .arg(&path)
@@ -395,6 +453,8 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
                 st.dirty = true;
             }
         }
+        Action::DlCancel(i) => st.dl_cancel(i),
+        Action::DlClear => st.dl_clear_finished(),
         Action::SetDlDir => st.dl_dir_cycle(),
     }
     None
@@ -558,7 +618,10 @@ fn debug_poll(st: &mut App, btx: &Sender<BootOut>, running: &mut bool) {
     let arg = parts.next().unwrap_or("").trim();
     match cmd {
         "tap" => {
-            let v: Vec<i32> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+            let v: Vec<i32> = arg
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
             if v.len() == 2 {
                 let _ = tap(st, v[0], v[1], btx);
             }
@@ -641,7 +704,10 @@ fn debug_poll(st: &mut App, btx: &Sender<BootOut>, running: &mut bool) {
             }
         }
         "context" => {
-            let v: Vec<i32> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+            let v: Vec<i32> = arg
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
             if v.len() == 2 {
                 st.open_context(v[0], v[1]);
             }
@@ -715,17 +781,28 @@ fn main() {
 
     while running {
         let capture = !st.startup
-            && st.overlay == Overlay::None
+            && (st.overlay == Overlay::None || st.overlay == Overlay::Context)
             && st.kb == KbTarget::None
             && !st.is_home();
         if capture {
             let b = ui::back_strip();
+            let top = ui::status_strip();
+            let bot = ui::gesture_strip();
+            let y0;
+            let y1;
             if st.is_fullscreen() {
-                // Fullscreen owns every edge (top swipe = Control Center).
-                ui::capture(b, 0, ui::w() - 2 * b, ui::h());
+                // Fullscreen page content owns the middle of the screen; the
+                // system strips stay outside capture so top-swipe opens the
+                // Control Center and bottom-swipe goes Home/Recents.
+                y0 = top;
+                y1 = (ui::h() - bot).max(y0);
             } else {
-                ui::capture(b, app::content_y(), ui::w() - 2 * b, app::content_h());
+                y0 = app::content_y().max(top);
+                y1 = (app::content_y() + app::content_h())
+                    .min(ui::h() - bot).max(y0);
             }
+            let cw = (ui::w() - 2 * b).max(0);
+            ui::capture(b, y0, cw, (y1 - y0).max(0));
         } else {
             ui::capture(0, 0, 0, 0);
         }
@@ -740,7 +817,15 @@ fn main() {
                 }
             }
             ui::EV_DRAG => {
-                if st.overlay == Overlay::None
+                if st.overlay == Overlay::Context && st.kb == KbTarget::None {
+                    let (ox, oy) = ui::drag_origin();
+                    if st.sel_drag == 0 {
+                        st.ctx_sel_start(ox, oy);
+                    }
+                    if st.sel_drag != 0 {
+                        st.ctx_sel_move(x, y);
+                    }
+                } else if st.overlay == Overlay::None
                     && st.kb == KbTarget::None
                     && !st.startup
                     && !st.is_home()
@@ -767,6 +852,9 @@ fn main() {
                 }
             }
             ui::EV_DROP => {
+                if st.sel_drag != 0 {
+                    st.ctx_sel_end();
+                }
                 if touch_down {
                     st.touch("touchEnd", 0, 0);
                     touch_down = false;
@@ -828,7 +916,7 @@ fn main() {
         }
 
         ticks = ticks.wrapping_add(1);
-        if st.startup || st.tabs.iter().any(|t| t.loading) {
+        if st.startup || st.tabs.iter().any(|t| t.loading) || st.downloads.has_active() {
             st.spinner = ticks;
             st.dirty = true;
         }
@@ -851,7 +939,11 @@ fn main() {
             let t2 = Instant::now();
             let ema = |old: u32, v: u128| -> u32 {
                 let v = v.min(999) as u32;
-                if old == 0 { v } else { (old * 3 + v) / 4 }
+                if old == 0 {
+                    v
+                } else {
+                    (old * 3 + v) / 4
+                }
             };
             st.draw_ms = ema(st.draw_ms, t2.duration_since(t0).as_millis());
             st.pres_ms = ema(st.pres_ms, t2.duration_since(t1).as_millis());
@@ -864,12 +956,19 @@ fn main() {
         // sit queued until the next input event and scrolling looks choppy.
         // After rendering there is likely another frame queued, so poll again
         // immediately instead of sleeping.
-        let busy = st.startup
-            || st.tabs.iter().any(|t| t.loading)
-            || st.toast_until.is_some();
+        let busy = st.startup || st.tabs.iter().any(|t| t.loading) || st.toast_until.is_some();
         let streaming = !st.is_home() && st.overlay == Overlay::None && st.kb == KbTarget::None;
-        ui::wait(if ui::volume_holding() { 20 }
-                 else if rendered { 0 } else if streaming { 16 } else if busy { 120 } else { 250 });
+        ui::wait(if ui::volume_holding() {
+            20
+        } else if rendered {
+            0
+        } else if streaming {
+            16
+        } else if busy {
+            120
+        } else {
+            250
+        });
     }
 
     st.sync_session();

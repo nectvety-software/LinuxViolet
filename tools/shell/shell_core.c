@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -190,6 +191,7 @@ const uint32_t *shell_wallpaper(int *w, int *h)
 static uint32_t *wall_dim[2];
 static int wall_dim_opa[2] = { -1, -1 };
 static int wall_dim_dark[2];
+static int wall_dim_w[2], wall_dim_h[2];
 static size_t wall_dim_cap[2];
 
 const uint32_t *shell_wallpaper_dim(int opa, int *w, int *h)
@@ -202,7 +204,8 @@ const uint32_t *shell_wallpaper_dim(int opa, int *w, int *h)
 
     for(int i = 0; i < 2; i++)
         if(wall_dim[i] && wall_dim_opa[i] == opa &&
-           wall_dim_dark[i] == shell_theme_dark)
+           wall_dim_dark[i] == shell_theme_dark &&
+           wall_dim_w[i] == ww && wall_dim_h[i] == wh)
             return wall_dim[i];
 
     static int next;
@@ -228,6 +231,8 @@ const uint32_t *shell_wallpaper_dim(int opa, int *w, int *h)
     }
     wall_dim_opa[slot] = opa;
     wall_dim_dark[slot] = shell_theme_dark;
+    wall_dim_w[slot] = ww;
+    wall_dim_h[slot] = wh;
     return dst;
 }
 
@@ -265,17 +270,49 @@ static vqe_font_t *fonts[24];
 static int font_px[24];
 static int nfonts;
 
+int shell_font_scale;
+static int font_scale_loaded;
+
+int shell_font_scale_percent(void)
+{
+    if(!font_scale_loaded) {
+        font_scale_loaded = 1;
+        int pct = nv_read_int(STATE_DIR "/font_scale", 100);
+        if(pct < 70) pct = 70;
+        if(pct > 200) pct = 200;
+        shell_font_scale = pct;
+    }
+    return shell_font_scale > 0 ? shell_font_scale : 100;
+}
+
+void shell_set_font_scale(int pct)
+{
+    if(pct < 70) pct = 70;
+    if(pct > 200) pct = 200;
+    font_scale_loaded = 1;
+    shell_font_scale = pct;
+    FILE *f = fopen(STATE_DIR "/font_scale", "w");
+    if(f) {
+        fprintf(f, "%d\n", pct);
+        fclose(f);
+    }
+}
+
 vqe_font_t *shell_font(int px)
 {
+    /* Cache key is the effective (scaled) size, so changing the system
+     * font size needs no cache flush: new sizes simply miss and load. */
+    int eff = px * shell_font_scale_percent() / 100;
+    if(eff < 6) eff = 6;
     for(int i = 0; i < nfonts; i++)
-        if(font_px[i] == px) return fonts[i];
+        if(font_px[i] == eff) return fonts[i];
 
-    vqe_font_t *f = vqe_font_open(NOVA_FONT_FILE, px);
+    vqe_font_t *f = vqe_font_open(NOVA_FONT_FILE, eff);
     if(!f) return NULL;
 
     if(nfonts < 24) {
         fonts[nfonts] = f;
-        font_px[nfonts] = px;
+        font_px[nfonts] = eff;
         nfonts++;
     }
     return f;
@@ -580,6 +617,15 @@ static void state_write(const char *path, const char *text)
     fclose(f);
 }
 
+static int64_t shell_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int64_t mono_ms(void) { return shell_mono_ms(); }
+
 void shell_set_brightness(int v)
 {
     if(v < 40) v = 40;
@@ -602,23 +648,45 @@ void shell_rotate(void)
 {
     int deg = (nv_rotation() + 90) % 360;
     nv_set_rotation(deg);
+    const struct nv_fb *f = nv_fb();
+    if(!f || f->w <= 0 || f->h <= 0 || !f->mem) {
+        shell_toast("Xoay màn hình thất bại");
+        return;
+    }
     shell_dirty = 1;
 }
 
-void shell_torch(int on)
+int shell_torch(int on)
 {
     static const char *leds[] = {
         "/sys/class/leds/led:torch_0/brightness",
         "/sys/class/leds/led:torch_1/brightness", NULL
     };
+    char b[16];
+    int n = snprintf(b, sizeof(b), "%d\n", on ? 900 : 0);
+    int ok = 0;
     for(int i = 0; leds[i]; i++) {
-        FILE *f = fopen(leds[i], "w");
-        if(!f) continue;
-        fprintf(f, "%d\n", on ? 900 : 0);
-        fclose(f);
+        int fd = open(leds[i], O_WRONLY | O_CLOEXEC);
+        if(fd < 0) continue;
+        ssize_t wr = write(fd, b, (size_t)n);
+        close(fd);
+        if(wr == n) ok++;
     }
-    st_torch = on ? 1 : 0;
-    state_write(STATE_DIR "/torch", on ? "1\n" : "0\n");
+    if(!ok) {
+        /* some kernels expose only the generic white LED */
+        int fd = open("/sys/class/leds/white/brightness",
+                      O_WRONLY | O_CLOEXEC);
+        if(fd >= 0) {
+            ssize_t wr = write(fd, b, (size_t)n);
+            close(fd);
+            if(wr == n) ok++;
+        }
+    }
+    if(ok || !on) {
+        st_torch = on ? 1 : 0;
+        state_write(STATE_DIR "/torch", on ? "1\n" : "0\n");
+    }
+    return ok ? 0 : -1;
 }
 
 int torch_on(void) { return st_torch; }
@@ -666,17 +734,20 @@ static int bt_rfkill(int *blocked)
 {
     int found = 0, any_blocked = 0;
     for(int i = 0; i < 8; i++) {
-        char dir[64], path[96], type[24] = "", v[8] = "";
+        char dir[64], path[96], type[24] = "";
         snprintf(dir, sizeof(dir), "/sys/class/rfkill/rfkill%d", i);
         snprintf(path, sizeof(path), "%s/type", dir);
+        if(access(dir, F_OK) != 0) continue;
         if(nv_read_str(path, type, sizeof(type)) != 0 ||
            strncmp(type, "bluetooth", 9))
             continue;
-        if(access(dir, F_OK) != 0) continue;
         found = 1;
         snprintf(path, sizeof(path), "%s/soft", dir);
-        if(!nv_read_int(path, 0)) continue;
-        any_blocked = 1;
+        if(nv_read_int(path, 0))
+            any_blocked = 1;
+        snprintf(path, sizeof(path), "%s/hard", dir);
+        if(nv_read_int(path, 0))
+            any_blocked = 1;
     }
     if(blocked) *blocked = any_blocked;
     return found;
@@ -687,26 +758,36 @@ int shell_bt_on(void)
     int blocked = 0;
     if(bt_rfkill(&blocked))
         return !blocked;
-    return access("/sys/class/bluetooth/hci0", F_OK) == 0;
+    if(access("/sys/class/bluetooth/hci0", F_OK) == 0)
+        return 1;
+    return 0;
 }
 
 int shell_bt_set(int on)
 {
-    int found = 0;
+    int changed = 0;
     for(int i = 0; i < 8; i++) {
         char dir[64], path[96], type[24] = "";
         snprintf(dir, sizeof(dir), "/sys/class/rfkill/rfkill%d", i);
         snprintf(path, sizeof(path), "%s/type", dir);
-        if(nv_read_str(path, type, sizeof(type)) || strncmp(type, "bluetooth", 9))
+        if(access(dir, F_OK) != 0 ||
+           nv_read_str(path, type, sizeof(type)) != 0 ||
+           strncmp(type, "bluetooth", 9))
             continue;
+        if(on) {
+            snprintf(path, sizeof(path), "%s/hard", dir);
+            if(nv_read_int(path, 0)) continue;   /* cannot be cleared in sw */
+        }
         snprintf(path, sizeof(path), "%s/soft", dir);
-        FILE *f = fopen(path, "w");
-        if(!f) continue;
-        fprintf(f, "%d\n", on ? 0 : 1);
-        fclose(f);
-        found = 1;
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        if(fd < 0) continue;
+        char b[8];
+        int n = snprintf(b, sizeof(b), "%d\n", on ? 0 : 1);
+        ssize_t wr = write(fd, b, (size_t)n);
+        close(fd);
+        if(wr == n) changed = 1;
     }
-    return found ? 0 : -1;
+    return changed ? 0 : -1;
 }
 
 /* qpnp-vibrator-ldo: duration (ms) then activate. brightness is a no-op. */
@@ -799,19 +880,140 @@ void shell_clock_adjust(int secs)
     state_write(STATE_DIR "/time", b);
 }
 
-void shell_set_volume(int v)
+/* ---------- detached helpers ----------
+ * Anything that spawns a program from a UI callback must not block the
+ * render loop. shell_run_bg() starts a shell command detached and
+ * shell_async_tick() reaps it (with a timeout for the volume helper). */
+#define MAX_BG_PROCS 8
+static pid_t bg_pids[MAX_BG_PROCS];
+static int nbg_pids;
+
+static void bg_reap(void)
+{
+    for(int i = 0; i < nbg_pids; ) {
+        int st;
+        pid_t r = waitpid(bg_pids[i], &st, WNOHANG);
+        if(r == bg_pids[i] || (r < 0 && errno == ECHILD))
+            bg_pids[i] = bg_pids[--nbg_pids];
+        else
+            i++;
+    }
+}
+
+void shell_run_bg(const char *cmd)
+{
+#ifdef NOVA_SHELL_HOST
+    (void)cmd;
+#else
+    if(!cmd || !*cmd) return;
+    bg_reap();
+    if(nbg_pids >= MAX_BG_PROCS) return;
+    pid_t p = fork();
+    if(p < 0) return;
+    if(p == 0) {
+        setsid();
+        int fd = open("/dev/null", O_RDWR);
+        if(fd >= 0) {
+            dup2(fd, 0);
+            dup2(fd, 1);
+            dup2(fd, 2);
+            if(fd > 2) close(fd);
+        }
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    bg_pids[nbg_pids++] = p;
+#endif
+}
+
+/* Volume changes are debounced (60 ms after the last change) and throttled
+ * (one helper at most every 120 ms), with only one helper alive at a time.
+ * Dragging the slider therefore never forks on every input event and never
+ * blocks the render loop on tinymix. */
+static int vol_pending = -1;
+static int vol_hw_applied = -1;
+static int64_t vol_change_ms;
+static int64_t vol_last_apply_ms;
+static pid_t vol_child = -1;
+static int64_t vol_child_ms;
+
+static void volume_apply_now(int v)
+{
+#ifndef NOVA_SHELL_HOST
+    if(access("/usr/bin/volume-set", X_OK) != 0) return;
+    char arg[16];
+    snprintf(arg, sizeof(arg), "%d", v);
+    pid_t p = fork();
+    if(p < 0) return;
+    if(p == 0) {
+        setsid();
+        int fd = open("/dev/null", O_RDWR);
+        if(fd >= 0) {
+            dup2(fd, 0);
+            dup2(fd, 1);
+            dup2(fd, 2);
+            if(fd > 2) close(fd);
+        }
+        char *argv[] = { (char *)"/usr/bin/volume-set", arg, NULL };
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    vol_child = p;
+    vol_child_ms = mono_ms();
+#else
+    (void)v;
+#endif
+}
+
+void shell_async_tick(void)
+{
+    bg_reap();
+    int64_t now = mono_ms();
+    if(vol_child > 0) {
+        int st;
+        pid_t r = waitpid(vol_child, &st, WNOHANG);
+        if(r == vol_child || (r < 0 && errno == ECHILD)) {
+            vol_child = -1;
+        } else if(now - vol_child_ms > 2000) {
+            kill(vol_child, SIGKILL);
+            (void)waitpid(vol_child, &st, 0);
+            vol_child = -1;
+        }
+    }
+    if(vol_pending < 0 || vol_child > 0) return;
+    int due = (now - vol_change_ms >= 60) ||
+              (vol_last_apply_ms == 0 || now - vol_last_apply_ms >= 120);
+    if(!due) return;
+    int v = vol_pending;
+    vol_hw_applied = v;
+    vol_pending = -1;
+    vol_last_apply_ms = now;
+    volume_apply_now(v);
+}
+
+void shell_volume_sync(int v)
 {
     if(v < 0) v = 0;
     if(v > 100) v = 100;
     shell_volume = v;
-    /* One helper owns persistence and every output stage (softvol master,
-     * headphone PA), shared with the browser and launcher. */
-    char cmd[96];
-    snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set %d", v);
-    if(system(cmd) != 0) {
-        char b[16];
-        snprintf(b, sizeof(b), "%d\n", v);
-        state_write(STATE_DIR "/volume", b);
+    vol_pending = -1;
+}
+
+void shell_set_volume(int v)
+{
+    if(v < 0) v = 0;
+    if(v > 100) v = 100;
+    if(v == shell_volume && v == vol_hw_applied)
+        return;
+    shell_volume = v;
+    /* Persist immediately: every app/UI reads /opt/state/volume. Hardware
+     * (SoftMaster + HP PA) is applied asynchronously by volume-set. */
+    char b[16];
+    snprintf(b, sizeof(b), "%d\n", v);
+    state_write(STATE_DIR "/volume", b);
+    if(v != vol_hw_applied) {
+        vol_pending = v;
+        vol_change_ms = mono_ms();
     }
 }
 
@@ -1108,6 +1310,7 @@ void shell_launch(int i)
 
     nv_ui_init();
     shell_anim_close(cxp, cyp);
+    nv_drain_input();
     shell_scan_apps();
     shell_screen = !strcmp(nx, "recents") ? S_RECENTS :
                    !strcmp(nx, "control") ? S_CONTROL : S_HOME;
@@ -1126,6 +1329,8 @@ void shell_init_state(void)
 
     shell_bright = nv_read_int(BRIGHT_FILE, 3200);
     if(shell_bright <= 0) shell_bright = 3200;
+    if(shell_bright < 40) shell_bright = 40;
+    if(shell_bright > 4095) shell_bright = 4095;
     nv_backlight(shell_bright);
 
     st_torch = nv_read_int(STATE_DIR "/torch", 0);

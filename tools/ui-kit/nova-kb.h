@@ -6,6 +6,7 @@
 #define NOVA_KB_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 enum { K_CHAR, K_SHIFT, K_BACK, K_PAGE, K_GLOBE, K_SPACE, K_ENTER, K_EMOJI, K_LANG };
 
@@ -42,6 +43,23 @@ void kb_draw(const struct kb_geo *g, int page, int shift, int vi,
 void kb_draw_toolbar(const struct kb_geo *g, kb_icon_fn icon);
 const struct kb_key *kb_hit(const struct kb_geo *g, int page, int x, int y);
 int kb_tool_hit(const struct kb_geo *g, int x, int y);   /* 0..6, -1 */
+
+/* Shared clipboard history panel opened from the toolbar clipboard button
+ * (tool index 5). It draws over the whole keyboard area (g->y..g->h).
+ * kb_clip_tap returns a clipboard entry index (0 = newest) or one of the
+ * negative KB_CLIP_* actions. */
+#define KB_CLIP_CLOSE (-1)
+#define KB_CLIP_PREV  (-2)
+#define KB_CLIP_NEXT  (-3)
+#define KB_CLIP_NONE  (-4)
+int  kb_clip_total(void);
+int  kb_clip_index(int visible);
+int  kb_clip_rows(const struct kb_geo *g);
+void kb_clip_draw(const struct kb_geo *g, int offset);
+int  kb_clip_tap(const struct kb_geo *g, int offset, int x, int y);
+/* Insertable text of a clipboard entry: TEXT/URI payload or the first path
+ * of a FILE/IMAGE entry. 0 ok, -1 unavailable. */
+int  kb_clip_payload(int idx, char *out, size_t cap);
 
 /* Telex state for one text field. */
 struct kb_telex {

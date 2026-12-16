@@ -52,7 +52,19 @@ static const char *clip_ext(int kind)
 
 static int clip_ensure_dir(void)
 {
-	char d[1024];
+	char base[1024], d[1024];
+	char *p;
+	snprintf(base, sizeof(base), "%s", clip_base());
+	for (p = base + 1; *p; p++) {
+		if (*p != '/')
+			continue;
+		*p = 0;
+		if (mkdir(base, 0755) != 0 && errno != EEXIST)
+			return -1;
+		*p = '/';
+	}
+	if (mkdir(base, 0755) != 0 && errno != EEXIST)
+		return -1;
 	clip_dir(d, sizeof(d));
 	if (mkdir(d, 0755) != 0 && errno != EEXIST)
 		return -1;

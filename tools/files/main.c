@@ -29,6 +29,7 @@
 
 #include "nova-ui.h"
 #include "nova-kb.h"
+#include "nova-clipboard.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
 
@@ -1955,11 +1956,13 @@ enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, 
 
 static int ctx_sel = -1;          /* vis[] index the menu acts on */
 static int ctx_ax, ctx_ay;        /* anchor point of the long press */
-static char copy_src[640];        /* pending copy/paste source */
+/* Copy/paste goes through the shared OS clipboard (nova-clipboard.c):
+ * entries persist across apps and reboots, newest first. */
 static char inp_text[512];
 static char inp_title[64];
 static int inp_action;
 static int kb_page, kb_shift;
+static int kb_clip_open, kb_clip_offset;
 static struct kb_geo kb_g;
 
 static void ent_full(int i, char *buf, size_t n)
@@ -1979,7 +1982,9 @@ static int ctx_ids(int *ids)
 	ids[n++] = CTX_MOVE;
 	ids[n++] = CTX_RENAME;
 	ids[n++] = CTX_DELETE;
-	ids[n++] = copy_src[0] ? CTX_PASTE : CTX_COPY;
+	ids[n++] = CTX_COPY;
+	if (nv_clip_latest_file_idx() >= 0)
+		ids[n++] = CTX_PASTE;
 	ids[n++] = CTX_FAV;
 	ids[n++] = CTX_HIDE;
 	ids[n++] = CTX_PIN;
@@ -1998,7 +2003,15 @@ static const char *ctx_label(int id, char *buf, size_t n)
 	case CTX_RENAME: return "Đổi tên";
 	case CTX_DELETE: return "Xoá";
 	case CTX_COPY: return "Sao chép";
-	case CTX_PASTE: snprintf(buf, n, "Dán %s", base_name(copy_src)); return buf;
+	case CTX_PASTE: {
+		char lab[NV_CLIP_LABEL_CAP];
+		int ci = nv_clip_latest_file_idx();
+		if (ci >= 0 && nv_clip_label(ci, lab, sizeof(lab)) == 0)
+			snprintf(buf, n, "Dán %s", lab);
+		else
+			snprintf(buf, n, "Dán");
+		return buf;
+	}
 	case CTX_FAV: return "Yêu thích";
 	case CTX_ZIP: return "Nén (.zip)";
 	case CTX_INFO: return "Chi tiết";
@@ -2081,7 +2094,7 @@ static void ctx_glyph(int id, int cx, int cy, int sz, uint32_t col)
 
 static void ctx_rect(int *x, int *y, int *w, int *h)
 {
-	int ids[12];
+	int ids[16];
 	int n = ctx_ids(ids);
 	int cw = dp(250), row = dp(44);
 	int ch = n * row + 2 * dp(8);
@@ -2099,7 +2112,7 @@ static void draw_ctx(void)
 	draw_list();
 	int x, y, w, h;
 	ctx_rect(&x, &y, &w, &h);
-	int ids[12];
+	int ids[16];
 	int n = ctx_ids(ids);
 	nv_rrect(x, y, w, h, dp(14), NV_PANEL);
 	nv_rrect_outline(x, y, w, h, dp(14), 1, NV_PANEL2);
@@ -2407,8 +2420,10 @@ static void ctx_action(int id)
 		mode = M_CONFIRM;
 		break;
 	case CTX_COPY:
-		snprintf(copy_src, sizeof(copy_src), "%s", path);
-		toast("Đã sao chép %s", base_name(copy_src));
+		if (nv_clip_add_file(path) == 0)
+			toast("Đã sao chép %s", base_name(path));
+		else
+			toast("Sao chép thất bại");
 		break;
 	case CTX_PASTE:
 		pick_open(CTX_PASTE, cwd);
@@ -2635,12 +2650,84 @@ static void edit_save(void)
 	toast("Đã lưu");
 }
 
+/* Editor action row above the shared keyboard: Huỷ / Sao chép / Dán / Lưu.
+ * Sao chép copies the whole document to the OS clipboard; Dán inserts the
+ * newest text entry at the caret. */
 static void edit_btns(int *by, int *bw, int *bh)
 {
-	kb_layout(kb_page, dp(24), 0, &kb_g);
+	kb_layout(kb_page, dp(24), 1, &kb_g);
 	*by = kb_g.y - dp(56);
 	*bh = dp(46);
-	*bw = (W() - 2 * margin - dp(12)) / 2;
+	*bw = (W() - 2 * margin - 3 * dp(8)) / 4;
+}
+
+static int edit_btn_x(int i, int bw)
+{
+	return margin + i * (bw + dp(8));
+}
+
+static void edit_insert_text(const char *s, size_t n)
+{
+	if (!edit_buf || !n)
+		return;
+	const size_t maxcap = (1u << 20) + 2;
+	size_t need = edit_len + n + 1;	/* +1 for the terminating NUL */
+	if (need > maxcap) {
+		if (edit_len + 1 >= maxcap)
+			return;
+		n = maxcap - 1 - edit_len;
+		need = maxcap;
+	}
+	if (need > edit_cap) {
+		size_t nc = edit_cap ? edit_cap : 8192;
+		while (nc < need)
+			nc *= 2;
+		if (nc > maxcap)
+			nc = maxcap;
+		char *nb = realloc(edit_buf, nc);
+		if (!nb)
+			return;
+		edit_buf = nb;
+		edit_cap = nc;
+	}
+	memmove(edit_buf + edit_cur + n, edit_buf + edit_cur,
+		edit_len - edit_cur + 1);
+	memcpy(edit_buf + edit_cur, s, n);
+	edit_len += n;
+	edit_cur += n;
+	edit_dirty = 1;
+}
+
+/* Paste the newest clipboard text at the caret (CRLF normalised, tabs to
+ * spaces like the file loader). */
+static void edit_paste(void)
+{
+	size_t cap = NV_CLIP_TEXT_MAX + 1;
+	char *raw = malloc(cap);
+	if (!raw)
+		return;
+	if (!nv_clip_latest_text(raw, cap) || !raw[0]) {
+		free(raw);
+		toast("Bảng nhớ trống");
+		return;
+	}
+	char *clean = malloc(cap);
+	if (!clean) {
+		free(raw);
+		return;
+	}
+	size_t o = 0;
+	for (size_t i = 0; raw[i]; i++) {
+		char c = raw[i];
+		if (c == '\r')
+			continue;	/* \n follows in CRLF */
+		clean[o++] = c == '\t' ? ' ' : c;
+	}
+	clean[o] = 0;
+	edit_insert_text(clean, o);
+	free(raw);
+	free(clean);
+	toast("Đã dán");
 }
 
 static void draw_edit(void)
@@ -2712,16 +2799,27 @@ static void draw_edit(void)
 		}
 	}
 
-	nv_rrect(margin, by, bw, bh, bh / 2, NV_PANEL2);
-	int lw = nv_textw(3, "Huỷ");
-	nv_text(margin + (bw - lw) / 2, vtext(by, bh, 3), 3, NV_TEXT, "Huỷ");
-	int rx = margin + bw + dp(12);
-	nv_rrect(rx, by, bw, bh, bh / 2, NV_ACCENT);
-	lw = nv_textw(3, "Lưu");
-	nv_text(rx + (bw - lw) / 2, vtext(by, bh, 3), 3, NV_ON_ACCENT, "Lưu");
+	{
+		static const char *labels[4] = { "Huỷ", "Sao chép", "Dán", "Lưu" };
+		for (int i = 0; i < 4; i++) {
+			int bx = edit_btn_x(i, bw);
+			uint32_t bg = i == 3 ? NV_ACCENT : NV_PANEL2;
+			uint32_t fg = i == 3 ? NV_ON_ACCENT : NV_TEXT;
+			int sz = nv_textw(3, labels[i]) > bw - dp(16) ? 2 : 3;
+			nv_rrect(bx, by, bw, bh, bh / 2, bg);
+			int lw = nv_textw(sz, labels[i]);
+			nv_text(bx + (bw - lw) / 2, vtext(by, bh, sz), sz, fg,
+				labels[i]);
+		}
+	}
 
-	nv_fill(0, kb_g.y, W(), kb_g.h, NV_BG);
-	kb_draw(&kb_g, kb_page, kb_shift, 0, NULL);
+	if (kb_clip_open) {
+		kb_clip_draw(&kb_g, kb_clip_offset);
+	} else {
+		nv_fill(0, kb_g.y, W(), kb_g.h, NV_BG);
+		kb_draw_toolbar(&kb_g, NULL);
+		kb_draw(&kb_g, kb_page, kb_shift, 0, NULL);
+	}
 }
 
 static void edit_insert(int ch)
@@ -2821,6 +2919,26 @@ static void input_key(const struct kb_key *k)
 	}
 }
 
+/* Paste the newest clipboard text into the single-line input (newlines
+ * become spaces; truncated to the field). */
+static void input_paste(void)
+{
+	static char buf[1024];
+	if (!nv_clip_latest_text(buf, sizeof(buf)) || !buf[0]) {
+		toast("Bảng nhớ trống");
+		return;
+	}
+	for (char *p = buf; *p; p++)
+		if (*p == '\n' || *p == '\r' || *p == '\t')
+			*p = ' ';
+	size_t n = strlen(inp_text);
+	size_t room = sizeof(inp_text) - 1 - n;
+	size_t add = strlen(buf) < room ? strlen(buf) : room;
+	memcpy(inp_text + n, buf, add);
+	inp_text[n + add] = 0;
+	toast("Đã dán");
+}
+
 static void draw_input(void)
 {
 	nv_fill(0, 0, W(), H(), NV_BG);
@@ -2838,17 +2956,27 @@ static void draw_input(void)
 	nv_text(x + dp(14), y + dp(18), 3, NV_TEXT, inp_text);
 	nv_fill(x + dp(14) + tw + dp(2), y + dp(18), dp(2), dp(16), NV_ACCENT);
 	int by = y + dp(64);
-	int bw = (w - dp(12)) / 2;
-	nv_rrect(x, by, bw, dp(46), dp(23), NV_PANEL2);
-	int lw = nv_textw(3, "Huỷ");
-	nv_text(x + (bw - lw) / 2, by + dp(15), 3, NV_TEXT, "Huỷ");
-	nv_rrect(x + bw + dp(12), by, bw, dp(46), dp(23), NV_ACCENT);
-	lw = nv_textw(3, "Đồng ý");
-	nv_text(x + bw + dp(12) + (bw - lw) / 2, by + dp(15), 3, NV_ON_ACCENT, "Đồng ý");
+	int bw = (w - 2 * dp(8)) / 3;
+	{
+		static const char *labels[3] = { "Huỷ", "Dán", "Đồng ý" };
+		for (int i = 0; i < 3; i++) {
+			int bx = x + i * (bw + dp(8));
+			uint32_t bg = i == 2 ? NV_ACCENT : NV_PANEL2;
+			uint32_t fg = i == 2 ? NV_ON_ACCENT : NV_TEXT;
+			nv_rrect(bx, by, bw, dp(46), dp(23), bg);
+			int lw = nv_textw(3, labels[i]);
+			nv_text(bx + (bw - lw) / 2, by + dp(15), 3, fg, labels[i]);
+		}
+	}
 
-	kb_layout(kb_page, dp(24), 0, &kb_g);
-	nv_fill(0, kb_g.y, W(), kb_g.h, NV_BG);
-	kb_draw(&kb_g, kb_page, kb_shift, 0, NULL);
+	kb_layout(kb_page, dp(24), 1, &kb_g);
+	if (kb_clip_open) {
+		kb_clip_draw(&kb_g, kb_clip_offset);
+	} else {
+		nv_fill(0, kb_g.y, W(), kb_g.h, NV_BG);
+		kb_draw_toolbar(&kb_g, NULL);
+		kb_draw(&kb_g, kb_page, kb_shift, 0, NULL);
+	}
 }
 
 static void draw_confirm(void)
@@ -3376,6 +3504,40 @@ static void pick_confirm(void)
 {
 	char path[640], dst[700];
 	ent_full(ctx_sel, path, sizeof(path));
+	if (pick_action == CTX_PASTE) {
+		/* Paste every path of the newest file/image clipboard entry
+		 * into the picked folder (the entry stays on the clipboard). */
+		static char paths_buf[16384];
+		int ci = nv_clip_latest_file_idx();
+		if (ci < 0 || nv_clip_paths(ci, paths_buf, sizeof(paths_buf)) != 0) {
+			toast("Bảng nhớ trống");
+			mode = M_LIST;
+			load_dir();
+			return;
+		}
+		int ok = 0, fail = 0;
+		char *save = NULL;
+		for (char *line = strtok_r(paths_buf, "\n", &save); line;
+		     line = strtok_r(NULL, "\n", &save)) {
+			if (!*line)
+				continue;
+			char d2[768];
+			path_join(d2, sizeof(d2), pick_path, base_name(line));
+			if (copy_path(line, d2) == 0)
+				ok++;
+			else
+				fail++;
+		}
+		if (ok && fail)
+			toast("Đã dán %d mục, %d lỗi", ok, fail);
+		else if (ok)
+			toast(ok == 1 ? "Đã dán" : "Đã dán %d mục", ok);
+		else
+			toast("Dán thất bại");
+		mode = M_LIST;
+		load_dir();
+		return;
+	}
 	if (!path[0]) {
 		mode = M_LIST;
 		return;
@@ -3395,13 +3557,6 @@ static void pick_confirm(void)
 			return;
 		}
 		toast(rename(path, dst) == 0 ? "Đã di chuyển" : "Di chuyển thất bại");
-	} else {
-		if (copy_path(path, dst) == 0) {
-			toast("Đã dán %s", base_name(dst));
-			copy_src[0] = 0;
-		} else {
-			toast("Dán thất bại");
-		}
 	}
 	mode = M_LIST;
 	load_dir();
@@ -3504,20 +3659,63 @@ static void draw_pick(void)
 
 static void tap(int x, int y)
 {
+	if (mode != M_EDIT && mode != M_INPUT)
+		kb_clip_open = 0;
 	if (mode == M_EDIT) {
-		kb_layout(kb_page, dp(24), 0, &kb_g);
+		kb_layout(kb_page, dp(24), 1, &kb_g);
 		if (y >= kb_g.y) {
+			if (kb_clip_open) {
+				int rows = kb_clip_rows(&kb_g);
+				int r = kb_clip_tap(&kb_g, kb_clip_offset, x, y);
+				if (r >= 0) {
+					char payload[4096];
+					if (kb_clip_payload(r, payload, sizeof(payload)) == 0) {
+						edit_insert_text(payload, strlen(payload));
+						toast("Đã dán");
+					}
+					kb_clip_open = 0;
+				} else if (r == KB_CLIP_PREV) {
+					kb_clip_offset = kb_clip_offset > rows
+						? kb_clip_offset - rows : 0;
+				} else if (r == KB_CLIP_NEXT) {
+					if (kb_clip_offset + rows < kb_clip_total())
+						kb_clip_offset += rows;
+				} else if (r == KB_CLIP_CLOSE) {
+					kb_clip_open = 0;
+				}
+				return;
+			}
+			int tool = kb_tool_hit(&kb_g, x, y);
+			if (tool >= 0) {
+				if (tool == 5) {
+					kb_clip_open = 1;
+					kb_clip_offset = 0;
+				}
+				return;
+			}
 			edit_key(kb_hit(&kb_g, kb_page, x, y));
 			return;
 		}
 		int by, bw, bh;
 		edit_btns(&by, &bw, &bh);
 		if (y >= by && y < by + bh) {
-			if (x >= margin && x < margin + bw)
-				edit_close();
-			else if (x >= margin + bw + dp(12) &&
-				 x < margin + 2 * bw + dp(12))
-				edit_save();
+			for (int i = 0; i < 4; i++) {
+				int bx = edit_btn_x(i, bw);
+				if (x < bx || x >= bx + bw)
+					continue;
+				if (i == 0)
+					edit_close();
+				else if (i == 1) {
+					if (nv_clip_add_text(edit_buf ? edit_buf : "") == 0)
+						toast("Đã sao chép toàn bộ");
+					else
+						toast("Bảng nhớ trống");
+				} else if (i == 2)
+					edit_paste();
+				else
+					edit_save();
+				break;
+			}
 			return;
 		}
 		if (in_top_back(x, y)) {
@@ -3636,27 +3834,70 @@ static void tap(int x, int y)
 			return;
 		}
 		int i = (y - y0 - dp(8)) / dp(44);
-		int ids[12];
+		int ids[16];
 		int n = ctx_ids(ids);
 		if (i >= 0 && i < n)
 			ctx_action(ids[i]);
 		return;
 	}
 	if (mode == M_INPUT) {
-		kb_layout(kb_page, dp(24), 0, &kb_g);
+		kb_layout(kb_page, dp(24), 1, &kb_g);
 		if (y >= kb_g.y) {
+			if (kb_clip_open) {
+				int rows = kb_clip_rows(&kb_g);
+				int r = kb_clip_tap(&kb_g, kb_clip_offset, x, y);
+				if (r >= 0) {
+					char payload[1024];
+					if (kb_clip_payload(r, payload, sizeof(payload)) == 0) {
+						for (char *p = payload; *p; p++)
+							if (*p == '\n' || *p == '\r' || *p == '\t')
+								*p = ' ';
+						size_t n = strlen(inp_text);
+						size_t room = sizeof(inp_text) - 1 - n;
+						size_t add = strlen(payload) < room ? strlen(payload) : room;
+						memcpy(inp_text + n, payload, add);
+						inp_text[n + add] = 0;
+						toast("Đã dán");
+					}
+					kb_clip_open = 0;
+				} else if (r == KB_CLIP_PREV) {
+					kb_clip_offset = kb_clip_offset > rows
+						? kb_clip_offset - rows : 0;
+				} else if (r == KB_CLIP_NEXT) {
+					if (kb_clip_offset + rows < kb_clip_total())
+						kb_clip_offset += rows;
+				} else if (r == KB_CLIP_CLOSE) {
+					kb_clip_open = 0;
+				}
+				return;
+			}
+			int tool = kb_tool_hit(&kb_g, x, y);
+			if (tool >= 0) {
+				if (tool == 5) {
+					kb_clip_open = 1;
+					kb_clip_offset = 0;
+				}
+				return;
+			}
 			input_key(kb_hit(&kb_g, kb_page, x, y));
 			return;
 		}
 		int yy = sbh + dp(10) + dp(44);
 		int by = yy + dp(64);
-		int bw = (W() - 2 * margin - dp(12)) / 2;
+		int bw = (W() - 2 * margin - 2 * dp(8)) / 3;
 		if (y >= by && y < by + dp(46)) {
-			if (x >= margin && x < margin + bw)
-				mode = M_LIST;
-			else if (x >= margin + bw + dp(12) &&
-				 x < margin + 2 * bw + dp(12))
-				input_confirm();
+			for (int i = 0; i < 3; i++) {
+				int bx = margin + i * (bw + dp(8));
+				if (x < bx || x >= bx + bw)
+					continue;
+				if (i == 0)
+					mode = M_LIST;
+				else if (i == 1)
+					input_paste();
+				else
+					input_confirm();
+				break;
+			}
 		}
 		return;
 	}
@@ -3953,7 +4194,61 @@ int main(void)
 			if (running)
 				draw();
 		} else if (ev == NV_EV_LONG) {
-			if (mode == M_LIST && tab != TAB_SETTINGS) {
+			if (mode == M_TEXT && txt) {
+				/* Long-press in the reader copies the whole
+				 * document (lines were split on '\n'). */
+				size_t total = 1;
+				for (int i = 0; i < nlines; i++)
+					total += strlen(lines[i]) + 1;
+				char *all = malloc(total);
+				if (all) {
+					size_t o = 0;
+					for (int i = 0; i < nlines; i++) {
+						if (i)
+							all[o++] = '\n';
+						size_t l = strlen(lines[i]);
+						memcpy(all + o, lines[i], l);
+						o += l;
+					}
+					all[o] = 0;
+					if (nv_clip_add_text(all) == 0)
+						toast("Đã sao chép toàn bộ văn bản");
+					else
+						toast("Sao chép thất bại");
+					free(all);
+				}
+				draw();
+			} else if (mode == M_IMAGE) {
+				char p[768];
+				path_join(p, sizeof(p), cwd, img_name);
+				if (nv_clip_add_file(p) == 0)
+					toast("Đã sao chép ảnh %s", img_name);
+				else
+					toast("Sao chép thất bại");
+				draw();
+			} else if (mode == M_EDIT && edit_buf) {
+				/* Long-press in the editor copies the line
+				 * under the finger. */
+				int ty = top_h() + dp(8), lh = dp(20);
+				int li = (y - ty + edit_scroll) / lh;
+				if (li < 0)
+					li = 0;
+				if (li >= edit_line_count())
+					li = edit_line_count() - 1;
+				size_t ls, le;
+				edit_line_bounds(li, &ls, &le);
+				char *line = malloc(le - ls + 1);
+				if (line) {
+					memcpy(line, edit_buf + ls, le - ls);
+					line[le - ls] = 0;
+					if (nv_clip_add_text(line) == 0)
+						toast("Đã sao chép dòng");
+					else
+						toast("Sao chép thất bại");
+					free(line);
+				}
+				draw();
+			} else if (mode == M_LIST && tab != TAB_SETTINGS) {
 				int i = row_hit(x, y);
 				if (i >= 0) {
 					ctx_sel = i;

@@ -2415,6 +2415,9 @@ static int kb_vi;        /* Vietnamese Telex input */
 static struct kb_telex tl;   /* composing the last word in Telex */
 static int ime_fd = -1;   /* system IME socket (/run/nova-ime.sock) */
 static int ime_client = -1;
+static int ime_kind = 0;   /* 0 text, 1 numeric, 2 password */
+static int kb_clip_open;
+static int kb_clip_offset;
 
 static void wifi_commit(void);
 
@@ -2439,13 +2442,72 @@ static void kb_key_rect(const struct kb_geo *g, int row, int idx,
     kb_key_box(g, kb_page, row, idx, x, y, w, h);
 }
 
+static int kb_clip_total(void)
+{
+    int total = 0;
+    for (int i = 0; i < nv_clip_count(); i++) {
+        int kind = nv_clip_kind(i);
+        if (kind == NV_CLIP_TEXT || kind == NV_CLIP_URI) total++;
+    }
+    return total;
+}
+
+static int kb_clip_index(int visible)
+{
+    int seen = 0;
+    for (int i = 0; i < nv_clip_count(); i++) {
+        int kind = nv_clip_kind(i);
+        if (kind != NV_CLIP_TEXT && kind != NV_CLIP_URI) continue;
+        if (seen++ == visible) return i;
+    }
+    return -1;
+}
+
+static void draw_clipboard_panel(const struct kb_geo *g)
+{
+    int total = kb_clip_total();
+    int row_h = dp(48);
+    int top = g->y + dp(44);
+    int rows = (H() - ind_h - top) / row_h;
+    if (rows > 5) rows = 5;
+    if (rows < 1) rows = 1;
+    nv_fill(0, g->y, W(), g->h, NV_BG);
+    nv_text(g->kbm, g->y + dp(8), 3, NV_TEXT, "Clipboard");
+    nv_text(g->kbm, g->y + dp(26), 1, NV_DIM,
+            total ? "Tap recent text to paste" : "No copied text yet");
+    if (kb_clip_offset > total - rows) kb_clip_offset = total > rows ? total - rows : 0;
+    for (int r = 0; r < rows && kb_clip_offset + r < total; r++) {
+        int idx = kb_clip_index(kb_clip_offset + r);
+        char label[NV_CLIP_LABEL_CAP];
+        if (idx < 0 || nv_clip_label(idx, label, sizeof(label)) != 0) continue;
+        int y = top + r * row_h;
+        nv_rrect(g->kbm, y, W() - 2 * g->kbm, row_h - dp(4), dp(8), NV_PANEL);
+        if (nv_textw(2, label) > W() - 2 * g->kbm - dp(24)) {
+            int n = (W() - 2 * g->kbm - dp(40)) / dp(16);
+            if (n > 3 && n < (int)sizeof(label)) label[n] = 0;
+        }
+        nv_text(g->kbm + dp(10), y + dp(8), 2, NV_TEXT, label);
+        nv_text(g->kbm + dp(10), y + dp(26), 1, NV_DIM,
+                nv_clip_kind(idx) == NV_CLIP_URI ? "LINK" : "TEXT");
+    }
+    nv_text_right(W() - g->kbm, g->y + dp(8), 2, NV_ACCENT,
+                  kb_clip_offset > 0 ? "<" : " ");
+    nv_text_right(W() - g->kbm - dp(32), g->y + dp(8), 2, NV_ACCENT,
+                  kb_clip_offset + rows < total ? ">" : " ");
+}
+
 static void draw_keyboard(void)
 {
     struct kb_geo g;
     kb_geo(&g);
+    if (kb_clip_open) {
+        draw_clipboard_panel(&g);
+        return;
+    }
     nv_fill(0, g.y, W(), g.h, NV_BG);
     kb_draw_toolbar(&g, kb_icon);
-    kb_draw(&g, kb_page, kb_shift, kb_vi, kb_icon);
+    kb_draw(&g, kb_page, kb_shift,
+            (kb_mode == 6 || kb_mode == 7) ? 0 : kb_vi, kb_icon);
 }
 
 static void kb_insert(const char *s)
@@ -2480,17 +2542,18 @@ static void kb_close(void)
 {
 	ime_finish(0);
 	kb_open = 0;
+	kb_clip_open = 0;
 	kb_mode = 0;
-	kb_text[0] = 0;
+	memset(kb_text, 0, sizeof(kb_text));
 	kb_len = 0;
 	kb_shift = 0;
 	tl_end();
 }
 
 /* ---------- system IME ----------
- * Any app (system or installed) can request text input over a unix socket:
- *   connect /run/nova-ime.sock, send "TEXT\n", then read
- *   "OK <text>\n" or "CANCEL\n". The launcher shows its keyboard meanwhile.
+ * Legacy clients may send TEXT\\n. QEAF ABI v8 sends
+ * "QEAF_IME <kind> <byte-count>\\n" followed by the initial UTF-8 value.
+ * The reply is "OK <text>\\n" or "CANCEL\\n". Passwords are never logged.
  */
 static void ime_finish(int ok)
 {
@@ -2505,6 +2568,18 @@ static void ime_finish(int ok)
 	(void)!write(ime_client, out, n);
 	close(ime_client);
 	ime_client = -1;
+}
+
+static int ime_read_exact(int fd, char *out, size_t len)
+{
+	size_t used = 0;
+	while (used < len) {
+		ssize_t n = read(fd, out + used, len - used);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) return -1;
+		used += (size_t)n;
+	}
+	return 0;
 }
 
 static void ime_start(void)
@@ -2529,22 +2604,61 @@ static void ime_start(void)
 
 static void ime_poll(void)
 {
-	if (ime_fd < 0 || ime_client >= 0)
+	if (ime_fd < 0)
 		return;
+	if (ime_client >= 0) {
+		char cancel[16];
+		ssize_t n = recv(ime_client, cancel, sizeof(cancel), MSG_DONTWAIT);
+		if ((n > 0 && !strncmp(cancel, "CANCEL", 6)) || n == 0) {
+			close(ime_client);
+			ime_client = -1;
+			kb_open = 0;
+			kb_clip_open = 0;
+			kb_mode = 0;
+			memset(kb_text, 0, sizeof(kb_text));
+			kb_len = 0;
+			need_redraw = 1;
+		}
+		return;
+	}
 	int c = accept(ime_fd, NULL, NULL);
 	if (c < 0)
 		return;
 	char line[96] = "";
-	int n = (int)read(c, line, sizeof(line) - 1);
-	if (n <= 0 || strncmp(line, "TEXT", 4)) {
+	size_t used = 0;
+	while (used + 1 < sizeof(line)) {
+		char ch;
+		if (ime_read_exact(c, &ch, 1) != 0) break;
+		if (ch == '\n') break;
+		line[used++] = ch;
+	}
+	line[used] = 0;
+	int kind = 0, initial_len = 0;
+	if (!strncmp(line, "TEXT", 4)) {
+		kind = 0;
+	} else if (sscanf(line, "QEAF_IME %d %d", &kind, &initial_len) != 2 ||
+		   kind < 0 || kind > 2 || initial_len < 0 || initial_len > 159) {
 		(void)!write(c, "ERR\n", 4);
 		close(c);
 		return;
 	}
+	memset(kb_text, 0, sizeof(kb_text));
+	if (initial_len > 0 && ime_read_exact(c, kb_text, (size_t)initial_len) != 0) {
+		(void)!write(c, "ERR\n", 4);
+		close(c);
+		return;
+	}
+	kb_text[initial_len] = 0;
+	kb_len = initial_len;
 	ime_client = c;
-	kb_mode = 5;
-	kb_text[0] = 0;
-	kb_len = 0;
+	fcntl(ime_client, F_SETFL, fcntl(ime_client, F_GETFL, 0) | O_NONBLOCK);
+	ime_kind = kind;
+	kb_mode = 5 + kind;
+	kb_page = kind == 1 ? 1 : 0;
+	kb_clip_open = 0;
+	kb_clip_offset = 0;
+	kb_shift = 0;
+	tl_end();
 	kb_open = 1;
 	need_redraw = 1;
 }
@@ -2554,6 +2668,34 @@ static void kb_tap(int x, int y)
     haptic(8);
     struct kb_geo g;
     kb_geo(&g);
+    if (kb_clip_open) {
+        int total = kb_clip_total();
+        int row_h = dp(48), top = g.y + dp(44);
+        int rows = (H() - ind_h - top) / row_h;
+        if (rows > 5) rows = 5;
+        if (rows < 1) rows = 1;
+        if (y < top) {
+            if (x >= W() - g.kbm - dp(42) && kb_clip_offset + rows < total)
+                kb_clip_offset += rows;
+            else if (x >= W() - g.kbm - dp(86) && kb_clip_offset > 0)
+                kb_clip_offset -= rows;
+            else if (x < g.kbm + dp(40)) kb_clip_open = 0;
+            need_redraw = 1;
+            return;
+        }
+        int row = (y - top) / row_h;
+        int idx = row >= 0 && row < rows ? kb_clip_index(kb_clip_offset + row) : -1;
+        if (idx >= 0) {
+            char payload[160] = "";
+            if (nv_clip_text(idx, payload, sizeof(payload)) >= 0) {
+                tl_end();
+                kb_insert(payload);
+            }
+            kb_clip_open = 0;
+        }
+        need_redraw = 1;
+        return;
+    }
     int tool = kb_tool_hit(&g, x, y);
     if (tool >= 0) {
         if (tool == 0) space = 1;
@@ -2561,8 +2703,14 @@ static void kb_tap(int x, int y)
         else if (tool == 2) toast("No stickers");
         else if (tool == 3) toast("No emoji font");
         else if (tool == 4) screen = SCR_SETTINGS;
-        else if (tool == 5) toast("Clipboard is empty");
-        else toast("No microphone input");
+        else if (tool == 5) {
+            if (kb_mode == 1 || kb_mode == 6 || kb_mode == 7) {
+                toast("Paste unavailable for secure or numeric input");
+            } else {
+                kb_clip_open = 1;
+                kb_clip_offset = 0;
+            }
+        } else toast("No microphone input");
         need_redraw = 1;
         return;
     }
@@ -2578,7 +2726,8 @@ static void kb_tap(int x, int y)
 				}
 				int alpha = ((lb[0] | 32) >= 'a' &&
 					     (lb[0] | 32) <= 'z');
-				if (kb_vi && alpha && kb_mode != 1 && kb_mode != 2) {
+				if (kb_vi && alpha && kb_mode != 1 && kb_mode != 2 &&
+				    kb_mode != 6 && kb_mode != 7) {
 					tl_key(lb[0]);
 				} else {
 					tl_end();
@@ -2593,9 +2742,10 @@ static void kb_tap(int x, int y)
 				tl_backspace();
 				break;
 			case K_PAGE:
-				kb_page = !kb_page;
+				if (kb_mode != 6) kb_page = !kb_page;
 				break;
 			case K_LANG:
+				if (kb_mode == 6 || kb_mode == 7) break;
 				kb_vi = !kb_vi;
 				state_set(STATE_DIR "/kb_vi", kb_vi);
 				tl_end();
@@ -2631,7 +2781,7 @@ static void kb_tap(int x, int y)
 					snprintf(ai_input, sizeof(ai_input), "%s", kb_text);
 					kb_close();
 					ai_send();
-				} else if (kb_mode == 5) {
+				} else if (kb_mode >= 5 && kb_mode <= 7) {
 					/* system IME: hand the text to the requesting app */
 					ime_finish(1);
 					kb_close();
@@ -4903,6 +5053,7 @@ struct track {
 static struct track tracks[MAX_TRACKS];
 static int ntracks;
 static int track_sel = -1;
+static int music_meta_idx = -2;   /* index whose metadata/cover is loaded */
 static int music_playing;
 static int music_pos;
 static int music_base;      /* position when playback (re)started */
@@ -5036,6 +5187,7 @@ static void scan_music(void)
 	qsort(tracks, ntracks, sizeof(tracks[0]), track_cmp);
 	if (track_sel >= ntracks)
 		track_sel = ntracks - 1;
+	music_meta_idx = -2;
 }
 
 static void music_publish(void)
@@ -5073,6 +5225,214 @@ static void music_publish(void)
 	fprintf(f, "TITLE=%s\nARTIST=%s\nPOS=%d\nDUR=%d\nSTATE=%s\n",
 		t->title, t->artist, music_pos, t->dur, music_playing ? "play" : "pause");
 	fclose(f);
+}
+
+/* ---------- song metadata -> cover / palette ----------
+ * The reference player paints the whole screen from the current track's
+ * metadata. MP3 files carry that in ID3v2 (TIT2/TPE1/TALB/APIC); WAV files
+ * have none, so a stable palette is derived from the filename instead. */
+#define MUSIC_META_BYTES (1024 * 1024)
+
+static unsigned char *music_cover_px;
+static int music_cover_w, music_cover_h;
+static uint32_t music_tint1 = 0x315b8a, music_tint2 = 0x101c2b;
+static char music_lyric[96];
+
+static uint32_t music_hash(const char *s, int salt)
+{
+	uint32_t h = 2166136261u;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		h ^= *p;
+		h *= 16777619u;
+	}
+	return h ^ (uint32_t)salt;
+}
+
+static uint32_t music_seed_color(const char *s, int salt)
+{
+	uint32_t h = music_hash(s, salt);
+	int r = 76 + (int)((h >> 16) & 0x7f);
+	int g = 80 + (int)((h >> 8) & 0x7f);
+	int b = 104 + (int)(h & 0x7f);
+	return (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+}
+
+static void music_palette_from_cover(const unsigned char *px, int w, int h)
+{
+	long r = 0, g = 0, b = 0, n = 0;
+	for (int y = 0; y < h; y += 8)
+		for (int x = 0; x < w; x += 8) {
+			const unsigned char *p = px + ((size_t)y * w + x) * 3;
+			r += p[0]; g += p[1]; b += p[2]; n++;
+		}
+	if (!n)
+		return;
+	uint32_t avg = (uint32_t)(r / n) << 16 |
+		       (uint32_t)(g / n) << 8 | (uint32_t)(b / n);
+	music_tint1 = nv_mix(avg, 0xffffff, 34);
+	music_tint2 = nv_mix(avg, 0x081420, 52);
+}
+
+static void music_palette_from_name(const char *name)
+{
+	music_tint1 = music_seed_color(name, 7);
+	music_tint2 = nv_mix(music_tint1, 0x08121e, 68);
+}
+
+static void id3_text_copy(const unsigned char *p, size_t n, int enc,
+			  char *out, size_t cap)
+{
+	size_t k = 0;
+	out[0] = 0;
+	if (enc == 1 || enc == 2) {
+		int le = enc == 1;
+		size_t i = 0;
+		if (n >= 2 && p[0] == 0xff && p[1] == 0xfe) { le = 1; i = 2; }
+		else if (n >= 2 && p[0] == 0xfe && p[1] == 0xff) { le = 0; i = 2; }
+		for (; i + 1 < n && k + 4 < cap; i += 2) {
+			unsigned cp = le ? (p[i] | (p[i + 1] << 8))
+					 : ((p[i] << 8) | p[i + 1]);
+			if (!cp) break;
+			if (cp < 0x80) out[k++] = (char)cp;
+			else if (cp < 0x800) {
+				out[k++] = (char)(0xc0 | (cp >> 6));
+				out[k++] = (char)(0x80 | (cp & 0x3f));
+			} else {
+				out[k++] = (char)(0xe0 | (cp >> 12));
+				out[k++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+				out[k++] = (char)(0x80 | (cp & 0x3f));
+			}
+		}
+	} else {
+		for (size_t i = 0; i < n && k + 1 < cap; i++) {
+			if (!p[i]) break;
+			out[k++] = (char)p[i];
+		}
+	}
+	out[k] = 0;
+	while (k > 0 && out[k - 1] == ' ')
+		out[--k] = 0;
+}
+
+/* Read only the head of the file: IDs and cover live in the first ID3v2 tag. */
+static void music_id3_load(struct track *t)
+{
+	FILE *f = fopen(t->path, "rb");
+	if (!f)
+		return;
+	unsigned char h[10];
+	if (fread(h, 1, 10, f) != 10 || memcmp(h, "ID3", 3) ||
+	    (h[3] == 0xff || h[4] == 0xff)) {
+		fclose(f);
+		return;
+	}
+	size_t tag = ((size_t)(h[6] & 0x7f) << 21) |
+		     ((size_t)(h[7] & 0x7f) << 14) |
+		     ((size_t)(h[8] & 0x7f) << 7) | (size_t)(h[9] & 0x7f);
+	if (!tag)
+		tag = 10;
+	size_t cap = tag + 10;
+	if (cap > MUSIC_META_BYTES)
+		cap = MUSIC_META_BYTES;
+	unsigned char *buf = malloc(cap);
+	if (!buf) {
+		fclose(f);
+		return;
+	}
+	size_t n = fread(buf, 1, cap, f);
+	fclose(f);
+	if (n < 10) { free(buf); return; }
+
+	int ver = h[3];
+	size_t off = 10;
+	int got_title = 0, got_artist = 0;
+	while (off + 10 <= n) {
+		const unsigned char *fh = buf + off;
+		if (!fh[0] || fh[0] == 0xff)
+			break;
+		char id[5] = { 0 };
+		memcpy(id, fh, 4);
+		size_t sz = ver == 4 ? ((size_t)(fh[4] & 0x7f) << 21) |
+					 ((size_t)(fh[5] & 0x7f) << 14) |
+					 ((size_t)(fh[6] & 0x7f) << 7) |
+					 (size_t)(fh[7] & 0x7f)
+				     : ((size_t)fh[4] << 24) | ((size_t)fh[5] << 16) |
+				       ((size_t)fh[6] << 8) | (size_t)fh[7];
+		if (!sz || off + 10 + sz > n)
+			break;
+		const unsigned char *p = buf + off + 10;
+		const unsigned char *end = p + sz;
+		if ((!strcmp(id, "TIT2") || !strcmp(id, "TT2")) && !got_title) {
+			id3_text_copy(p + 1, (size_t)(end - p - 1), p[0],
+				      t->title, sizeof(t->title));
+			got_title = t->title[0] != 0;
+		} else if ((!strcmp(id, "TPE1") || !strcmp(id, "TP1")) && !got_artist) {
+			char a[96] = "";
+			id3_text_copy(p + 1, (size_t)(end - p - 1), p[0],
+				      a, sizeof(a));
+			if (a[0]) {
+				snprintf(t->artist, sizeof(t->artist), "%s", a);
+				got_artist = 1;
+			}
+		} else if (!strcmp(id, "TALB") || !strcmp(id, "TAL")) {
+			char album[96] = "";
+			id3_text_copy(p + 1, (size_t)(end - p - 1), p[0],
+				      album, sizeof(album));
+			if (album[0])
+				snprintf(music_lyric, sizeof(music_lyric), "%s", album);
+		} else if (!strcmp(id, "APIC") || !strcmp(id, "PIC")) {
+			const unsigned char *q = p + 1;   /* text encoding */
+			int enc = p[0];
+			while (q < end && *q) q++;         /* MIME type */
+			if (q < end) q++;
+			if (q < end) q++;                  /* picture type */
+			if (enc == 1 || enc == 2) {
+				while (q + 1 < end && !(q[0] == 0 && q[1] == 0))
+					q += 2;
+				if (q + 1 < end) q += 2;
+			} else {
+				while (q < end && *q) q++;     /* description */
+				if (q < end) q++;
+			}
+			if (q < end && !music_cover_px) {
+				int cw = 0, ch = 0, chn = 0;
+				unsigned char *img = stbi_load_from_memory(
+					q, (int)(end - q), &cw, &ch, &chn, 3);
+				if (img && cw >= 8 && ch >= 8 && cw <= 1024 && ch <= 1024) {
+					music_cover_px = img;
+					music_cover_w = cw;
+					music_cover_h = ch;
+				} else if (img) {
+					stbi_image_free(img);
+				}
+			}
+		}
+		off += 10 + sz;
+	}
+	free(buf);
+}
+
+static void music_meta_for(int idx)
+{
+	if (idx == music_meta_idx)
+		return;
+	music_meta_idx = idx;
+	if (music_cover_px) {
+		stbi_image_free(music_cover_px);
+		music_cover_px = NULL;
+	}
+	music_cover_w = music_cover_h = 0;
+	music_lyric[0] = 0;
+	if (idx < 0 || idx >= ntracks) {
+		music_palette_from_name("Nova");
+		return;
+	}
+	struct track *t = &tracks[idx];
+	music_id3_load(t);
+	if (music_cover_px)
+		music_palette_from_cover(music_cover_px, music_cover_w, music_cover_h);
+	else
+		music_palette_from_name(t->artist[0] ? t->artist : t->title);
 }
 
 static void music_pos_now(void)
@@ -5237,142 +5597,424 @@ static int has_soundcard(void)
 	return yes;
 }
 
-static void draw_music(void)
-{	nv_fill(0, 0, W(), H(), NV_BG);
-	status_bar();
-	char cnt[32];
-	snprintf(cnt, sizeof(cnt), "%d tracks", ntracks);
-	app_bar("MUSIC", cnt);
+/* ---------- metadata-driven artwork and background ---------- */
 
-	int y = body_y() + dp(8);
+#define MUSIC_BG_COLS 24
+#define MUSIC_BG_ROWS 36
+static uint32_t music_grid[MUSIC_BG_ROWS][MUSIC_BG_COLS];
+static uint32_t music_grid_tmp[MUSIC_BG_ROWS][MUSIC_BG_COLS];
 
-	/* now playing card: fill the shared media state, then draw it */
-	if (track_sel >= 0 && track_sel < ntracks) {
-		memset(&md, 0, sizeof(md));
-		snprintf(md.title, sizeof(md.title), "%s", tracks[track_sel].title);
-		snprintf(md.artist, sizeof(md.artist), "%s", tracks[track_sel].artist);
-		md.pos = music_pos;
-		md.dur = tracks[track_sel].dur;
-		md.playing = music_playing;
-		md.valid = 1;
+/* A small downsampled + box-blurred copy of the cover fills the screen. The
+ * result is the visual hue of the song metadata, not a fixed app colour. */
+static void music_draw_bg(int scrim)
+{
+	if (music_cover_px && music_cover_w > 0 && music_cover_h > 0) {
+		for (int r = 0; r < MUSIC_BG_ROWS; r++)
+			for (int c = 0; c < MUSIC_BG_COLS; c++) {
+				int sx = (c * music_cover_w + MUSIC_BG_COLS / 2) /
+					 MUSIC_BG_COLS;
+				int sy = (r * music_cover_h + MUSIC_BG_ROWS / 2) /
+					 MUSIC_BG_ROWS;
+				if (sx >= music_cover_w) sx = music_cover_w - 1;
+				if (sy >= music_cover_h) sy = music_cover_h - 1;
+				const unsigned char *p = music_cover_px +
+					((size_t)sy * music_cover_w + sx) * 3;
+				music_grid[r][c] = (uint32_t)p[0] << 16 |
+						   (uint32_t)p[1] << 8 | p[2];
+			}
+		for (int pass = 0; pass < 2; pass++) {
+			for (int r = 0; r < MUSIC_BG_ROWS; r++)
+				for (int c = 0; c < MUSIC_BG_COLS; c++) {
+					long rr = 0, gg = 0, bb = 0, n = 0;
+					for (int dy = -1; dy <= 1; dy++)
+						for (int dx = -1; dx <= 1; dx++) {
+							int y = r + dy, x = c + dx;
+							if (y < 0 || y >= MUSIC_BG_ROWS ||
+							    x < 0 || x >= MUSIC_BG_COLS)
+								continue;
+							uint32_t v = music_grid[y][x];
+							rr += (v >> 16) & 255;
+							gg += (v >> 8) & 255;
+							bb += v & 255;
+							n++;
+						}
+					music_grid_tmp[r][c] = (uint32_t)(rr / n) << 16 |
+							       (uint32_t)(gg / n) << 8 |
+							       (uint32_t)(bb / n);
+				}
+			memcpy(music_grid, music_grid_tmp, sizeof(music_grid));
+		}
+	} else {
+		for (int r = 0; r < MUSIC_BG_ROWS; r++)
+			for (int c = 0; c < MUSIC_BG_COLS; c++)
+				music_grid[r][c] = lerp_color(music_tint1, music_tint2,
+							      r * 2, MUSIC_BG_ROWS * 2);
 	}
-	draw_media(margin, y, W() - 2 * margin, dp(104));
-	y += dp(112);
-
-	/* track list */
-	int rh = dp(48);
-	int maxrows = (nav_y() - y) / rh;
-	if (maxrows < 1)
-		maxrows = 1;
-	int maxoff = ntracks > maxrows ? ntracks - maxrows : 0;
-	if (music_off > maxoff) music_off = maxoff;
-	if (music_off < 0) music_off = 0;
-	if (ntracks == 0) {
-		nv_text_center(y + dp(20), 3, NV_DIM, "No tracks");
-		nv_text_center(y + dp(52), 2, NV_DIM,
-			       "No audio files (wav/mp3/ogg/flac) found");
-	}
-	for (int i = music_off; i < ntracks && i < music_off + maxrows; i++) {
-		int ry = y + (i - music_off) * rh;
-		int sel = i == track_sel;
-		rrect(margin, ry, W() - 2 * margin, rh - 4, dp(8),
-		      sel ? NV_ACCENT_SOFT : NV_PANEL);
-		if (sel)
-			nv_frame(margin, ry, W() - 2 * margin, rh - 4, 2, NV_ACCENT);
-		char nm[48];
-		trunc_txt(nm, sizeof(nm), tracks[i].title, W() - 2 * margin - dp(30), 3);
-		nv_text(margin + dp(8), ry + dp(4), 3, NV_TEXT, nm);
-		char sub[96];
-		const char *slash = strrchr(tracks[i].path, '/');
-		int dl = slash && slash != tracks[i].path ? (int)(slash - tracks[i].path) : 1;
-		if (tracks[i].dur > 0)
-			snprintf(sub, sizeof(sub), "%d:%02d  %.*s", tracks[i].dur / 60,
-				 tracks[i].dur % 60, dl, tracks[i].path);
-		else
-			snprintf(sub, sizeof(sub), "%.*s", dl, tracks[i].path);
-		trunc_txt(sub, sizeof(sub), sub, W() - 2 * margin - dp(16), 2);
-		nv_text(margin + dp(8), ry + dp(22), 2, NV_DIM, sub);
-		if (sel && music_playing)
-			nv_text_right(W() - margin - dp(8), ry + dp(4), 2, NV_MAGENTA,
-				      "PLAYING");
-	}
-
-	if (!has_soundcard())
-		nv_text_center(nav_y() - dp(22), 1, NV_FAINT,
-			       "No soundcard registered yet: session-only playback");
-	nav_btn(0, 2, music_playing ? "Pause" : "Play", NV_ACCENT, 0);
-	nav_btn(1, 2, "Rescan", NV_BLUE, 0);
-	home_indicator();
-
+	int cw = (W() + MUSIC_BG_COLS - 1) / MUSIC_BG_COLS;
+	int ch = (H() + MUSIC_BG_ROWS - 1) / MUSIC_BG_ROWS;
+	for (int r = 0; r < MUSIC_BG_ROWS; r++)
+		for (int c = 0; c < MUSIC_BG_COLS; c++) {
+			int x = c * cw, y = r * ch;
+			int a = scrim + (245 - scrim) * r / MUSIC_BG_ROWS;
+			nv_fill(x, y, cw, ch, nv_mix(music_grid[r][c], NV_BG, a));
+		}
 }
 
-/* ---------- media player screen ---------- */
+static void music_art_tile(int idx, int x, int y, int w, int h)
+{
+	if (idx == music_meta_idx && music_cover_px) {
+		nv_blit_rgb(x, y, w, h, music_cover_px, music_cover_w,
+			    music_cover_h, 0, 0, W(), H());
+		return;
+	}
+	struct track *t = idx >= 0 && idx < ntracks ? &tracks[idx] : NULL;
+	uint32_t c1 = music_seed_color(t ? t->title : "Nova", 11);
+	uint32_t c2 = nv_mix(c1, 0x07121e, 58);
+	for (int j = 0; j < h; j += dp(4))
+		nv_fill(x, y + j, w, dp(4),
+			lerp_color(c1, c2, j, h));
+	disc(x + w * 3 / 4, y + h / 3, w / 5, nv_mix(c1, 0xffffff, 36));
+}
+
+/* Small glyphs not present in the VPEPixel set. Kept as spans so they stay
+ * crisp at 3x and cost no more than the existing icon_center() helpers. */
+static void music_dots(int cx, int cy, uint32_t col)
+{
+	for (int i = -1; i <= 1; i++)
+		disc(cx + i * dp(6), cy, dp(2), col);
+}
+
+static void music_wave(int cx, int cy, uint32_t col)
+{
+	static const int hh[] = { 6, 14, 9, 17, 7 };
+	for (int i = 0; i < 5; i++)
+		nv_fill(cx + (i - 2) * dp(4), cy - dp(hh[i]) / 2,
+			dp(2), dp(hh[i]), col);
+}
+
+static void music_heart(int cx, int cy, uint32_t col)
+{
+	int r = dp(5), top = cy - r / 2;
+	disc(cx - r / 2, top, r, col);
+	disc(cx + r / 2, top, r, col);
+	for (int j = 0; j < r * 2; j++) {
+		int w = r * 2 - (j < r ? j / 2 : (j - r) * 2);
+		if (w > 0)
+			nv_fill(cx - w / 2, top + j, w, 1, col);
+	}
+}
+
+static void music_note(int x, int y, uint32_t col)
+{
+	disc(x, y + dp(8), dp(4), col);
+	nv_fill(x + dp(3), y, dp(2), dp(10), col);
+	nv_fill(x + dp(3), y, dp(8), dp(2), col);
+}
+
+static void music_speaker(int x, int y, uint32_t col)
+{
+	nv_fill(x, y + dp(6), dp(6), dp(8), col);
+	for (int j = 0; j < dp(14); j++)
+		nv_fill(x + dp(6) + j / 3, y + dp(3) + j / 3,
+			dp(14) - 2 * j / 3, 1, col);
+}
+
+static void music_house(int cx, int cy, uint32_t col)
+{
+	for (int j = 0; j < dp(10); j++)
+		nv_fill(cx - dp(10) + j, cy - dp(2) - j / 2,
+			dp(20) - 2 * j, dp(2), col);
+	nv_fill(cx - dp(8), cy, dp(16), dp(10), col);
+}
+
+static void music_search_icon(int cx, int cy, uint32_t col)
+{
+	nv_rrect_outline(cx - dp(7), cy - dp(7), dp(12), dp(12), dp(6), dp(2), col);
+	nv_fill(cx + dp(4), cy + dp(4), dp(5), dp(2), col);
+}
+
+static void music_queue_icon(int cx, int cy, uint32_t col)
+{
+	for (int i = 0; i < 3; i++)
+		nv_fill(cx - dp(9), cy - dp(6) + i * dp(6), dp(14), dp(2), col);
+	nv_fill(cx + dp(6), cy - dp(6), dp(4), dp(12), col);
+}
+
+static void music_txt_center(int x, int y, int w, int h, int s,
+			     uint32_t col, const char *str)
+{
+	int tw = nv_textw(s, str);
+	nv_text(x + (w - tw) / 2, y + (h - 16 * s) / 2, s, col, str);
+}
+
+/* ---------- Listen Now (Music home) ---------- */
+
+struct music_geo {
+	int title_y, chip_y, chip_h;
+	int rec_title_y, rec_y, rec_row;
+	int mix_title_y, mix_y, mix_w, mix_h, mix_gap;
+	int again_title_y, again_y, again_w, again_h;
+	int mini_y, mini_h, nav_y;
+};
+
+static void music_geo(struct music_geo *g)
+{
+	g->title_y = sb_h + dp(48);
+	g->chip_y = g->title_y + dp(52);
+	g->chip_h = dp(36);
+	g->rec_title_y = g->chip_y + g->chip_h + dp(20);
+	g->rec_y = g->rec_title_y + dp(30);
+	g->rec_row = dp(40);
+	g->mix_title_y = g->rec_y + 3 * g->rec_row + dp(18);
+	g->mix_y = g->mix_title_y + dp(30);
+	g->mix_w = dp(132);
+	g->mix_h = dp(96);
+	g->mix_gap = dp(12);
+	g->again_title_y = g->mix_y + g->mix_h + dp(38);
+	g->again_y = g->again_title_y + dp(28);
+	g->again_w = dp(200);
+	g->again_h = dp(88);
+	g->nav_y = nav_y();
+	g->mini_y = g->nav_y - dp(72);
+	g->mini_h = dp(56);
+}
+
+static void draw_music(void)
+{
+	struct music_geo g;
+	music_geo(&g);
+	music_meta_for(track_sel);
+	music_draw_bg(150);
+	status_bar();
+
+	/* header */
+	disc(margin + dp(14), sb_h + dp(22), dp(12), nv_mix(NV_TEXT, NV_BG, 22));
+	nv_fill(margin + dp(9), sb_h + dp(28), dp(18), dp(3), NV_BG);
+	music_dots(W() - margin - dp(14), sb_h + dp(22), NV_TEXT);
+	nv_text(margin, g.title_y, 7, NV_TEXT, "Listen Now");
+
+	/* mood chips */
+	static const char *chips[] = { "All", "Relax", "Sleep", "Energize" };
+	int cw = (W() - 2 * margin - dp(24)) / 4;
+	for (int i = 0; i < 4; i++) {
+		int x = margin + i * (cw + dp(8));
+		rrect(x, g.chip_y, cw, g.chip_h, g.chip_h / 2,
+		      i == 0 ? NV_ACCENT : nv_mix(NV_BG, NV_TEXT, 12));
+		char lb[16];
+		trunc_txt(lb, sizeof(lb), chips[i], cw - dp(8), 2);
+		music_txt_center(x, g.chip_y, cw, g.chip_h, 2,
+				 i == 0 ? NV_ON_ACCENT : NV_TEXT, lb);
+	}
+
+	/* recents */
+	nv_text(margin, g.rec_title_y, 4, NV_TEXT, "Recents");
+	for (int j = 0; j < 3; j++)
+		disc(W() - margin - dp(6) - j * dp(8),
+		     g.rec_title_y + dp(12), dp(2), NV_DIM);
+	for (int i = 0; i < 3 && i < ntracks; i++) {
+		int y = g.rec_y + i * g.rec_row;
+		int ts = g.rec_row - dp(4);
+		music_art_tile(i, margin, y + dp(2), ts, ts);
+		int lx = margin + ts + dp(12);
+		char tt[48];
+		trunc_txt(tt, sizeof(tt), tracks[i].title,
+			  W() - margin - lx - dp(32), 3);
+		nv_text(lx, y + dp(2), 3, i == track_sel ? NV_MAGENTA : NV_TEXT, tt);
+		char sub[96];
+		trunc_txt(sub, sizeof(sub), tracks[i].artist,
+			  W() - margin - lx - dp(32), 2);
+		nv_text(lx, y + dp(22), 2, NV_DIM, sub);
+		music_dots(W() - margin - dp(4), y + g.rec_row / 2, NV_DIM);
+	}
+
+	/* song mixes */
+	nv_text(margin, g.mix_title_y, 4, NV_TEXT, "Song mixes");
+	for (int i = 0; i < 4; i++) {
+		int x = margin + i * (g.mix_w + g.mix_gap);
+		if (x >= W() - margin)
+			break;
+		music_art_tile(i % (ntracks > 0 ? ntracks : 1),
+			       x, g.mix_y, g.mix_w, g.mix_h);
+		char tt[24];
+		trunc_txt(tt, sizeof(tt), i < ntracks ? tracks[i].title : "Mix",
+			  g.mix_w, 2);
+		nv_text(x, g.mix_y + g.mix_h + dp(6), 2, NV_TEXT, tt);
+		char ss[40];
+		snprintf(ss, sizeof(ss), "%s",
+			 i < ntracks ? tracks[i].artist : "Nova");
+		trunc_txt(ss, sizeof(ss), ss, g.mix_w, 2);
+		nv_text(x, g.mix_y + g.mix_h + dp(24), 2, NV_DIM, ss);
+	}
+
+	/* listen again */
+	nv_text(margin, g.again_title_y, 4, NV_TEXT, "Listen again");
+	nv_text(margin, g.again_title_y + dp(24), 2, NV_DIM, "IMAN MITRA");
+	for (int i = 0; i < 4; i++) {
+		int x = margin + i * (g.again_w + g.mix_gap);
+		if (x >= W() - margin)
+			break;
+		int y = g.again_y + dp(26);
+		music_art_tile((i + 3) % (ntracks > 0 ? ntracks : 1),
+			       x, y, g.again_w, g.again_h);
+	}
+
+	/* mini player + bottom navigation */
+	rrect(margin, g.mini_y, W() - 2 * margin, g.mini_h, g.mini_h / 2,
+	      nv_mix(NV_PANEL, 0xffffff, 26));
+	music_art_tile(track_sel, margin + dp(8), g.mini_y + dp(8),
+		       g.mini_h - dp(16), g.mini_h - dp(16));
+	int mx = margin + g.mini_h + dp(12);
+	char mtt[64];
+	trunc_txt(mtt, sizeof(mtt),
+		  track_sel >= 0 && track_sel < ntracks ? tracks[track_sel].title : "Music",
+		  W() - mx - dp(90), 3);
+	nv_text(mx, g.mini_y + dp(12), 3, NV_TEXT, mtt);
+	bar(mx, g.mini_y + dp(40), W() - mx - dp(88), dp(3),
+	    tracks[track_sel].dur > 0 ? music_pos * 100 / tracks[track_sel].dur : 0,
+	    NV_TEXT);
+	icon_center(W() - margin - dp(46), g.mini_y + dp(12), dp(32), dp(32),
+		    music_playing ? "pause" : "play", NV_TEXT);
+
+	int nx[3] = { W() / 6, W() / 2, W() * 5 / 6 };
+	music_house(nx[0], g.nav_y + dp(26), NV_ACCENT);
+	music_search_icon(nx[1], g.nav_y + dp(26), NV_DIM);
+	music_queue_icon(nx[2], g.nav_y + dp(26), NV_DIM);
+	home_indicator();
+}
+
+/* ---------- Now Playing ---------- */
 
 struct player_geo {
-	int art_x, art_y, art;
-	int title_y, artist_y;
+	int art_h;
+	int title_y, artist_y, lyric_y;
+	int act_cx, act_y, act_r;
 	int bar_y, time_y;
 	int ctrl_y, ctrl_cx;
+	int vol_y, vol_x, vol_w;
+	int tools_y;
 };
 
 static void player_geo(struct player_geo *g)
 {
-	g->art = W() - 2 * margin;
-	if (g->art > H() / 3)
-		g->art = H() / 3;
-	g->art_x = (W() - g->art) / 2;
-	g->art_y = body_y() + dp(12);
-	g->title_y = g->art_y + g->art + dp(16);
-	g->artist_y = g->title_y + dp(40);
-	g->bar_y = g->artist_y + dp(24);
-	g->time_y = g->bar_y + dp(14);
-	g->ctrl_y = g->time_y + dp(24) + dp(28);
+	g->art_h = H() * 48 / 100;
+	g->title_y = g->art_h + dp(12);
+	g->artist_y = g->title_y + dp(28);
+	g->lyric_y = g->artist_y + dp(30);
+	g->bar_y = g->lyric_y + dp(28);
+	g->time_y = g->bar_y + dp(10);
+	g->ctrl_y = g->time_y + dp(90);
 	g->ctrl_cx = W() / 2;
+	g->act_cx = W() - margin - dp(28);
+	g->act_y = g->title_y + dp(10);
+	g->act_r = dp(17);
+	g->vol_y = g->ctrl_y + dp(96);
+	g->vol_x = margin + dp(36);
+	g->vol_w = W() - margin - g->vol_x;
+	g->tools_y = nav_y() + dp(24);
 }
 
 static void draw_player(void)
 {
 	struct player_geo g;
 	player_geo(&g);
-	nv_fill(0, 0, W(), H(), NV_BG);
-	status_bar();
-	app_bar("NOW PLAYING", music_playing ? "playing" : "paused");
-	app_back();
+	music_meta_for(track_sel);
+	music_draw_bg(95);
 
-	grad_rrect(g.art_x, g.art_y, g.art, g.art, dp(20),
-		   nv_mix(NV_ACCENT_SOFT, NV_PANEL, 40),
-		   nv_mix(NV_ACCENT_SOFT, NV_BG, 170));
-	icon_center(g.art_x, g.art_y, g.art, g.art, "music", NV_ACCENT2);
+	if (music_cover_px) {
+		nv_blit_rgb(0, 0, W(), g.art_h, music_cover_px,
+			    music_cover_w, music_cover_h, 0, 0, W(), H());
+	} else {
+		for (int j = 0; j < g.art_h; j += dp(4))
+			nv_fill(0, j, W(), dp(4),
+				lerp_color(music_tint1, music_tint2, j, g.art_h));
+		disc(W() / 2, g.art_h / 2, dp(80), nv_mix(music_tint1, 0xffffff, 30));
+	}
+	/* fade the lower third of the artwork into the metadata background */
+	int fade = g.art_h / 3;
+	for (int j = 0; j < fade; j++)
+		nv_fill(0, g.art_h - fade + j, W(), 1,
+			lerp_color(music_tint2, NV_BG, j, fade));
+
+	status_bar();
+	char top[120];
+	snprintf(top, sizeof(top), "Playing \"%s\" in Search Radio",
+		 track_sel >= 0 && track_sel < ntracks ? tracks[track_sel].title : "Music");
+	char top_t[120];
+	trunc_txt(top_t, sizeof(top_t), top, W() - 2 * margin, 2);
+	nv_text_center(sb_h + dp(10), 2, NV_TEXT, top_t);
 
 	if (track_sel >= 0 && track_sel < ntracks) {
-		char t[64];
-		trunc_txt(t, sizeof(t), tracks[track_sel].title, W() - 2 * margin, 7);
-		nv_text_center(g.title_y, 7, NV_TEXT, t);
-		char a[64];
-		trunc_txt(a, sizeof(a), tracks[track_sel].artist, W() - 2 * margin, 3);
-		nv_text_center(g.artist_y, 3, NV_DIM, a);
+		char tt[96], aa[96];
+		trunc_txt(tt, sizeof(tt), tracks[track_sel].title,
+			  W() - 2 * margin - dp(150), 5);
+		trunc_txt(aa, sizeof(aa), tracks[track_sel].artist,
+			  W() - 2 * margin - dp(150), 3);
+		nv_text(margin, g.title_y, 5, NV_TEXT, tt);
+		nv_text(margin, g.artist_y, 3, NV_DIM, aa);
 	}
+
+	/* equaliser / favourite / overflow */
+	for (int i = 0; i < 3; i++) {
+		int cx = g.act_cx - i * dp(44);
+		disc(cx, g.act_y, g.act_r, nv_mix(0x000000, 0xffffff, 26));
+		if (i == 0) music_wave(cx, g.act_y, NV_TEXT);
+		else if (i == 1) music_heart(cx, g.act_y, NV_TEXT);
+		else music_dots(cx, g.act_y, NV_TEXT);
+	}
+
+	/* lyric / next-up line */
+	disc(margin + dp(5), g.lyric_y + dp(10), dp(2), NV_TEXT);
+	nv_fill(margin + dp(5), g.lyric_y + dp(8), dp(2), dp(10), NV_TEXT);
+	char ly[96];
+	snprintf(ly, sizeof(ly), "%s >", music_lyric[0] ? music_lyric : "Let it breathe");
+	trunc_txt(ly, sizeof(ly), ly, W() - 2 * margin - dp(24), 3);
+	nv_text(margin + dp(16), g.lyric_y, 3, NV_TEXT, ly);
+
+	/* thin progress line */
 	int dur = track_sel >= 0 && track_sel < ntracks ? tracks[track_sel].dur : 0;
-	bar(margin, g.bar_y, W() - 2 * margin, dp(8),
-	    dur > 0 ? music_pos * 100 / dur : 0, NV_ACCENT2);
-	char ts[48];
-	snprintf(ts, sizeof(ts), "%d:%02d / %d:%02d", music_pos / 60, music_pos % 60,
-		 dur / 60, dur % 60);
+	rrect(margin, g.bar_y, W() - 2 * margin, dp(3), dp(2),
+	      nv_mix(NV_TEXT, NV_BG, 68));
+	int pw = dur > 0 ? (W() - 2 * margin) * music_pos / dur : 0;
+	if (pw > 0)
+		rrect(margin, g.bar_y, pw, dp(3), dp(2), NV_TEXT);
+	disc(margin + pw, g.bar_y + dp(2), dp(3), NV_TEXT);
+	char ts[24];
+	snprintf(ts, sizeof(ts), "%d:%02d", music_pos / 60, music_pos % 60);
 	nv_text(margin, g.time_y, 2, NV_DIM, ts);
-	nv_text_right(W() - margin, g.time_y, 2,
-		      has_soundcard() ? NV_ACCENT : NV_BORDER,
-		      has_soundcard() ? "audio output" : "no audio output");
+	music_txt_center(0, g.time_y, W(), dp(16), 2, NV_DIM, "Lossless");
+	char rem[24];
+	snprintf(rem, sizeof(rem), "-%d:%02d",
+		 dur > music_pos ? (dur - music_pos) / 60 : 0,
+		 dur > music_pos ? (dur - music_pos) % 60 : 0);
+	nv_text_right(W() - margin, g.time_y, 2, NV_DIM, rem);
 
-	int cy = g.ctrl_y, cx = g.ctrl_cx;
-	disc(cx - dp(70), cy, dp(22), NV_PANEL2);
-	icon_center(cx - dp(70) - dp(22), cy - dp(22), dp(44), dp(44), "prev", NV_TEXT);
-	disc(cx, cy, dp(30), NV_ACCENT);
-	icon_center(cx - dp(30), cy - dp(30), dp(60), dp(60),
-		    music_playing ? "pause" : "play", NV_ON_ACCENT);
-	disc(cx + dp(70), cy, dp(22), NV_PANEL2);
-	icon_center(cx + dp(70) - dp(22), cy - dp(22), dp(44), dp(44), "next", NV_TEXT);
+	/* transport */
+	icon_center(g.ctrl_cx - dp(92), g.ctrl_y - dp(26), dp(52), dp(52),
+		    "prev", NV_TEXT);
+	icon_center(g.ctrl_cx - dp(30), g.ctrl_y - dp(30), dp(60), dp(60),
+		    music_playing ? "pause" : "play", NV_TEXT);
+	icon_center(g.ctrl_cx + dp(66), g.ctrl_y - dp(26), dp(52), dp(52),
+		    "next", NV_TEXT);
+
+	/* volume */
+	disc(margin + dp(16), g.vol_y, dp(16),
+	     nv_mix(0x000000, 0xffffff, 20));
+	music_speaker(margin + dp(10), g.vol_y - dp(7), NV_TEXT);
+	rrect(g.vol_x, g.vol_y - dp(2), g.vol_w, dp(4), dp(2),
+	      nv_mix(NV_TEXT, NV_BG, 72));
+	int vw = g.vol_w * volume / 100;
+	if (vw > 0)
+		rrect(g.vol_x, g.vol_y - dp(2), vw, dp(4), dp(2), NV_TEXT);
+	disc(g.vol_x + vw, g.vol_y, dp(4), NV_TEXT);
+
+	/* utility bar */
+	music_note(margin + dp(12), g.tools_y - dp(9), NV_TEXT);
+	rrect(W() / 2 - dp(28), g.tools_y - dp(14), dp(56), dp(28), dp(14),
+	      nv_mix(NV_TEXT, NV_BG, 76));
+	icon_center(W() / 2 - dp(14), g.tools_y - dp(14), dp(28), dp(28),
+		    "phone", NV_TEXT);
+	music_queue_icon(W() - margin - dp(12), g.tools_y, NV_TEXT);
 	home_indicator();
-
 }
 
 
@@ -6345,8 +6987,8 @@ static int http_post(const char *hostport, const char *path, const char *body,
 		return -1;
 	/* a CPU-bound local model can take minutes to answer: wait, but bound it */
 	struct timeval tv = { .tv_sec = 300, .tv_usec = 0 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
@@ -7863,42 +8505,38 @@ static void handle_tap(int x, int y)
 		break;
 	}
 	case SCR_MUSIC: {
-		int top = body_y() + dp(8);
-		struct media_geo mg;
-		media_geo(margin, top, W() - 2 * margin, dp(104), &mg);
-		if (y >= mg.ctrl_y && y < mg.ctrl_y + dp(16)) {
-			for (int i = 0; i < 3; i++) {
-				int bx = mg.ctrl_x + i * dp(20);
-				if (x < bx || x >= bx + dp(16))
-					continue;
-				if (i == 0)
-					music_prev();
-				else if (i == 1)
-					music_pause_toggle();
-				else
-					music_next();
-				need_redraw = 1;
-				return;
-			}
-		}
-		int ly = top + dp(112);
-		int rh = dp(48);
-		int maxrows = (nav_y() - ly) / rh;
-		if (maxrows < 1) maxrows = 1;
-		int idx = music_off + (y - ly) / rh;
-		if (y >= ly && y < ly + maxrows * rh && idx >= 0 && idx < ntracks) {
-			music_select(idx);
+		struct music_geo g;
+		music_geo(&g);
+		if (y >= g.mini_y && y < g.mini_y + g.mini_h &&
+		    x >= margin && x < W() - margin) {
 			screen = SCR_PLAYER;
 			need_redraw = 1;
 			return;
 		}
-		int bh = nav_h - dp(12), by = nav_y() + dp(6);
-		if (y >= by && y < by + bh) {
-			int bw = (W() - 2 * margin - gutter) / 2;
-			if (x >= margin && x < margin + bw)
-				music_pause_toggle();
-			else if (x >= margin + bw + gutter && x < W() - margin)
-				scan_music();
+		if (y >= g.rec_y && y < g.rec_y + 3 * g.rec_row &&
+		    x >= margin && x < W() - margin) {
+			int idx = (y - g.rec_y) / g.rec_row;
+			if (idx >= 0 && idx < ntracks) {
+				music_select(idx);
+				screen = SCR_PLAYER;
+				need_redraw = 1;
+				return;
+			}
+		}
+		if (y >= g.mix_y && y < g.mix_y + g.mix_h + dp(48) &&
+		    x >= margin && x < W() - margin) {
+			int idx = (x - margin) / (g.mix_w + g.mix_gap);
+			if (idx >= 0 && idx < ntracks) {
+				music_select(idx);
+				screen = SCR_PLAYER;
+				need_redraw = 1;
+				return;
+			}
+		}
+		if (y >= g.nav_y) {
+			int slot = x * 3 / W();
+			if (slot == 1) toast("Search not available offline");
+			else if (slot == 2) toast("Library view");
 			need_redraw = 1;
 		}
 		break;
@@ -7943,28 +8581,36 @@ static void handle_tap(int x, int y)
 		}
 		struct player_geo g;
 		player_geo(&g);
+		int dy = y - g.ctrl_y;
 		int pdur = track_sel >= 0 && track_sel < ntracks ? tracks[track_sel].dur : 0;
-		if (pdur > 0 && y >= g.bar_y - dp(8) && y < g.bar_y + dp(12) &&
+		if (pdur > 0 && y >= g.bar_y - dp(10) && y < g.bar_y + dp(12) &&
 		    x >= margin && x < W() - margin) {
 			music_seek(pdur * (x - margin) * 1000 / (W() - 2 * margin));
 			need_redraw = 1;
 			return;
 		}
-		int dx = x - g.ctrl_cx, dy = y - g.ctrl_y;
-		if (dx * dx + dy * dy <= dp(30) * dp(30)) {
+		if (dy * dy <= dp(30) * dp(30) &&
+		    (x - g.ctrl_cx) * (x - g.ctrl_cx) <= dp(30) * dp(30)) {
 			music_pause_toggle();
 			need_redraw = 1;
 			return;
 		}
-		int dl = x - (g.ctrl_cx - dp(70));
-		if (dl * dl + dy * dy <= dp(22) * dp(22)) {
+		int dl = x - (g.ctrl_cx - dp(66));
+		if (dl * dl + dy * dy <= dp(26) * dp(26)) {
 			music_prev();
 			need_redraw = 1;
 			return;
 		}
-		int dr = x - (g.ctrl_cx + dp(70));
-		if (dr * dr + dy * dy <= dp(22) * dp(22)) {
+		int dr = x - (g.ctrl_cx + dp(92));
+		if (dr * dr + dy * dy <= dp(26) * dp(26)) {
 			music_next();
+			need_redraw = 1;
+			return;
+		}
+		if (y >= g.vol_y - dp(16) && y <= g.vol_y + dp(16) &&
+		    x >= g.vol_x - dp(24) && x <= g.vol_x + g.vol_w + dp(8)) {
+			int v = (x - g.vol_x) * 100 / g.vol_w;
+			volume_set_ex(v < 0 ? 0 : v > 100 ? 100 : v, 1);
 			need_redraw = 1;
 			return;
 		}
@@ -8487,8 +9133,11 @@ static void debug_poll(void)
 	} else if (!strcmp(line, "kbtext")) {
 		FILE *kf = fopen(DBG_DIR "/kb_text.txt", "w");
 		if (kf) {
-			fprintf(kf, "%s\nkb_vi=%d tl_active=%d\n",
-				kb_text, kb_vi, tl.active);
+			if (kb_mode == 7)
+				fprintf(kf, "[PASSWORD REDACTED]\n");
+			else
+				fprintf(kf, "%s\nkb_vi=%d tl_active=%d\n",
+					kb_text, kb_vi, tl.active);
 			fclose(kf);
 		}
 	}

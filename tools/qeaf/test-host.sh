@@ -8,7 +8,7 @@ cd "$HERE"
 
 gcc -O2 -Wall -Wextra -Iinclude -I../ui-kit -I../vqg/engine -o qeaf-run-host \
     src/qeaf-run.c src/qeaf_host.c src/qen_loader.c ../ui-kit/nova-ui.c \
-    ../ui-kit/nova-status.c -lm
+    ../ui-kit/nova-status.c ../ui-kit/nova-clipboard.c ../ui-kit/nova-kb.c -lm
 
 rm -rf test/app-host
 mkdir -p test/app-host/native/x86_64 test/app-host/assets
@@ -149,4 +149,26 @@ QEAF_HEADLESS=1 QEAF_TEST_TICKS=1 QEAF_APP_DATA=/tmp/qeaf-abi7-deny \
 grep -q "V7-WRITE=-1" test/abi7-deny.log
 grep -q "V7-LIST=-1" test/abi7-deny.log
 echo "ABI7_PERMISSION_OK"
+
+# ABI v8: shared OS clipboard, headless IME contract and font scale.
+echo "== ABI v8 OS services"
+V8SRC=/mnt/d/desktop-webapps/VQEAFEngine/examples/abi8-os-services-qeapp-native
+rm -rf test/abi8 test/abi8-state
+mkdir -p test/abi8/native/x86_64
+cp "$V8SRC/manifest.json" test/abi8/manifest.json
+python3 make-qen.py "$V8SRC/src" test/abi8/native/x86_64/app.qen --abi 8 --arch x86_64
+NOVA_STATE_DIR="$PWD/test/abi8-state" QEAF_HEADLESS=1 \
+    ./qeaf-run-host test/abi8 >test/abi8.log 2>&1
+grep -q "V8-CREATE abi=8" test/abi8.log
+grep -q "V8-CLIP-EMPTY 0" test/abi8.log
+grep -q "V8-CLIP-TEXT1 0" test/abi8.log
+grep -q "V8-CLIP-DEDUP 0" test/abi8.log
+grep -q "V8-CLIP-COUNT 2" test/abi8.log
+grep -q "V8-CLIP-COUNT3 3" test/abi8.log
+grep -q "V8-CLIP-PEEK-TEXT 1 first entry" test/abi8.log
+grep -q "V8-CLIP-PEEK-URI 4 https://example.com/page" test/abi8.log
+grep -q "V8-CLIP-BADFILE -1" test/abi8.log
+grep -q "V8-IME-HEADLESS -1" test/abi8.log
+grep -q "V8-STOP 1" test/abi8.log
+echo "ABI8_OK"
 

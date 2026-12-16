@@ -111,22 +111,39 @@ void vq_apply_theme(void)
 
 /* ---------- control center ---------- */
 /* One UI-style sheet: violet glass cards over a blurred backdrop, pulled
- * down from the status bar. The panel is one container node, so a drag just
- * moves that node and redraws; no rebuild in the gesture path. */
+ * down from the status bar. The panel sits inside a clipped viewport whose
+ * height follows the reveal, so the sheet stays below the status bar and
+ * grows top-down with the finger. A drag only resizes the viewport and
+ * redraws; no node rebuild happens in the gesture path. */
 #define CC_ACCENT 0x8A78D8
+/* The sheet background is always the dark violet glass, in both themes, so
+ * its labels use light ink instead of the palette's light-theme dark ink. */
+#define CC_INK   C(0xFFFFFF)
+#define CC_INK2  C(0xD9D2EE)
+#define CC_INK3  C(0xAFA5CC)
 
-static vqe_node_t *cc_panel;
-static int cc_panel_top, cc_panel_h;
+static vqe_node_t *cc_view, *cc_panel;
+static int cc_panel_top, cc_panel_h, cc_reveal_cur;
 
 int vq_cc_height(void) { return cc_panel_h; }
 
+/* True when a screen point lies on the visible part of the sheet. Taps and
+ * long presses outside it must not reach the (clipped) child controls. */
+int vq_cc_touchable(int x, int y)
+{
+    if(!cc_view || !cc_panel || cc_reveal_cur <= 0)
+        return 0;
+    return x >= 0 && x < SW() && y >= cc_panel_top &&
+           y < cc_panel_top + cc_reveal_cur;
+}
+
 void vq_cc_set_reveal(int reveal)
 {
-    if(!cc_panel) return;
+    if(!cc_view || !cc_panel) return;
     if(reveal < 0) reveal = 0;
     if(reveal > cc_panel_h) reveal = cc_panel_h;
-    vqe_node_set_pos(cc_panel, 0,
-                     (int16_t)(cc_panel_top - cc_panel_h + reveal));
+    cc_reveal_cur = reveal;
+    vqe_node_set_size(cc_view, SW(), reveal);
 }
 
 static vqe_node_t *cc_card(vqe_node_t *p, int x, int y, int w, int h, int r,
@@ -147,18 +164,16 @@ static void cc_tile(vqe_node_t *p, int x, int y, int w, int h,
                     const char *icon, const char *label, const char *sub,
                     int active, int action)
 {
-    const shell_pal_t *P = pal();
     cc_card(p, x, y, w, h, SDP(22), active);
     vq_icon(p, shell_icon_cp(icon), x + SDP(16), y + SDP(14), SDP(26),
-            active ? C(0xFFFFFF) : P->ink);
+            CC_INK);
 
-    vqe_node_t *l = vq_lab(p, label, SDP(15),
-                           active ? C(0xFFFFFF) : P->ink, VQE_TEXT_LEFT);
+    vqe_node_t *l = vq_lab(p, label, SDP(15), CC_INK, VQE_TEXT_LEFT);
     vq_text_in(l, x + SDP(16), y + SDP(44), w - SDP(32), SDP(20),
                VQE_TEXT_LEFT);
     if(sub) {
         vqe_node_t *s = vq_lab(p, sub, SDP(12),
-                               active ? C(0xE9E3FF) : P->ink2,
+                               active ? C(0xE9E3FF) : CC_INK2,
                                VQE_TEXT_LEFT);
         vq_text_in(s, x + SDP(16), y + SDP(64), w - SDP(32), SDP(16),
                    VQE_TEXT_LEFT);
@@ -173,7 +188,6 @@ static void cc_tile(vqe_node_t *p, int x, int y, int w, int h,
 static void cc_small(vqe_node_t *p, int x, int y, int cellw, const char *icon,
                      const char *label, int action)
 {
-    const shell_pal_t *P = pal();
     int d = SDP(52);
     int cx = x + (cellw - d) / 2;
 
@@ -183,9 +197,9 @@ static void cc_small(vqe_node_t *p, int x, int y, int cellw, const char *icon,
     ring->style.border_opa = 26;
     ring->style.border_w = 1;
     vq_icon(p, shell_icon_cp(icon), cx + (d - SDP(24)) / 2,
-            y + (d - SDP(24)) / 2, SDP(24), P->ink);
+            y + (d - SDP(24)) / 2, SDP(24), CC_INK);
 
-    vqe_node_t *l = vq_lab(p, label, SDP(12), P->ink2, VQE_TEXT_CENTER);
+    vqe_node_t *l = vq_lab(p, label, SDP(12), CC_INK2, VQE_TEXT_CENTER);
     vq_text_in(l, x, y + d + SDP(4), cellw, SDP(16), VQE_TEXT_CENTER);
 
     vqe_node_t *hit = vq_nd(p);
@@ -196,6 +210,18 @@ static void cc_small(vqe_node_t *p, int x, int y, int cellw, const char *icon,
 
 static vqe_node_t *cc_fill[2], *cc_knob[2];
 static int cc_tx[2], cc_tw[2], cc_ky[2];
+
+/* Drop every pointer into the previous sheet tree before a rebuild; the old
+ * root is dismissed at the end of shell_rebuild(), so stale slider/panel
+ * pointers would otherwise dangle. */
+static void cc_reset_nodes(void)
+{
+    cc_view = NULL;
+    cc_panel = NULL;
+    cc_fill[0] = cc_fill[1] = NULL;
+    cc_knob[0] = cc_knob[1] = NULL;
+    cc_panel_top = cc_panel_h = cc_reveal_cur = 0;
+}
 
 /* Repaint only the filled part and knob of slider id (0 brightness,
  * 1 volume) so finger moves do not rebuild the whole sheet. */
@@ -219,11 +245,10 @@ void vq_cc_slider_set(int id, int pct)
 static void cc_slider(vqe_node_t *p, int x, int y, int w, const char *icon,
                       int pct, int id)
 {
-    const shell_pal_t *P = pal();
     int h = SDP(58);
     cc_card(p, x, y, w, h, SDP(24), 0);
     vq_icon(p, shell_icon_cp(icon), x + SDP(16), y + (h - SDP(24)) / 2,
-            SDP(24), P->ink);
+            SDP(24), CC_INK);
 
     int tx = x + SDP(56), tw = w - SDP(56) - SDP(18);
     int ty = y + (h - SDP(18)) / 2;
@@ -252,11 +277,10 @@ static void cc_slider(vqe_node_t *p, int x, int y, int w, const char *icon,
 static void cc_wide(vqe_node_t *p, int x, int y, int w, int h,
                     const char *icon, const char *label, int action)
 {
-    const shell_pal_t *P = pal();
     cc_card(p, x, y, w, h, SDP(20), 0);
     vq_icon(p, shell_icon_cp(icon), x + SDP(16), y + (h - SDP(22)) / 2,
-            SDP(22), P->ink);
-    vqe_node_t *l = vq_lab(p, label, SDP(14), P->ink, VQE_TEXT_LEFT);
+            SDP(22), CC_INK);
+    vqe_node_t *l = vq_lab(p, label, SDP(14), CC_INK, VQE_TEXT_LEFT);
     vq_text_in(l, x + SDP(50), y, w - SDP(62), h, VQE_TEXT_LEFT);
 
     vqe_node_t *hit = vq_nd(p);
@@ -265,9 +289,36 @@ static void cc_wide(vqe_node_t *p, int x, int y, int w, int h,
     vqe_node_set_tap(hit, vq_action, (void *)(intptr_t)action);
 }
 
+/* Now-playing card. Heights vary with the orientation (84 dp portrait,
+ * 58 dp landscape) so the same row fits both layouts. */
+static void cc_media_card(vqe_node_t *p, int x, int y, int w, int h)
+{
+    cc_card(p, x, y, w, h, SDP(24), 0);
+    int art = h - SDP(26);
+    if(art > SDP(56)) art = SDP(56);
+    if(art < SDP(30)) art = SDP(30);
+    int ax = x + SDP(14), ay = y + (h - art) / 2;
+    vq_fill(p, ax, ay, art, art, C(0xFFFFFF), 26, SDP(14));
+    vq_icon(p, shell_icon_cp("music"), ax + (art - SDP(26)) / 2,
+            ay + (art - SDP(26)) / 2, SDP(26), CC_INK);
+    int tx = ax + art + SDP(12);
+    int tw = x + w - tx - SDP(42);
+    if(tw < SDP(40)) tw = SDP(40);
+    int compact = h < SDP(70);
+    vqe_node_t *mt = vq_lab(p, "Không có nội dung đang phát", SDP(13),
+                            CC_INK, VQE_TEXT_LEFT);
+    vq_text_in(mt, tx, y + (compact ? SDP(8) : SDP(18)), tw, SDP(20),
+               VQE_TEXT_LEFT);
+    vqe_node_t *ms = vq_lab(p, "Mở ứng dụng nhạc để phát", SDP(12),
+                            CC_INK2, VQE_TEXT_LEFT);
+    vq_text_in(ms, tx, y + (compact ? SDP(30) : SDP(42)), tw, SDP(18),
+               VQE_TEXT_LEFT);
+    vq_icon(p, shell_icon_cp("cast"), x + w - SDP(34),
+            y + (compact ? SDP(10) : SDP(16)), SDP(18), CC_INK3);
+}
+
 vqe_node_t *vq_build_control(vqe_node_t *root)
 {
-    const shell_pal_t *P = pal();
     int ww = 0, wh = 0;
     const uint32_t *bg = shell_cc_backdrop(&ww, &wh);
     if(bg) {
@@ -276,121 +327,209 @@ vqe_node_t *vq_build_control(vqe_node_t *root)
     } else {
         wallpaper_dim(root, 150);
     }
-    vq_status_bar(root, 0);
 
     cc_panel_top = nv_status_height() + SDP(4);
     cc_panel_h = SH() - cc_panel_top;
-    cc_panel = vq_nd(root);
-    vq_box(cc_panel, 0, cc_panel_top, SW(), cc_panel_h);
+    if(cc_panel_h < 1) cc_panel_h = 1;
+    cc_reveal_cur = cc_panel_h;
+
+    /* Clipped viewport: the panel is anchored at the top of the sheet area
+     * and only the viewport height changes while dragging, so content is
+     * revealed top-down (date/tiles first, bottom buttons last) and the
+     * status bar is never painted over. */
+    cc_view = vq_nd(root);
+    vq_box(cc_view, 0, cc_panel_top, SW(), cc_panel_h);
+    cc_view->style.bg_opa = 0;
+
+    cc_panel = vq_nd(cc_view);
+    vq_box(cc_panel, 0, 0, SW(), cc_panel_h);
     cc_panel->style.bg = C(0x241C3F);
     cc_panel->style.bg_opa = 176;
     cc_panel->style.radius = SDP(28);
 
+    int land = SW() > SH();
     int pad = SDP(16);
     int margin = SDP(16), gap = SDP(10);
     int cw = SW() - 2 * margin;
-    int y = SDP(12);
 
-    vq_fill(cc_panel, SW() / 2 - SDP(18), y, SDP(36), SDP(4),
-            C(0xFFFFFF), 70, SDP(2));
-    y += SDP(20);
-
+    /* Handle + header (date left, settings gear right). */
+    int hy;
+    if(land) {
+        vq_fill(cc_panel, SW() / 2 - SDP(18), SDP(3), SDP(36), SDP(3),
+                C(0xFFFFFF), 70, SDP(2));
+        hy = SDP(8);
+    } else {
+        vq_fill(cc_panel, SW() / 2 - SDP(18), SDP(12), SDP(36), SDP(4),
+                C(0xFFFFFF), 70, SDP(2));
+        hy = SDP(32);
+    }
     char date[64];
     shell_date_str(date, sizeof(date));
-    vqe_node_t *dl = vq_lab(cc_panel, date, SDP(13), P->ink2,
+    int dh = land ? SDP(24) : SDP(26);
+    vqe_node_t *dl = vq_lab(cc_panel, date, SDP(13), CC_INK2,
                             VQE_TEXT_LEFT);
-    vq_text_in(dl, pad, y, SW() - 2 * pad - SDP(32), SDP(26), VQE_TEXT_LEFT);
+    vq_text_in(dl, pad, hy, SW() - 2 * pad - SDP(32), dh, VQE_TEXT_LEFT);
     vq_icon(cc_panel, shell_icon_cp("settings"),
-            SW() - pad - SDP(22), y + SDP(2), SDP(22), P->ink2);
+            SW() - pad - SDP(22), hy + SDP(1), SDP(22), CC_INK2);
     vqe_node_t *gear = vq_nd(cc_panel);
-    vq_box(gear, SW() - pad - SDP(32), y - SDP(6), SDP(40), SDP(38));
+    vq_box(gear, SW() - pad - SDP(32), hy - SDP(7), SDP(40), dh + SDP(12));
     gear->style.radius = SDP(12);
     vqe_node_set_tap(gear, vq_action, (void *)(intptr_t)A_SETTINGS);
-    y += SDP(32);
+    int y = hy + dh + SDP(6);
 
-    int tw = (cw - gap) / 2, th = SDP(88);
-    int wifi_on = shell_wifi_on() == 1;
+    int wifi_state = shell_wifi_on();
+    int wifi_on = wifi_state == 1;
+    const char *wifi_sub = wifi_state < 0 ? "Không có" :
+                           wifi_on ? "Đang bật" : "Tắt";
     int bt_on = vq_bt_up();
-    cc_tile(cc_panel, margin, y, tw, th, "wifi", "Wi-Fi",
-            wifi_on ? "Đang bật" : "Tắt", wifi_on, A_WIFI);
-    cc_tile(cc_panel, margin + tw + gap, y, tw, th, "bluetooth", "Bluetooth",
-            bt_on ? "Đang bật" : "Tắt", bt_on, A_BT);
-    wifi_tile_x = margin;
-    wifi_tile_y = cc_panel_top + y;
-    wifi_tile_w = tw;
-    wifi_tile_h = th;
-    bt_tile_x = margin + tw + gap;
-    bt_tile_y = wifi_tile_y;
-    bt_tile_w = tw;
-    bt_tile_h = th;
-    y += th + gap;
+    int tor_on = torch_on();
+    int pill_cx = SW() / 2, pill_y = cc_panel_h - SDP(10);
 
-    cc_tile(cc_panel, margin, y, tw, th, "flashlight", "Đèn pin",
-            torch_on() ? "Đang bật" : "Tắt", torch_on(), A_TORCH);
-    cc_tile(cc_panel, margin + tw + gap, y, tw, th, "theme", "Giao diện",
-            shell_theme_dark ? "Tối" : "Sáng", shell_theme_dark, A_THEME);
-    y += th + SDP(14);
+    if(land) {
+        /* Landscape 1080-high panel: two balanced columns so every control
+         * stays reachable instead of overflowing the bottom edge. */
+        int colw = (cw - gap) / 2;
+        int lx = margin, rx = margin + colw + gap;
+        int th = SDP(80);
+        int tw = (colw - gap) / 2;
 
-    int cellw = cw / 4;
-    cc_small(cc_panel, margin, y, cellw, "rotate", "Xoay", A_ROTATE);
-    cc_small(cc_panel, margin + cellw, y, cellw, "lock", "Khóa", A_LOCK);
-    cc_small(cc_panel, margin + 2 * cellw, y, cellw, "assistant", "Trợ lý",
-             A_ASSIST);
-    cc_small(cc_panel, margin + 3 * cellw, y, cellw, "recents", "Gần đây",
-             A_RECENTS);
-    y += SDP(84);
+        int ly = y;
+        cc_tile(cc_panel, lx, ly, tw, th, "wifi", "Wi-Fi", wifi_sub,
+                wifi_on, A_WIFI);
+        cc_tile(cc_panel, lx + tw + gap, ly, tw, th, "bluetooth",
+                "Bluetooth", bt_on ? "Đang bật" : "Tắt", bt_on, A_BT);
+        wifi_tile_x = lx;
+        wifi_tile_y = cc_panel_top + ly;
+        wifi_tile_w = tw;
+        wifi_tile_h = th;
+        bt_tile_x = lx + tw + gap;
+        bt_tile_y = wifi_tile_y;
+        bt_tile_w = tw;
+        bt_tile_h = th;
+        ly += th + SDP(8);
 
-    int bmask = 4095 - 40;
-    int bpct = (shell_bright - 40) * 100 / bmask;
-    if(bpct < 0) bpct = 0;
-    if(bpct > 100) bpct = 100;
-    cc_slider(cc_panel, margin, y, cw, "sun", bpct, 0);
-    bright_x = margin + SDP(56);
-    bright_w = cw - SDP(74);
-    bright_y = cc_panel_top + y;
-    bright_h = SDP(58);
-    y += SDP(58) + SDP(10);
+        cc_tile(cc_panel, lx, ly, tw, th, "flashlight", "Đèn pin",
+                tor_on ? "Đang bật" : "Tắt", tor_on, A_TORCH);
+        cc_tile(cc_panel, lx + tw + gap, ly, tw, th, "theme", "Giao diện",
+                shell_theme_dark ? "Tối" : "Sáng", shell_theme_dark, A_THEME);
+        ly += th + SDP(8);
 
-    int vpct = shell_volume;
-    if(vpct < 0) vpct = 0;
-    if(vpct > 100) vpct = 100;
-    cc_slider(cc_panel, margin, y, cw, "volume", vpct, 1);
-    vol_x = margin + SDP(56);
-    vol_w = cw - SDP(74);
-    vol_y = cc_panel_top + y;
-    vol_h = SDP(58);
-    y += SDP(58) + SDP(14);
+        int cellw = colw / 4;
+        cc_small(cc_panel, lx, ly, cellw, "rotate", "Xoay", A_ROTATE);
+        cc_small(cc_panel, lx + cellw, ly, cellw, "lock", "Khóa", A_LOCK);
+        cc_small(cc_panel, lx + 2 * cellw, ly, cellw, "assistant", "Trợ lý",
+                 A_ASSIST);
+        cc_small(cc_panel, lx + 3 * cellw, ly, cellw, "recents", "Gần đây",
+                 A_RECENTS);
 
-    int mh = SDP(84);
-    cc_card(cc_panel, margin, y, cw, mh, SDP(24), 0);
-    int art = SDP(56);
-    vq_fill(cc_panel, margin + SDP(14), y + SDP(14), art, art,
-            C(0xFFFFFF), 26, SDP(14));
-    vq_icon(cc_panel, shell_icon_cp("music"), margin + SDP(14) + (art - SDP(26)) / 2,
-            y + SDP(14) + (art - SDP(26)) / 2, SDP(26), P->ink);
-    vqe_node_t *mt = vq_lab(cc_panel, "Không có nội dung đang phát", SDP(13),
-                            P->ink, VQE_TEXT_LEFT);
-    vq_text_in(mt, margin + SDP(82), y + SDP(18), cw - SDP(160), SDP(20),
-               VQE_TEXT_LEFT);
-    vqe_node_t *ms = vq_lab(cc_panel, "Mở ứng dụng nhạc để phát", SDP(12),
-                            P->ink2, VQE_TEXT_LEFT);
-    vq_text_in(ms, margin + SDP(82), y + SDP(42), cw - SDP(160), SDP(18),
-               VQE_TEXT_LEFT);
-    vq_icon(cc_panel, shell_icon_cp("cast"), margin + cw - SDP(34),
-            y + SDP(16), SDP(18), P->ink3);
-    y += mh + SDP(14);
+        int ry = y;
+        int bmask = 4095 - 40;
+        int bpct = (shell_bright - 40) * 100 / bmask;
+        if(bpct < 0) bpct = 0;
+        if(bpct > 100) bpct = 100;
+        cc_slider(cc_panel, rx, ry, colw, "sun", bpct, 0);
+        bright_x = rx + SDP(56);
+        bright_w = colw - SDP(74);
+        bright_y = cc_panel_top + ry;
+        bright_h = SDP(58);
+        ry += SDP(58) + SDP(8);
 
-    int bw = (cw - gap) / 2, bh = SDP(52);
-    cc_wide(cc_panel, margin, y, bw, bh, "recents", "Gần đây", A_RECENTS);
-    cc_wide(cc_panel, margin + bw + gap, y, bw, bh, "settings", "Cài đặt",
-            A_SETTINGS);
-    y += bh + gap;
-    cc_wide(cc_panel, margin, y, bw, bh, "lock", "Khóa máy", A_LOCK);
-    cc_wide(cc_panel, margin + bw + gap, y, bw, bh, "power", "Nguồn",
-            A_POWER);
+        int vpct = shell_volume;
+        if(vpct < 0) vpct = 0;
+        if(vpct > 100) vpct = 100;
+        cc_slider(cc_panel, rx, ry, colw, "volume", vpct, 1);
+        vol_x = rx + SDP(56);
+        vol_w = colw - SDP(74);
+        vol_y = cc_panel_top + ry;
+        vol_h = SDP(58);
+        ry += SDP(58) + SDP(8);
 
-    vq_fill(root, SW() / 2 - SDP(60), SH() - SDP(10), SDP(120), SDP(4),
-            C(0xFFFFFF), 120, SDP(2));
+        cc_media_card(cc_panel, rx, ry, colw, SDP(58));
+        ry += SDP(58) + SDP(8);
+
+        int bw = (colw - gap) / 2, bh = SDP(42);
+        cc_wide(cc_panel, rx, ry, bw, bh, "recents", "Gần đây", A_RECENTS);
+        cc_wide(cc_panel, rx + bw + gap, ry, bw, bh, "settings", "Cài đặt",
+                A_SETTINGS);
+        ry += bh + SDP(8);
+        cc_wide(cc_panel, rx, ry, bw, bh, "lock", "Khóa máy", A_LOCK);
+        cc_wide(cc_panel, rx + bw + gap, ry, bw, bh, "power", "Nguồn",
+                A_POWER);
+        /* In landscape the right column fills the height; keep the gesture
+         * pill under the shorter left column so it never overlaps buttons. */
+        pill_cx = lx + colw / 2;
+        pill_y = cc_panel_h - SDP(8);
+    } else {
+        int tw = (cw - gap) / 2, th = SDP(88);
+        cc_tile(cc_panel, margin, y, tw, th, "wifi", "Wi-Fi", wifi_sub,
+                wifi_on, A_WIFI);
+        cc_tile(cc_panel, margin + tw + gap, y, tw, th, "bluetooth",
+                "Bluetooth", bt_on ? "Đang bật" : "Tắt", bt_on, A_BT);
+        wifi_tile_x = margin;
+        wifi_tile_y = cc_panel_top + y;
+        wifi_tile_w = tw;
+        wifi_tile_h = th;
+        bt_tile_x = margin + tw + gap;
+        bt_tile_y = wifi_tile_y;
+        bt_tile_w = tw;
+        bt_tile_h = th;
+        y += th + gap;
+
+        cc_tile(cc_panel, margin, y, tw, th, "flashlight", "Đèn pin",
+                tor_on ? "Đang bật" : "Tắt", tor_on, A_TORCH);
+        cc_tile(cc_panel, margin + tw + gap, y, tw, th, "theme", "Giao diện",
+                shell_theme_dark ? "Tối" : "Sáng", shell_theme_dark, A_THEME);
+        y += th + SDP(14);
+
+        int cellw = cw / 4;
+        cc_small(cc_panel, margin, y, cellw, "rotate", "Xoay", A_ROTATE);
+        cc_small(cc_panel, margin + cellw, y, cellw, "lock", "Khóa", A_LOCK);
+        cc_small(cc_panel, margin + 2 * cellw, y, cellw, "assistant", "Trợ lý",
+                 A_ASSIST);
+        cc_small(cc_panel, margin + 3 * cellw, y, cellw, "recents", "Gần đây",
+                 A_RECENTS);
+        y += SDP(84);
+
+        int bmask = 4095 - 40;
+        int bpct = (shell_bright - 40) * 100 / bmask;
+        if(bpct < 0) bpct = 0;
+        if(bpct > 100) bpct = 100;
+        cc_slider(cc_panel, margin, y, cw, "sun", bpct, 0);
+        bright_x = margin + SDP(56);
+        bright_w = cw - SDP(74);
+        bright_y = cc_panel_top + y;
+        bright_h = SDP(58);
+        y += SDP(58) + SDP(10);
+
+        int vpct = shell_volume;
+        if(vpct < 0) vpct = 0;
+        if(vpct > 100) vpct = 100;
+        cc_slider(cc_panel, margin, y, cw, "volume", vpct, 1);
+        vol_x = margin + SDP(56);
+        vol_w = cw - SDP(74);
+        vol_y = cc_panel_top + y;
+        vol_h = SDP(58);
+        y += SDP(58) + SDP(14);
+
+        cc_media_card(cc_panel, margin, y, cw, SDP(84));
+        y += SDP(84) + SDP(14);
+
+        int bw = (cw - gap) / 2, bh = SDP(52);
+        cc_wide(cc_panel, margin, y, bw, bh, "recents", "Gần đây", A_RECENTS);
+        cc_wide(cc_panel, margin + bw + gap, y, bw, bh, "settings", "Cài đặt",
+                A_SETTINGS);
+        y += bh + gap;
+        cc_wide(cc_panel, margin, y, bw, bh, "lock", "Khóa máy", A_LOCK);
+        cc_wide(cc_panel, margin + bw + gap, y, bw, bh, "power", "Nguồn",
+                A_POWER);
+    }
+
+    /* Bottom gesture pill lives inside the sheet so it is only visible once
+     * the sheet itself is on screen. The status bar is built last so it can
+     * never be covered by the sheet. */
+    vq_fill(cc_panel, pill_cx - SDP(60), pill_y, SDP(120),
+            SDP(4), C(0xFFFFFF), 120, SDP(2));
+    vq_status_bar(root, 0);
     vq_toast(root);
     return root;
 }
@@ -715,6 +854,32 @@ vqe_node_t *vq_build_tz_settings(vqe_node_t *root)
     return root;
 }
 
+/* System font-size levels (percent of the base text size). The same
+ * /opt/state/font_scale file drives shell_font() here and nv_text() in
+ * every nova-ui app (Files, browsers, ...). */
+static const int FONT_PCTS[] = { 85, 100, 115, 130, 150 };
+static const char *FONT_NAMES[] = { "Nhỏ", "Mặc định", "Lớn", "Rất lớn", "Cực lớn" };
+#define NFONT_LEVELS ((int)(sizeof(FONT_PCTS) / sizeof(FONT_PCTS[0])))
+
+static int font_level_for(int pct)
+{
+    int best = 1, bd = 1000000;
+    for(int i = 0; i < NFONT_LEVELS; i++) {
+        int d = FONT_PCTS[i] > pct ? FONT_PCTS[i] - pct : pct - FONT_PCTS[i];
+        if(d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+void vq_font_cycle(void)
+{
+    int pct = shell_font_scale_percent();
+    int lvl = (font_level_for(pct) + 1) % NFONT_LEVELS;
+    shell_set_font_scale(FONT_PCTS[lvl]);
+    shell_toast("Cỡ chữ: %s (%d%%)", FONT_NAMES[lvl], FONT_PCTS[lvl]);
+    shell_dirty = 1;
+}
+
 vqe_node_t *vq_build_accessibility(vqe_node_t *root)
 {
     vqe_node_t *sl = sub_screen(root, "Trợ năng");
@@ -723,17 +888,21 @@ vqe_node_t *vq_build_accessibility(vqe_node_t *root)
     vqe_color_t card = shell_theme_dark ? C(0x1C1C1E) : P->card;
     int lp = nv_read_int("/opt/state/long_press_ms", 500);
     const char *lpv = lp <= 300 ? "Ngắn" : lp >= 700 ? "Dài" : "Trung bình";
+    int flvl = font_level_for(shell_font_scale_percent());
+    char fv[64];
+    snprintf(fv, sizeof(fv), "%s · %d%%", FONT_NAMES[flvl], FONT_PCTS[flvl]);
 
     vq_fill(sl, x, y, cw, 4 * rh, card, 255, SDP(18));
     int ry = y;
+    ry = set_row(sl, x, ry, cw, rh, "settings", 0x5F6368,
+                 "Kích thước chữ", "Áp dụng cho toàn hệ thống", fv, 0, 0, 1,
+                 A_ACC_FONT, 0);
     ry = set_row(sl, x, ry, cw, rh, "settings", 0x8A78D8, "Rung phản hồi",
                  "Phản hồi khi chạm nút", NULL, 1, shell_haptics, 0,
                  A_ACC_HAPTIC, 0);
     ry = set_row(sl, x, ry, cw, rh, "settings", 0x5F6368,
                  "Thời gian chạm và giữ", "Nhấn giữ để mở menu", lpv, 0, 0, 1,
                  A_ACC_LONG, 0);
-    ry = set_row(sl, x, ry, cw, rh, "settings", 0x5F6368,
-                 "Kích thước màn hình", NULL, "Chưa hỗ trợ", 0, 0, 0, 0, 0);
     set_row(sl, x, ry, cw, rh, "settings", 0x5F6368,
             "Đảo màu sắc", NULL, "Chưa hỗ trợ", 0, 0, 0, 0, 1);
     y += 4 * rh + SDP(12);
@@ -1107,6 +1276,20 @@ int vq_folder_kb_page(void)
 
 void vq_folder_kb_reset_pin(void) { fold_pin_page = 1; }
 
+/* Clipboard paste target for folder rename (PIN entry never offers paste). */
+void vq_folder_clip_apply(const char *text)
+{
+    if(!vq_folder_rename_active() || !text) return;
+    kb_telex_end(&fold_telex);
+    for(const char *p = text; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if(c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if(c < 32 || c == '/') continue;
+        vq_folder_rename_key((char)c);
+    }
+    shell_dirty = 1;
+}
+
 void vq_folder_kb_key(const struct kb_key *k)
 {
     if(!k)
@@ -1280,7 +1463,7 @@ static void folder_kb_draw(vqe_node_t *root)
 {
     int page = vq_folder_kb_page();
     struct kb_geo g;
-    kb_layout(page, SDP(24), 0, &g);
+    kb_layout(page, SDP(24), vq_folder_rename_active() ? 1 : 0, &g);
     vq_kb_draw_geo(root, &g, page, fold_kb_shift, NULL);
 }
 
@@ -1842,6 +2025,7 @@ void shell_rebuild(void)
 {
     qeaf_forget_all();
     vq_apply_theme();
+    cc_reset_nodes();
 
     vqg_sheet_t *ns = vqg_sheet_new();
     if(!ns) {

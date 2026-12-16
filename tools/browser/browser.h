@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <stdlib.h>
 
@@ -58,6 +59,13 @@ struct Doc {
 	struct ImageRef images[MAX_IMAGES];
 	int nimages;
 	char title[MAX_TITLE];
+	/* head metadata: favicon + Open Graph / Twitter cards / theme colour */
+	char favicon[512];        /* absolute-ready URL from <link rel=icon> */
+	int fav_score;            /* best candidate so far (Chrome-like ranking) */
+	char description[256];
+	char og_title[256];
+	char og_image[512];
+	char theme_color[16];     /* "#RRGGBB" when the site declares one */
 	bool is_wml;
 };
 

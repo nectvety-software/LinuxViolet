@@ -12,7 +12,7 @@ enum {
     A_HOME_SETTINGS, A_HOME_GRID, A_HOME_LOCKLAYOUT, A_HOME_DTAP, A_HOME_LOCKON,
     A_REC_MEM, A_DT_SETTINGS, A_DEV_SETTINGS, A_DT_AUTO, A_DT_TZ, A_DT_24H,
     A_DT_DUAL, A_DT_DAY, A_DT_HOUR, A_DT_MIN, A_CLEAR_ALL, A_BT_SCREEN,
-    A_BT_SCAN, A_APPS_OPEN, A_ACC_HAPTIC, A_ACC_LONG, A_ACC_SCREEN,
+    A_BT_SCAN, A_APPS_OPEN, A_ACC_HAPTIC, A_ACC_LONG, A_ACC_SCREEN, A_ACC_FONT,
     /* Home widget taps. These must stay below A_DEV_BASE: the range checks
      * for dev/Bluetooth/timezone/widget-picker actions in vq_action() would
      * otherwise hijack them (they previously landed inside the timezone
@@ -49,6 +49,7 @@ const uint32_t *vq_wall_cover(int opa, int *w, int *h);
 const uint32_t *shell_cc_backdrop(int *w, int *h);
 int  vq_cc_height(void);
 void vq_cc_set_reveal(int reveal);
+int  vq_cc_touchable(int x, int y);
 void vq_cc_slider_set(int id, int pct);
 
 int  vq_hw(int v);
@@ -117,6 +118,15 @@ void vq_close_job(vqe_node_t *n, void *u);
 void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
                     int shift, void (*tap_fn)(vqe_node_t *, void *));
 
+/* Clipboard history picker shown over the keyboard; apply() receives the
+ * chosen entry as insertable text (TEXT/URI payload or first file path). */
+void vq_clip_picker_open(void (*apply)(const char *text));
+void vq_clip_picker_close(void);
+int  vq_clip_picker_active(void);
+void vq_clip_picker_draw(vqe_node_t *root);
+int  vq_clip_picker_tap(int x, int y);
+void vq_folder_clip_apply(const char *text);
+
 /* long-press context menu / dialogs on top of the sheet */
 vqe_node_t *vq_root(void);
 void vq_usb_open_sheet(void);
@@ -142,6 +152,7 @@ vqe_node_t *vq_build_accessibility(vqe_node_t *root);
 vqe_node_t *vq_build_widget_picker(vqe_node_t *root);
 void vq_tz_pick(int i);
 void vq_widget_toggle(int i);
+void vq_font_cycle(void);
 void dev_cycle(int i);
 void bt_connect_idx(int i);
 

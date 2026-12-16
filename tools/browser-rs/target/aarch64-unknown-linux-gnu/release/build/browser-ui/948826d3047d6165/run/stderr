@@ -1,4 +1,0 @@
-/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c: In function ‘nv_backlight’:
-/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c:790:17: warning: ignoring return value of ‘write’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
-  790 |                 write(f, b, n);
-      |                 ^~~~~~~~~~~~~~

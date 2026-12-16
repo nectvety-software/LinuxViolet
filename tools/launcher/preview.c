@@ -349,6 +349,31 @@ static void seed(void)
 	music_playing = 1;
 	music_pos = 42;
 
+	/* Seed the selected track's embedded cover so the metadata-driven
+	 * background can be checked without an MP3 on the host. */
+	{
+		int cw = 256, ch = 256;
+		unsigned char *px = malloc((size_t)cw * ch * 3);
+		for (int y = 0; y < ch; y++)
+			for (int x = 0; x < cw; x++) {
+				unsigned char *p = px + ((size_t)y * cw + x) * 3;
+				int wave = (int)(7 * sin(x / 17.0 + y / 31.0) +
+						 5 * sin(x / 9.0 - y / 23.0));
+				p[0] = (unsigned char)(8 + wave / 2);
+				p[1] = (unsigned char)(42 + y / 9 + wave);
+				p[2] = (unsigned char)(83 + y / 5 + wave);
+				if (x > 112 && x < 142 && y > 104 && y < 176) {
+					p[0] = 204; p[1] = 108; p[2] = 52;
+				}
+			}
+		music_cover_px = px;
+		music_cover_w = cw;
+		music_cover_h = ch;
+		music_meta_idx = 0;
+		music_palette_from_cover(px, cw, ch);
+		snprintf(music_lyric, sizeof(music_lyric), "%s", "Let it breathe");
+	}
+
 	/* sample gallery: a few PNGs in a temp folder */
 	gallery_root = "/tmp/nova-gallery";
 	mkdir(gallery_root, 0755);

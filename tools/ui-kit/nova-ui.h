@@ -109,6 +109,16 @@ int  nv_textw(int s, const char *str);
 void nv_text_center(int y, int s, uint32_t rgb, const char *str);
 void nv_text_right(int xr, int y, int s, uint32_t rgb, const char *str);
 
+/* System font size (Settings > Accessibility > "Kích thước chữ"), stored
+ * as a percent in /opt/state/font_scale (70..200, default 100). nv_text()
+ * and nv_textw() scale every glyph by it, so all nova-ui apps follow the
+ * one setting without changing their layouts; callers keep using the
+ * unscaled size parameter s for geometry. The value is cached per process
+ * (apps restart when the user changes it) unless set through
+ * nv_font_scale_set(), which persists and applies it immediately. */
+int  nv_font_scale_percent(void);
+void nv_font_scale_set(int pct);
+
 /* Google Material Icons glyph, centred in a size x size box.  `cp` is the
  * icon's codepoint (e.g. 0xE043 shuffle).  Loaded from
  * /usr/share/fonts/MaterialIcons.ttf; a no-op when the font is absent. */

@@ -1,6 +1,7 @@
 //! Drawing and hit-testing for every Nova Browser screen.
 
 use browser_core as core;
+use browser_download::DownloadState;
 use browser_ui as ui;
 
 use crate::app::{self, App, KbTarget, Overlay};
@@ -10,6 +11,8 @@ pub enum Action {
     None,
     Stop,
     Reload,
+    Back,
+    Forward,
     EditOmnibox,
     Tabs,
     Menu,
@@ -40,8 +43,13 @@ pub enum Action {
     About,
     RestartEngine,
     Kb(ui::KbKey),
+    KbTool(i32),
+    KbClip(i32),
     CtxNewTab,
+    CtxSaveImage,
+    CtxCopyImage,
     CtxCopy,
+    CtxPaste,
     CtxShare,
     CtxSearch,
     CtxReload,
@@ -49,6 +57,8 @@ pub enum Action {
     MenuDownloads,
     DlDel(usize),
     DlOpen(usize),
+    DlCancel(usize),
+    DlClear,
     SetDlDir,
     EditClear,
     EditGo,
@@ -58,57 +68,106 @@ pub enum Action {
     YtReload,
 }
 
-fn pal(app: &App) -> ui::Palette { app.pal() }
+fn pal(app: &App) -> ui::Palette {
+    app.pal()
+}
 
-fn row_h() -> i32 { ui::dp(64) }
+/* Material Icons codepoints (fonts.google.com/icons). */
+const MI_SEARCH: u32 = 0xE8B6;
+const MI_MIC: u32 = 0xE029;
+const MI_QR: u32 = 0xF206;
+const MI_SETTINGS: u32 = 0xE8B8;
+const MI_ACCOUNT: u32 = 0xE853;
+const MI_PREMIUM: u32 = 0xE7EF;
+const MI_TAB: u32 = 0xE8D8;
+const MI_MENU: u32 = 0xE5D2;
+const MI_MORE: u32 = 0xE5D4;
+const MI_BACK: u32 = 0xE5C4;
+const MI_FORWARD: u32 = 0xE5C8;
+const MI_CLOSE: u32 = 0xE5CD;
+const MI_ADD: u32 = 0xE145;
+const MI_FOLDER: u32 = 0xE2C7;
+const MI_HISTORY: u32 = 0xE889;
+const MI_DELETE: u32 = 0xE872;
+const MI_DOWNLOAD: u32 = 0xE171;
+const MI_STAR_BORDER: u32 = 0xE83A;
+const MI_HOME: u32 = 0xE88A;
+const MI_REFRESH: u32 = 0xE5D5;
+const MI_DESKTOP: u32 = 0xE30A;
+const MI_BOOKMARKS: u32 = 0xE98B;
+const MI_PUBLIC: u32 = 0xE80B;
+const MI_TUNE: u32 = 0xE429;
+const MI_CHEVRON: u32 = 0xE5CC;
+const MI_INFO: u32 = 0xE88E;
+const MI_CHECK: u32 = 0xE5CA;
+
+fn icon(cx: i32, cy: i32, size: i32, cp: u32, col: u32) {
+    ui::icon(cx, cy, size, cp, col);
+}
 
 // ---------------- chrome ----------------
 
-fn toolbar_top() -> i32 { app::content_y() - app::toolbar_h() }
-
-fn ob_rect() -> (i32, i32, i32, i32) {
-    let x = ui::dp(12);
-    let y = toolbar_top() + ui::dp(8);
-    let h = ui::dp(40);
-    let w = ui::w() - x - ui::dp(12) - ui::dp(40) - ui::dp(8) - ui::dp(40);
-    (x, y, w, h)
-}
-fn ob_right_rect() -> (i32, i32, i32, i32) {
-    let (x, y, w, h) = ob_rect();
-    (x + w - h, y, h, h)
-}
-fn tabcount_rect() -> (i32, i32, i32, i32) {
-    let (ox, oy, ow, _) = ob_rect();
-    (ox + ow + ui::dp(8), oy, ui::dp(40), ui::dp(40))
-}
-fn menu_rect() -> (i32, i32, i32, i32) {
-    let (tx, ty, _, _) = tabcount_rect();
-    (tx + ui::dp(40) + ui::dp(8), ty, ui::dp(40), ui::dp(40))
+fn toolbar_top() -> i32 {
+    ui::h() - app::toolbar_h()
 }
 
+fn chrome_slot(i: i32) -> i32 {
+    (ui::w() / 5) * i + (ui::w() / 5) / 2
+}
+fn chrome_search_rect() -> (i32, i32, i32, i32) {
+    let bw = ui::dp(112);
+    let bh = ui::dp(44);
+    (
+        chrome_slot(2) - bw / 2,
+        toolbar_top() + (app::toolbar_h() - bh) / 2,
+        bw,
+        bh,
+    )
+}
+
+fn ntp_pad() -> i32 {
+    ui::dp(16)
+}
+fn ntp_top_y() -> i32 {
+    ui::status_h() + ui::dp(10)
+}
+fn ntp_hero() -> (i32, i32, i32, i32) {
+    let pad = ntp_pad();
+    (
+        pad,
+        ui::status_h() + ui::dp(62),
+        ui::w() - 2 * pad,
+        ui::dp(180),
+    )
+}
 fn ntp_search() -> (i32, i32, i32, i32) {
-    let pad = ui::dp(16);
-    (pad, app::content_y() + ui::dp(76), ui::w() - 2 * pad, ui::dp(48))
+    let pad = ntp_pad();
+    let (_, hy, _, hh) = ntp_hero();
+    (pad, hy + hh + ui::dp(14), ui::w() - 2 * pad, ui::dp(52))
 }
 fn ntp_shortcut(i: usize) -> (i32, i32, i32, i32) {
-    let pad = ui::dp(16);
+    let pad = ntp_pad();
     let gap = ui::dp(8);
     let cols = 4;
     let cw = (ui::w() - 2 * pad - (cols - 1) * gap) / cols;
-    let gy = app::content_y() + ui::dp(144);
+    let (_, sy, _, sh) = ntp_search();
+    let gy = sy + sh + ui::dp(18);
     let col = i as i32 % cols;
     let row = i as i32 / cols;
-    (pad + col * (cw + gap), gy + row * ui::dp(92), cw, ui::dp(88))
+    (
+        pad + col * (cw + gap),
+        gy + row * ui::dp(94),
+        cw,
+        ui::dp(90),
+    )
 }
-fn ntp_recent(i: usize) -> (i32, i32, i32, i32) {
-    let pad = ui::dp(16);
-    let y0 = app::content_y() + ui::dp(374);
-    (pad, y0 + i as i32 * ui::dp(72), ui::w() - 2 * pad, ui::dp(64))
+fn ntp_recent() -> (i32, i32, i32, i32) {
+    let pad = ntp_pad();
+    let gy = ntp_shortcut(4).1 + ui::dp(94);
+    (pad, gy, ui::w() - 2 * pad, ui::dp(66))
 }
-fn ntp_recent_rows() -> usize {
-    let y0 = app::content_y() + ui::dp(374);
-    let avail = ui::h() - ui::dp(8) - y0;
-    (avail / ui::dp(72)).clamp(0, 5) as usize
+fn ntp_toolbar_top() -> i32 {
+    ui::h() - ui::dp(60)
 }
 
 fn draw_chrome_logo(cx: i32, cy: i32, r: i32) {
@@ -135,53 +194,31 @@ fn draw_chrome_logo(cx: i32, cy: i32, r: i32) {
 }
 
 pub fn draw_chrome(app: &App) {
-    let p = pal(app);
     let w = ui::w();
     let sy = toolbar_top();
-    ui::fill(0, sy, w, app::toolbar_h(), p.surface);
-    // Omnibox: a rounded Chrome search/address pill.
-    let (ox, oy, ow, oh) = ob_rect();
-    ui::rrect(ox, oy, ow, oh, oh / 2, p.surface2);
-    let t = app.active_tab();
-    let url = t.map(|t| t.url.clone()).unwrap_or_default();
-    let secure = url.starts_with("https://");
-    let icon = if app.is_home() || url.starts_with("about:") {
-        "search"
-    } else if secure {
-        "lock"
-    } else {
-        "globe"
-    };
-    ui::icons::draw(icon, ox + ui::dp(12), oy + (oh - ui::dp(20)) / 2, ui::dp(20), p.text2);
-    let shown = if app.is_home() {
-        "Tìm kiếm hoặc nhập URL".to_string()
-    } else {
-        let mut s = url.clone();
-        if let Some(pos) = s.find("://") { s = s[pos + 3..].to_string(); }
-        s
-    };
-    let col = if app.is_home() { p.text2 } else { p.text };
-    let max = ow - ui::dp(12) - ui::dp(24) - oh;
-    ui::text(ox + ui::dp(42), oy + (oh - ui::text_h(2)) / 2, 2, col,
-             &ui::truncate(2, &shown, max));
-
-    let (rx, ry, rw, rh) = ob_right_rect();
-    let loading = t.map(|t| t.loading).unwrap_or(false);
-    ui::icons::draw(if loading { "stop" } else { "reload" },
-                    rx + (rw - ui::dp(22)) / 2, ry + (rh - ui::dp(22)) / 2,
-                    ui::dp(22), p.text2);
-
-    // Tab counter: a filled rounded square with the number inside.
-    let (tx, ty, tw, th) = tabcount_rect();
-    ui::rrect(tx, ty, tw, th, ui::dp(12), p.surface2);
+    let th = app::toolbar_h();
+    ui::fill(0, sy, w, th, 0x1B1B1D);
+    ui::fill(0, sy, w, 1, 0x2E2E31);
+    let cy = sy + th / 2;
+    icon(chrome_slot(0), cy, ui::dp(22), MI_BACK, 0xF0F0F2);
+    icon(chrome_slot(1), cy, ui::dp(22), MI_FORWARD, 0xF0F0F2);
+    let (sx, sy2, sw, sh) = chrome_search_rect();
+    ui::rrect(sx, sy2, sw, sh, sh / 2, 0x2B2B2E);
+    icon(chrome_slot(2), cy, ui::dp(22), MI_SEARCH, 0xF0F0F2);
+    let tw = ui::dp(42);
+    let tx = chrome_slot(3) - tw / 2;
+    let ty = cy - tw / 2;
+    ui::rrect_out(tx, ty, tw, tw, ui::dp(10), 2, 0xE7E7EA);
     let n = app.tabs.len().max(1).to_string();
-    let nw = ui::textw(2, &n);
-    let ncol = if app.tabs.len() > 1 { p.accent } else { p.text };
-    ui::text(tx + (tw - nw) / 2, ty + (th - ui::text_h(2)) / 2, 2, ncol, &n);
-
-    let (mx, my, mw, mh) = menu_rect();
-    ui::icons::draw("more", mx + (mw - ui::dp(24)) / 2, my + (mh - ui::dp(24)) / 2,
-                    ui::dp(24), p.text);
+    let nw = ui::textw(1, &n);
+    ui::text(
+        tx + (tw - nw) / 2,
+        ty + (tw - ui::text_h(1)) / 2,
+        1,
+        0xFFFFFF,
+        &n,
+    );
+    icon(chrome_slot(4), cy, ui::dp(24), MI_MENU, 0xF0F0F2);
 }
 
 /// Chromeless YouTube app bar: the page keeps the whole 1080x2100 content
@@ -207,64 +244,252 @@ pub fn draw_youtube_bar(_app: &App) {
     ui::icons::draw("reload", 2 * one + one / 2 - s / 2, cy, s, ink);
 }
 
-
 // ---------------- new tab page ----------------
 
 pub fn draw_ntp(app: &App) {
-    let p = pal(app);
     let w = ui::w();
-    let cy = app::content_y();
-    ui::fill(0, cy, w, app::content_h(), p.bg);
+    let h = ui::h();
+    // Warm Vivaldi-style start page: orange gradient, hero, speed dials.
+    let top = 0xFF7A3D;
+    let bot = 0xD93616;
+    for y in 0..h {
+        ui::fill(0, y, w, 1, ui::mix(top, bot, y * 255 / (h - 1).max(1)));
+    }
+    ui::fill(0, 0, w, ui::status_h() + ui::dp(44), 0x8E2614);
 
-    // Chrome-style pinwheel mark.
-    draw_chrome_logo(w / 2, cy + ui::dp(36), ui::dp(24));
+    // top account row
+    let ty = ntp_top_y();
+    let th = ui::dp(36);
+    ui::rrect(ntp_pad(), ty, ui::dp(74), th, th / 2, 0x4A1B12);
+    icon(
+        ntp_pad() + ui::dp(20),
+        ty + th / 2,
+        ui::dp(18),
+        MI_PREMIUM,
+        0xFFD45A,
+    );
+    ui::text(
+        ntp_pad() + ui::dp(38),
+        ty + (th - ui::text_h(1)) / 2,
+        1,
+        0xFFF4E4,
+        "0",
+    );
+    let av = ui::dp(19);
+    ui::disc(w - ntp_pad() - av, ty + th / 2, av, 0xD8D8D8);
+    icon(
+        w - ntp_pad() - av,
+        ty + th / 2,
+        ui::dp(24),
+        MI_ACCOUNT,
+        0x555555,
+    );
+    icon(
+        w - ntp_pad() - ui::dp(62),
+        ty + th / 2,
+        ui::dp(20),
+        MI_SETTINGS,
+        0xFFF4E4,
+    );
+    icon(
+        w - ntp_pad() - ui::dp(104),
+        ty + th / 2,
+        ui::dp(20),
+        MI_TAB,
+        0xFFF4E4,
+    );
 
-    // Search pill.
-    let (sx, sy2, sw2, sh) = ntp_search();
-    ui::rrect(sx, sy2, sw2, sh, sh / 2, p.surface2);
-    ui::icons::draw("search", sx + ui::dp(14), sy2 + (sh - ui::dp(22)) / 2,
-                    ui::dp(22), p.text2);
-    ui::text(sx + ui::dp(46), sy2 + (sh - ui::text_h(2)) / 2, 2, p.text2,
-             "Tìm kiếm hoặc nhập URL");
+    // hero banner (abstract, no remote promotional artwork)
+    let (hx, hy, hw, hh) = ntp_hero();
+    ui::rrect(hx, hy, hw, hh, ui::dp(20), 0xE23A2E);
+    ui::disc(hx + hw - ui::dp(120), hy + ui::dp(70), ui::dp(70), 0xF7A03B);
+    ui::disc(
+        hx + hw - ui::dp(50),
+        hy + hh - ui::dp(40),
+        ui::dp(40),
+        0xD92B23,
+    );
+    ui::text(hx + ui::dp(22), hy + ui::dp(26), 5, 0xFFFFFF, "NOVA");
+    ui::text(hx + ui::dp(24), hy + ui::dp(98), 3, 0xFFD45A, "WEB");
+    ui::text(
+        hx + ui::dp(24),
+        hy + ui::dp(134),
+        2,
+        0xFFF1E6,
+        "Khám phá web không giới hạn",
+    );
+    ui::rrect(
+        hx + hw - ui::dp(154),
+        hy + ui::dp(22),
+        ui::dp(132),
+        ui::dp(34),
+        ui::dp(17),
+        0xFFD45A,
+    );
+    let badge = "TÌM NHANH";
+    let bw = ui::textw(1, badge);
+    ui::text(
+        hx + hw - ui::dp(154) + (ui::dp(132) - bw) / 2,
+        hy + ui::dp(22) + (ui::dp(34) - ui::text_h(1)) / 2,
+        1,
+        0x7A260D,
+        badge,
+    );
 
-    // Shortcuts: squircle tiles, Chrome Android's most-visited grid.
-    for (i, sc) in app.store.shortcuts.iter().enumerate().take(8) {
+    // search
+    let (sx, sy, sw, sh) = ntp_search();
+    ui::rrect(sx, sy, sw, sh, sh / 2, 0x5A241B);
+    icon(sx + ui::dp(24), sy + sh / 2, ui::dp(20), MI_MIC, 0xFFE9DE);
+    let hint = "Tìm kiếm hoặc gõ URL";
+    let hw2 = ui::textw(2, hint);
+    ui::text(
+        sx + (sw - hw2) / 2,
+        sy + (sh - ui::text_h(2)) / 2,
+        2,
+        0xFFD8C9,
+        hint,
+    );
+    icon(
+        sx + sw - ui::dp(26),
+        sy + sh / 2,
+        ui::dp(20),
+        MI_QR,
+        0xFFE9DE,
+    );
+
+    // speed dial: seven shortcuts plus an add tile
+    let count = app.store.shortcuts.len().min(7);
+    for (i, sc) in app.store.shortcuts.iter().take(count).enumerate() {
         let (x, y, cw, _) = ntp_shortcut(i);
-        let d = ui::dp(48);
+        let d = ui::dp(54);
         let cxx = x + cw / 2;
-        ui::rrect(cxx - d / 2, y + ui::dp(28) - d / 2, d, d, ui::dp(14),
-                  ui::mix(sc.color, if p.dark { 0x000000 } else { 0xffffff }, 35));
+        ui::rrect(
+            cxx - d / 2,
+            y + ui::dp(28) - d / 2,
+            d,
+            d,
+            ui::dp(16),
+            0xF2F2F2,
+        );
+        ui::rrect(
+            cxx - d / 2 + ui::dp(5),
+            y + ui::dp(28) - d / 2 + ui::dp(5),
+            d - ui::dp(10),
+            d - ui::dp(10),
+            ui::dp(10),
+            sc.color,
+        );
         let letter: String = sc.title.chars().next().unwrap_or('?').to_string();
-        let lw2 = ui::textw(3, &letter);
-        ui::text(cxx - lw2 / 2, y + ui::dp(28) - ui::dp(24), 3, 0xffffff, &letter);
+        let lw = ui::textw(3, &letter);
+        ui::text(
+            cxx - lw / 2,
+            y + ui::dp(28) - ui::dp(24),
+            3,
+            0xFFFFFF,
+            &letter,
+        );
         let label = ui::truncate(2, &sc.title, cw - ui::dp(2));
         let tw = ui::textw(2, &label);
-        ui::text(x + (cw - tw) / 2, y + ui::dp(62), 2, p.text, &label);
+        ui::text(x + (cw - tw) / 2, y + ui::dp(64), 2, 0xFFFFFF, &label);
+    }
+    if count < 8 {
+        let (x, y, cw, _) = ntp_shortcut(count.min(7));
+        let d = ui::dp(54);
+        let cxx = x + cw / 2;
+        ui::rrect(
+            cxx - d / 2,
+            y + ui::dp(28) - d / 2,
+            d,
+            d,
+            ui::dp(16),
+            0x8F2C17,
+        );
+        icon(cxx, y + ui::dp(28), ui::dp(24), MI_ADD, 0xFFFFFF);
+        let tw = ui::textw(2, "Thêm");
+        ui::text(x + (cw - tw) / 2, y + ui::dp(64), 2, 0xFFFFFF, "Thêm");
     }
 
-    // Recent pages.
-    let rows = ntp_recent_rows();
-    let hist: Vec<&core::HistoryEntry> = app.store.history.iter().rev().take(rows).collect();
-    let hx = ui::dp(20);
-    let hy = app::content_y() + ui::dp(374) - ui::dp(30);
-    if !hist.is_empty() {
-        ui::text(hx, hy, 2, p.text2, "Trang gần đây");
+    // last visit
+    let (rx, ry, rw, rh) = ntp_recent();
+    ui::rrect(rx, ry, rw, rh, ui::dp(16), 0x7C2718);
+    icon(
+        rx + ui::dp(24),
+        ry + rh / 2,
+        ui::dp(22),
+        MI_HISTORY,
+        0xFFE9DE,
+    );
+    let last = app.store.history.last();
+    if let Some(e) = last {
+        let title = if e.title.is_empty() { &e.url } else { &e.title };
+        ui::text(
+            rx + ui::dp(52),
+            ry + ui::dp(10),
+            2,
+            0xFFFFFF,
+            &ui::truncate(2, title, rw - ui::dp(92)),
+        );
+        ui::text(
+            rx + ui::dp(52),
+            ry + ui::dp(36),
+            1,
+            0xFFCDB8,
+            &ui::truncate(1, &e.url, rw - ui::dp(92)),
+        );
+    } else {
+        ui::text(
+            rx + ui::dp(52),
+            ry + (rh - ui::text_h(2)) / 2,
+            2,
+            0xFFFFFF,
+            "Lần duyệt web trước",
+        );
     }
-    for (i, e) in hist.iter().enumerate() {
-        let (x, y, wd, hh) = ntp_recent(i);
-        ui::rrect(x, y, wd, hh, ui::dp(12), p.surface2);
-        ui::icons::draw("globe", x + ui::dp(14), y + (hh - ui::dp(24)) / 2,
-                        ui::dp(24), p.accent);
-        let max = wd - ui::dp(56);
-        ui::text(x + ui::dp(48), y + ui::dp(8), 2, p.text,
-                 &ui::truncate(2, if e.title.is_empty() { &e.url } else { &e.title }, max));
-        ui::text(x + ui::dp(48), y + ui::dp(34), 1, p.text2,
-                 &ui::truncate(1, &e.url, max));
-    }
-    if hist.is_empty() {
-        ui::text(hx, hy + ui::dp(30), 1, p.text2,
-                 "Trang bạn truy cập sẽ xuất hiện ở đây.");
-    }
+    icon(
+        rx + rw - ui::dp(22),
+        ry + rh / 2,
+        ui::dp(20),
+        MI_CHEVRON,
+        0xFFE9DE,
+    );
+
+    // news toggle / feedback line above the toolbar
+    let ny = ntp_toolbar_top() - ui::dp(34);
+    let news = "Tin tức · Đang ẩn";
+    let nw2 = ui::textw(1, news);
+    ui::text((w - nw2) / 2, ny, 1, 0xFFD8C9, news);
+    icon(
+        (w + nw2) / 2 + ui::dp(14),
+        ny + ui::text_h(1) / 2,
+        ui::dp(14),
+        MI_TUNE,
+        0xFFD8C9,
+    );
+
+    // bottom toolbar
+    let by = ntp_toolbar_top();
+    let bh = ui::dp(60);
+    ui::fill(0, by, w, bh, 0x1B1B1D);
+    ui::fill(0, by, w, 1, 0x2E2E31);
+    let cy = by + bh / 2;
+    icon(w / 10, cy, ui::dp(22), MI_BACK, 0x77777B);
+    icon(w * 3 / 10, cy, ui::dp(22), MI_FORWARD, 0x77777B);
+    ui::disc(w / 2, cy, ui::dp(24), 0x2B2B2E);
+    icon(w / 2, cy, ui::dp(24), MI_SEARCH, 0xFFFFFF);
+    let tw = ui::dp(42);
+    let tx = w * 7 / 10 - tw / 2;
+    let ty2 = cy - tw / 2;
+    ui::rrect_out(tx, ty2, tw, tw, ui::dp(10), 2, 0xE7E7EA);
+    let n = app.tabs.len().max(1).to_string();
+    let nw = ui::textw(1, &n);
+    ui::text(
+        tx + (tw - nw) / 2,
+        ty2 + (tw - ui::text_h(1)) / 2,
+        1,
+        0xFFFFFF,
+        &n,
+    );
+    icon(w * 9 / 10, cy, ui::dp(24), MI_MENU, 0xFFFFFF);
 }
 
 // ---------------- page ----------------
@@ -305,9 +530,18 @@ pub fn draw_page(app: &App) {
             draw_spinner(app, ui::w() / 2, cy + ch / 2 - ui::dp(20));
             let msg = "Đang tải trang...";
             let mw = ui::textw(2, msg);
-            ui::text((ui::w() - mw) / 2, cy + ch / 2 + ui::dp(30), 2, p.text2, msg);
+            ui::text(
+                (ui::w() - mw) / 2,
+                cy + ch / 2 + ui::dp(30),
+                2,
+                p.text2,
+                msg,
+            );
         } else {
-            let msg = t.failed.clone().unwrap_or_else(|| "Chưa có nội dung".into());
+            let msg = t
+                .failed
+                .clone()
+                .unwrap_or_else(|| "Chưa có nội dung".into());
             let mw = ui::textw(2, &msg);
             ui::text((ui::w() - mw) / 2, cy + ch / 2, 2, p.text2, &msg);
         }
@@ -316,7 +550,13 @@ pub fn draw_page(app: &App) {
             let bar_w = (ui::w() as f32 * 0.25) as i32;
             let phase = (app.spinner as i32 % 100) as f32 / 100.0;
             let bx = ((ui::w() + bar_w) as f32 * phase) as i32 - bar_w;
-            ui::fill(bx.max(0), cy, bar_w.min(ui::w() - bx.max(0)), ui::dp(3), p.accent);
+            ui::fill(
+                bx.max(0),
+                cy,
+                bar_w.min(ui::w() - bx.max(0)),
+                ui::dp(3),
+                p.accent,
+            );
         }
     }
 }
@@ -332,102 +572,357 @@ fn draw_spinner(app: &App, cx: i32, cy: i32) {
 // ---------------- overlays ----------------
 
 fn tabs_grid(i: usize) -> (i32, i32, i32, i32) {
-    let pad = ui::dp(12);
-    let gap = ui::dp(10);
+    let pad = ui::dp(20);
+    let gap = ui::dp(16);
     let cw = (ui::w() - 2 * pad - gap) / 2;
-    let ch = ui::dp(190);
-    let y0 = ui::status_h() + ui::dp(64);
+    let ch = ui::dp(160);
+    let y0 = ui::status_h() + ui::dp(74);
     let col = i as i32 % 2;
     let row = i as i32 / 2;
     (pad + col * (cw + gap), y0 + row * (ch + gap), cw, ch)
 }
 fn tabs_close_rect(i: usize) -> (i32, i32, i32, i32) {
     let (x, y, cw, _) = tabs_grid(i);
-    (x + cw - ui::dp(34), y + ui::dp(5), ui::dp(30), ui::dp(30))
+    (x + cw - ui::dp(42), y + ui::dp(6), ui::dp(36), ui::dp(36))
+}
+fn tabs_search_rect() -> (i32, i32, i32, i32) {
+    (
+        ui::dp(16),
+        ui::status_h() + ui::dp(8),
+        ui::dp(48),
+        ui::dp(48),
+    )
+}
+fn tabs_more_rect() -> (i32, i32, i32, i32) {
+    (
+        ui::w() - ui::dp(64),
+        ui::status_h() + ui::dp(8),
+        ui::dp(48),
+        ui::dp(48),
+    )
+}
+fn tabs_new_rect() -> (i32, i32, i32, i32) {
+    let d = ui::dp(56);
+    (ui::w() / 2 - d / 2, ui::h() - ui::dp(82), d, d)
+}
+fn tabs_done_rect() -> (i32, i32, i32, i32) {
+    let w = ui::dp(112);
+    let h = ui::dp(48);
+    (ui::w() - ui::dp(24) - w, ui::h() - ui::dp(78), w, h)
 }
 
 pub fn draw_tabs(app: &App) {
-    let p = pal(app);
-    ui::fill(0, 0, ui::w(), ui::h(), p.bg);
-    let sy = ui::status_h();
-    ui::text(ui::dp(16), sy + ui::dp(14), 3, p.text, "Thẻ");
-    let n = app.tabs.len().to_string();
-    ui::text(ui::dp(16) + ui::textw(3, "Thẻ") + ui::dp(8), sy + ui::dp(22), 2, p.text2, &n);
-    ui::icons::draw("close", ui::w() - ui::dp(52), sy + ui::dp(8), ui::dp(40), p.text);
-    ui::icons::draw("plus", ui::w() - ui::dp(104), sy + ui::dp(8), ui::dp(40), p.accent);
+    ui::fill(0, 0, ui::w(), ui::h(), 0x0B0B0C);
+    let (sx, sy, sw, sh) = tabs_search_rect();
+    ui::disc(sx + sw / 2, sy + sh / 2, ui::dp(24), 0x232326);
+    icon(sx + sw / 2, sy + sh / 2, ui::dp(22), MI_SEARCH, 0xECECEF);
+    let (mx, my, mw, mh) = tabs_more_rect();
+    ui::disc(mx + mw / 2, my + mh / 2, ui::dp(24), 0x232326);
+    icon(mx + mw / 2, my + mh / 2, ui::dp(22), MI_MORE, 0xECECEF);
+    let title = format!("Thẻ  {}", app.tabs.len());
+    let tw = ui::textw(2, &title);
+    ui::text(
+        (ui::w() - tw) / 2,
+        ui::status_h() + ui::dp(20),
+        2,
+        0xB7BBC2,
+        &title,
+    );
 
-    for (i, t) in app.tabs.iter().enumerate() {
-        if i >= 6 { break }
+    for (i, t) in app.tabs.iter().enumerate().take(6) {
         let (x, y, cw, ch) = tabs_grid(i);
-        ui::rrect(x, y, cw, ch, ui::dp(12), p.surface);
+        ui::rrect(x, y, cw, ch, ui::dp(20), 0x232326);
         if i == app.active {
-            ui::rrect_out(x, y, cw, ch, ui::dp(12), 2, p.accent);
+            ui::rrect_out(x, y, cw, ch, ui::dp(20), 3, 0x1ED760);
         }
+        ui::disc(x + ui::dp(24), y + ui::dp(24), ui::dp(15), 0x3A3A3E);
         match &t.icon {
             Some((rgba, iw, ih)) => ui::blit_rgba(
-                x + ui::dp(8), y + ui::dp(8), ui::dp(18), ui::dp(18), rgba, *iw, *ih),
-            None => ui::icons::draw("globe", x + ui::dp(8), y + ui::dp(8), ui::dp(18), p.accent),
+                x + ui::dp(11),
+                y + ui::dp(11),
+                ui::dp(26),
+                ui::dp(26),
+                rgba,
+                *iw,
+                *ih,
+            ),
+            None => icon(
+                x + ui::dp(24),
+                y + ui::dp(24),
+                ui::dp(20),
+                MI_PUBLIC,
+                0xDADDE2,
+            ),
         }
-        let title = if t.title.is_empty() { "Thẻ mới" } else { &t.title };
-        ui::text(x + ui::dp(30), y + ui::dp(9), 2, p.text,
-                 &ui::truncate(2, title, cw - ui::dp(56)));
-        let (cx, cy, cw2, ch2) = tabs_close_rect(i);
-        ui::icons::draw("close", cx + (cw2 - ui::dp(20)) / 2,
-                        cy + (ch2 - ui::dp(20)) / 2, ui::dp(20), p.text2);
-
-        let py = y + ui::dp(38);
-        let ph = ch - ui::dp(44);
-        if let Some((rgb, fw, fh)) = &t.frame {
-            ui::blit(x + ui::dp(6), py, cw - ui::dp(12), ph, rgb, *fw, *fh);
+        let title = if t.title.is_empty() {
+            "Thẻ mới"
         } else {
-            ui::rrect(x + ui::dp(6), py, cw - ui::dp(12), ph, ui::dp(8), p.surface2);
+            &t.title
+        };
+        ui::text(
+            x + ui::dp(46),
+            y + ui::dp(16),
+            2,
+            0xF2F2F4,
+            &ui::truncate(2, title, cw - ui::dp(36)),
+        );
+        let (cx, cy, cw2, ch2) = tabs_close_rect(i);
+        ui::disc(cx + cw2 / 2, cy + ch2 / 2, ui::dp(15), 0x39393D);
+        icon(cx + cw2 / 2, cy + ch2 / 2, ui::dp(16), MI_CLOSE, 0xE8E8EA);
+
+        let py = y + ui::dp(48);
+        let ph = ch - ui::dp(60);
+        ui::rrect(x + ui::dp(8), py, cw - ui::dp(16), ph, ui::dp(14), 0x151517);
+        if let Some((rgb, fw, fh)) = &t.frame {
+            ui::blit(x + ui::dp(8), py, cw - ui::dp(16), ph, rgb, *fw, *fh);
+        } else {
             let mut u = t.url.clone();
-            if let Some(pos) = u.find("://") { u = u[pos + 3..].to_string(); }
-            ui::text(x + ui::dp(14), py + ui::dp(12), 1, p.text2,
-                     &ui::truncate(1, &u, cw - ui::dp(28)));
+            if let Some(pos) = u.find("://") {
+                u = u[pos + 3..].to_string();
+            }
+            icon(
+                x + ui::dp(26),
+                py + ui::dp(28),
+                ui::dp(22),
+                MI_PUBLIC,
+                0x858A92,
+            );
+            ui::text(
+                x + ui::dp(46),
+                py + ui::dp(18),
+                1,
+                0x9CA1A9,
+                &ui::truncate(1, &u, cw - ui::dp(70)),
+            );
         }
     }
+
+    let (nx, ny, nd, _) = tabs_new_rect();
+    ui::disc(nx + nd / 2, ny + nd / 2, nd / 2, 0x1ED760);
+    icon(nx + nd / 2, ny + nd / 2, ui::dp(28), MI_ADD, 0x102015);
+    let (dx, dy, dw, dh) = tabs_done_rect();
+    ui::rrect(dx, dy, dw, dh, dh / 2, 0x2A2A2E);
+    let done = "Xong";
+    let dw2 = ui::textw(2, done);
+    ui::text(
+        dx + (dw - dw2) / 2,
+        dy + (dh - ui::text_h(2)) / 2,
+        2,
+        0xF1F1F3,
+        done,
+    );
+}
+
+fn menu_h() -> i32 {
+    ui::dp(520)
+}
+fn menu_y() -> i32 {
+    ui::h() - menu_h()
+}
+fn menu_quick_cx(i: usize) -> i32 {
+    ui::w() / 4 * i as i32 + ui::w() / 8
+}
+fn menu_quick_rect(i: usize) -> (i32, i32, i32, i32) {
+    let cx = menu_quick_cx(i);
+    (
+        cx - ui::dp(44),
+        menu_y() + ui::dp(10),
+        ui::dp(88),
+        ui::dp(88),
+    )
+}
+fn menu_card_rect(i: usize) -> (i32, i32, i32, i32) {
+    let pad = ui::dp(20);
+    let gap = ui::dp(10);
+    let cw = (ui::w() - 2 * pad - gap) / 2;
+    let ch = ui::dp(58);
+    let col = i as i32 % 2;
+    let row = i as i32 / 2;
+    (
+        pad + col * (cw + gap),
+        menu_y() + ui::dp(108) + row * (ch + gap),
+        cw,
+        ch,
+    )
+}
+fn menu_toggle_rect() -> (i32, i32, i32, i32) {
+    (
+        ui::dp(20),
+        menu_y() + ui::dp(240),
+        ui::w() - ui::dp(40),
+        ui::dp(52),
+    )
+}
+fn menu_list_rect(i: usize) -> (i32, i32, i32, i32) {
+    (
+        ui::dp(20),
+        menu_y() + ui::dp(304) + i as i32 * ui::dp(50),
+        ui::w() - ui::dp(40),
+        ui::dp(46),
+    )
+}
+fn menu_settings_rect() -> (i32, i32, i32, i32) {
+    (
+        ui::dp(20),
+        ui::h() - ui::dp(62),
+        ui::w() - ui::dp(40),
+        ui::dp(50),
+    )
 }
 
 pub fn draw_menu(app: &App) {
-    let p = pal(app);
     let w = ui::w();
-    let sh = menu_h();
-    let y = ui::h() - sh;
-    ui::fill(0, 0, w, y, ui::mix(p.bg, 0x000000, 55));
-    ui::rrect(0, y, w, sh, ui::dp(16), p.surface);
-    ui::fill(0, y + ui::dp(16), w, sh - ui::dp(16), p.surface);
-    ui::rrect(w / 2 - ui::dp(16), y + ui::dp(8), ui::dp(32), ui::dp(4),
-              ui::dp(2), p.surface3);
-
-    let items: Vec<(&str, String)> = vec![
-        ("home", "Trang chủ".into()),
-        (if app.is_bookmarked() { "star_on" } else { "star" }, if app.is_bookmarked() { "Bỏ đánh dấu trang" } else { "Đánh dấu trang" }.into()),
-        ("bookmark", "Dấu trang".into()),
-        ("history", "Lịch sử".into()),
-        ("download", "Tải xuống".into()),
-        ("settings", "Cài đặt".into()),
-        ("desktop", if app.store.desktop { "Chế độ máy tính: Bật".into() } else { "Chế độ máy tính: Tắt".into() }),
-        ("reload", "Tải lại trang".into()),
-        ("close", "Đóng thẻ".into()),
-    ];
-    let y0 = y + ui::dp(24);
-    for (i, (icon, label)) in items.iter().enumerate() {
-        let ry = y0 + i as i32 * ui::dp(56);
-        if i == 8 {
-            ui::fill(ui::dp(16), ry, w - ui::dp(32), 1, p.border);
+    let y = menu_y();
+    if app.is_home() {
+        for yy in 0..y {
+            ui::fill(
+                0,
+                yy,
+                w,
+                1,
+                ui::mix(0xFF7A3D, 0xD93616, yy * 255 / y.max(1)),
+            );
         }
-        ui::icons::draw(icon, ui::dp(24), ry + ui::dp(16), ui::dp(24), p.text2);
-        ui::text(ui::dp(64), ry + ui::dp(18), 2, p.text, label);
+    } else {
+        ui::fill(0, 0, w, y, 0x101010);
     }
-}
+    ui::rrect(0, y, w, menu_h(), ui::dp(28), 0x1D1D20);
+    ui::fill(0, y + ui::dp(28), w, menu_h() - ui::dp(28), 0x1D1D20);
+    ui::rrect(
+        w / 2 - ui::dp(18),
+        y + ui::dp(8),
+        ui::dp(36),
+        ui::dp(4),
+        ui::dp(2),
+        0x4A4A50,
+    );
 
-fn menu_h() -> i32 { ui::dp(548) }
+    let quick = [
+        (MI_HISTORY, "Lịch sử", 0x2E7D4F),
+        (MI_DOWNLOAD, "Tải xuống", 0x2D5F9A),
+        (MI_BOOKMARKS, "Dấu trang", 0x6C4A9C),
+        (MI_DELETE, "Xoá dữ liệu", 0x9A3B3B),
+    ];
+    for (i, (cp, label, col)) in quick.iter().enumerate() {
+        let cx = menu_quick_cx(i);
+        let cy = menu_y() + ui::dp(34);
+        ui::disc(cx, cy, ui::dp(24), *col);
+        icon(cx, cy, ui::dp(22), *cp, 0xFFFFFF);
+        let lw = ui::textw(1, label);
+        ui::text(cx - lw / 2, menu_y() + ui::dp(68), 1, 0xD8D8DC, label);
+    }
+
+    let cards = [
+        (MI_ADD, "Thẻ mới"),
+        (MI_STAR_BORDER, "Đánh dấu"),
+        (MI_HOME, "Trang chủ"),
+        (MI_REFRESH, "Tải lại"),
+    ];
+    for (i, (cp, label)) in cards.iter().enumerate() {
+        let (x, cy, cw, ch) = menu_card_rect(i);
+        ui::rrect(x, cy, cw, ch, ui::dp(14), 0x2A2A2E);
+        icon(x + ui::dp(26), cy + ch / 2, ui::dp(20), *cp, 0xE8E8EA);
+        ui::text(
+            x + ui::dp(48),
+            cy + (ch - ui::text_h(2)) / 2,
+            2,
+            0xF0F0F2,
+            label,
+        );
+    }
+
+    let (tx, ty, tw, th) = menu_toggle_rect();
+    ui::rrect(tx, ty, tw, th, ui::dp(14), 0x2A2A2E);
+    icon(
+        tx + ui::dp(24),
+        ty + th / 2,
+        ui::dp(20),
+        MI_DESKTOP,
+        0xD8D8DC,
+    );
+    ui::text(
+        tx + ui::dp(48),
+        ty + (th - ui::text_h(2)) / 2,
+        2,
+        0xE8E8EA,
+        "Xem bàn máy tính",
+    );
+    let sw = ui::dp(38);
+    let sh = ui::dp(22);
+    let sx = tx + tw - ui::dp(16) - sw;
+    let sy = ty + (th - sh) / 2;
+    ui::rrect(
+        sx,
+        sy,
+        sw,
+        sh,
+        sh / 2,
+        if app.store.desktop {
+            0x1ED760
+        } else {
+            0x44444A
+        },
+    );
+    let knob = sh - ui::dp(4);
+    let kx = if app.store.desktop {
+        sx + sw - knob - ui::dp(2)
+    } else {
+        sx + ui::dp(2)
+    };
+    ui::disc(kx + knob / 2, sy + sh / 2, knob / 2, 0xFFFFFF);
+
+    let list = [(MI_CLOSE, "Đóng thẻ"), (MI_INFO, "Giới thiệu")];
+    for (i, (cp, label)) in list.iter().enumerate() {
+        let (x, ly, _lw, lh) = menu_list_rect(i);
+        icon(x + ui::dp(24), ly + lh / 2, ui::dp(20), *cp, 0xC8C8CE);
+        ui::text(
+            x + ui::dp(48),
+            ly + (lh - ui::text_h(2)) / 2,
+            2,
+            0xE8E8EA,
+            label,
+        );
+    }
+
+    let footer = "Nova Browser  ·  Chromium 158";
+    let fw = ui::textw(1, footer);
+    ui::text((w - fw) / 2, menu_y() + ui::dp(395), 1, 0x6E6E76, footer);
+    let (sx2, sy2, sw2, sh2) = menu_settings_rect();
+    ui::fill(sx2, sy2 - ui::dp(10), sw2, 1, 0x36363B);
+    icon(
+        sx2 + ui::dp(24),
+        sy2 + sh2 / 2,
+        ui::dp(20),
+        MI_SETTINGS,
+        0xD8D8DC,
+    );
+    ui::text(
+        sx2 + ui::dp(48),
+        sy2 + (sh2 - ui::text_h(2)) / 2,
+        2,
+        0xE8E8EA,
+        "Cài đặt",
+    );
+    icon(
+        sx2 + sw2 - ui::dp(24),
+        sy2 + sh2 / 2,
+        ui::dp(18),
+        MI_CHEVRON,
+        0x9A9AA0,
+    );
+}
 
 // ---------------- long-press context sheet ----------------
 
 pub fn context_items(app: &App) -> Vec<(&'static str, String, Action)> {
     let mut v: Vec<(&'static str, String, Action)> = Vec::new();
+    if app.ctx_edit {
+        v.push(("copy", "Dán".into(), Action::CtxPaste));
+    }
+    if !app.ctx_img.is_empty() {
+        v.push(("copy", "Sao chép ảnh".into(), Action::CtxCopyImage));
+        v.push(("download", "Tải hình ảnh".into(), Action::CtxSaveImage));
+    }
     if !app.ctx_link.is_empty() {
         v.push(("plus", "Mở trong thẻ mới".into(), Action::CtxNewTab));
         v.push(("copy", "Sao chép liên kết".into(), Action::CtxCopy));
@@ -440,11 +935,41 @@ pub fn context_items(app: &App) -> Vec<(&'static str, String, Action)> {
     }
     v.push(("reload", "Làm mới".into(), Action::CtxReload));
     v.push((
-        if app.is_bookmarked() { "star_on" } else { "star" },
-        if app.is_bookmarked() { "Bỏ dấu trang" } else { "Lưu dấu trang" }.into(),
+        if app.is_bookmarked() {
+            "star_on"
+        } else {
+            "star"
+        },
+        if app.is_bookmarked() {
+            "Bỏ dấu trang"
+        } else {
+            "Lưu dấu trang"
+        }
+        .into(),
         Action::CtxBookmark,
     ));
     v
+}
+
+/// Draw the two draggable selection handles (teardrop stems + knobs) over
+/// the page screenshot after a long press selected text.
+pub fn draw_selection_handles(app: &App) {
+    if !app.sel_valid {
+        return;
+    }
+    let accent = 0x4C8DFF;
+    let white = 0xFFFFFF;
+    for (hx, hy) in [app.sel_a, app.sel_b] {
+        let stem_h = ui::dp(22);
+        let r = ui::dp(9);
+        let x = hx - r;
+        let y = hy - r;
+        ui::fill(hx - ui::dp(1), hy - stem_h, ui::dp(2), stem_h, accent);
+        ui::fill(hx - ui::dp(3), hy - stem_h - ui::dp(2), ui::dp(6), ui::dp(4), accent);
+        ui::rrect(x - 2, y - 2, 2 * r + 4, 2 * r + 4, r + 2, white);
+        ui::rrect(x, y, 2 * r, 2 * r, r, accent);
+        ui::rrect(hx - ui::dp(3), hy - ui::dp(3), ui::dp(6), ui::dp(6), ui::dp(3), white);
+    }
 }
 
 fn ctx_rect(app: &App) -> (i32, i32, i32, i32) {
@@ -453,8 +978,7 @@ fn ctx_rect(app: &App) -> (i32, i32, i32, i32) {
     let cw = (ui::w() - ui::dp(32)).min(ui::dp(300));
     let ch = n * row + 2 * ui::dp(8);
     let x = (app.ctx_x - cw / 2).clamp(ui::dp(16), ui::w() - cw - ui::dp(16));
-    let y = (app.ctx_y - ch / 2)
-        .clamp(ui::status_h() + ui::dp(8), ui::h() - ui::dp(28) - ch);
+    let y = (app.ctx_y - ch / 2).clamp(ui::status_h() + ui::dp(8), ui::h() - ui::dp(28) - ch);
     (x, y, cw, ch)
 }
 
@@ -471,98 +995,495 @@ pub fn draw_context(app: &App) {
             ui::fill(x + ui::dp(14), ry, cw - ui::dp(28), 1, os.panel2);
         }
         ui::icons::draw(icon, x + ui::dp(14), ry + ui::dp(14), ui::dp(20), os.dim);
-        ui::text(x + ui::dp(46), ry + (ui::dp(48) - ui::text_h(2)) / 2, 2, os.text, label);
+        ui::text(
+            x + ui::dp(46),
+            ry + (ui::dp(48) - ui::text_h(2)) / 2,
+            2,
+            os.text,
+            label,
+        );
     }
 }
 
-fn page_header(p: &ui::Palette, title: &str) {
-    let sy = ui::status_h();
-    ui::fill(0, 0, ui::w(), sy + ui::dp(56), p.surface);
-    ui::icons::draw("back", ui::dp(8), sy + ui::dp(8), ui::dp(40), p.text);
-    ui::text(ui::dp(56), sy + ui::dp(14), 3, p.text, title);
+fn sheet_bg() {
+    ui::fill(0, 0, ui::w(), ui::h(), 0x0B0B0C);
+    ui::rrect(
+        0,
+        ui::status_h() + ui::dp(4),
+        ui::w(),
+        ui::h() - ui::status_h() - ui::dp(4),
+        ui::dp(28),
+        0x1D1D20,
+    );
+    ui::fill(
+        0,
+        ui::status_h() + ui::dp(28),
+        ui::w(),
+        ui::h() - ui::status_h() - ui::dp(28),
+        0x1D1D20,
+    );
+    ui::rrect(
+        ui::w() / 2 - ui::dp(18),
+        ui::status_h() + ui::dp(10),
+        ui::dp(36),
+        ui::dp(4),
+        ui::dp(2),
+        0x4A4A50,
+    );
+}
+fn page_close_rect() -> (i32, i32, i32, i32) {
+    (
+        ui::w() - ui::dp(68),
+        ui::status_h() + ui::dp(18),
+        ui::dp(48),
+        ui::dp(48),
+    )
+}
+fn sheet_search_rect() -> (i32, i32, i32, i32) {
+    (
+        ui::dp(20),
+        ui::status_h() + ui::dp(92),
+        ui::w() - ui::dp(40),
+        ui::dp(48),
+    )
+}
+fn sheet_list_y() -> i32 {
+    ui::status_h() + ui::dp(156)
+}
+fn sheet_row(i: usize) -> (i32, i32, i32, i32) {
+    (
+        ui::dp(20),
+        sheet_list_y() + i as i32 * ui::dp(72),
+        ui::w() - ui::dp(40),
+        ui::dp(72),
+    )
+}
+
+fn page_header(_p: &ui::Palette, title: &str) {
+    sheet_bg();
+    ui::text(ui::dp(24), ui::status_h() + ui::dp(22), 4, 0xFFFFFF, title);
+    let (cx, cy, cw, ch) = page_close_rect();
+    ui::disc(cx + cw / 2, cy + ch / 2, ui::dp(20), 0x2A2A2E);
+    icon(cx + cw / 2, cy + ch / 2, ui::dp(20), MI_CLOSE, 0xF2F2F4);
+}
+fn draw_search(p: &ui::Palette, hint: &str) {
+    let (x, y, w, h) = sheet_search_rect();
+    ui::rrect(x, y, w, h, h / 2, 0x2A2A2E);
+    icon(x + ui::dp(22), y + h / 2, ui::dp(20), MI_SEARCH, 0xA8ACB3);
+    ui::text(
+        x + ui::dp(46),
+        y + (h - ui::text_h(2)) / 2,
+        2,
+        0xA8ACB3,
+        hint,
+    );
+    let _ = p;
 }
 
 pub fn draw_bookmarks(app: &App) {
     let p = pal(app);
-    ui::fill(0, 0, ui::w(), ui::h(), p.bg);
     page_header(&p, "Dấu trang");
-    let y0 = ui::status_h() + ui::dp(64);
+    draw_search(&p, "Tìm kiếm");
     if app.store.bookmarks.is_empty() {
-        ui::text(ui::dp(20), y0 + ui::dp(20), 2, p.text2, "Chưa có dấu trang.");
+        ui::text(
+            ui::dp(28),
+            sheet_list_y() + ui::dp(20),
+            2,
+            0xA8ACB3,
+            "Chưa có dấu trang.",
+        );
         return;
     }
-    for (i, b) in app.store.bookmarks.iter().enumerate().take(11) {
-        let y = y0 + i as i32 * row_h();
-        ui::icons::draw("star_on", ui::dp(20), y + ui::dp(16), ui::dp(24), p.accent);
-        let max = ui::w() - ui::dp(120);
-        ui::text(ui::dp(56), y + ui::dp(10), 2, p.text, &ui::truncate(2, &b.title, max));
-        ui::text(ui::dp(56), y + ui::dp(36), 1, p.text2, &ui::truncate(1, &b.url, max));
-        ui::icons::draw("close", ui::w() - ui::dp(52), y + ui::dp(14), ui::dp(36), p.text2);
-        ui::fill(ui::dp(56), y + row_h() - 1, ui::w() - ui::dp(72), 1, p.border);
+    let n = app.store.bookmarks.len().min(7);
+    ui::rrect(
+        ui::dp(20),
+        sheet_list_y(),
+        ui::w() - ui::dp(40),
+        n as i32 * ui::dp(72),
+        ui::dp(16),
+        0x26262A,
+    );
+    for (i, b) in app.store.bookmarks.iter().enumerate().take(n) {
+        let (x, y, wd, hh) = sheet_row(i);
+        ui::rrect(
+            x + ui::dp(12),
+            y + ui::dp(14),
+            ui::dp(44),
+            ui::dp(44),
+            ui::dp(10),
+            0x2E7D4F,
+        );
+        icon(
+            x + ui::dp(34),
+            y + ui::dp(36),
+            ui::dp(22),
+            MI_FOLDER,
+            0xFFFFFF,
+        );
+        let max = wd - ui::dp(130);
+        ui::text(
+            x + ui::dp(72),
+            y + ui::dp(12),
+            2,
+            0xF0F0F2,
+            &ui::truncate(2, &b.title, max),
+        );
+        ui::text(
+            x + ui::dp(72),
+            y + ui::dp(42),
+            1,
+            0xA8ACB3,
+            &ui::truncate(1, &b.url, max),
+        );
+        icon(
+            x + wd - ui::dp(30),
+            y + ui::dp(36),
+            ui::dp(20),
+            MI_CLOSE,
+            0xA8ACB3,
+        );
+        if i + 1 < n {
+            ui::fill(x + ui::dp(72), y + hh - 1, wd - ui::dp(92), 1, 0x34343A);
+        }
+    }
+    let (nx, ny) = (ui::dp(36), ui::h() - ui::dp(70));
+    ui::rrect_out(
+        nx - ui::dp(20),
+        ny - ui::dp(20),
+        ui::dp(40),
+        ui::dp(40),
+        ui::dp(10),
+        2,
+        0xE8E8EA,
+    );
+    icon(nx, ny, ui::dp(20), MI_ADD, 0xE8E8EA);
+    let sel = "Chọn";
+    let sw = ui::dp(112);
+    ui::rrect(
+        ui::w() - ui::dp(24) - sw,
+        ui::h() - ui::dp(90),
+        sw,
+        ui::dp(44),
+        ui::dp(22),
+        0x2A2A2E,
+    );
+    let tw = ui::textw(2, sel);
+    ui::text(
+        ui::w() - ui::dp(24) - sw + (sw - tw) / 2,
+        ui::h() - ui::dp(90) + (ui::dp(44) - ui::text_h(2)) / 2,
+        2,
+        0xF0F0F2,
+        sel,
+    );
+}
+
+pub fn draw_history(app: &App) {
+    let p = pal(app);
+    page_header(&p, "Lịch sử");
+    draw_search(&p, "Tìm kiếm");
+    if app.store.history.is_empty() {
+        ui::text(
+            ui::dp(28),
+            sheet_list_y() + ui::dp(20),
+            2,
+            0xA8ACB3,
+            "Lịch sử trống.",
+        );
+        return;
+    }
+    ui::text(ui::dp(28), sheet_list_y(), 3, 0xFFFFFF, "Hôm nay");
+    let items: Vec<&core::HistoryEntry> = app.store.history.iter().rev().take(6).collect();
+    let y0 = sheet_list_y() + ui::dp(34);
+    ui::rrect(
+        ui::dp(20),
+        y0,
+        ui::w() - ui::dp(40),
+        items.len() as i32 * ui::dp(72),
+        ui::dp(16),
+        0x26262A,
+    );
+    for (i, e) in items.iter().enumerate() {
+        let y = y0 + i as i32 * ui::dp(72);
+        let x = ui::dp(20);
+        let wd = ui::w() - ui::dp(40);
+        let domain = e.url.split('/').nth(2).unwrap_or(&e.url);
+        let letter = domain.chars().next().unwrap_or('?').to_ascii_uppercase();
+        ui::rrect(
+            x + ui::dp(12),
+            y + ui::dp(14),
+            ui::dp(44),
+            ui::dp(44),
+            ui::dp(10),
+            0x2A2A2E,
+        );
+        ui::text(
+            x + ui::dp(34) - ui::textw(2, &letter.to_string()) / 2,
+            y + ui::dp(26),
+            2,
+            0xE8E8EA,
+            &letter.to_string(),
+        );
+        let title = if e.title.is_empty() { &e.url } else { &e.title };
+        ui::text(
+            x + ui::dp(72),
+            y + ui::dp(10),
+            2,
+            0xF0F0F2,
+            &ui::truncate(2, title, wd - ui::dp(130)),
+        );
+        ui::text(
+            x + ui::dp(72),
+            y + ui::dp(42),
+            1,
+            0x8E939B,
+            &ui::truncate(1, domain, wd - ui::dp(170)),
+        );
+        let t = ui::truncate(1, &ago(e.ts), ui::dp(72));
+        ui::text(
+            x + wd - ui::dp(84) - ui::textw(1, &t),
+            y + ui::dp(42),
+            1,
+            0x8E939B,
+            &t,
+        );
+        icon(
+            x + wd - ui::dp(30),
+            y + ui::dp(36),
+            ui::dp(20),
+            MI_CLOSE,
+            0x8E939B,
+        );
+        if i + 1 < items.len() {
+            ui::fill(x + ui::dp(72), y + ui::dp(71), wd - ui::dp(92), 1, 0x34343A);
+        }
+    }
+    let clear = "Xoá dữ liệu duyệt web...";
+    ui::text(ui::dp(28), ui::h() - ui::dp(74), 2, 0xE05A5A, clear);
+    let sel = "Chọn";
+    let sw = ui::dp(112);
+    ui::rrect(
+        ui::w() - ui::dp(24) - sw,
+        ui::h() - ui::dp(90),
+        sw,
+        ui::dp(44),
+        ui::dp(22),
+        0x2A2A2E,
+    );
+    let tw = ui::textw(2, sel);
+    ui::text(
+        ui::w() - ui::dp(24) - sw + (sw - tw) / 2,
+        ui::h() - ui::dp(90) + (ui::dp(44) - ui::text_h(2)) / 2,
+        2,
+        0xF0F0F2,
+        sel,
+    );
+}
+
+fn size_label(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.0} KB", b / 1024.0)
+    } else {
+        format!("{} B", bytes)
     }
 }
 
-pub fn draw_history(app: &App) {    let p = pal(app);
-    ui::fill(0, 0, ui::w(), ui::h(), p.bg);
-    page_header(&p, "Lịch sử");
-    let sy = ui::status_h();
-    if !app.store.history.is_empty() {
-        ui::text(ui::w() - ui::dp(152), sy + ui::dp(20), 2, p.accent, "Xoá tất cả");
-    }
-    let y0 = sy + ui::dp(64);
-    if app.store.history.is_empty() {
-        ui::text(ui::dp(20), y0 + ui::dp(20), 2, p.text2, "Lịch sử trống.");
-        return;
-    }
-    let items: Vec<&core::HistoryEntry> = app.store.history.iter().rev().take(11).collect();
-    for (i, e) in items.iter().enumerate() {
-        let y = y0 + i as i32 * row_h();
-        ui::icons::draw("clock", ui::dp(20), y + ui::dp(16), ui::dp(24), p.text2);
-        let max = ui::w() - ui::dp(120);
-        let title = if e.title.is_empty() { &e.url } else { &e.title };
-        ui::text(ui::dp(56), y + ui::dp(10), 2, p.text, &ui::truncate(2, title, max));
-        let ago = ago(e.ts);
-        ui::text(ui::dp(56), y + ui::dp(36), 1, p.text2,
-                 &ui::truncate(1, &format!("{}  ·  {}", e.url, ago), max));
-        ui::icons::draw("close", ui::w() - ui::dp(52), y + ui::dp(14), ui::dp(36), p.text2);
-        ui::fill(ui::dp(56), y + row_h() - 1, ui::w() - ui::dp(72), 1, p.border);
-    }
+fn dl_row_rect(pos: usize) -> (i32, i32, i32, i32) {
+    (
+        ui::dp(20),
+        ui::status_h() + ui::dp(100) + pos as i32 * ui::dp(84),
+        ui::w() - ui::dp(40),
+        ui::dp(84),
+    )
+}
+
+fn dl_clear_rect() -> (i32, i32, i32, i32) {
+    let h = ui::dp(44);
+    (ui::dp(24), ui::h() - ui::dp(84), ui::dp(190), h)
 }
 
 pub fn draw_downloads(app: &App) {
-    let p = pal(app);
-    ui::fill(0, 0, ui::w(), ui::h(), p.bg);
-    page_header(&p, "Tải xuống");
-    let y0 = ui::status_h() + ui::dp(64);
-    let files = app::list_downloads(&app.store.dl_dir);
-    if files.is_empty() {
-        ui::text(ui::dp(20), y0 + ui::dp(20), 2, p.text2, "Chưa có tệp tải xuống.");
-        return;
+    page_header(&ui::palette(true), "Tải xuống");
+    let y0 = ui::status_h() + ui::dp(100);
+    let order = app.downloads.ordered_indices();
+    if order.is_empty() {
+        icon(
+            ui::w() / 2,
+            y0 + ui::dp(100),
+            ui::dp(80),
+            MI_DOWNLOAD,
+            0x4A4A52,
+        );
+        let t1 = "Chưa có tệp tải xuống.";
+        let t2 = "Các tệp tải từ trình duyệt sẽ xuất hiện ở đây.";
+        ui::text(
+            (ui::w() - ui::textw(2, t1)) / 2,
+            y0 + ui::dp(190),
+            2,
+            0xD8D8DC,
+            t1,
+        );
+        ui::text(
+            (ui::w() - ui::textw(1, t2)) / 2,
+            y0 + ui::dp(226),
+            1,
+            0x8E939B,
+            t2,
+        );
+    } else {
+        let visible = order.len().min(6);
+        ui::rrect(
+            ui::dp(20),
+            y0,
+            ui::w() - ui::dp(40),
+            visible as i32 * ui::dp(84),
+            ui::dp(16),
+            0x26262A,
+        );
+        for pos in 0..visible {
+            let idx = order[pos];
+            let Some(d) = app.downloads.get(idx) else {
+                continue;
+            };
+            let (x, y, wd, hh) = dl_row_rect(pos);
+            let (col, cp) = match d.state {
+                DownloadState::InProgress => (0x2D5F9A, MI_DOWNLOAD),
+                DownloadState::Completed => (0x2E7D4F, MI_CHECK),
+                DownloadState::Canceled | DownloadState::Failed => (0x6A3030, MI_CLOSE),
+            };
+            ui::rrect(
+                x + ui::dp(12),
+                y + ui::dp(20),
+                ui::dp(44),
+                ui::dp(44),
+                ui::dp(10),
+                col,
+            );
+            icon(x + ui::dp(34), y + ui::dp(42), ui::dp(22), cp, 0xFFFFFF);
+            let max = wd - ui::dp(170);
+            let name = if d.filename.is_empty() {
+                "Tệp tải xuống"
+            } else {
+                &d.filename
+            };
+            ui::text(
+                x + ui::dp(68),
+                y + ui::dp(10),
+                2,
+                0xF0F0F2,
+                &ui::truncate(2, name, max),
+            );
+            let sub = match d.state {
+                DownloadState::InProgress => {
+                    if d.total_bytes > 0 {
+                        format!(
+                            "{} / {}  ·  {}%",
+                            size_label(d.received_bytes),
+                            size_label(d.total_bytes),
+                            d.percent()
+                        )
+                    } else {
+                        format!("Đang tải...  {}", size_label(d.received_bytes))
+                    }
+                }
+                DownloadState::Completed => size_label(d.received_bytes.max(d.total_bytes)),
+                DownloadState::Canceled => "Đã huỷ".to_string(),
+                DownloadState::Failed => "Lỗi tải xuống".to_string(),
+            };
+            ui::text(
+                x + ui::dp(68),
+                y + ui::dp(44),
+                1,
+                0xA8ACB3,
+                &ui::truncate(1, &sub, max),
+            );
+            if d.state.is_active() {
+                let bx = x + ui::dp(68);
+                let bw = wd - ui::dp(132);
+                let by = y + ui::dp(72);
+                ui::fill(bx, by, bw, ui::dp(3), 0x3A3A40);
+                let frac = if d.total_bytes > 0 {
+                    d.fraction()
+                } else {
+                    (app.spinner % 100) as f32 / 100.0
+                };
+                let fw = (bw as f32 * frac) as i32;
+                if fw > 0 {
+                    ui::fill(bx, by, fw, ui::dp(3), 0x1ED760);
+                }
+                let kx = bx + fw;
+                ui::disc(kx, by + ui::dp(1), ui::dp(4), 0xFFFFFF);
+            }
+            let action_cp = if d.state.is_active() {
+                MI_CLOSE
+            } else {
+                MI_DELETE
+            };
+            ui::disc(x + wd - ui::dp(36), y + hh / 2, ui::dp(18), 0x2F2F34);
+            icon(
+                x + wd - ui::dp(36),
+                y + hh / 2,
+                ui::dp(18),
+                action_cp,
+                0xC8C8CE,
+            );
+            if pos + 1 < visible {
+                ui::fill(x + ui::dp(68), y + hh - 1, wd - ui::dp(88), 1, 0x34343A);
+            }
+        }
     }
-    for (i, (name, size)) in files.iter().enumerate().take(11) {
-        let y = y0 + i as i32 * row_h();
-        ui::icons::draw("download", ui::dp(20), y + ui::dp(16), ui::dp(24), p.accent);
-        let max = ui::w() - ui::dp(120);
-        ui::text(ui::dp(56), y + ui::dp(10), 2, p.text, &ui::truncate(2, name, max));
-        let kb = size / 1024;
-        let sub = if kb >= 1024 { format!("{} MB", kb / 1024) } else { format!("{} KB", kb) };
-        ui::text(ui::dp(56), y + ui::dp(36), 1, p.text2, &sub);
-        ui::icons::draw("close", ui::w() - ui::dp(52), y + ui::dp(14), ui::dp(36), p.text2);
-        ui::fill(ui::dp(56), y + row_h() - 1, ui::w() - ui::dp(72), 1, p.border);
+
+    let path = format!("Lưu vào: {}", app.store.dl_dir);
+    ui::text(
+        ui::dp(24),
+        ui::h() - ui::dp(126),
+        1,
+        0x7E838B,
+        &ui::truncate(1, &path, ui::w() - ui::dp(48)),
+    );
+    if order.iter().any(|&i| {
+        !app.downloads
+            .get(i)
+            .map(|d| d.state.is_active())
+            .unwrap_or(true)
+    }) {
+        let (bx, by, bw, bh) = dl_clear_rect();
+        ui::rrect(bx, by, bw, bh, bh / 2, 0x2A2A2E);
+        let label = "Xoá khỏi danh sách";
+        let lw = ui::textw(2, label);
+        ui::text(
+            bx + (bw - lw) / 2,
+            by + (bh - ui::text_h(2)) / 2,
+            2,
+            0xF0F0F2,
+            label,
+        );
     }
 }
 
-fn ago(ts: u64) -> String {    let now = core::now();
-    if ts == 0 || now < ts { return String::new() }
+fn ago(ts: u64) -> String {
+    let now = core::now();
+    if ts == 0 || now < ts {
+        return String::new();
+    }
     let d = now - ts;
-    if d < 60 { "vừa xong".into() }
-    else if d < 3600 { format!("{} phút trước", d / 60) }
-    else if d < 86400 { format!("{} giờ trước", d / 3600) }
-    else { format!("{} ngày trước", d / 86400) }
+    if d < 60 {
+        "vừa xong".into()
+    } else if d < 3600 {
+        format!("{} phút trước", d / 60)
+    } else if d < 86400 {
+        format!("{} giờ trước", d / 3600)
+    } else {
+        format!("{} ngày trước", d / 86400)
+    }
 }
 
 pub fn draw_settings(app: &App) {
-    let p = pal(app);
+    let p = ui::palette(true);
     ui::fill(0, 0, ui::w(), ui::h(), p.bg);
     page_header(&p, "Cài đặt");
 
@@ -572,9 +1493,21 @@ pub fn draw_settings(app: &App) {
         .map(|(n, _)| *n)
         .unwrap_or("Chung");
     let rows: [(&str, String, &str); 9] = [
-        ("search", "Công cụ tìm kiếm".into(), core::ENGINES[app.store.engine.min(3)].0),
-        ("settings", "Giao diện".into(), app.store.theme.label().into()),
-        ("suggest", "Gợi ý tìm kiếm".into(), if app.store.suggest { "Bật" } else { "Tắt" }.into()),
+        (
+            "search",
+            "Công cụ tìm kiếm".into(),
+            core::ENGINES[app.store.engine.min(3)].0,
+        ),
+        (
+            "settings",
+            "Giao diện".into(),
+            app.store.theme.label().into(),
+        ),
+        (
+            "suggest",
+            "Gợi ý tìm kiếm".into(),
+            if app.store.suggest { "Bật" } else { "Tắt" }.into(),
+        ),
         ("history", "Xoá lịch sử".into(), ""),
         ("close", "Xoá cookie".into(), ""),
         ("reload", "Xoá bộ nhớ đệm".into(), ""),
@@ -582,9 +1515,15 @@ pub fn draw_settings(app: &App) {
         ("star", "Dấu trang".into(), ""),
         ("download", "Vị trí tải xuống".into(), dl_label),
     ];
-    let y0 = ui::status_h() + ui::dp(64);
-    ui::rrect(ui::dp(12), y0, ui::w() - ui::dp(24),
-              rows.len() as i32 * ui::dp(60), ui::dp(12), p.surface);
+    let y0 = ui::status_h() + ui::dp(100);
+    ui::rrect(
+        ui::dp(12),
+        y0,
+        ui::w() - ui::dp(24),
+        rows.len() as i32 * ui::dp(60),
+        ui::dp(12),
+        p.surface,
+    );
     for (i, (icon, label, value)) in rows.iter().enumerate() {
         let y = y0 + i as i32 * ui::dp(60);
         ui::icons::draw(icon, ui::dp(24), y + ui::dp(18), ui::dp(24), p.text2);
@@ -593,23 +1532,39 @@ pub fn draw_settings(app: &App) {
             let tw = ui::textw(2, value);
             ui::text(ui::w() - ui::dp(24) - tw, y + ui::dp(18), 2, p.text2, value);
         } else {
-            ui::icons::draw("chevright", ui::w() - ui::dp(40), y + ui::dp(20),
-                            ui::dp(20), p.text2);
+            ui::icons::draw(
+                "chevright",
+                ui::w() - ui::dp(40),
+                y + ui::dp(20),
+                ui::dp(20),
+                p.text2,
+            );
         }
         if i + 1 < rows.len() {
-            ui::fill(ui::dp(64), y + ui::dp(59), ui::w() - ui::dp(88), 1, p.border);
+            ui::fill(
+                ui::dp(64),
+                y + ui::dp(59),
+                ui::w() - ui::dp(88),
+                1,
+                p.border,
+            );
         }
     }
-    ui::text(ui::dp(24), y0 + rows.len() as i32 * ui::dp(60) + ui::dp(20), 1, p.text2,
-             "Nova Browser 0.1 · engine Chromium 158 · Rust");
+    ui::text(
+        ui::dp(24),
+        y0 + rows.len() as i32 * ui::dp(60) + ui::dp(20),
+        1,
+        p.text2,
+        "Nova Browser 0.1 · engine Chromium 158 · Rust",
+    );
 }
 
-pub fn draw_about(app: &App) {
-    let p = pal(app);
+pub fn draw_about(_app: &App) {
+    let p = ui::palette(true);
     ui::fill(0, 0, ui::w(), ui::h(), p.bg);
     page_header(&p, "Giới thiệu");
     let sy = ui::status_h();
-    draw_chrome_logo(ui::w() / 2, sy + ui::dp(96), ui::dp(28));
+    draw_chrome_logo(ui::w() / 2, sy + ui::dp(180), ui::dp(28));
     let lines = [
         "Nova Browser 0.1",
         "Trình duyệt hệ thống của NovaLinux, viết bằng Rust.",
@@ -628,8 +1583,13 @@ pub fn draw_about(app: &App) {
         "rootfs dùng chung UID root) — xem docs/BROWSER_AUDIT.md.",
     ];
     for (i, l) in lines.iter().enumerate() {
-        ui::text(ui::dp(24), sy + ui::dp(150) + i as i32 * ui::dp(28), 2,
-                 if i == 0 { p.text } else { p.text2 }, l);
+        ui::text(
+            ui::dp(24),
+            sy + ui::dp(260) + i as i32 * ui::dp(28),
+            2,
+            if i == 0 { p.text } else { p.text2 },
+            l,
+        );
     }
 }
 
@@ -637,50 +1597,93 @@ pub fn draw_edit(app: &App) {
     let p = pal(app);
     let w = ui::w();
     let sy = ui::status_h();
-    ui::kb_layout(app.kb_page, ui::dp(24), false);
+    ui::kb_layout(app.kb_page, ui::dp(24), true);
     let kb_top = ui::kb_top();
     ui::fill(0, sy, w, kb_top - sy, p.bg);
     let input = (ui::dp(12), sy + ui::dp(8), w - ui::dp(24), ui::dp(48));
     ui::rrect(input.0, input.1, input.2, input.3, ui::dp(24), p.surface2);
-    ui::icons::draw("search", input.0 + ui::dp(12), input.1 + ui::dp(12),
-                    ui::dp(24), p.text2);
+    ui::icons::draw(
+        "search",
+        input.0 + ui::dp(12),
+        input.1 + ui::dp(12),
+        ui::dp(24),
+        p.text2,
+    );
     let max = input.2 - ui::dp(90);
     let shown = ui::truncate(2, &app.url_text, max);
     let ty = input.1 + (input.3 - ui::text_h(2)) / 2;
     ui::text(input.0 + ui::dp(46), ty, 2, p.text, &shown);
     let tw = ui::textw(2, &shown);
-    ui::fill(input.0 + ui::dp(46) + tw + ui::dp(2), ty,
-             2, ui::text_h(2), p.accent);
-    ui::icons::draw("close", input.0 + input.2 - ui::dp(36),
-                    input.1 + ui::dp(14), ui::dp(22), p.text2);
+    ui::fill(
+        input.0 + ui::dp(46) + tw + ui::dp(2),
+        ty,
+        2,
+        ui::text_h(2),
+        p.accent,
+    );
+    ui::icons::draw(
+        "close",
+        input.0 + input.2 - ui::dp(36),
+        input.1 + ui::dp(14),
+        ui::dp(22),
+        p.text2,
+    );
 
     // suggestions
     let mut y = input.1 + input.3 + ui::dp(6);
     let sugg = core::suggestions(&app.store, &app.url_text);
     for (i, (title, url, bm)) in sugg.iter().enumerate() {
-        if y + ui::dp(56) > kb_top { break }
-        ui::icons::draw(if *bm { "star" } else { "clock" }, ui::dp(20),
-                        y + ui::dp(16), ui::dp(22), p.text2);
-        ui::text(ui::dp(56), y + ui::dp(8), 2, p.text,
-                 &ui::truncate(2, title, w - ui::dp(80)));
-        ui::text(ui::dp(56), y + ui::dp(34), 1, p.text2,
-                 &ui::truncate(1, url, w - ui::dp(80)));
+        if y + ui::dp(56) > kb_top {
+            break;
+        }
+        ui::icons::draw(
+            if *bm { "star" } else { "clock" },
+            ui::dp(20),
+            y + ui::dp(16),
+            ui::dp(22),
+            p.text2,
+        );
+        ui::text(
+            ui::dp(56),
+            y + ui::dp(8),
+            2,
+            p.text,
+            &ui::truncate(2, title, w - ui::dp(80)),
+        );
+        ui::text(
+            ui::dp(56),
+            y + ui::dp(34),
+            1,
+            p.text2,
+            &ui::truncate(1, url, w - ui::dp(80)),
+        );
         ui::fill(ui::dp(56), y + ui::dp(55), w - ui::dp(72), 1, p.border);
         let _ = i;
         y += ui::dp(56);
     }
     if sugg.is_empty() && !app.url_text.is_empty() {
-        let q = format!("Tìm \"{}\" bằng {}", app.url_text, core::ENGINES[app.store.engine].0);
+        let q = format!(
+            "Tìm \"{}\" bằng {}",
+            app.url_text,
+            core::ENGINES[app.store.engine].0
+        );
         ui::icons::draw("search", ui::dp(20), y + ui::dp(14), ui::dp(22), p.accent);
-        ui::text(ui::dp(56), y + ui::dp(16), 2, p.text,
-                 &ui::truncate(2, &q, w - ui::dp(80)));
+        ui::text(
+            ui::dp(56),
+            y + ui::dp(16),
+            2,
+            p.text,
+            &ui::truncate(2, &q, w - ui::dp(80)),
+        );
     }
 }
 
 // ---------------- toast ----------------
 
 pub fn draw_toast(app: &App) {
-    if app.toast.is_empty() { return }
+    if app.toast.is_empty() {
+        return;
+    }
     let p = pal(app);
     let s = 2;
     let tw = ui::textw(s, &app.toast);
@@ -689,13 +1692,19 @@ pub fn draw_toast(app: &App) {
     let bh = ui::dp(40);
     let x = (ui::w() - bw) / 2;
     let y = if app.kb == KbTarget::None {
-        ui::h() - ui::dp(70)
+        ui::h() - app::toolbar_h() - bh - ui::dp(20)
     } else {
-        ui::kb_layout(app.kb_page, ui::dp(24), false);
+        ui::kb_layout(app.kb_page, ui::dp(24), true);
         ui::kb_top() - ui::dp(56)
     };
     ui::rrect(x, y, bw, bh, bh / 2, ui::mix(p.text, p.bg, 60));
-    ui::text(x + pad, y + (bh - ui::text_h(s)) / 2, s, p.bg, &ui::truncate(s, &app.toast, bw - 2 * pad));
+    ui::text(
+        x + pad,
+        y + (bh - ui::text_h(s)) / 2,
+        s,
+        p.bg,
+        &ui::truncate(s, &app.toast, bw - 2 * pad),
+    );
 }
 
 pub fn draw_splash(app: &App) {
@@ -709,11 +1718,23 @@ pub fn draw_splash(app: &App) {
         "Đang khởi động Chromium..."
     };
     let mw = ui::textw(2, msg);
-    ui::text((ui::w() - mw) / 2, ui::h() / 2 + ui::dp(54), 2, p.text2, msg);
+    ui::text(
+        (ui::w() - mw) / 2,
+        ui::h() / 2 + ui::dp(54),
+        2,
+        p.text2,
+        msg,
+    );
     if !app.engine_err.is_empty() {
         let e = ui::truncate(2, &app.engine_err, ui::w() - ui::dp(60));
         let ew = ui::textw(2, &e);
-        ui::text((ui::w() - ew) / 2, ui::h() / 2 + ui::dp(94), 2, p.danger, &e);
+        ui::text(
+            (ui::w() - ew) / 2,
+            ui::h() / 2 + ui::dp(94),
+            2,
+            p.danger,
+            &e,
+        );
     }
     ui::status(p.text, p.text2);
 }
@@ -736,10 +1757,30 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
         return Action::None;
     }
 
+    if app.overlay == Overlay::Context {
+        let (rx, ry, cw, ch) = ctx_rect(app);
+        if x < rx || x >= rx + cw || y < ry || y >= ry + ch {
+            return Action::CloseOverlay;
+        }
+        let idx = (y - ry - ui::dp(8)) / ui::dp(48);
+        return context_items(app)
+            .get(idx as usize)
+            .map(|it| it.2)
+            .unwrap_or(Action::None);
+    }
+
     if app.kb == KbTarget::Omnibox {
-        ui::kb_layout(app.kb_page, ui::dp(24), false);
+        ui::kb_layout(app.kb_page, ui::dp(24), true);
         let kb_top = ui::kb_top();
         if y >= kb_top {
+            if app.kb_clip_open {
+                return Action::KbClip(ui::kb_clip_tap(
+                    app.kb_clip_offset as i32, x, y));
+            }
+            let tool = ui::kb_tool_hit(x, y);
+            if tool >= 0 {
+                return Action::KbTool(tool);
+            }
             let a = ui::kb_hit(app.kb_page, x, y);
             if a != ui::KbKey::None {
                 return Action::Kb(a);
@@ -747,32 +1788,47 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
             return Action::None;
         }
         let sy = ui::status_h();
-        if y < sy { return Action::None }
+        if y < sy {
+            return Action::None;
+        }
         let input = (ui::dp(12), sy + ui::dp(8), ui::w() - ui::dp(24), ui::dp(48));
-        if inside((input.0 + input.2 - ui::dp(44), input.1, ui::dp(44), input.3), x, y) {
+        if inside(
+            (input.0 + input.2 - ui::dp(44), input.1, ui::dp(44), input.3),
+            x,
+            y,
+        ) {
             return Action::EditClear;
         }
         let mys = input.1 + input.3 + ui::dp(6);
         let sugg = core::suggestions(&app.store, &app.url_text);
         for i in 0..sugg.len() {
             let ry = mys + i as i32 * ui::dp(56);
-            if ry + ui::dp(56) > kb_top { break }
+            if ry + ui::dp(56) > kb_top {
+                break;
+            }
             if x >= ui::dp(12) && x < ui::w() - ui::dp(12) && y >= ry && y < ry + ui::dp(56) {
                 return Action::Suggestion(i);
             }
         }
         let qy = mys;
-        if sugg.is_empty() && !app.url_text.is_empty()
-            && y >= qy && y < qy + ui::dp(56) {
+        if sugg.is_empty() && !app.url_text.is_empty() && y >= qy && y < qy + ui::dp(56) {
             return Action::EditGo;
         }
         return Action::None;
     }
 
     if app.kb == KbTarget::Page {
-        ui::kb_layout(app.kb_page, ui::dp(24), false);
+        ui::kb_layout(app.kb_page, ui::dp(24), true);
         let kb_top = ui::kb_top();
         if y >= kb_top {
+            if app.kb_clip_open {
+                return Action::KbClip(ui::kb_clip_tap(
+                    app.kb_clip_offset as i32, x, y));
+            }
+            let tool = ui::kb_tool_hit(x, y);
+            if tool >= 0 {
+                return Action::KbTool(tool);
+            }
             let a = ui::kb_hit(app.kb_page, x, y);
             if a != ui::KbKey::None {
                 return Action::Kb(a);
@@ -805,37 +1861,67 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
 
     match app.overlay {
         Overlay::Tabs => {
-            let sy = ui::status_h();
-            if inside((ui::w() - ui::dp(56), sy, ui::dp(48), ui::dp(56)), x, y) {
-                return Action::CloseOverlay;
+            if inside(tabs_search_rect(), x, y) {
+                return Action::EditOmnibox;
             }
-            if inside((ui::w() - ui::dp(108), sy, ui::dp(48), ui::dp(56)), x, y) {
+            if inside(tabs_more_rect(), x, y) {
+                return Action::Menu;
+            }
+            if inside(tabs_new_rect(), x, y) {
                 return Action::NewTab;
             }
+            if inside(tabs_done_rect(), x, y) {
+                return Action::CloseOverlay;
+            }
             for i in 0..app.tabs.len().min(6) {
-                if inside(tabs_close_rect(i), x, y) { return Action::TabClose(i); }
-                if inside(tabs_grid(i), x, y) { return Action::TabActivate(i); }
+                if inside(tabs_close_rect(i), x, y) {
+                    return Action::TabClose(i);
+                }
+                if inside(tabs_grid(i), x, y) {
+                    return Action::TabActivate(i);
+                }
             }
             return Action::CloseOverlay;
         }
         Overlay::Menu => {
-            let sh = menu_h();
-            let y0 = ui::h() - sh;
-            if y < y0 { return Action::CloseOverlay }
-            if y < y0 + ui::dp(24) { return Action::None }
-            let idx = (y - y0 - ui::dp(24)) / ui::dp(56);
-            return match idx {
-                0 => Action::MenuHome,
-                1 => Action::MenuBookmark,
-                2 => Action::MenuBookmarks,
-                3 => Action::MenuHistory,
-                4 => Action::MenuDownloads,
-                5 => Action::MenuSettings,
-                6 => Action::MenuDesktop,
-                7 => Action::MenuReload,
-                8 => Action::MenuCloseTab,
-                _ => Action::None,
-            };
+            if y < menu_y() {
+                return Action::CloseOverlay;
+            }
+            let quick = [
+                Action::MenuHistory,
+                Action::MenuDownloads,
+                Action::MenuBookmarks,
+                Action::HistClear,
+            ];
+            for (i, act) in quick.iter().enumerate() {
+                if inside(menu_quick_rect(i), x, y) {
+                    return *act;
+                }
+            }
+            let cards = [
+                Action::NewTab,
+                Action::MenuBookmark,
+                Action::MenuHome,
+                Action::MenuReload,
+            ];
+            for (i, act) in cards.iter().enumerate() {
+                if inside(menu_card_rect(i), x, y) {
+                    return *act;
+                }
+            }
+            if inside(menu_toggle_rect(), x, y) {
+                return Action::MenuDesktop;
+            }
+            if inside(menu_list_rect(0), x, y) {
+                return Action::MenuCloseTab;
+            }
+            if inside(menu_list_rect(1), x, y) {
+                return Action::About;
+            }
+            if inside(menu_settings_rect(), x, y) {
+                return Action::MenuSettings;
+            }
+            return Action::None;
         }
         Overlay::Context => {
             let (rx, ry, cw, ch) = ctx_rect(app);
@@ -849,65 +1935,80 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
                 .unwrap_or(Action::None);
         }
         Overlay::Bookmarks => {
-            let sy = ui::status_h();
-            if inside((ui::dp(8), sy + ui::dp(4), ui::dp(48), ui::dp(48)), x, y) {
+            if inside(page_close_rect(), x, y) {
                 return Action::CloseOverlay;
             }
-            let y0 = sy + ui::dp(64);
-            for i in 0..app.store.bookmarks.len().min(11) {
-                let ry = y0 + i as i32 * row_h();
-                if y >= ry && y < ry + row_h() {
-                    if x >= ui::w() - ui::dp(64) { return Action::BmDel(i) }
+            let n = app.store.bookmarks.len().min(7);
+            for i in 0..n {
+                let (_, ry, _, rh) = sheet_row(i);
+                if y >= ry && y < ry + rh {
+                    if x >= ui::w() - ui::dp(64) {
+                        return Action::BmDel(i);
+                    }
                     return Action::BmOpen(i);
                 }
             }
             return Action::None;
         }
         Overlay::History => {
-            let sy = ui::status_h();
-            if inside((ui::dp(8), sy + ui::dp(4), ui::dp(48), ui::dp(48)), x, y) {
+            if inside(page_close_rect(), x, y) {
                 return Action::CloseOverlay;
             }
-            if inside((ui::w() - ui::dp(168), sy + ui::dp(4), ui::dp(160), ui::dp(48)), x, y) {
+            if y >= ui::h() - ui::dp(100) && x < ui::w() / 2 {
                 return Action::HistClear;
             }
             let n = app.store.history.len();
-            let y0 = sy + ui::dp(64);
-            for i in 0..n.min(11) {
-                let ry = y0 + i as i32 * row_h();
-                if y >= ry && y < ry + row_h() {
-                    if x >= ui::w() - ui::dp(64) { return Action::HistDel(n - 1 - i) }
+            let y0 = sheet_list_y() + ui::dp(34);
+            for i in 0..n.min(6) {
+                let ry = y0 + i as i32 * ui::dp(72);
+                if y >= ry && y < ry + ui::dp(72) {
+                    if x >= ui::w() - ui::dp(64) {
+                        return Action::HistDel(n - 1 - i);
+                    }
                     return Action::HistOpen(n - 1 - i);
                 }
             }
             return Action::None;
         }
         Overlay::Downloads => {
-            let sy = ui::status_h();
-            if inside((ui::dp(8), sy + ui::dp(4), ui::dp(48), ui::dp(48)), x, y) {
+            if inside(page_close_rect(), x, y) {
                 return Action::CloseOverlay;
             }
-            let y0 = sy + ui::dp(64);
-            let n = app::list_downloads(&app.store.dl_dir).len();
-            for i in 0..n.min(11) {
-                let ry = y0 + i as i32 * row_h();
-                if y >= ry && y < ry + row_h() {
-                    if x >= ui::w() - ui::dp(64) {
-                        return Action::DlDel(i);
+            if inside(dl_clear_rect(), x, y) {
+                return Action::DlClear;
+            }
+            let order = app.downloads.ordered_indices();
+            for pos in 0..order.len().min(6) {
+                let (rx, ry, rw, rh) = dl_row_rect(pos);
+                if y >= ry && y < ry + rh {
+                    let idx = order[pos];
+                    let active = app
+                        .downloads
+                        .get(idx)
+                        .map(|d| d.state.is_active())
+                        .unwrap_or(false);
+                    if x >= rx + rw - ui::dp(64) {
+                        return if active {
+                            Action::DlCancel(idx)
+                        } else {
+                            Action::DlDel(idx)
+                        };
                     }
-                    return Action::DlOpen(i);
+                    if !active {
+                        return Action::DlOpen(idx);
+                    }
+                    return Action::None;
                 }
             }
             return Action::None;
         }
         Overlay::Settings => {
-            let sy = ui::status_h();
-            if inside((ui::dp(8), sy + ui::dp(4), ui::dp(48), ui::dp(48)), x, y) {
+            if inside(page_close_rect(), x, y) {
                 return Action::CloseOverlay;
             }
-            let y0 = sy + ui::dp(64);
-            let idx = (y - y0) / ui::dp(60);
+            let y0 = ui::status_h() + ui::dp(100);
             if y >= y0 {
+                let idx = (y - y0) / ui::dp(60);
                 return match idx {
                     0 => Action::SetEngine,
                     1 => Action::SetTheme,
@@ -924,8 +2025,7 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
             return Action::None;
         }
         Overlay::About => {
-            let sy = ui::status_h();
-            if inside((ui::dp(8), sy + ui::dp(4), ui::dp(48), ui::dp(48)), x, y) {
+            if inside(page_close_rect(), x, y) {
                 return Action::CloseOverlay;
             }
             return Action::None;
@@ -933,35 +2033,59 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
         Overlay::None => {}
     }
 
-    let sy = toolbar_top();
-    if y < sy {
-        return Action::None;
-    }
-    if y < app::content_y() {
-        if inside(ob_right_rect(), x, y) {
-            return if app.active_tab().map(|t| t.loading).unwrap_or(false) {
-                Action::Stop
-            } else {
-                Action::Reload
+    if app.is_home() {
+        let ty = ntp_top_y();
+        if y >= ty && y < ty + ui::dp(36) {
+            if x >= ui::w() - ntp_pad() - ui::dp(80) && x < ui::w() - ntp_pad() - ui::dp(44) {
+                return Action::MenuSettings;
+            }
+            if x >= ui::w() - ntp_pad() - ui::dp(122) && x < ui::w() - ntp_pad() - ui::dp(86) {
+                return Action::Tabs;
             }
         }
-        if inside(ob_rect(), x, y) { return Action::EditOmnibox }
-        if inside(tabcount_rect(), x, y) { return Action::Tabs }
-        if inside(menu_rect(), x, y) { return Action::Menu }
+        if inside(ntp_search(), x, y) {
+            return Action::EditOmnibox;
+        }
+        let count = app.store.shortcuts.len().min(7);
+        for i in 0..count {
+            if inside(ntp_shortcut(i), x, y) {
+                return Action::Shortcut(i);
+            }
+        }
+        if count < 8 && inside(ntp_shortcut(count.min(7)), x, y) {
+            return Action::EditOmnibox;
+        }
+        if inside(ntp_recent(), x, y) {
+            if app.store.history.is_empty() {
+                return Action::EditOmnibox;
+            }
+            return Action::RecentOpen(0);
+        }
+        if y >= ntp_toolbar_top() {
+            let slot = (x / (ui::w() / 5).max(1)).clamp(0, 4);
+            return match slot {
+                0 => Action::Back,
+                1 => Action::Forward,
+                2 => Action::EditOmnibox,
+                3 => Action::Tabs,
+                _ => Action::Menu,
+            };
+        }
         return Action::None;
     }
 
-    if app.is_home() {
-        if inside(ntp_search(), x, y) { return Action::EditOmnibox }
-        for i in 0..app.store.shortcuts.len().min(8) {
-            if inside(ntp_shortcut(i), x, y) { return Action::Shortcut(i) }
+    if y >= toolbar_top() {
+        if inside(chrome_search_rect(), x, y) {
+            return Action::EditOmnibox;
         }
-        let hist: Vec<&core::HistoryEntry> =
-            app.store.history.iter().rev().take(ntp_recent_rows()).collect();
-        for i in 0..hist.len() {
-            if inside(ntp_recent(i), x, y) { return Action::RecentOpen(i) }
-        }
-        return Action::None;
+        let slot = (x / (ui::w() / 5).max(1)).clamp(0, 4);
+        return match slot {
+            0 => Action::Back,
+            1 => Action::Forward,
+            2 => Action::EditOmnibox,
+            3 => Action::Tabs,
+            _ => Action::Menu,
+        };
     }
 
     Action::None
@@ -970,5 +2094,5 @@ pub fn hit(app: &App, x: i32, y: i32) -> Action {
 /// y in the content area means the tap goes to the page.
 pub fn in_content(x: i32, y: i32) -> bool {
     let _ = x;
-    y >= app::content_y()
+    y >= app::content_y() && y < toolbar_top()
 }

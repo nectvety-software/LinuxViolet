@@ -22,13 +22,53 @@ pub const CHROOT: &str = "/opt/chromeroot";
 
 #[derive(Clone, Debug)]
 pub enum EngEvent {
-    Frame { tab: u64, jpeg: Vec<u8> },
-    Nav { tab: u64, url: String },
-    Load { tab: u64 },
-    Loading { tab: u64, on: bool },
-    Closed { tab: u64 },
-    Dialog { tab: u64, text: String },
-    Info { tab: u64, msg: String },
+    Frame {
+        tab: u64,
+        jpeg: Vec<u8>,
+    },
+    Nav {
+        tab: u64,
+        url: String,
+    },
+    Load {
+        tab: u64,
+    },
+    Loading {
+        tab: u64,
+        on: bool,
+    },
+    Closed {
+        tab: u64,
+    },
+    Dialog {
+        tab: u64,
+        text: String,
+    },
+    Info {
+        tab: u64,
+        msg: String,
+    },
+    /// Result of a background image download from the context sheet.
+    Download {
+        name: String,
+        ok: bool,
+    },
+    /// Chromium started a page download (`Page.downloadWillBegin`).
+    DownloadBegin {
+        tab: u64,
+        guid: String,
+        url: String,
+        filename: String,
+    },
+    /// Chromium download progress/state (`Page.downloadProgress`).
+    DownloadProgress {
+        tab: u64,
+        guid: String,
+        total: u64,
+        received: u64,
+        state: String,
+        path: String,
+    },
 }
 
 fn find_addr(port: u16) -> Option<SocketAddr> {
@@ -208,12 +248,24 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 pub fn b64_encode(data: &[u8]) -> String {
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -227,9 +279,13 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let mut acc = 0u32;
     let mut nbits = 0u32;
     for c in s.bytes() {
-        if c == b'=' || c == b'\r' || c == b'\n' { continue }
+        if c == b'=' || c == b'\r' || c == b'\n' {
+            continue;
+        }
         let v = table[c as usize];
-        if v == 255 { continue }
+        if v == 255 {
+            continue;
+        }
         acc = (acc << 6) | v as u32;
         nbits += 6;
         if nbits >= 8 {
@@ -252,9 +308,13 @@ fn handshake(mut s: TcpStream, path: &str) -> Result<TcpStream, String> {
     let mut tmp = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
         let n = s.read(&mut tmp).map_err(|e| e.to_string())?;
-        if n == 0 { return Err("ws closed".into()) }
+        if n == 0 {
+            return Err("ws closed".into());
+        }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > 8192 { return Err("ws header too big".into()) }
+        if buf.len() > 8192 {
+            return Err("ws header too big".into());
+        }
     }
     let head = String::from_utf8_lossy(&buf);
     if !head.lines().next().unwrap_or("").contains("101") {
@@ -313,7 +373,11 @@ fn read_message(s: &mut TcpStream, w: &Arc<Mutex<TcpStream>>) -> Result<(u8, Vec
             a.copy_from_slice(&b);
             len = u64::from_be_bytes(a) as usize;
         }
-        let mask = if masked { read_exact_buf(s, 4)? } else { Vec::new() };
+        let mask = if masked {
+            read_exact_buf(s, 4)?
+        } else {
+            Vec::new()
+        };
         let mut payload = read_exact_buf(s, len)?;
         if masked {
             for i in 0..payload.len() {
@@ -376,13 +440,35 @@ impl Conn {
             .find("/devtools/")
             .map(|i| ws_url[i..].to_string())
             .ok_or("bad ws url")?;
+        let conn = Self::open(tab, &path, tx)?;
+        Ok(TabConn {
+            id: target_id.to_string(),
+            conn,
+        })
+    }
+
+    /// Browser-level endpoint: receives Browser.download* events and is the
+    /// only endpoint that can issue Browser.cancelDownload.
+    pub fn connect_browser(tx: Sender<EngEvent>) -> Result<Arc<Conn>, String> {
+        let v = http(PORT, "GET", "/json/version")?;
+        let ws_url = v
+            .get("webSocketDebuggerUrl")
+            .and_then(|x| x.as_str())
+            .ok_or("no browser ws")?;
+        let path = ws_url
+            .find("/devtools/")
+            .map(|i| ws_url[i..].to_string())
+            .ok_or("bad ws url")?;
+        Self::open(0, &path, tx)
+    }
+
+    fn open(tab: u64, path: &str, tx: Sender<EngEvent>) -> Result<Arc<Conn>, String> {
         let s = connect(PORT, Duration::from_secs(5))?;
-        let s = handshake(s, &path)?;
+        let s = handshake(s, path)?;
         let reader_s = s.try_clone().map_err(|e| e.to_string())?;
         let _ = reader_s.set_read_timeout(None);
         let writer = Arc::new(Mutex::new(s));
-        let pending: Arc<Mutex<HashMap<u64, Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<HashMap<u64, Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
         let open = Arc::new(AtomicBool::new(true));
         let conn = Arc::new(Conn {
             tab,
@@ -415,7 +501,10 @@ impl Conn {
                         match method {
                             "Page.screencastFrame" => {
                                 if let Some(sid) = p.get("sessionId") {
-                                    conn2.notify_raw("Page.screencastFrameAck", json!({ "sessionId": sid }));
+                                    conn2.notify_raw(
+                                        "Page.screencastFrameAck",
+                                        json!({ "sessionId": sid }),
+                                    );
                                 }
                                 if let Some(d) = p.get("data").and_then(|x| x.as_str()) {
                                     if let Some(jpeg) = b64_decode(d) {
@@ -431,7 +520,10 @@ impl Conn {
                                     let parent = frame.get("parentId").and_then(|x| x.as_str());
                                     if parent.is_none() || parent == Some("") {
                                         if let Some(u) = frame.get("url").and_then(|x| x.as_str()) {
-                                            let _ = tx2.send(EngEvent::Nav { tab, url: u.to_string() });
+                                            let _ = tx2.send(EngEvent::Nav {
+                                                tab,
+                                                url: u.to_string(),
+                                            });
                                         }
                                     }
                                 }
@@ -441,6 +533,49 @@ impl Conn {
                             }
                             "Page.frameStoppedLoading" => {
                                 let _ = tx2.send(EngEvent::Loading { tab, on: false });
+                            }
+                            "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
+                                let s = |k: &str| {
+                                    p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+                                };
+                                let guid = s("guid");
+                                if !guid.is_empty() {
+                                    let _ = tx2.send(EngEvent::DownloadBegin {
+                                        tab,
+                                        guid,
+                                        url: s("url"),
+                                        filename: s("suggestedFilename"),
+                                    });
+                                }
+                            }
+                            "Page.downloadProgress" | "Browser.downloadProgress" => {
+                                let guid = p
+                                    .get("guid")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !guid.is_empty() {
+                                    let num = |k: &str| {
+                                        p.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0)
+                                            as u64
+                                    };
+                                    let _ = tx2.send(EngEvent::DownloadProgress {
+                                        tab,
+                                        guid,
+                                        total: num("totalBytes"),
+                                        received: num("receivedBytes"),
+                                        state: p
+                                            .get("state")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("inProgress")
+                                            .to_string(),
+                                        path: p
+                                            .get("filePath")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string(),
+                                    });
+                                }
                             }
                             "Page.javascriptDialogOpening" => {
                                 let msg = p
@@ -462,7 +597,7 @@ impl Conn {
             let _ = tx.send(EngEvent::Closed { tab });
         });
 
-        Ok(TabConn { id: target_id.to_string(), conn })
+        Ok(conn)
     }
 
     fn send(&self, obj: &Value) -> Result<(), String> {
@@ -532,17 +667,30 @@ const DESKTOP_W: i64 = 1280;
 /// CSS size of the page viewport for the current mode; touch coordinates from
 /// the panel must be mapped into this space.
 pub fn viewport_width(desktop: bool) -> i64 {
-    if desktop { DESKTOP_W } else { MOBILE_CSS_W }
+    if desktop {
+        DESKTOP_W
+    } else {
+        MOBILE_CSS_W
+    }
 }
 pub fn viewport_height(desktop: bool) -> i64 {
-    if desktop { DESKTOP_W * MOBILE_H / MOBILE_W } else { MOBILE_CSS_H }
+    if desktop {
+        DESKTOP_W * MOBILE_H / MOBILE_W
+    } else {
+        MOBILE_CSS_H
+    }
 }
 
 /// Applies the mobile or desktop web profile: UA string, viewport metrics and
 /// touch emulation. Mobile is the default the browser ships with.
 pub fn set_mode(conn: &Conn, desktop: bool) {
     let (w, h, mobile, ua) = if desktop {
-        (DESKTOP_W, DESKTOP_W * MOBILE_H / MOBILE_W, false, UA_DESKTOP)
+        (
+            DESKTOP_W,
+            DESKTOP_W * MOBILE_H / MOBILE_W,
+            false,
+            UA_DESKTOP,
+        )
     } else {
         (MOBILE_CSS_W, MOBILE_CSS_H, true, UA_MOBILE)
     };
@@ -558,7 +706,12 @@ pub fn set_mode(conn: &Conn, desktop: bool) {
 }
 
 /// Best-effort engine bootstrap used by the startup worker.
-pub fn boot(events: Sender<EngEvent>, urls: &[String], active: usize, desktop: bool) -> Result<Vec<TabConn>, String> {
+pub fn boot(
+    events: Sender<EngEvent>,
+    urls: &[String],
+    active: usize,
+    desktop: bool,
+) -> Result<Vec<TabConn>, String> {
     ensure()?;
     // Targets left over from a previous app run would leak renderers; create
     // the new tabs first, then close the old pages.

@@ -5,17 +5,135 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser_core::{self as core, Store, ThemeMode};
+use browser_download::{DownloadManager, DownloadState};
 use browser_engine::{Conn, EngEvent, TabConn};
 
 static YOUTUBE_MODE: AtomicBool = AtomicBool::new(false);
 
-pub fn set_youtube_mode(on: bool) { YOUTUBE_MODE.store(on, Ordering::Relaxed); }
-pub fn youtube_mode() -> bool { YOUTUBE_MODE.load(Ordering::Relaxed) }
+pub fn set_youtube_mode(on: bool) {
+    YOUTUBE_MODE.store(on, Ordering::Relaxed);
+}
+pub fn youtube_mode() -> bool {
+    YOUTUBE_MODE.load(Ordering::Relaxed)
+}
 
 static VIDEO_MODE: AtomicBool = AtomicBool::new(false);
 
-pub fn set_video_mode(on: bool) { VIDEO_MODE.store(on, Ordering::Relaxed); }
-pub fn video_mode() -> bool { VIDEO_MODE.load(Ordering::Relaxed) }
+pub fn set_video_mode(on: bool) {
+    VIDEO_MODE.store(on, Ordering::Relaxed);
+}
+pub fn video_mode() -> bool {
+    VIDEO_MODE.load(Ordering::Relaxed)
+}
+
+/// Decode %XX escapes in a URL component (used for image file names and
+/// non-base64 data: URLs).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (
+                (b[i + 1] as char).to_digit(16),
+                (b[i + 2] as char).to_digit(16),
+            ) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Small standard base64 decoder for data: image URLs.
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+const IMAGE_EXTS: [&str; 9] = [
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif", ".ico",
+];
+
+fn has_image_ext(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    IMAGE_EXTS.iter().any(|e| lower.ends_with(e))
+}
+
+/// File name for a downloaded image URL: the decoded last path segment,
+/// sanitised, with an image extension (defaults to .jpg).
+fn image_filename(url: &str) -> String {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let last = no_query.rsplit('/').next().unwrap_or("");
+    let mut name: String = percent_decode(last)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while name.starts_with('.') {
+        name.remove(0);
+    }
+    if name.len() > 80 {
+        name.truncate(80);
+    }
+    if name.is_empty() {
+        name.push_str("image");
+    }
+    if !has_image_ext(&name) {
+        name.push_str(".jpg");
+    }
+    name
+}
+
+/// Avoid overwriting an existing download: "photo.png" -> "photo-1.png".
+fn unique_path(dir: &str, name: &str) -> std::path::PathBuf {
+    let first = std::path::PathBuf::from(dir).join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) => (&name[..i], &name[i..]),
+        None => (name, ""),
+    };
+    for n in 1..1000 {
+        let cand = std::path::PathBuf::from(dir).join(format!("{}-{}{}", stem, n, ext));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
+}
 
 pub struct Tab {
     pub conn: Arc<Conn>,
@@ -56,6 +174,8 @@ pub enum KbTarget {
 
 pub struct App {
     pub store: Store,
+    pub downloads: DownloadManager,
+    pub browser_conn: Option<Arc<Conn>>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub startup: bool,
@@ -66,6 +186,8 @@ pub struct App {
     pub kb_page: u8,
     pub kb_shift: bool,
     pub kb_vi: bool,
+    pub kb_clip_open: bool,
+    pub kb_clip_offset: usize,
     pub url_text: String,
     pub youtube: bool,
     pub start_url: String,
@@ -81,8 +203,21 @@ pub struct App {
     pub pres_ms: u32,
     pub ctx_link: String,
     pub ctx_text: String,
+    /// Absolute URL of the image under the long-press point, empty if none.
+    pub ctx_img: String,
     pub ctx_x: i32,
     pub ctx_y: i32,
+    /// Long press landed on an editable field: the menu offers Paste.
+    pub ctx_edit: bool,
+    /// Selection handles (panel coordinates) for the current text selection.
+    pub sel_valid: bool,
+    pub sel_a: (i32, i32),
+    pub sel_b: (i32, i32),
+    sel_a_css: (i32, i32),
+    sel_b_css: (i32, i32),
+    /// 0 none, 1 dragging the start handle, 2 dragging the end handle.
+    pub sel_drag: u8,
+    sel_anchor_css: (i32, i32),
     pub last_gesture: i32,
     pinch_base: i32,
     video_zoom: f32,
@@ -98,8 +233,12 @@ pub struct App {
     pub events_rx: Receiver<EngEvent>,
 }
 
-pub fn w() -> i32 { browser_ui::w() }
-pub fn h() -> i32 { browser_ui::h() }
+pub fn w() -> i32 {
+    browser_ui::w()
+}
+pub fn h() -> i32 {
+    browser_ui::h()
+}
 
 /// Completed files in a download folder, newest first.
 pub fn list_downloads(dir: &str) -> Vec<(String, u64)> {
@@ -114,23 +253,29 @@ pub fn list_downloads(dir: &str) -> Vec<(String, u64)> {
                 Ok(m) if m.is_file() => m,
                 _ => continue,
             };
-            v.push((name, md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH)));
+            v.push((
+                name,
+                md.len(),
+                md.modified().unwrap_or(std::time::UNIX_EPOCH),
+            ));
         }
     }
     v.sort_by(|a, b| b.2.cmp(&a.2));
     v.into_iter().map(|(n, l, _)| (n, l)).collect()
 }
 
-pub fn toolbar_h() -> i32 { browser_ui::dp(56) }
+pub fn toolbar_h() -> i32 {
+    browser_ui::dp(56)
+}
+/// Web content starts directly under the status bar; the browser bar lives at
+/// the bottom of the panel (Vivaldi-style bottom chrome).
 pub fn content_y() -> i32 {
-    browser_ui::status_h() + if youtube_mode() { 0 } else { toolbar_h() }
+    browser_ui::status_h()
 }
 pub fn content_h() -> i32 {
     // Local-video app mode owns the whole content area (no app bar strip);
     // YouTube mode keeps reserving the bottom bar strip.
-    (h() - browser_ui::status_h()
-        - if video_mode() { 0 } else { toolbar_h() })
-        .max(1)
+    (h() - browser_ui::status_h() - if video_mode() { 0 } else { toolbar_h() }).max(1)
 }
 
 impl App {
@@ -152,8 +297,15 @@ impl App {
             .into_iter()
             .map(|(n, _)| n)
             .collect();
+        let mut downloads = DownloadManager::new();
+        for (name, size) in list_downloads(&store.dl_dir).into_iter().rev() {
+            let path = format!("{}/{}", store.dl_dir.trim_end_matches('/'), name);
+            downloads.complete_file(&name, &path, size);
+        }
         let mut app = App {
             store,
+            downloads,
+            browser_conn: None,
             tabs: Vec::new(),
             active: 0,
             startup: true,
@@ -164,6 +316,8 @@ impl App {
             kb_page: 0,
             kb_shift: false,
             kb_vi: browser_ui::read_int("/opt/state/kb_vi", 0) != 0,
+            kb_clip_open: false,
+            kb_clip_offset: 0,
             url_text: String::new(),
             youtube,
             start_url,
@@ -179,8 +333,17 @@ impl App {
             pres_ms: 0,
             ctx_link: String::new(),
             ctx_text: String::new(),
+            ctx_img: String::new(),
             ctx_x: 0,
             ctx_y: 0,
+            ctx_edit: false,
+            sel_valid: false,
+            sel_a: (0, 0),
+            sel_b: (0, 0),
+            sel_a_css: (0, 0),
+            sel_b_css: (0, 0),
+            sel_drag: 0,
+            sel_anchor_css: (0, 0),
             last_gesture: 0,
             pinch_base: 0,
             video_zoom: 1.0,
@@ -221,8 +384,12 @@ impl App {
         self.dirty = true;
     }
 
-    pub fn active_tab(&self) -> Option<&Tab> { self.tabs.get(self.active) }
-    pub fn active_mut(&mut self) -> Option<&mut Tab> { self.tabs.get_mut(self.active) }
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+    pub fn active_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
 
     pub fn is_home(&self) -> bool {
         match self.active_tab() {
@@ -247,7 +414,12 @@ impl App {
         let s = (pw / vw).min(ph / vh);
         let dw = (vw * s) as i32;
         let dh = (vh * s) as i32;
-        (((pw as i32 - dw) / 2).max(0), ((ph as i32 - dh) / 2).max(0), dw.max(1), dh.max(1))
+        (
+            ((pw as i32 - dw) / 2).max(0),
+            ((ph as i32 - dh) / 2).max(0),
+            dw.max(1),
+            dh.max(1),
+        )
     }
 
     /// Ask the page to leave fullscreen (Back gesture / debug back). The
@@ -331,6 +503,15 @@ impl App {
         self.active = active.min(self.tabs.len().saturating_sub(1));
         self.startup = false;
         self.engine_ok = true;
+        if self.browser_conn.is_none() {
+            match Conn::connect_browser(self.events_tx.clone()) {
+                Ok(conn) => {
+                    self.browser_conn = Some(conn);
+                    self.apply_browser_download();
+                }
+                Err(_) => self.browser_conn = None,
+            }
+        }
         // Recover real URLs from the restore list (Page.frameNavigated can be
         // missed while a tab was created before its socket was open). An app
         // mode always starts on its own URL and never touches the browser
@@ -362,26 +543,17 @@ impl App {
             // Stop any session left over from before a suspend first, or
             // Chromium rejects the new one and the page stays frozen.
             t.conn.notify("Page.stopScreencast", serde_json::json!({}));
-            let _ = t.conn.call_t("Page.bringToFront", serde_json::json!({}), 800);
+            let _ = t
+                .conn
+                .call_t("Page.bringToFront", serde_json::json!({}), 800);
             browser_engine::set_mode(&t.conn, self.store.desktop);
             t.conn.notify(
                 "Emulation.setPageScaleFactor",
                 serde_json::json!({ "pageScaleFactor": t.zoom }),
             );
             // Downloads land in the configured folder on userdata, bound
-            // into the chroot.
-            let dl = self.store.dl_dir.clone();
-            let _ = t.conn.call_t(
-                "Page.setDownloadBehavior",
-                serde_json::json!({ "behavior": "allow", "downloadPath": dl }),
-                1500,
-            );
-            let _ = t.conn.call_t(
-                "Browser.setDownloadBehavior",
-                serde_json::json!({ "behavior": "allow", "downloadPath": dl,
-                                    "eventsEnabled": true }),
-                1500,
-            );
+            // into the chroot; Page events drive the download manager UI.
+            self.apply_download_dir(&t.conn);
             // Stream at panel resolution so text stays crisp; the UI blits
             // frames into the content area 1:1.
             let _ = t.conn.call_t(
@@ -404,7 +576,9 @@ impl App {
         }
         if !self.is_home() {
             if let Some(t) = self.active_tab() {
-                let _ = t.conn.call("Page.reload", serde_json::json!({ "ignoreCache": false }));
+                let _ = t
+                    .conn
+                    .call("Page.reload", serde_json::json!({ "ignoreCache": false }));
             }
         }
         self.start_screencast(self.active);
@@ -421,7 +595,9 @@ impl App {
             return;
         }
         if let Some(t) = self.tabs.get(self.active) {
-            let _ = t.conn.call_t("Page.stopScreencast", serde_json::json!({}), 800);
+            let _ = t
+                .conn
+                .call_t("Page.stopScreencast", serde_json::json!({}), 800);
         }
         self.active = idx;
         self.start_screencast(idx);
@@ -431,29 +607,31 @@ impl App {
 
     pub fn new_tab(&mut self) {
         match browser_engine::new_target() {
-            Ok(id) => match Conn::connect(200 + self.tabs.len() as u64, &id, self.events_tx.clone()) {
-                Ok(tc) => {
-                    let conn = tc.conn.clone();
-                    let tab = Tab {
-                        conn: tc.conn,
-                        target: id,
-                        url: "about:blank".into(),
-                        title: String::new(),
-                        loading: false,
-                        frame: None,
-                        failed: None,
-                        icon: None,
-                        zoom: 1.0,
-                        fullscreen: false,
-                    };
-                    let at = self.active + 1;
-                    self.tabs.insert(at, tab);
-                    let _ = conn.call("Page.enable", serde_json::json!({}));
-                    self.activate(at);
-                    self.toast("Thẻ mới");
+            Ok(id) => {
+                match Conn::connect(200 + self.tabs.len() as u64, &id, self.events_tx.clone()) {
+                    Ok(tc) => {
+                        let conn = tc.conn.clone();
+                        let tab = Tab {
+                            conn: tc.conn,
+                            target: id,
+                            url: "about:blank".into(),
+                            title: String::new(),
+                            loading: false,
+                            frame: None,
+                            failed: None,
+                            icon: None,
+                            zoom: 1.0,
+                            fullscreen: false,
+                        };
+                        let at = self.active + 1;
+                        self.tabs.insert(at, tab);
+                        let _ = conn.call("Page.enable", serde_json::json!({}));
+                        self.activate(at);
+                        self.toast("Thẻ mới");
+                    }
+                    Err(e) => self.toast(&format!("Không mở được thẻ: {}", e)),
                 }
-                Err(e) => self.toast(&format!("Không mở được thẻ: {}", e)),
-            },
+            }
             Err(e) => self.toast(&format!("Không mở được thẻ: {}", e)),
         }
         self.dirty = true;
@@ -465,15 +643,21 @@ impl App {
         }
         let target = self.tabs[idx].target.clone();
         if idx == self.active {
-            let _ = self.tabs[idx].conn.call_t("Page.stopScreencast", serde_json::json!({}), 600);
+            let _ = self.tabs[idx]
+                .conn
+                .call_t("Page.stopScreencast", serde_json::json!({}), 600);
         }
         self.tabs.remove(idx);
         browser_engine::close_target(&target);
         if self.tabs.is_empty() {
             self.new_tab();
         } else {
-            if self.active >= self.tabs.len() { self.active = self.tabs.len() - 1; }
-            if idx < self.active || self.tabs.is_empty() { self.active = self.active.saturating_sub(1); }
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len() - 1;
+            }
+            if idx < self.active || self.tabs.is_empty() {
+                self.active = self.active.saturating_sub(1);
+            }
             self.activate(self.active);
         }
         self.sync_session();
@@ -485,7 +669,9 @@ impl App {
             return;
         }
         self.store.session.urls = self.tabs.iter().map(|t| t.url.clone()).collect();
-        if self.store.session.urls.is_empty() { self.store.session.urls.push("about:blank".into()) }
+        if self.store.session.urls.is_empty() {
+            self.store.session.urls.push("about:blank".into())
+        }
         self.store.session.active = self.active.min(self.store.session.urls.len() - 1);
         self.store.save_session();
     }
@@ -517,7 +703,9 @@ impl App {
             t.loading = true;
             t.failed = None;
             t.url = url.to_string();
-            let _ = t.conn.call("Page.navigate", serde_json::json!({ "url": url }));
+            let _ = t
+                .conn
+                .call("Page.navigate", serde_json::json!({ "url": url }));
         }
         self.sync_session();
         self.dirty = true;
@@ -544,6 +732,20 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn forward(&mut self) {
+        if self.is_home() {
+            return;
+        }
+        if let Some(t) = self.active_tab() {
+            let _ = t.conn.call_t(
+                "Runtime.evaluate",
+                serde_json::json!({ "expression": "history.forward()" }),
+                1500,
+            );
+        }
+        self.dirty = true;
+    }
+
     pub fn reload(&mut self) {
         if self.is_home() {
             return;
@@ -551,7 +753,9 @@ impl App {
         if let Some(t) = self.active_mut() {
             t.loading = true;
             t.failed = None;
-            let _ = t.conn.call("Page.reload", serde_json::json!({ "ignoreCache": false }));
+            let _ = t
+                .conn
+                .call("Page.reload", serde_json::json!({ "ignoreCache": false }));
         }
         self.dirty = true;
     }
@@ -706,14 +910,29 @@ impl App {
     // ---------------- context menu, clipboard, zoom ----------------
 
     /// Long press on the page: select the word / link under the finger and
-    /// open the Chrome-style context sheet.
+    /// open the Chrome-style context sheet. On an editable field or in the
+    /// address bar it also offers Paste and draws selection handles.
     pub fn open_context(&mut self, sx: i32, sy: i32) {
         if self.overlay != Overlay::None
-            || self.kb != KbTarget::None
             || self.is_home()
             || self.is_fullscreen()
             || video_mode()
         {
+            return;
+        }
+        if self.kb == KbTarget::Omnibox {
+            self.ctx_link.clear();
+            self.ctx_img.clear();
+            self.ctx_text = self.url_text.chars().take(300).collect();
+            self.ctx_edit = true;
+            self.sel_valid = false;
+            self.ctx_x = sx;
+            self.ctx_y = sy;
+            self.overlay = Overlay::Context;
+            self.dirty = true;
+            return;
+        }
+        if self.kb != KbTarget::None {
             return;
         }
         let cy = content_y();
@@ -723,6 +942,11 @@ impl App {
         let (x_css, y_css) = self.page_pt(sx, sy);
         let link;
         let text;
+        let img;
+        let edit;
+        let sel_s;
+        let sel_e;
+        self.ctx_img.clear();
         if let Some(t) = self.active_tab() {
             let js = format!(
                 "(()=>{{const vv=window.visualViewport;const sc=vv?vv.scale:1;\
@@ -730,16 +954,46 @@ impl App {
                  const x={}/sc+ox,y={}/sc+oy;\
                  const e=document.elementFromPoint(x,y);\
                  let link='';if(e&&e.closest){{const a=e.closest('a');if(a)link=a.href||'';}}\
-                 let text=String(window.getSelection()||'');\
-                 if(!text){{const r=document.caretRangeFromPoint?document.caretRangeFromPoint(x,y):null;\
-                 if(r&&r.startContainer&&r.startContainer.nodeType===3){{\
-                 const n=r.startContainer,s=n.data;let i=r.startOffset,a=i,b=i;\
-                 while(a>0&&!/\\s/.test(s[a-1]))a--;\
-                 while(b<s.length&&!/\\s/.test(s[b]))b++;\
-                 if(b>a){{const rg=document.createRange();rg.setStart(n,a);rg.setEnd(n,b);\
-                 const sel=window.getSelection();sel.removeAllRanges();sel.addRange(rg);\
-                 text=s.slice(a,b);}}}}}}\
-                 return JSON.stringify({{link:link,text:text}});}})()",
+                 let img='';\
+                 if(e){{if(e.tagName==='IMG'){{img=e.currentSrc||e.src||'';}}\
+                 else{{const im=e.closest?e.closest('img'):null;if(im)img=im.currentSrc||im.src||'';\
+                 if(!img){{const bg=getComputedStyle(e).backgroundImage;\
+                 if(bg&&bg!=='none'){{const m=/url\\([\"']?([^\"')]+)[\"']?\\)/.exec(bg);if(m)img=m[1];}}}}}}}}\
+                 if(!img&&link&&/\\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)(\\?|#|$)/i.test(link))img=link;\
+                 const ed=e&&e.closest?e.closest('input,textarea,[contenteditable=\"\"],[contenteditable=\"true\"]'):null;\
+                 let edit=!!ed, text='', s=null, en=null;\
+                 if(ed){{\
+                   if(ed.tagName==='INPUT'||ed.tagName==='TEXTAREA'){{\
+                     ed.focus();try{{if(ed.selectionStart===ed.selectionEnd)ed.select();}}catch(_){{}}\
+                     const ss=(ed.selectionStart==null?0:ed.selectionStart),ee=(ed.selectionEnd==null?ed.value.length:ed.selectionEnd);\
+                     text=String(ed.value||'').substring(ss,ee)||String(ed.value||'');\
+                     const r=ed.getBoundingClientRect();\
+                     s=[r.left+6,r.top+r.height/2];en=[r.right-6,r.top+r.height/2];\
+                   }}else{{\
+                     const r=ed.getBoundingClientRect();\
+                     s=[r.left+6,r.top+12];en=[r.right-6,r.bottom-8];\
+                     text=String(ed.innerText||'');\
+                   }}\
+                 }}\
+                 if(!edit&&!text){{\
+                   const sel=window.getSelection();text=String(sel||'');\
+                   if(!text){{const r=document.caretRangeFromPoint?document.caretRangeFromPoint(x,y):null;\
+                   if(r&&r.startContainer&&r.startContainer.nodeType===3){{\
+                   const n=r.startContainer,sv=n.data;let i=r.startOffset,a=i,b=i;\
+                   while(a>0&&!/\\s/.test(sv[a-1]))a--;\
+                   while(b<sv.length&&!/\\s/.test(sv[b]))b++;\
+                   if(b>a){{const rg=document.createRange();rg.setStart(n,a);rg.setEnd(n,b);\
+                   sel.removeAllRanges();sel.addRange(rg);text=sv.slice(a,b);}}}}}}\
+                   if(text&&window.getSelection){{\
+                     const rg=window.getSelection().rangeCount?window.getSelection().getRangeAt(0):null;\
+                     if(rg){{const rs=rg.getClientRects();\
+                       const rf=rs.length?rs[0]:rg.getBoundingClientRect();\
+                       const rl=rs.length?rs[rs.length-1]:rf;\
+                       if(rf&&rl){{s=[rf.left,rf.bottom];en=[rl.right,rl.bottom];}}\
+                     }}\
+                   }}\
+                 }}\
+                 return JSON.stringify({{link:link,text:text,img:img,edit:edit,s:s,e:en}});}})()",
                 x_css, y_css
             );
             let r = t.conn.call_t(
@@ -749,7 +1003,11 @@ impl App {
             );
             let parsed = r
                 .ok()
-                .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                .and_then(|v| {
+                    v.pointer("/result/value")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
             link = parsed
                 .as_ref()
@@ -763,24 +1021,186 @@ impl App {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
+            img = parsed
+                .as_ref()
+                .and_then(|v| v.get("img"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            edit = parsed
+                .as_ref()
+                .and_then(|v| v.get("edit"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let css_pt = |v: &serde_json::Value| -> Option<(i32, i32)> {
+                let arr = v.as_array()?;
+                let x = arr.first()?.as_f64()?;
+                let y = arr.get(1)?.as_f64()?;
+                Some((x.round() as i32, y.round() as i32))
+            };
+            sel_s = parsed.as_ref().and_then(|v| v.get("s")).and_then(css_pt);
+            sel_e = parsed.as_ref().and_then(|v| v.get("e")).and_then(css_pt);
         } else {
             return;
         }
         self.ctx_link = link.chars().take(300).collect();
         self.ctx_text = text.chars().take(300).collect();
+        self.ctx_img = img.chars().take(262144).collect();
+        self.ctx_edit = edit;
         self.ctx_x = sx;
         self.ctx_y = sy;
+        self.sel_drag = 0;
+        self.sel_valid = false;
+        if let (Some(a), Some(b)) = (sel_s, sel_e) {
+            self.sel_a_css = a;
+            self.sel_b_css = b;
+            self.sel_a = self.css_to_panel(a.0 as f32, a.1 as f32);
+            self.sel_b = self.css_to_panel(b.0 as f32, b.1 as f32);
+            self.sel_valid = self.is_editable_selection() || !self.ctx_text.is_empty();
+        }
         self.overlay = Overlay::Context;
         self.dirty = true;
     }
 
-    /// Put text on the (file-backed) system clipboard and, best effort, the
-    /// engine clipboard so pages can paste it too.
+    fn css_to_panel(&self, x: f32, y: f32) -> (i32, i32) {
+        let vw = browser_engine::viewport_width(self.store.desktop) as f32;
+        let vh = browser_engine::viewport_height(self.store.desktop) as f32;
+        let (ox, oy, dw, dh) = if self.is_fullscreen() {
+            self.fs_view_rect()
+        } else {
+            (0, content_y(), w(), content_h())
+        };
+        (
+            (ox as f32 + x * dw as f32 / vw.max(1.0)).round() as i32,
+            (oy as f32 + y * dh as f32 / vh.max(1.0)).round() as i32,
+        )
+    }
+
+    fn is_editable_selection(&self) -> bool {
+        self.ctx_edit
+    }
+
+    /// Long-press menu / selection-handle drag: start dragging the nearest
+    /// handle if the touch began on it.
+    pub fn ctx_sel_start(&mut self, ox: i32, oy: i32) {
+        if self.overlay != Overlay::Context || !self.sel_valid || self.ctx_edit {
+            return;
+        }
+        let r = browser_ui::dp(34);
+        let da = (ox - self.sel_a.0).pow(2) + (oy - self.sel_a.1).pow(2);
+        let db = (ox - self.sel_b.0).pow(2) + (oy - self.sel_b.1).pow(2);
+        if da <= r * r && da <= db {
+            self.sel_drag = 1;
+            self.sel_anchor_css = self.sel_b_css;
+        } else if db <= r * r {
+            self.sel_drag = 2;
+            self.sel_anchor_css = self.sel_a_css;
+        }
+    }
+
+    pub fn ctx_sel_move(&mut self, x: i32, y: i32) {
+        if self.sel_drag == 0 || self.overlay != Overlay::Context {
+            return;
+        }
+        let (cx, cy) = self.page_pt(x, y);
+        let Some(t) = self.active_tab() else { return };
+        let js = format!(
+            "(()=>{{const cp=(x,y)=>document.caretRangeFromPoint?document.caretRangeFromPoint(x,y):null;\
+             const a=cp({},{}),b=cp({},{});if(!a||!b)return '';\
+             const r=document.createRange();\
+             const before=(a.startContainer===b.startContainer)?(a.startOffset<=b.startOffset):\
+               !!(a.startContainer.compareDocumentPosition(b.startContainer)&Node.DOCUMENT_POSITION_FOLLOWING);\
+             if(before){{r.setStart(a.startContainer,a.startOffset);r.setEnd(b.startContainer,b.startOffset);}}\
+             else{{r.setStart(b.startContainer,b.startOffset);r.setEnd(a.startContainer,a.startOffset);}}\
+             const sel=window.getSelection();sel.removeAllRanges();sel.addRange(r);\
+             const rs=r.getClientRects();const rf=rs.length?rs[0]:r.getBoundingClientRect();\
+             const rl=rs.length?rs[rs.length-1]:rf;\
+             return JSON.stringify({{t:String(sel).slice(0,300),s:[rf.left,rf.bottom],e:[rl.right,rl.bottom]}});}})()",
+            self.sel_anchor_css.0, self.sel_anchor_css.1, cx, cy
+        );
+        let r = t.conn.call_t(
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": js, "returnByValue": true }),
+            1000,
+        );
+        let parsed = r
+            .ok()
+            .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(|s| s.to_string()))
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let Some(v) = parsed else { return };
+        if let Some(txt) = v.get("t").and_then(|x| x.as_str()) {
+            self.ctx_text = txt.chars().take(300).collect();
+        }
+        let css_pt = |val: Option<&serde_json::Value>| -> Option<(i32, i32)> {
+            let arr = val?.as_array()?;
+            Some((
+                arr.first()?.as_f64()?.round() as i32,
+                arr.get(1)?.as_f64()?.round() as i32,
+            ))
+        };
+        if let (Some(a), Some(b)) = (css_pt(v.get("s")), css_pt(v.get("e"))) {
+            self.sel_a_css = a;
+            self.sel_b_css = b;
+            self.sel_a = self.css_to_panel(a.0 as f32, a.1 as f32);
+            self.sel_b = self.css_to_panel(b.0 as f32, b.1 as f32);
+        }
+        self.dirty = true;
+    }
+
+    pub fn ctx_sel_end(&mut self) {
+        if self.sel_drag != 0 {
+            self.sel_drag = 0;
+            self.dirty = true;
+        }
+    }
+
+    pub fn ctx_paste(&mut self) {
+        let text = browser_ui::clip_latest_text();
+        self.overlay = Overlay::None;
+        self.sel_valid = false;
+        self.dirty = true;
+        if text.is_empty() {
+            self.toast("Clipboard trống");
+            return;
+        }
+        match self.kb {
+            KbTarget::Omnibox => {
+                self.url_text.push_str(&text);
+            }
+            _ => {
+                if let Some(t) = self.active_tab() {
+                    let lit = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into());
+                    let js = format!(
+                        "(()=>{{const t={};const e=document.activeElement;\
+                         if(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA')){{\
+                           const ss=e.selectionStart==null?e.value.length:e.selectionStart;\
+                           const ee=e.selectionEnd==null?ss:e.selectionEnd;\
+                           if(e.setRangeText){{e.setRangeText(t,ss,ee,'end');}}\
+                           e.dispatchEvent(new Event('input',{{bubbles:true}}));return 'ok';}}\
+                         if(document.execCommand&&document.execCommand('insertText',false,t))return 'ok';\
+                         return 'no';}})()",
+                        lit
+                    );
+                    let _ = t.conn.call_t(
+                        "Runtime.evaluate",
+                        serde_json::json!({ "expression": js }),
+                        1200,
+                    );
+                }
+            }
+        }
+        self.toast("Đã dán");
+    }
+
+    /// Put text on the shared OS clipboard (persistent multi-entry history
+    /// in /opt/state/clipboard.d, also mirrored to the legacy
+    /// /opt/state/clipboard file) and, best effort, the engine clipboard so
+    /// pages can paste it too.
     pub fn clipboard_set(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        let _ = fs::write("/opt/state/clipboard", text);
+        let _ = browser_ui::clip_add_text(text);
         if let Some(t) = self.active_tab() {
             let lit = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
             let js = format!(
@@ -817,6 +1237,24 @@ impl App {
         self.toast("Đã sao chép để chia sẻ");
     }
 
+    /// Copy the long-pressed image to the shared OS clipboard: local
+    /// file:// images become an image-file entry, everything else a URI
+    /// entry (pasteable into text fields; Files can fetch it later).
+    pub fn ctx_copy_image(&mut self) {
+        let url = self.ctx_img.clone();
+        self.overlay = Overlay::None;
+        self.dirty = true;
+        if url.is_empty() {
+            return;
+        }
+        let ok = if let Some(path) = url.strip_prefix("file://") {
+            browser_ui::clip_add_file(path)
+        } else {
+            browser_ui::clip_add_uri(&url)
+        };
+        self.toast(if ok { "Đã sao chép ảnh" } else { "Không thể sao chép hình ảnh" });
+    }
+
     pub fn ctx_new_tab(&mut self) {
         let link = self.ctx_link.clone();
         if link.is_empty() {
@@ -837,6 +1275,114 @@ impl App {
             "https://www.google.com/search?q={}",
             core::url_encode(&q)
         ));
+    }
+
+    /// Save the image under the long press into the download folder. Network
+    /// URLs are fetched off the UI thread (result arrives as EngEvent::Download);
+    /// data: URLs are decoded inline.
+    pub fn ctx_save_image(&mut self) {
+        let url = self.ctx_img.clone();
+        self.overlay = Overlay::None;
+        self.dirty = true;
+        if url.is_empty() {
+            return;
+        }
+        let dir = self.store.dl_dir.clone();
+        let _ = fs::create_dir_all(&dir);
+
+        if let Some(rest) = url.strip_prefix("data:") {
+            let (meta, payload) = match rest.split_once(',') {
+                Some(v) => v,
+                None => {
+                    self.toast("Không thể tải hình ảnh");
+                    return;
+                }
+            };
+            let mime = meta.split(';').next().unwrap_or("");
+            if !mime.starts_with("image/") {
+                self.toast("Không thể tải hình ảnh");
+                return;
+            }
+            let ext = match mime {
+                "image/png" => "png",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                "image/svg+xml" => "svg",
+                "image/bmp" => "bmp",
+                "image/avif" => "avif",
+                "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+                _ => "jpg",
+            };
+            let bytes = if meta.ends_with(";base64") {
+                b64_decode(payload)
+            } else {
+                Some(percent_decode(payload).into_bytes())
+            };
+            let Some(bytes) = bytes else {
+                self.toast("Không thể tải hình ảnh");
+                return;
+            };
+            let path = unique_path(&dir, &format!("image.{}", ext));
+            match fs::write(&path, &bytes) {
+                Ok(_) => {
+                    let name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if !self.dl_known.contains(&name) {
+                        self.dl_known.push(name.clone());
+                    }
+                    self.toast(&format!("Đã tải hình ảnh: {}", name));
+                }
+                Err(_) => self.toast("Không thể tải hình ảnh"),
+            }
+            return;
+        }
+
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.toast("Không thể tải hình ảnh");
+            return;
+        }
+        let path = unique_path(&dir, &image_filename(&url));
+        let final_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image.jpg".into());
+        let referer = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+        let tx = self.events_tx.clone();
+        self.toast("Đang tải hình ảnh…");
+        std::thread::spawn(move || {
+            let mut ok = false;
+            for bin in ["/bin/busybox", "busybox", "wget"] {
+                let mut cmd = std::process::Command::new(bin);
+                if bin.ends_with("busybox") {
+                    cmd.arg("wget");
+                }
+                cmd.args([
+                    "-q",
+                    "-T",
+                    "20",
+                    "-U",
+                    "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+                ]);
+                if referer.starts_with("http") {
+                    cmd.arg("--header").arg(format!("Referer: {}", referer));
+                }
+                cmd.arg("-O").arg(&path).arg(&url);
+                if let Ok(st) = cmd.status() {
+                    let nonempty = path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+                    if st.success() && nonempty {
+                        ok = true;
+                        break;
+                    }
+                }
+                let _ = fs::remove_file(&path);
+            }
+            let _ = tx.send(EngEvent::Download {
+                name: final_name,
+                ok,
+            });
+        });
     }
 
     /// Two-finger pinch. The spread ratio is relative to the gesture start,
@@ -924,12 +1470,12 @@ impl App {
             return;
         }
         self.dl_check = Instant::now();
-        let names: Vec<String> = list_downloads(&self.store.dl_dir)
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        for n in &names {
+        let files = list_downloads(&self.store.dl_dir);
+        let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+        for (n, size) in &files {
             if !self.dl_known.contains(n) {
+                let path = format!("{}/{}", self.store.dl_dir.trim_end_matches('/'), n);
+                self.downloads.complete_file(n, &path, *size);
                 self.toast(&format!("Đã tải xuống: {}", n));
                 self.dirty = true;
             }
@@ -937,27 +1483,125 @@ impl App {
         self.dl_known = names;
     }
 
-    pub fn dl_delete(&mut self, name: &str) {
-        let _ = fs::remove_file(format!("{}/{}", self.store.dl_dir, name));
-        self.dl_known.retain(|n| n != name);
+    /// Delete a finished row, removing the real file even when Chromium
+    /// renamed a duplicate on disk.
+    pub fn dl_delete_index(&mut self, idx: usize) {
+        let Some((name, path)) = self
+            .downloads
+            .get(idx)
+            .map(|d| (d.filename.clone(), d.resolved_path(&self.store.dl_dir)))
+        else {
+            return;
+        };
+        if std::path::Path::new(&path).exists() {
+            let _ = fs::remove_file(path);
+        }
+        self.downloads.remove_index(idx);
+        self.dl_known.retain(|n| n != &name);
         self.dirty = true;
+    }
+
+    /// Ask Chromium to cancel an active download row.
+    pub fn dl_cancel(&mut self, idx: usize) {
+        let Some((tab, guid)) = self.downloads.cancel_index(idx) else {
+            return;
+        };
+        let conn = self.browser_conn.clone().or_else(|| {
+            self.tabs
+                .iter()
+                .find(|t| t.conn.tab == tab)
+                .or_else(|| self.active_tab())
+                .map(|t| t.conn.clone())
+        });
+        if let Some(conn) = conn {
+            let _ = conn.call_t(
+                "Browser.cancelDownload",
+                serde_json::json!({ "guid": guid }),
+                1500,
+            );
+        }
+        self.toast("Đã huỷ tải xuống");
+        self.dirty = true;
+    }
+
+    /// Find the on-disk file for a completed row (Chromium may rename
+    /// duplicates, so fall back to the configured folder).
+    pub fn dl_path_of(&self, idx: usize) -> Option<String> {
+        let d = self.downloads.get(idx)?;
+        if !d.path.is_empty() && std::path::Path::new(&d.path).exists() {
+            return Some(d.path.clone());
+        }
+        let direct = format!("{}/{}", self.store.dl_dir.trim_end_matches('/'), d.filename);
+        if std::path::Path::new(&direct).exists() {
+            return Some(direct);
+        }
+        // Duplicate-name fallback: newest file whose stem matches.
+        let stem = std::path::Path::new(&d.filename)
+            .file_stem()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        list_downloads(&self.store.dl_dir)
+            .into_iter()
+            .find(|(n, _)| {
+                let low = n.to_ascii_lowercase();
+                stem.as_deref()
+                    .map(|s| {
+                        low.strip_prefix(s).map_or(false, |rest| {
+                            rest.is_empty()
+                                || rest.starts_with('.')
+                                || rest.starts_with('-')
+                                || rest.starts_with(' ')
+                                || rest.starts_with('(')
+                                || rest.starts_with('_')
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|(n, _)| format!("{}/{}", self.store.dl_dir.trim_end_matches('/'), n))
+    }
+
+    pub fn dl_clear_finished(&mut self) {
+        self.downloads.clear_finished();
+        self.dirty = true;
+    }
+
+    /// Apply the configured download folder to a page session.
+    pub fn apply_download_dir(&self, conn: &Conn) {
+        let dl = self.store.dl_dir.clone();
+        let _ = conn.call_t(
+            "Page.setDownloadBehavior",
+            serde_json::json!({ "behavior": "allow", "downloadPath": dl }),
+            1500,
+        );
+    }
+
+    /// Browser-level download behavior + event stream.
+    pub fn apply_browser_download(&self) {
+        if let Some(conn) = &self.browser_conn {
+            let dl = self.store.dl_dir.clone();
+            let _ = conn.call_t(
+                "Browser.setDownloadBehavior",
+                serde_json::json!({ "behavior": "allow", "downloadPath": dl,
+                                    "eventsEnabled": true }),
+                1500,
+            );
+        }
     }
 
     /// Cycle the download folder through DL_DIRS, persist and re-apply it.
     pub fn dl_dir_cycle(&mut self) {
-        let cur = core::DL_DIRS.iter().position(|(_, p)| *p == self.store.dl_dir).unwrap_or(0);
+        let cur = core::DL_DIRS
+            .iter()
+            .position(|(_, p)| *p == self.store.dl_dir)
+            .unwrap_or(0);
         let next = (cur + 1) % core::DL_DIRS.len();
         self.store.dl_dir = core::DL_DIRS[next].1.to_string();
         self.store.save_settings();
         let _ = fs::create_dir_all(&self.store.dl_dir);
-        if let Some(t) = self.active_tab() {
-            let dl = self.store.dl_dir.clone();
-            let _ = t.conn.call_t(
-                "Page.setDownloadBehavior",
-                serde_json::json!({ "behavior": "allow", "downloadPath": dl }),
-                1500,
-            );
+        for t in &self.tabs {
+            self.apply_download_dir(&t.conn);
         }
+        self.apply_browser_download();
         self.toast(&format!("Tải xuống vào: {}", core::DL_DIRS[next].0));
         self.dirty = true;
     }
@@ -970,18 +1614,112 @@ impl App {
             }
             KbTarget::Page => {
                 if let Some(t) = self.active_tab() {
-                    let _ = t.conn.call_t("Input.insertText",
-                        serde_json::json!({ "text": ch.to_string() }), 1500);
+                    let _ = t.conn.call_t(
+                        "Input.insertText",
+                        serde_json::json!({ "text": ch.to_string() }),
+                        1500,
+                    );
                 }
             }
             KbTarget::None => {}
         }
     }
 
+    pub fn kb_clip_toggle(&mut self) {
+        if self.kb_clip_open {
+            self.kb_clip_open = false;
+            self.dirty = true;
+            return;
+        }
+        if !self.kb_paste_allowed() {
+            self.toast("Dán không khả dụng cho trường mật khẩu/số");
+            self.dirty = true;
+            return;
+        }
+        if browser_ui::kb_clip_total() <= 0 {
+            self.toast("Clipboard trống");
+            self.dirty = true;
+            return;
+        }
+        self.kb_clip_open = true;
+        self.kb_clip_offset = 0;
+        self.dirty = true;
+    }
+
+    pub fn kb_clip_action(&mut self, code: i32) {
+        let rows = browser_ui::kb_clip_rows().max(1) as usize;
+        if code == -1 {
+            self.kb_clip_open = false;
+            self.dirty = true;
+        } else if code == -2 {
+            self.kb_clip_offset = self.kb_clip_offset.saturating_sub(rows);
+            self.dirty = true;
+        } else if code == -3 {
+            let n = browser_ui::kb_clip_total().max(0) as usize;
+            if self.kb_clip_offset + rows < n {
+                self.kb_clip_offset += rows;
+            }
+            self.dirty = true;
+        } else if code >= 0 {
+            if self.kb == KbTarget::Page && !self.kb_paste_allowed() {
+                self.toast("Dán không khả dụng cho trường mật khẩu/số");
+                self.kb_clip_open = false;
+                self.dirty = true;
+                return;
+            }
+            self.kb_clip_select(code as usize);
+        }
+    }
+
+    pub fn kb_clip_select(&mut self, index: usize) {
+        let mut payload = browser_ui::clip_text(index as i32).unwrap_or_default();
+        if payload.is_empty() {
+            if let Some(paths) = browser_ui::clip_paths(index as i32) {
+                payload = paths.lines().next().unwrap_or("").to_string();
+            }
+        }
+        if payload.is_empty() {
+            self.toast("Mục clipboard này không có văn bản");
+            self.kb_clip_open = false;
+            return;
+        }
+        match self.kb {
+            KbTarget::Omnibox => self.url_text.push_str(&payload),
+            KbTarget::Page => {
+                if let Some(t) = self.active_tab() {
+                    let _ = t.conn.call_t(
+                        "Input.insertText",
+                        serde_json::json!({ "text": payload }),
+                        1500,
+                    );
+                }
+            }
+            KbTarget::None => {}
+        }
+        self.kb_clip_open = false;
+        self.dirty = true;
+    }
+
+    pub fn kb_paste_allowed(&self) -> bool {
+        if self.kb != KbTarget::Page { return true; }
+        self.active_tab().and_then(|t| t.conn.call_t(
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": "(()=>{const e=document.activeElement;if(!e)return false;const type=(e.type||'').toLowerCase(),mode=(e.inputMode||'').toLowerCase();return type!=='password'&&type!=='number'&&type!=='tel'&&!['numeric','decimal','tel'].includes(mode)})()",
+                "returnByValue": true
+            }),
+            800,
+        ).ok()).and_then(|v| v.pointer("/result/value").and_then(|x| x.as_bool())).unwrap_or(false)
+    }
+
     pub fn kb_toggle_vi(&mut self) {
         self.kb_vi = !self.kb_vi;
         let _ = fs::write("/opt/state/kb_vi", if self.kb_vi { "1\n" } else { "0\n" });
-        self.toast(if self.kb_vi { "Telex: bật tiếng Việt" } else { "Telex: tắt tiếng Việt" });
+        self.toast(if self.kb_vi {
+            "Telex: bật tiếng Việt"
+        } else {
+            "Telex: tắt tiếng Việt"
+        });
         self.dirty = true;
     }
 
@@ -997,15 +1735,21 @@ impl App {
                         "key": "Backspace", "code": "Backspace",
                         "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8
                     });
-                    let _ = t.conn.call_t("Input.dispatchKeyEvent",
+                    let _ = t.conn.call_t(
+                        "Input.dispatchKeyEvent",
                         serde_json::json!({ "type": "rawKeyDown", "key": "Backspace",
                             "code": "Backspace", "windowsVirtualKeyCode": 8,
-                            "nativeVirtualKeyCode": 8 }), 1200);
+                            "nativeVirtualKeyCode": 8 }),
+                        1200,
+                    );
                     let _ = p;
-                    let _ = t.conn.call_t("Input.dispatchKeyEvent",
+                    let _ = t.conn.call_t(
+                        "Input.dispatchKeyEvent",
                         serde_json::json!({ "type": "keyUp", "key": "Backspace",
                             "code": "Backspace", "windowsVirtualKeyCode": 8,
-                            "nativeVirtualKeyCode": 8 }), 1200);
+                            "nativeVirtualKeyCode": 8 }),
+                        1200,
+                    );
                 }
             }
             KbTarget::None => {}
@@ -1022,14 +1766,20 @@ impl App {
             }
             KbTarget::Page => {
                 if let Some(t) = self.active_tab() {
-                    let _ = t.conn.call_t("Input.dispatchKeyEvent",
+                    let _ = t.conn.call_t(
+                        "Input.dispatchKeyEvent",
                         serde_json::json!({ "type": "keyDown", "key": "Enter",
                             "code": "Enter", "windowsVirtualKeyCode": 13,
-                            "nativeVirtualKeyCode": 13, "text": "\r" }), 1500);
-                    let _ = t.conn.call_t("Input.dispatchKeyEvent",
+                            "nativeVirtualKeyCode": 13, "text": "\r" }),
+                        1500,
+                    );
+                    let _ = t.conn.call_t(
+                        "Input.dispatchKeyEvent",
                         serde_json::json!({ "type": "keyUp", "key": "Enter",
                             "code": "Enter", "windowsVirtualKeyCode": 13,
-                            "nativeVirtualKeyCode": 13 }), 1500);
+                            "nativeVirtualKeyCode": 13 }),
+                        1500,
+                    );
                 }
                 self.kb = KbTarget::None;
             }
@@ -1042,7 +1792,11 @@ impl App {
         let t0 = Instant::now();
         let decoded = browser_ui::decode_jpeg(jpeg);
         let ms = t0.elapsed().as_millis().min(999) as u32;
-        self.dec_ms = if self.dec_ms == 0 { ms } else { (self.dec_ms * 3 + ms) / 4 };
+        self.dec_ms = if self.dec_ms == 0 {
+            ms
+        } else {
+            (self.dec_ms * 3 + ms) / 4
+        };
         if let Some((rgb, fw, fh)) = decoded {
             if let Some(i) = self.tabs.iter().position(|t| t.conn.tab == tab) {
                 // Mobile frames are exactly the emulated viewport; any
@@ -1112,10 +1866,11 @@ impl App {
                 serde_json::json!({ "expression": js, "awaitPromise": true, "returnByValue": true }),
                 4000,
             );
-            let s = match r
-                .ok()
-                .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(|s| s.to_string()))
-            {
+            let s = match r.ok().and_then(|v| {
+                v.pointer("/result/value")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+            }) {
                 Some(s) => s,
                 None => return,
             };
@@ -1147,9 +1902,8 @@ impl App {
             EngEvent::Nav { tab, url } => {
                 if let Some(i) = self.tabs.iter().position(|t| t.conn.tab == tab) {
                     let url = url.replace('\u{0}', "");
-                    let reset_yt_history = self.youtube
-                        && !self.yt_hist_reset
-                        && !url.starts_with("about:");
+                    let reset_yt_history =
+                        self.youtube && !self.yt_hist_reset && !url.starts_with("about:");
                     if url.starts_with("about:") {
                         self.tabs[i].title.clear();
                     }
@@ -1157,23 +1911,24 @@ impl App {
                     if reset_yt_history {
                         self.yt_hist_reset = true;
                         let conn = self.tabs[i].conn.clone();
-                        let _ = conn.call_t(
-                            "Page.resetNavigationHistory",
-                            serde_json::json!({}),
-                            1500,
-                        );
+                        let _ =
+                            conn.call_t("Page.resetNavigationHistory", serde_json::json!({}), 1500);
                     }
                     // A new page starts unzoomed, like Chrome's visual viewport.
                     self.tabs[i].zoom = 1.0;
                     // Navigation always leaves fullscreen behind.
                     self.tabs[i].fullscreen = false;
-                    if i == self.active { self.dirty = true }
+                    if i == self.active {
+                        self.dirty = true
+                    }
                 }
             }
             EngEvent::Loading { tab, on } => {
                 if let Some(i) = self.tabs.iter().position(|t| t.conn.tab == tab) {
                     self.tabs[i].loading = on;
-                    if i == self.active { self.dirty = true }
+                    if i == self.active {
+                        self.dirty = true
+                    }
                 }
             }
             EngEvent::Load { tab } => {
@@ -1189,7 +1944,11 @@ impl App {
                         );
                         let title = r
                             .ok()
-                            .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                            .and_then(|v| {
+                                v.pointer("/result/value")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.to_string())
+                            })
                             .unwrap_or_default();
                         self.tabs[i].title = title.clone();
                         self.store.history_add(&url, &title);
@@ -1197,7 +1956,9 @@ impl App {
                         self.fetch_icon(tab, conn.clone());
                     }
                     self.sync_session();
-                    if i == self.active { self.dirty = true }
+                    if i == self.active {
+                        self.dirty = true
+                    }
                 }
             }
             EngEvent::Closed { tab } => {
@@ -1223,6 +1984,76 @@ impl App {
             EngEvent::Info { msg, .. } => {
                 self.toast(&msg);
             }
+            EngEvent::Download { name, ok } => {
+                if ok {
+                    if !self.dl_known.contains(&name) {
+                        self.dl_known.push(name.clone());
+                    }
+                    let path = format!("{}/{}", self.store.dl_dir.trim_end_matches('/'), name);
+                    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    self.downloads.complete_file(&name, &path, size);
+                    self.toast(&format!("Đã tải hình ảnh: {}", name));
+                } else {
+                    self.toast("Không thể tải hình ảnh");
+                }
+                self.dirty = true;
+            }
+            EngEvent::DownloadBegin {
+                tab,
+                guid,
+                url,
+                filename,
+            } => {
+                self.downloads.begin(tab, &guid, &url, &filename);
+                self.dirty = true;
+            }
+            EngEvent::DownloadProgress {
+                tab: _,
+                guid,
+                total,
+                received,
+                state,
+                path,
+            } => {
+                let prev = self.downloads.find_guid(&guid).map(|d| d.state);
+                let new_state = self.downloads.progress(&guid, total, received, &state);
+                let changed = new_state.is_some() && prev != new_state;
+                if new_state == Some(DownloadState::Completed) {
+                    let name = self
+                        .downloads
+                        .find_guid(&guid)
+                        .map(|d| d.filename.clone())
+                        .unwrap_or_default();
+                    let idx = self.downloads.items().iter().position(|d| d.guid == guid);
+                    let path = if !path.is_empty() {
+                        path
+                    } else {
+                        idx.and_then(|i| self.dl_path_of(i)).unwrap_or_else(|| {
+                            format!("{}/{}", self.store.dl_dir.trim_end_matches('/'), name)
+                        })
+                    };
+                    self.downloads.set_path(&guid, &path);
+                    if !name.is_empty() && !self.dl_known.contains(&name) {
+                        self.dl_known.push(name.clone());
+                    }
+                    if changed && !name.is_empty() {
+                        self.toast(&format!("Đã tải xuống: {}", name));
+                    }
+                    self.dirty = true;
+                } else if new_state == Some(DownloadState::Canceled) {
+                    if changed {
+                        self.toast("Đã huỷ tải xuống");
+                    }
+                    self.dirty = true;
+                } else if new_state == Some(DownloadState::Failed) {
+                    if changed {
+                        self.toast("Tải xuống thất bại");
+                    }
+                    self.dirty = true;
+                } else if new_state.is_some() {
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -1233,7 +2064,11 @@ impl App {
             self.toast("Trang này không thể đánh dấu");
             return;
         }
-        let title = if t.title.is_empty() { url.clone() } else { t.title.clone() };
+        let title = if t.title.is_empty() {
+            url.clone()
+        } else {
+            t.title.clone()
+        };
         if let Some(pos) = self.store.bookmark_find(&url) {
             self.store.bookmarks.remove(pos);
             self.toast("Đã bỏ đánh dấu");
@@ -1277,14 +2112,18 @@ impl App {
 
     pub fn clear_cache(&mut self) {
         if let Some(t) = self.active_tab() {
-            let _ = t.conn.call_t("Network.clearBrowserCache", serde_json::json!({}), 3000);
+            let _ = t
+                .conn
+                .call_t("Network.clearBrowserCache", serde_json::json!({}), 3000);
         }
         self.toast("Đã xoá bộ nhớ đệm");
     }
 
     pub fn clear_cookies(&mut self) {
         if let Some(t) = self.active_tab() {
-            let _ = t.conn.call_t("Network.clearBrowserCookies", serde_json::json!({}), 3000);
+            let _ = t
+                .conn
+                .call_t("Network.clearBrowserCookies", serde_json::json!({}), 3000);
         }
         self.toast("Đã xoá cookie");
     }

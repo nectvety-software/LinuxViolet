@@ -1,5 +1,9 @@
 # Nova Browser (Rust) — trình duyệt hệ thống cho NovaLinux
 
+> Cập nhật gần đây của trình duyệt dự phòng C (menu ngữ cảnh, UI Chrome-like,
+> metadata/favicon, copy/paste) được gom tại
+> [nova-browser-c-updates.md](nova-browser-c-updates.md).
+
 Trạng thái tổng hợp và bằng chứng đo trên thiết bị: xem
 [BROWSER_AUDIT.md](BROWSER_AUDIT.md). Tài liệu này mô tả kiến trúc, cách
 build/deploy và các giới hạn đã biết của `tools/browser-rs`.
@@ -11,7 +15,7 @@ build/deploy và các giới hạn đã biết của `tools/browser-rs`.
 | `tools/browser-rs/` | Workspace Rust của trình duyệt mới (`nova-browser`) |
 | `crates/nova-browser/` | Ứng dụng: chrome, NTP, overlay, bàn phím, vòng lặp sự kiện, debug channel |
 | `crates/browser-engine/` | Quản lý Chromium trong chroot + client CDP (WebSocket tự viết) |
-| `crates/browser-ui/` | Lớp an toàn mỏng trên `nova-ui`: vẽ, text, ảnh, bàn phím ảo, icon vector |
+| `crates/browser-ui/` | Lớp an toàn mỏng trên `nova-ui`: vẽ, text, ảnh, bàn phím ảo, icon Material qua `nv_icon` |
 | `crates/browser-core/` | Store bền vững (settings/session/bookmarks/history/shortcuts), phân giải URL, gợi ý |
 | `native/vui.c` | Shim C nối Rust với `nova-ui.c` / `nova-status.c` của `tools/ui-kit` |
 | `tools/browser/` | Trình duyệt C cũ (WML/QuickJS) — fallback, không bị thay thế |
@@ -52,18 +56,31 @@ bằng `nova-ui`.
   primary `#4285F4`, accent `#7C4DFF`, text `#202124`, secondary `#70757A`,
   border `#E4E7EC`; dark bg `#17191F`, surface `#22252D`), chế độ
   System/Light/Dark.
-- Chrome: status bar, toolbar (Back, omnibox pill, reload/stop, tab counter,
-  menu), tab bar dạng overlay, không dùng icon bitmap — icon vẽ vector.
-- NTP: logo, ô tìm kiếm, **chip chọn engine** (chạm để xoay
-  Google/Bing/DuckDuckGo/Brave, lưu `settings`), quick access, "Truy cập gần
-  đây".
+- **Chrome dưới đáy** (kiểu Vivaldi): status bar trên cùng; thanh điều hướng
+  dưới gồm Back, Forward, Search (nút tròn mở omnibox), tab counter, Menu.
+  Nội dung web chạy từ ngay dưới status bar tới trên thanh này; không còn
+  omnibox/reload trên đầu trang. Nút Back gọi `history.back()`, Forward gọi
+  `history.forward()`, tab counter mở overlay Tabs.
+- **NTP (trang mới):** nền cam gradient, hàng trên (crown, avatar, settings,
+  tab), banner “NOVA WEB”, thanh tìm kiếm có mic/QR, speed dial 7 lối tắt +
+  nút Thêm, thẻ “Lần duyệt web trước”, toggle “Tin tức · Đang ẩn”, thanh dưới
+  Back/Forward/Search/Tabs/Menu. Icon tab góc phải mở Tabs; gear mở Cài đặt;
+  ô tìm kiếm mở omnibox.
+- **Icon:** dùng **Google Material Icons** qua `nv_icon()` /
+  `MaterialIcons.ttf` (`browser_ui::icon`), không vẽ tay vector cho các nút
+  chính.
 - Omnibox: nhận URL hoặc từ khoá; `to_target()` phân giải scheme/domain, nếu
   là từ khoá thì tìm bằng engine đang chọn; gợi ý lấy từ bookmark + history
   (bật/tắt trong Settings), chạm gợi ý để mở.
 - Bàn phím ảo QWERTY + trang số/ký hiệu, Shift, Space, Enter, `del`
   (Backspace); gõ vào omnibox.
-- Menu: Trang chủ, Đánh dấu, Dấu trang, Lịch sử, Cài đặt, **Chế độ máy tính:
-  Bật/Tắt**, Tải lại, Đóng tab.
+- Menu (bottom sheet tối): 4 quick action màu (Lịch sử, Tải xuống, Dấu
+  trang, Xoá dữ liệu), 4 card thao tác (Thẻ mới, Đánh dấu, Trang chủ, Tải
+  lại), toggle **Xem bàn máy tính**, list Đóng thẻ / Giới thiệu, nút Cài đặt
+  cuối sheet.
+- Tabs: lưới 2 cột tối đa 6 thẻ preview, thẻ active viền xanh `#1ED760`, nút
+  tìm kiếm/more trên đầu, nút `+` xanh và `Xong` dưới đáy; chạm thẻ để chuyển,
+  X để đóng.
 - Chế độ web: mặc định là **web di động** (viewport 1080×2100, UA
   `... Android 13; Pixel 7 ... Mobile Safari/537.36`, touch emulation bật,
   input chạm). Chọn "Chế độ máy tính" trong menu để chuyển sang **web máy
@@ -72,13 +89,25 @@ bằng `nova-ui`.
   `settings` (`desktop=0/1`) và áp dụng ngay từ lần điều hướng đầu khi mở app.
 - Mượt mà: screencast JPEG 864×1680 quality 58 (UI phóng lên 1080×2100) thay
   vì stream full-res, giảm băng thông CDP và thời gian decode mỗi frame.
-- Overlay: Tabs (mở/đóng/chuyển/khôi phục phiên), Bookmarks (mở/xoá),
-  History (mở/xoá/xoá tất cả), Downloads (danh sách tệp đã tải + xoá),
-  Settings (engine, theme, gợi ý, xoá lịch sử,
-  cookie, cache, About, Dấu trang), About, Context (menu nhấn giữ).
-- Tải xuống: `Page/Browser.setDownloadBehavior` trỏ về `/opt/state/Downloads`
-  (`/opt/state` được bind vào chroot Chromium). Tệp hoàn tất được phát hiện
-  bằng quét thư mục mỗi giây và hiện toast; danh sách trong menu "Tải xuống".
+- Overlay: Tabs (lưới 6 thẻ), Bookmarks (sheet tối, search, mở/xoá), History
+  (sheet tối, nhóm “Hôm nay”, mở/xoá/xoá lịch sử), Downloads (xem mục dưới),
+  Settings (engine, theme, gợi ý, xoá lịch sử, cookie, cache, About, Dấu
+  trang, vị trí tải xuống), About, Context (menu nhấn giữ).
+- **Download manager** (`crates/browser-download` + `Overlay::Downloads`):
+  - `DownloadManager`/`Download`/`DownloadState` quản lý active/completed/
+    canceled; unit test trong crate.
+  - CDP Page + browser-level: `Page.downloadWillBegin/Progress` và
+    `Browser.downloadWillBegin/Progress` (browser connection bật
+    `eventsEnabled: true`); `Browser.cancelDownload` để huỷ.
+  - Row đang tải có thanh tiến trình + % + kích thước + nút huỷ; row hoàn tất
+    có kích thước, chạm để mở/cài `.qeapp`/`.vqea`, nút xoá file; nút “Xoá khỏi
+    danh sách” chỉ dọn row đã xong.
+  - Thư mục lưu `/opt/state/nova-browser/Downloads` hoặc
+    `/opt/state/Downloads`; `Page/Browser.setDownloadBehavior` trỏ vào
+    `/opt/state` đã bind trong chroot Chromium. File hoàn tất còn được quét
+    thư mục mỗi giây để bù sự kiện (và ảnh tải thủ công).
+  - Chi tiết: [downloads.md](downloads.md). CDP không có pause/resume download
+    nên chỉ hỗ trợ huỷ.
 - Cử chỉ/vòng đời: vuốt trái/phải = chuyển trang, lên/xuống = cuộn (gửi
   `window.scrollBy`), back = lịch sử; nút Home (cử chỉ) ghi
   `/opt/state/after_app`, `sync()`, `ui_release()`, `SIGSTOP`; shell hiện
@@ -162,9 +191,10 @@ key 116            reload                  retry|boot            state
   bằng user namespace — xem mục Blocked trong audit.
 - `--disable-gpu`: chưa có userspace GPU ổn định; compositor chạy CPU
   (SwiftShader cho WebGL).
-- Chưa có UI cho Downloads, PDF viewer, Passwords, Incognito, quyền theo
-  site, Extensions, DevTools/developer mode.
-- Nút Forward chưa có; Back dùng `history.back()`.
+- Chưa có PDF viewer, Passwords, Incognito, quyền theo site, Extensions,
+  DevTools/developer mode; chưa có pause/resume download (CDP không hỗ trợ).
+- Back dùng `history.back()`, Forward dùng `history.forward()`; tab switcher
+  hiển thị tối đa 6 thẻ (chưa có cuộn vô hạn).
 - Chưa đo benchmark hiệu năng (RAM/CPU/FPS) một cách chính thức.
 - Video/DRM/codec chưa được kiểm chứng; bản Chromium Alpine có thể thiếu
   codec độc quyền.
@@ -173,6 +203,15 @@ key 116            reload                  retry|boot            state
 - Trạng thái engine dựa trên CDP; nếu Chromium chết, app báo
   "Chromium đã dừng" và cho `retry` (debug) / nút thử lại ở màn splash khi
   lỗi boot.
+
+## Bản build hiện tại (2026-12-16)
+
+- UI Vivaldi-style + download manager (`browser-download`) + Material Icons
+  đã build vào ảnh `out/boot-novalinux.music-app.img` (SHA-256
+  `0ccaba55d14d9f9ee881dc32a282ce2620b1746b857a677d599af84dac84949f`).
+- Binary `/usr/bin/nova-browser` trong initramfs: SHA-256
+  `3031db97c3fb08b22dcc65b3ee569663f3a4b02cf17407cf532d31d7ee86b765`.
+- Nhật ký theo ABI/SDK: [../CHANGELOG.md](../CHANGELOG.md).
 
 ## Toàn màn hình video (2026-12-15)
 
@@ -197,3 +236,85 @@ key 116            reload                  retry|boot            state
   build bằng login shell (có cargo trong PATH), không cắt pipe, và kiểm
   chứng ramdisk trong boot.img (shadow `$6$`, đủ `nova-calendar`,
   `wpa_supplicant`...) trước khi flash.
+
+## Trình duyệt dự phòng C: nhấn giữ ảnh để tải (2026-12-16)
+
+- `tools/browser/main.c` (binary `nova-browser-c`, dùng khi chưa có bản
+  Rust/Chromium) đã xử lý `NV_EV_LONG` trên vùng ảnh inline: hit-test dùng
+  đúng `img_geom()`/`line_h_at()` như lúc vẽ, nên menu chỉ mở khi ngón tay
+  nằm trên ảnh đã decode thành công (PNG/JPEG/GIF/BMP). Các vùng khác giữ
+  nguyên hành vi cũ.
+- Menu ngữ cảnh một hàng "Tải hình ảnh" mở gần điểm chạm, nằm gọn trong
+  vùng nội dung. Icon tải dùng glyph **Material Icons** từ Google Fonts
+  (`https://fonts.google.com/icons`, Apache-2.0), raster hoá từ
+  `tools/ui-kit/fonts/MaterialIcons-Regular.ttf` bằng
+  `tools/browser/gen_icons.py` → `tools/browser/icons_material.h` (chạy bằng
+  `D:\Program\Python\python.exe`, có Pillow). Chạm ngoài menu hoặc vuốt
+  cuộn/điều hướng đóng menu ngay.
+- Khi chọn tải: ưu tiên copy file ảnh đã cache trong
+  `/opt/state/nova-cache/img/<fnv64(url)>` (hoặc nguồn `file://`); nếu chưa
+  có thì `wget` với proxy VPN (nếu bật). Tên tệp lấy từ đoạn cuối URL,
+  lọc ký tự an toàn, tự thêm đuôi đúng bằng sniff magic byte; nếu trùng
+  thì thêm `-1`, `-2`... Đích là `/opt/state/Downloads` — cùng thư mục
+  với bản Rust, để danh sách "Tải xuống" thấy chung.
+- Preview host: `tools/browser/preview.c` có cảnh `context-image.ppm`
+  (ảnh synthetic + menu) và `context-link.ppm` (menu liên kết) trong bộ ảnh
+  khi chạy harness browser.
+
+### Menu nhấn giữ trên liên kết
+
+- `NV_EV_LONG` trên một dòng có `<a>` (dùng chung `line_at()` với hit-test
+  ảnh) mở menu bốn mục: **Mở trong thẻ mới** (nền), **Mở trong nhóm thẻ
+  mới**, **Mở trong thẻ mới và chuyển đến**, **Mở trong thẻ ẩn danh**.
+  Icon các mục lấy từ bộ Material Icons sinh bởi `gen_icons.py`.
+- `struct tab` có thêm `group` (0 = không nhóm) và `incognito`. Thẻ mở nền
+  (`tab_open_bg()`) chỉ lưu URL, tải khi chuyển tới. Thẻ ẩn danh không ghi
+  vào `/opt/state/nova-history`; danh sách thẻ hiện hậu tố `· Ẩn danh` hoặc
+  `· Nhóm N`. Nhóm được cấp id tăng dần, chưa có giao diện gộp thẻ riêng.
+- `javascript:`, `mailto:` và `tel:` không mở menu liên kết.
+
+## Giao diện trình duyệt C: gọn hơn, đồng bộ Material Icons (2026-12-16)
+
+- `tools/browser/main.c`: thay toàn bộ glyph vẽ tay (`ic_search`, `ic_home`,
+  `ic_tabs`, `ic_chevron`, `ic_lock`, `ic_reload`, `ic_dots`, ...) bằng mask
+  Material Icons sinh từ `gen_icons.py`. `material_icon()` blit theo từng
+  đoạn ngang liên tiếp để giảm số lần ghi framebuffer khi cuộn trang.
+- Chrome toolbar cao 48 dp (thay 56), thanh địa chỉ pill 36 dp bo tròn,
+  host in đậm và phần path mờ đi; icon ẩn danh hiện trong pill, badge số
+  thẻ nằm cạnh icon Tabs. Bottom nav 52 dp, Active pill phía sau icon +
+  nhãn; overflow menu 44 dp/hàng kèm icon. Start page: ô tìm kiếm 44 dp,
+  chips 32 dp, nhịp dọc chặt hơn nhưng vẫn đủ vùng chạm.
+- Không tính năng nào bị bỏ: Home/chips/shortcuts/recent, toolbar
+  back/forward/reload/address/tabs/menu, Bookmarks/History/Tabs, menu 8
+  mục (bookmark, cache, VPN, Exit), gesture, context menu ảnh và liên kết,
+  thẻ nền/nhóm/ẩn danh. Hit-test dùng chung `*_geo()` nên vẫn khớp hình vẽ.
+- Preview host: `home.png`, `page.png`, `menu.png`, `tabs.png`,
+  `history.png`, `page-light.png` và các cảnh context menu đều được render
+  lại từ `tools/browser/preview.c`.
+
+## Metadata trang web và favicon (2026-12-16)
+
+- `browser.h`/`wml.c`: `Doc` lưu `favicon` (`<link rel="icon">`),
+  `description`, `og_title`, `og_image`, `theme_color` (`#RRGGBB`). Bộ parse
+  đọc thuộc tính `<meta name|property content>` và `<link rel href>` bằng
+  `tag_attr()` riêng; các thẻ head không sinh dòng văn bản. Giá trị đầu tiên
+  được ưu tiên, entity HTML được decode.
+- `wml.c` xếp hạng ứng viên kiểu Chrome: bỏ `mask-icon`, ưu tiên
+  `rel=icon`/`shortcut icon`, cộng điểm PNG và `sizes=32x32/48x48`, trừ điểm
+  SVG; `fav_score` reset mỗi lần parse. `Doc` lưu thêm điểm này.
+- `main.c`: cache tối đa 16 favicon trong `/opt/state/nova-cache/favicon`,
+  **khoá theo URL icon** để fallback cũ không che icon mới. Tải bằng wget
+  (có proxy VPN); PNG decode trực tiếp, ICO chọn entry lớn rồi decode payload
+  PNG/DIB. failed URL được nhớ; SVG/data/blob vẫn rơi về glyph Material
+  (`history`/`tabs`) hoặc chữ cái đầu trên nền màu thương hiệu.
+- Trang hiện tại dùng icon từ metadata; shortcut/history/bookmark dùng
+  `scheme://host/favicon.ico`. `struct tab` lưu icon riêng nên thẻ đã tải
+  vẫn hiện đúng favicon khi chuyển thẻ. Favicon được vẽ trong: thanh địa chỉ
+  (sau icon khoá), ô shortcut trang chủ, Recent pages, Bookmarks và Tabs.
+- `og:title` được dùng làm tiêu đề trang/thẻ/lịch sử khi có; `theme-color`
+  pha nhẹ (14%) vào nền toolbar. `description` và `og_image` đã được parse,
+  sẵn để dùng cho card xem trước sau này.
+- Preview host `tools/browser/preview.c` seed cache theo icon URL và dùng
+  trang mẫu có `mask-icon`, SVG, `apple-touch-icon`, PNG 32×32 để kiểm chứng
+  xếp hạng; log in ra `meta: favicon=... og=... desc=... theme=...`. Cảnh
+  `tabs-meta.png` đối chiếu favicon giữa thẻ hiện tại và thanh địa chỉ.

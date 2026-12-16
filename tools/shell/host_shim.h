@@ -22,6 +22,7 @@ struct nv_fb {
 #define NV_EV_DROP        6
 #define NV_EV_SCREENSHOT  7
 #define NV_EV_PINCH       8
+#define NV_EV_KEYUP       9
 
 /* Theme token used by the folder rename/PIN screens (dark panel colour). */
 #define NV_PANEL 0x171C22
@@ -58,6 +59,7 @@ int  nv_volume_muted(void);
 int  nv_volume_dnd(void);
 int  nv_volume_tick(void);
 int  nv_volume_active(void);
+void nv_drain_input(void);
 int  nv_back_strip_width(void);
 int  nv_status_strip_height(void);
 int  nv_read_int(const char *path, int def);
@@ -70,6 +72,7 @@ struct nv_status_info {
 	int cap;
 	int charging;
 	int wifi;
+	int wifi_bars;
 	int bars;
 };
 int  nv_status_height(void);

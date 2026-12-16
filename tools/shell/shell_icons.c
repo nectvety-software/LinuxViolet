@@ -64,6 +64,7 @@ static const struct {
     { "back",      0xE5C4 },   /* arrow_back */
     { "vibration", 0xE62D },   /* vibration */
     { "info",      0xE88E },   /* info */
+    { "clipboard", 0xE14F },   /* content_paste */
 };
 
 uint32_t shell_icon_cp(const char *name)

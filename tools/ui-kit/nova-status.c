@@ -4,6 +4,7 @@
  * the same 24 dp layout, so the strip does not jump when switching apps. */
 #define _DEFAULT_SOURCE 1
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <time.h>

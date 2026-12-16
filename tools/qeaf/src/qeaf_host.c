@@ -9,9 +9,13 @@
 #include <string.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "nova-clipboard.h"
+#include "nova-kb.h"
 #include "nova-ui.h"
 #include "qeaf_host.h"
 #include "font8x8.h"
@@ -23,6 +27,17 @@ static uint32_t g_granted;
 static char g_dir[512];
 static char g_data_dir[600];
 static int g_dirty;
+static int g_ime_ui;
+static int g_ime_open;
+static int g_ime_done;
+static int g_ime_cancelled;
+static int g_ime_kind;
+static unsigned g_ime_id;
+static char g_ime_buf[256];
+static int g_ime_len;
+static int g_kb_page, g_kb_shift, g_kb_vi;
+static int g_kb_clip_open, g_kb_clip_offset;
+static struct kb_telex g_kb_tl;
 
 /* ---------- raw canvas primitives (RGB565) ---------- */
 
@@ -98,7 +113,10 @@ static char *read_whole(const char *path, size_t *len)
     if (f == NULL) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long n = ftell(f);
-    if (n < 0 || n > (1 << 20)) { fclose(f); return NULL; }
+    /* Media assets (a Doom WAD is ~4 MiB) need more than the old 1 MiB
+     * read_file ceiling. Keep a bounded cap so a malformed package cannot
+     * make the host allocate without limit. */
+    if (n < 0 || n > (32 << 20)) { fclose(f); return NULL; }
     rewind(f);
     char *buf = malloc((size_t)n + 1);
     if (buf == NULL) { fclose(f); return NULL; }
@@ -439,6 +457,281 @@ static int QEAF_APP_CALL api_remove_file(const char *path)
     return -1;
 }
 
+/* ---------- ABI v8 shared OS services ---------- */
+
+static int QEAF_APP_CALL api_clip_set_text(const char *utf8)
+{
+    if (utf8 == NULL || utf8[0] == 0) return -1;
+    return nv_clip_add_text(utf8);
+}
+
+static int QEAF_APP_CALL api_clip_set_uri(const char *uri)
+{
+    if (uri == NULL || uri[0] == 0) return -1;
+    return nv_clip_add_uri(uri);
+}
+
+static int QEAF_APP_CALL api_clip_set_file(const char *path)
+{
+    if (path == NULL || path[0] == 0 || !(g_granted & QEAF_PERM_STORAGE_READ))
+        return -1;
+    char real[700];
+    if (path[0] == '/') {
+        if (strlen(path) >= sizeof(real)) return -1;
+        snprintf(real, sizeof(real), "%s", path);
+    } else if (sandbox_path(path, real, sizeof(real)) != 0) {
+        return -1;
+    }
+    struct stat st;
+    if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    return nv_clip_add_file(real);
+}
+
+static int QEAF_APP_CALL api_clip_peek(int want_kind, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0 || want_kind < 0 || want_kind > NV_CLIP_URI)
+        return -1;
+    out[0] = 0;
+    int count = nv_clip_count();
+    for (int i = 0; i < count; i++) {
+        int kind = nv_clip_kind(i);
+        if (kind < NV_CLIP_TEXT || kind > NV_CLIP_URI ||
+            (want_kind != 0 && kind != want_kind))
+            continue;
+        if (kind == NV_CLIP_TEXT || kind == NV_CLIP_URI) {
+            if (nv_clip_text(i, out, cap) < 0) return -1;
+        } else {
+            char paths[4096];
+            if (nv_clip_paths(i, paths, sizeof(paths)) != 0) return -1;
+            char *end = strchr(paths, '\n');
+            if (end != NULL) *end = 0;
+            snprintf(out, cap, "%s", paths);
+        }
+        return kind;
+    }
+    return 0;
+}
+
+static int QEAF_APP_CALL api_clip_count(void)
+{
+    return nv_clip_count();
+}
+
+static void QEAF_APP_CALL api_clip_clear(void)
+{
+    nv_clip_clear();
+}
+
+static void ime_append_char(char c)
+{
+    if (g_ime_len < (int)sizeof(g_ime_buf) - 1) {
+        g_ime_buf[g_ime_len++] = c;
+        g_ime_buf[g_ime_len] = 0;
+    }
+}
+
+static void ime_backspace(void)
+{
+    if (g_ime_len <= 0) return;
+    do {
+        g_ime_len--;
+    } while (g_ime_len > 0 &&
+             ((unsigned char)g_ime_buf[g_ime_len] & 0xC0) == 0x80);
+    g_ime_buf[g_ime_len] = 0;
+}
+
+static void ime_commit(void)
+{
+    kb_telex_end(&g_kb_tl);
+    g_ime_open = 0;
+    g_ime_done = 1;
+    g_kb_clip_open = 0;
+    g_dirty = 1;
+}
+
+void qeaf_host_ime_set_ui(int enabled)
+{
+    g_ime_ui = enabled ? 1 : 0;
+    if (!enabled) {
+        g_ime_open = 0;
+        g_ime_done = 0;
+        g_ime_cancelled = 0;
+        g_kb_clip_open = 0;
+    } else {
+        g_kb_vi = nv_read_int("/opt/state/kb_vi", 0) != 0;
+    }
+}
+
+int qeaf_host_ime_active(void)
+{
+    return g_ime_ui && g_ime_open;
+}
+
+static int QEAF_APP_CALL api_ime_request(qeaf_ime_kind_t kind,
+                                        const char *initial_utf8)
+{
+    if (!g_ime_ui || !(g_granted & QEAF_PERM_INPUT_RECEIVE) ||
+        kind < QEAF_IME_TEXT || kind > QEAF_IME_PASSWORD || g_ime_open)
+        return -1;
+    g_ime_kind = (int)kind;
+    g_ime_done = 0;
+    g_ime_cancelled = 0;
+    size_t len = initial_utf8 ? strlen(initial_utf8) : 0;
+    if (len > sizeof(g_ime_buf) - 1) len = sizeof(g_ime_buf) - 1;
+    memcpy(g_ime_buf, initial_utf8 ? initial_utf8 : "", len);
+    g_ime_buf[len] = 0;
+    g_ime_len = (int)len;
+    g_kb_page = (kind == QEAF_IME_NUMERIC) ? 1 : 0;
+    g_kb_shift = 0;
+    g_kb_clip_open = 0;
+    g_kb_clip_offset = 0;
+    memset(&g_kb_tl, 0, sizeof(g_kb_tl));
+    g_ime_open = 1;
+    g_dirty = 1;
+    if (++g_ime_id == 0) ++g_ime_id;
+    return (int)g_ime_id;
+}
+
+static int QEAF_APP_CALL api_ime_poll(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) return -1;
+    out[0] = 0;
+    if (g_ime_cancelled) {
+        g_ime_cancelled = 0;
+        return -1;
+    }
+    if (!g_ime_done) {
+        if (g_ime_open) return 0;
+        return -1;
+    }
+    snprintf(out, cap, "%s", g_ime_buf);
+    g_ime_done = 0;
+    g_ime_len = 0;
+    g_ime_buf[0] = 0;
+    return 1;
+}
+
+static void QEAF_APP_CALL api_ime_cancel(void)
+{
+    if (g_ime_open) g_ime_cancelled = 1;
+    g_ime_open = 0;
+    g_ime_done = 0;
+    g_kb_clip_open = 0;
+    g_ime_len = 0;
+    g_ime_buf[0] = 0;
+    g_dirty = 1;
+}
+
+static void ime_key_tap(const struct kb_key *k)
+{
+    if (k == NULL) return;
+    switch (k->code) {
+    case K_CHAR: {
+        char ch = k->label[0];
+        if (ch >= 'a' && ch <= 'z' && g_kb_shift) ch = (char)(ch - 32);
+        if (g_ime_kind == QEAF_IME_TEXT && g_kb_vi &&
+            ((ch | 32) >= 'a' && (ch | 32) <= 'z')) {
+            kb_telex_key(&g_kb_tl, g_ime_buf, &g_ime_len,
+                         (int)sizeof(g_ime_buf), ch);
+        } else {
+            kb_telex_end(&g_kb_tl);
+            ime_append_char(ch);
+        }
+        break;
+    }
+    case K_SHIFT:
+        g_kb_shift = !g_kb_shift;
+        break;
+    case K_BACK:
+        if (g_ime_kind == QEAF_IME_TEXT && g_kb_vi && g_kb_tl.active)
+            kb_telex_backspace(&g_kb_tl, g_ime_buf, &g_ime_len,
+                               (int)sizeof(g_ime_buf));
+        else {
+            kb_telex_end(&g_kb_tl);
+            ime_backspace();
+        }
+        break;
+    case K_PAGE:
+        kb_telex_end(&g_kb_tl);
+        g_kb_page = !g_kb_page;
+        break;
+    case K_LANG:
+        kb_telex_end(&g_kb_tl);
+        if (g_ime_kind == QEAF_IME_TEXT) {
+            g_kb_vi = !g_kb_vi;
+            FILE *f = fopen("/opt/state/kb_vi", "w");
+            if (f) {
+                fprintf(f, "%d\n", g_kb_vi);
+                fclose(f);
+            }
+        }
+        break;
+    case K_SPACE:
+        kb_telex_end(&g_kb_tl);
+        ime_append_char(' ');
+        break;
+    case K_ENTER:
+        ime_commit();
+        break;
+    default:
+        break;
+    }
+    g_dirty = 1;
+}
+
+int qeaf_host_ime_touch(int x, int y)
+{
+    if (!qeaf_host_ime_active()) return 0;
+    struct kb_geo g;
+    kb_layout(g_kb_page, 0, 1, &g);
+    if (y < g.y) return 0;
+    if (g_kb_clip_open) {
+        int rows = kb_clip_rows(&g);
+        int r = kb_clip_tap(&g, g_kb_clip_offset, x, y);
+        if (r >= 0) {
+            char payload[4096];
+            if (kb_clip_payload(r, payload, sizeof(payload)) == 0) {
+                kb_telex_end(&g_kb_tl);
+                for (const char *p = payload; *p; p++) {
+                    if (g_ime_len < (int)sizeof(g_ime_buf) - 1)
+                        g_ime_buf[g_ime_len++] = *p;
+                }
+                g_ime_buf[g_ime_len] = 0;
+            }
+            g_kb_clip_open = 0;
+        } else if (r == KB_CLIP_PREV) {
+            g_kb_clip_offset = g_kb_clip_offset > rows
+                ? g_kb_clip_offset - rows : 0;
+        } else if (r == KB_CLIP_NEXT) {
+            if (g_kb_clip_offset + rows < kb_clip_total())
+                g_kb_clip_offset += rows;
+        } else if (r == KB_CLIP_CLOSE) {
+            g_kb_clip_open = 0;
+        }
+        g_dirty = 1;
+        return 1;
+    }
+    int tool = kb_tool_hit(&g, x, y);
+    if (tool >= 0) {
+        if (tool == 5 && g_ime_kind == QEAF_IME_TEXT) {
+            g_kb_clip_open = 1;
+            g_kb_clip_offset = 0;
+        }
+        g_dirty = 1;
+        return 1;
+    }
+    ime_key_tap(kb_hit(&g, g_kb_page, x, y));
+    return 1;
+}
+
+static int QEAF_APP_CALL api_font_scale_percent(void)
+{
+    int percent = nv_read_int("/opt/state/font_scale", 100);
+    if (percent < 85) percent = 85;
+    if (percent > 150) percent = 150;
+    return percent;
+}
+
 static int QEAF_APP_CALL api_draw_text_weighted(int x, int y, const char *utf8,
                                                 uint32_t weight)
 {
@@ -530,6 +823,38 @@ static const qeaf_app_api_v7 g_api_v7 = {
     api_now_ms,
 };
 
+static const qeaf_app_api_v8 g_api_v8 = {
+    sizeof(qeaf_app_api_v8),
+    VQEAF_APP_API_V8_VERSION,
+    api_log_utf8,
+    api_draw_text,
+    api_request_permission,
+    api_read_file,
+    api_free,
+    api_blit_pixels,
+    api_read_file_part,
+    api_draw_text_weighted,
+    api_layout_split_weighted,
+    api_measure_text,
+    api_draw_text_ex,
+    api_fill_rounded_rect,
+    api_draw_elevation,
+    api_write_file,
+    api_list_dir,
+    api_remove_file,
+    api_now_ms,
+    api_clip_set_text,
+    api_clip_set_uri,
+    api_clip_set_file,
+    api_clip_peek,
+    api_clip_count,
+    api_clip_clear,
+    api_ime_request,
+    api_ime_poll,
+    api_ime_cancel,
+    api_font_scale_percent,
+};
+
 const qeaf_app_api_v6 *qeaf_host_api_v6(void)
 {
     return &g_api_v6;
@@ -538,6 +863,11 @@ const qeaf_app_api_v6 *qeaf_host_api_v6(void)
 const qeaf_app_api_v7 *qeaf_host_api_v7(void)
 {
     return &g_api_v7;
+}
+
+const qeaf_app_api_v8 *qeaf_host_api_v8(void)
+{
+    return &g_api_v8;
 }
 
 /* ---------- presentation ---------- */
@@ -608,6 +938,20 @@ void qeaf_host_present(void)
     struct nv_status_info si;
     nv_status_collect(&si);
     nv_status_bar(&si, NV_TEXT, NV_DIM);
+
+    if (qeaf_host_ime_active()) {
+        struct kb_geo g;
+        kb_layout(g_kb_page, 0, 1, &g);
+        if (g_kb_clip_open) {
+            kb_clip_draw(&g, g_kb_clip_offset);
+        } else {
+            nv_fill(0, g.y, fb->w, g.h, NV_BG);
+            kb_draw_toolbar(&g, NULL);
+            kb_draw(&g, g_kb_page, g_kb_shift,
+                    g_ime_kind == QEAF_IME_TEXT ? g_kb_vi : 0, NULL);
+        }
+        nv_fill(0, g.y, fb->w, 2, NV_PANEL2);
+    }
 
     nv_present();
 }

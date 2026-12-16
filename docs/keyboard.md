@@ -11,7 +11,8 @@ và bộ gõ; không màn hình/app nào tự vẽ bàn phím riêng.
 | Layout phím (`kb_rows`: trang 0 chữ, trang 1 số/ký tự), hình học (`kb_layout`, `kb_key_box`, `kb_hit`), Telex tiếng Việt (`kb_telex_*`) | `tools/ui-kit/nova-kb.{c,h}` |
 | Vẽ cho app dùng nova-ui (launcher, browser C, browser-rs qua `vui`) | `kb_draw()` / `kb_draw_toolbar()` |
 | Vẽ cho shell VQE (Wi-Fi, thư mục đổi tên/PIN) | `vq_kb_draw_geo()` trong `tools/shell-vq/screens_chrome.c` — vẽ bằng node VQE theo đúng hình học `kb_key_box`; thư mục không gắn tap-node mà dùng handler toàn cục `kb_hit()` trong `nova-shell-vq.c`, Wi-Fi gắn tap-node theo (row, idx) |
-| Xin nhập văn bản từ app Linux native | Unix socket `/run/nova-ime.sock`: gửi `TEXT\n`, nhận `OK <text>\n` hoặc `CANCEL\n` (launcher cũ phục vụ; xem prompt QEAF bên dưới) |
+| Overlay bàn phím cho ứng dụng QEAF | `tools/qeaf/src/qeaf_host.c` (`qeaf_host_present` vẽ `kb_draw_toolbar`/`kb_draw` hoặc `kb_clip_draw`; `qeaf_host_ime_touch` xử lý chạm) + `qeaf-run.c` |
+| Xin nhập văn bản từ app QEAF (ABI v8) | `qeaf_ime_request/poll/cancel` trong `framework/application_api/qeaf_os_services.h` của VQEAFEngine |
 
 Trước đây Wi-Fi trong shell VQE có bảng phím riêng (`wk_abc`/`wk_num`) và
 thư mục dùng `kb_draw()` vẽ thẳng lên DRM — cách vẽ sau bị lớp VQE ghi đè
@@ -61,8 +62,10 @@ Canonical prompt nằm ở VQEAFEngine: `docs/KEYBOARD_PROMPT.md`. Tóm tắt:
 
 ## Giới hạn đã biết
 
-- Socket IME hiện do launcher cũ phục vụ; shell VQE chưa phục vụ socket
-  này (khi app QEAF chạy foreground, shell bị dừng nên runtime QEAF phải
-  là nơi mở bàn phím — đúng thiết kế trong prompt).
+- Ứng dụng QEAF chạy foreground nhận bàn phím qua overlay cục bộ của
+  `qeaf-run` (`qeaf_host.c`: `qeaf_ime_request/poll/cancel` dùng đúng
+  `nova-kb`, có nút Clipboard cho TEXT). Shell VQE không phục vụ socket
+  `/run/nova-ime.sock`; các app cũ gọi socket đó tự degrade, app mới dùng
+  API ABI v8 `qeaf_ime_*` trong `qeaf_os_services.h`.
 - Bàn phím không có hàng gợi ý từ/emoji dùng được trên shell VQE: phím
   emoji/globe bị bỏ qua ở các màn nhập liệu của shell.
