@@ -248,6 +248,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-clipboard.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
 
 # local AI runtime: aarch64 static llama-server built from
@@ -296,7 +297,8 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
     /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c -lm
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
+    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-clipboard.c -lm
 
 # Rust browser (tools/browser-rs) is the default nova-browser. It renders
 # through the Chromium chroot on /opt/chromeroot; nova-browser-c stays as a
@@ -330,6 +332,7 @@ for app in files gallery music calendar weather; do
         /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
         /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
         /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
+        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-clipboard.c \
         /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
 done
 
