@@ -1,5 +1,11 @@
 # Bluetooth WCN3990 trên violet (SM6150)
 
+> **Đính chính 2026-12-16:** kiểm tra `sm6150.dtsi` cho thấy node BT **đã có**
+> `qca,bt-vdd-core/pa/ldo-supply` (pm6150l_l1/l2/l10); phần **thiếu là GPIO
+> reset/enable**. Nhánh CAF 4.14 `btqca.c` không có code WCN3990 (chỉ ROME) →
+> cần backport từ mainline `hci_qca`/`btqca`. Chi tiết:
+> `DEVICE_TREE_AUDIT.md` và `DRIVER_PORTING_GUIDE.md`.
+
 ## 1. Kiến trúc phần cứng
 
 WCN3990 là module combo **Wi-Fi 5 (802.11ac 2x2) + Bluetooth 5.0** dùng trên

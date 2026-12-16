@@ -64,6 +64,24 @@ Ghi chú quan trọng: `crbtfw21.tlv` (225.404 B) có cùng hash với
 `apbtfw11.tlv` (225.404 B) trong dump — cần xác minh đây là file đúng cho
 WCN3990 trước khi kết luận.
 
+## Cập nhật 2026-12-16
+
+- **TAS2563**: `tas2563_uCDSP.bin` trong repo, 28.871 B, SHA-256
+  `84e067e42f59ecc98a6c371de9dfa1daea541a135d88dabd0175a15afebb8550`
+  (`rootfs-overlay/lib/firmware/`). Driver `SND_SOC_TAS2563` nạp khi probe.
+- **WCN3990 Bluetooth**: trên máy `/lib/firmware/qca/` có `crbtfw21.tlv`,
+  `crnv21.bin` (hash ở §4). Chưa có bằng chứng driver nạp thành công; file
+  `crbtfw21.tlv` trùng hash với `apbtfw11.tlv` trong dump nên phải xác minh
+  đây đúng là firmware BT trước khi kết luận.
+- **WLAN**: `wlanmdsp.mbn`, `bdwlan.*`, `WCNSS_qcom_cfg.ini` có trên máy và
+  Wi-Fi nối được; nguồn là dump stock của chính thiết bị.
+- **ADSP/Modem**: hai nguồn `adsp.mdt` khác hash (stock-firmware vs phân vùng
+  `/modem`). Cần chọn một nguồn chuẩn rồi ghi hash vào build manifest.
+- **Giấy phép**: toàn bộ blob Qualcomm là tài sản độc quyền, không có giấy
+  phép tái phân phối rõ ràng trong repo. Chỉ dùng cho thiết bị cá nhân sở hữu;
+  không đưa blob vào bản phát hành công khai khi chưa kiểm tra quyền.
+  Nguồn và license từng nhóm: `FIRMWARE_SOURCE_INDEX.md`.
+
 ## 5. Quy trình thêm firmware mới
 
 1. Xác định nguồn (dump OTA, phân vùng máy) và ghi đường dẫn.

@@ -7,9 +7,18 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 |---|---|
 | [PROJECT_AUDIT.md](PROJECT_AUDIT.md) | Milestone 0: kiểm kê toàn repo, trạng thái từng thành phần, bằng chứng runtime, blocker |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Kiến trúc as-is/to-be, ánh xạ thành phần, quyết định và khoảng trống |
+| [HARDWARE_AUDIT.md](HARDWARE_AUDIT.md) | Kiểm toán phần cứng đầy đủ 2026-12-16: mức bằng chứng E1–E8, bảng toàn subsystem, khoảng trống, việc cần máy thật |
 | [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md) | Bảng tương thích phần cứng với bằng chứng và hạn chế |
+| [KERNEL_DRIVER_MATRIX.md](KERNEL_DRIVER_MATRIX.md) | Ma trận từng driver: CONFIG trong `.config` thật, built-in, có bind runtime hay không, trạng thái |
+| [DEVICE_TREE_AUDIT.md](DEVICE_TREE_AUDIT.md) | Cây include DTS violet, node đã có, khoảng trống (BT GPIO, sensor, GNSS…), đề xuất sửa DT |
 | [DRIVER_STATUS.md](DRIVER_STATUS.md) | Trạng thái driver/subsystem, config, firmware và blocker |
 | [FIRMWARE_INVENTORY.md](FIRMWARE_INVENTORY.md) | Kho firmware, nguồn, SHA-256, phụ thuộc và trạng thái |
+| [FIRMWARE_SOURCE_INDEX.md](FIRMWARE_SOURCE_INDEX.md) | Nguồn driver/firmware đã xác minh trên Internet: repo, tổ chức, nhánh, SHA (hoặc UNKNOWN), license, khả năng port |
+| [DRIVER_PORTING_GUIDE.md](DRIVER_PORTING_GUIDE.md) | Cách port từng driver còn thiếu (BT, audio, sensors, camera, modem/GNSS) + cổng kiểm tra tương thích |
+| [HARDWARE_DIAGNOSTICS.md](HARDWARE_DIAGNOSTICS.md) | Bộ script chỉ-đọc `tools/diagnostics/`: cách chạy trên máy/WSL, quy tắc an toàn, đọc kết quả |
+| [HARDWARE_TEST_PLAN.md](HARDWARE_TEST_PLAN.md) | Kế hoạch test thủ công theo subsystem, tiêu chí pass, mẫu báo cáo |
+| [clipboard.md](clipboard.md) | Clipboard hệ thống nhiều mục, định dạng lưu, API `nv_clip_*`, điểm nối UI, cỡ chữ hệ thống |
+| [keyboard.md](keyboard.md) | Một bàn phím hệ thống cho toàn OS: nguồn sự thật, quy ước, prompt QEAF không tự vẽ bàn phím |
 | [BUILD_SYSTEM.md](BUILD_SYSTEM.md) | Quy trình build, artifact/hash, khoảng trống và CLI `nova` đề xuất |
 | [SECURITY_DESIGN.md](SECURITY_DESIGN.md) | Hiện trạng bảo mật và thiết kế đích (quyền, sandbox, chữ ký, OTA) |
 | [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | Lộ trình 7 milestone, điều kiện nghiệm thu và thứ tự công việc |

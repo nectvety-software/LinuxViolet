@@ -90,6 +90,36 @@ Nguyên tắc API:
 | `btattach`, BlueZ/BlueALSA | `nova-bluetoothd` | Giữ BlueZ làm backend giai đoạn đầu |
 | `flash-image` (recovery) | Nova Recovery/OTA | Giữ công cụ đã có xác minh SHA-256 |
 
+## 3.1 Device Layer (dịch vụ phần cứng) — hiện có và còn thiếu
+
+Chuỗi bắt buộc cho mọi phần cứng:
+
+```
+Hardware → Kernel driver → Firmware → Linux subsystem
+        → native userspace service → nova-hw / HAL → QEAF runtime / System UI
+```
+
+Không tầng nào được phụ thuộc bắt buộc vào Android framework/HAL/userspace.
+Trạng thái từng thành phần (đối chiếu `HARDWARE_AUDIT.md` 2026-12-16):
+
+| Thành phần đề xuất | Hiện tại | Trạng thái | Ghi chú |
+|---|---|---|---|
+| `nova-hw` | `tools/hw/nova-hw.c` | CÓ | CLI đọc/ghi sysfs: display, cpu, gpu, battery, thermal, usb, sleep, sensor, radio, storage |
+| `nova-device` | chưa có | THIẾU | Có thể gộp vào `nova-hw status` trước khi tách daemon |
+| `nova-driver` | chưa có | THIẾU | Driver built-in trong kernel; chưa cần quản lý động |
+| `nova-firmware` | init symlink firmware | THIẾU | Cần inventory + hash + nguồn |
+| `nova-power` | `init`, `nova-hw sleep`, menu nguồn | MỘT PHẦN | Suspend mới có, chưa test |
+| `nova-audio` | `audio-route`, `audio-probe`, `bluealsad` | MỘT PHẦN | Tai nghe chạy; loa/mic chưa |
+| `nova-camera` | `nova-camera` (UVC), `camctl` | MỘT PHẦN | Chưa có capture service nội bộ |
+| `nova-network` | `wifi-up.sh`, `wifi-join`, `wpa_supplicant` | MỘT PHẦN | Wi-Fi chạy; IPA offload lỗi |
+| `nova-bluetooth` | `btattach`, `bluetoothd`, `bluealsad` | MỘT PHẦN | Controller BLOCKED |
+| `nova-sensors` | chưa có | THIẾU | Chưa có driver cảm biến bind |
+| `nova-telephony` | `tools/telephony/qmi_uim_probe.c` | MỘT PHẦN | Chưa có ModemManager/oFono |
+| `nova-diagnostics` | `tools/diagnostics/` (mới) | CÓ (script) | Audit read-only |
+
+Nguyên tắc: không tạo hai daemon quản lý cùng một phần cứng. Khi một script
+hiện có (ví dụ `wifi-up.sh`) đủ ổn định, bọc nó trong service thay vì viết lại.
+
 ## 4. Quyết định kiến trúc
 
 1. **Không thay kernel ngay.** Kernel 4.14 vendor + DTB OTA là nền đã chạy

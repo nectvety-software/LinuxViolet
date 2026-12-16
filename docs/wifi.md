@@ -1,5 +1,10 @@
 # Wi-Fi trên NovaLinux (violet)
 
+> **Cập nhật 2026-12-16:** wlan0 nối WPA2 + DHCP được. Hai lỗi runtime còn mở:
+> IPA WDI offload `ipa_wdi_reg_intf failed ret=-14` khi nối lại (lưu lượng vẫn
+> qua đường phần mềm) và WCSS bring-up chập chờn (có lần không thấy WLFW service
+> 69). Chi tiết trong `HARDWARE_AUDIT.md` và `DRIVER_PORTING_GUIDE.md` §8.
+
 Tài liệu này mô tả **cách tính năng Wi-Fi hoạt động** trong NovaLinux trên
 Redmi Note 7 Pro (SM6150 / Snapdragon 675): từ chuỗi khởi động trong
 initramfs, giao thức WLFW trên QRTR, driver `icnss`/`qcacld`, tới

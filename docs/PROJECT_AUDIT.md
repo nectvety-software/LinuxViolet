@@ -1,5 +1,14 @@
 # PROJECT AUDIT — NovaLinux (violet)
 
+> **Cập nhật 2026-12-16:** đã kiểm toán lại phần cứng bằng kernel tree thật,
+> `.config` đầy đủ, Device Tree violet và runtime qua SSH. Báo cáo mới:
+> `HARDWARE_AUDIT.md` (tổng), `KERNEL_DRIVER_MATRIX.md`, `DEVICE_TREE_AUDIT.md`,
+> `HARDWARE_DIAGNOSTICS.md`, `DRIVER_PORTING_GUIDE.md`,
+> `FIRMWARE_SOURCE_INDEX.md`, `HARDWARE_TEST_PLAN.md`. Các thay đổi đáng chú ý
+> so với bản dưới: audio tai nghe đã hoạt động (soundcard có), MTP được xác
+> minh tốc độ/hash, Wi-Fi có lỗi IPA offload, BT thiếu GPIO reset (regulator
+> đã có), cảm ứng là NVT, panel NT36672A Shenchao.
+
 Ngày audit: 2026-12-10. Phạm vi: toàn bộ repository `LinuxViolet` và trạng thái
 đo được trên thiết bị thật đang chạy bản build gần nhất.
 

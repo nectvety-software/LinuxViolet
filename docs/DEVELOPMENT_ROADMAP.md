@@ -141,6 +141,117 @@ không app nào chạy root ngoài hệ thống.
 Acceptance: đạt checklist master plan; camera/SIM/modem/GNSS ghi rõ trạng
 thái, không tuyên bố hỗ trợ nếu chưa test.
 
+## Hardware roadmap (audit 2026-12-16)
+
+Chi tiết trạng thái: `HARDWARE_AUDIT.md`; cách port từng driver:
+`DRIVER_PORTING_GUIDE.md`; test: `HARDWARE_TEST_PLAN.md`. Độ phức tạp:
+S < 1 ngày, M 1–3 ngày, L 1–2 tuần, XL > 2 tuần (ước lượng kỹ thuật, cần đo lại).
+
+### H0 — Hardware audit (HOÀN THÀNH 2026-12-16)
+
+- Mục tiêu: kiểm kê toàn bộ phần cứng, đối chiếu source/.config/DT/runtime.
+- Deliverable: 7 tài liệu audit + `tools/diagnostics/`.
+- Nghiệm thu: mỗi mục có mức bằng chứng E1–E8, không mục nào VERIFIED chỉ vì có node.
+- Độ phức tạp: M (đã xong).
+
+### H1 — Kernel & Device Tree hygiene
+
+- Mục tiêu: cấu hình kernel tái lập được và DT chính xác trước khi đụng driver.
+- Công việc: đưa `.config` đầy đủ + hash vào build manifest; kiểm `CONFIG_NFC`
+  vs `NFC_NQ`; thêm GPIO reset/enable BT; thêm node watchdog/IR nếu có;
+  rà các `=m` thừa; giữ `sleep_disabled` có kiểm soát.
+- File: `build/build_kernel.sh`, `kernel/novalinux.config`, DTS
+  (`violet-sm6150*.dtsi` trong kernel tree ngoài repo).
+- Dependency: có boot image dự phòng + recovery.
+- Rủi ro: DT sai làm mất touch/display; luôn giữ `boot-novalinux.prev.img`.
+- Nguồn: LineageOS kernel sm6150 (lineage-24.0), mainline `talos.dtsi`.
+- Kiểm thử: `tools/diagnostics/audit-kernel.sh`; boot + touch + display + Wi-Fi.
+- Nghiệm thu: kernel build lại tái lập; DT boot được; không hồi quy.
+- Độ phức tạp: M.
+
+### H2 — Wi-Fi & Bluetooth
+
+- Mục tiêu: Wi-Fi ổn định mọi lần boot; BT có controller.
+- Công việc: (a) thu log serial khi WCSS không lên, xử lý WLFW svc 69;
+  (b) sửa IPA WDI partial header alloc; (c) BT: port `btqca`/`hci_qca`
+  WCN3990 từ mainline vào 4.14, thêm GPIO reset, xác minh firmware TLV;
+  (d) BlueZ A2DP/HID sau khi có controller.
+- File: `rootfs-overlay/usr/bin/wifi-up.sh`, `kernel/qca-bt-init-speed.patch`,
+  `tools/bt/*`, DTS BT node.
+- Dependency: H1.
+- Rủi ro: modem restart có thể reboot máy; BT sai GPIO có thể reset nhầm.
+- Nguồn: LineageOS sm6150 kernel; mainline `drivers/bluetooth/btqca.c`,
+  `hci_qca.c`; firmware `qca/crbtfw21.tlv`, `qca/crnv21.bin`.
+- Kiểm thử: reboot 3 lần + DHCP; `bluetoothctl show`, scan, A2DP tone, HID.
+- Nghiệm thu: Wi-Fi có IP ≤2 phút cả 3 lần; BT controller có BD_ADDR; A2DP phát.
+- Độ phức tạp: L (BT), M (Wi-Fi polish).
+
+### H3 — GPU & Display
+
+- Mục tiêu: tăng tốc GPU thật hoặc chốt quyết định CPU; display PM ổn.
+- Công việc: đánh giá Mesa freedreno A612 + kgsl trên 4.14 (khả năng chỉ
+  mainline msm); thử `libGLESv2`/DRI driver; đo FPS/CPU trước-sau; display
+  suspend/resume, brightness, rotation.
+- File: `build/make_rootfs.sh` (package GLES), `tools/ui-kit/nova-ui.c`.
+- Dependency: H1; có phép đo.
+- Rủi ro: Mesa cần kernel ABI mới; nếu không khả thi, giữ CPU và ghi quyết định.
+- Nguồn: Mesa freedreno (A612 thuộc a6xx_gen1_low), mainline drm/msm A612
+  series; LineageOS kgsl.
+- Kiểm thử: `eglinfo`/`glmark` nếu có; FPS UI.
+- Nghiệm thu: có số đo; không hồi quy UI.
+- Độ phức tạp: L–XL.
+
+### H4 — Audio & Camera
+
+- Mục tiêu: loa ngoài + mic hoạt động; camera capture thật (nếu khả thi).
+- Công việc: nối TAS2563 vào machine driver/dai-link; test mic; ACDB cal;
+  camera `camctl capture` qua serial (rủi ro treo); nếu ổn, viết app capture.
+- File: DTS audio, `rootfs-overlay/usr/bin/audio-route`, `tools/camera/*`.
+- Dependency: H1, H2 (một phần).
+- Rủi ro: camera capture có thể treo kernel; thử khi có serial.
+- Nguồn: mainline `sound/soc/codecs/wcd937x.c`, `tas2781`; CAMSS SM6150
+  (mainline raw RDI only); LineageOS techpack/audio.
+- Kiểm thử: tone loa, ghi âm mic, tai nghe không hồi quy; RAW10 frame hợp lệ.
+- Nghiệm thu: loa nghe được; mic ghi được; camera capture (hoặc quyết định
+  “không hỗ trợ” có bằng chứng).
+- Độ phức tạp: L (audio), XL (camera).
+
+### H5 — Sensors & Power
+
+- Mục tiêu: cảm biến cơ bản, pin/suspend đáng tin.
+- Công việc: xác định IC cảm biến (LSM6DS3C/STK3X3X khả dĩ), viết/adapt IIO
+  driver hoặc dùng SSC; daemon cảm biến; sửa QG (OCV, `ocv-timer-expiry-min`);
+  test suspend/resume + đo dòng idle.
+- File: kernel IIO driver, DTS, `tools/hw/nova-hw.c`, `rootfs-overlay/init`.
+- Dependency: H1.
+- Rủi ro: IC không đúng → cần teardown/log; suspend có thể không wake.
+- Nguồn: `st_lsm6dsx`, `stk3310`, pmOS SSC notes, LineageOS sensor blobs.
+- Kiểm thử: đọc mẫu accel/light, xoay màn hình; suspend 10 phút rồi wake.
+- Nghiệm thu: ít nhất accel + light đọc được; suspend/wake 3/3; mức dòng đo được.
+- Độ phức tạp: L.
+
+### H6 — Modem & Telephony
+
+- Mục tiêu: SIM nhận, SMS, data; voice nếu khả thi.
+- Công việc: đóng gói `libqmi`/`ModemManager ≥1.18` (hoặc oFono), rmnet data,
+  giải mã card status, APN, kiểm tra QMI LOC cho GNSS.
+- File: rootfs packages, `/etc/ModemManager`, `tools/telephony/*`.
+- Dependency: H2 (modem/QRTR), H4 (voice cần audio).
+- Rủi ro: modem crash có thể reboot; không có VoLTE trên Linux dễ dàng.
+- Nguồn: ModemManager NEWS 1.18 (voice QMI), libqmi, pmOS qrtr init scripts.
+- Kiểm thử: `mmcli -m 0`, `--signal`, SMS gửi/nhận, `curl` qua LTE, cuộc gọi.
+- Nghiệm thu: SIM nhận; SMS; data. Voice: ghi rõ đạt/không + lý do.
+- Độ phức tạp: L–XL.
+
+### H7 — Hardware integration & long-term validation
+
+- Mục tiêu: ổn định dài hạn và tài liệu hoá.
+- Công việc: soak reboot, pin idle 24 h, reconnect Wi-Fi, MTP copy lớn, thermal
+  throttling, memory leak, recovery/rollback; cập nhật `HARDWARE_TEST_PLAN.md`.
+- Dependency: H1–H6.
+- Nghiệm thu: checklist `HARDWARE_TEST_PLAN.md` đạt; mọi mục UNKNOWN được nêu.
+- Độ phức tạp: M.
+
 ## Thứ tự công việc đề xuất ngay sau audit
 
 1. `nova` CLI wrapper + build manifest hash (rủi ro thấp, tăng tái lập).

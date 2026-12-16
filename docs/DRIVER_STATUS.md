@@ -100,6 +100,63 @@ Bluetooth, đèn pin, xoay, giao diện, khóa, trợ lý, nguồn; Settings có
 âm lượng, chế độ CPU (cân bằng/tiết kiệm/hiệu năng), rung, ngủ sâu; phím
 POWER tắt/mở màn hình, phím VOLUME chỉnh âm lượng.
 
+## Cập nhật 2026-12-16 (đối chiếu kernel tree + runtime)
+
+- **Touch**: driver bind là NVT (`CONFIG_TOUCHSCREEN_NVT_F7B`,
+  `NVTCapacitiveTouchScreen` trên event1), không phải FT8719 dù
+  `CONFIG_TOUCHSCREEN_FTS_F7B=y` và DTS include cả hai.
+- **Display**: panel runtime là NT36672A Shenchao (cmdline
+  `dsi_nt36672a_shenchao_vid_display`); DTS có nhiều panel biến thể.
+- **Audio**: `/proc/asound/cards` có card 0 `sm6150idpsndcar`; route tai nghe
+  WCD937x đã phát được (PCM RUNNING). Loa TAS2563 probe OK nhưng chưa nối vào
+  card; mic chưa đo.
+- **Bluetooth**: DT base `sm6150.dtsi` đã có `qca,bt-vdd-core/pa/ldo-supply`
+  (pm6150l_l1/l2/l10); thiếu **GPIO reset/enable**. Mã WCN3990 TLV/baud của
+  mainline `btqca` không có trong nhánh CAF 4.14 (xác minh: LineageOS
+  android_kernel_xiaomi_sm6150, `drivers/bluetooth/btqca.c` không có chuỗi
+  WCN3990).
+- **Wi-Fi**: wlan0 hoạt động; dmesg có `ipa_wdi_reg_intf failed ret=-14`
+  (IPA offload) khi nối lại. WCSS có lúc không lên (cần serial log).
+- **MTP**: đã đo thật ~35–40 MB/s, hash hai chiều khớp; `GetStorageInfo` 64-bit
+  low-word-first (Windows hiển thị ~98 GB trống/106 GB).
+- **Camera nội bộ**: node `cam-req-mgr`, `cam-isp`, sensor/actuator/flash/
+  eeprom đủ; capture chưa chạy (xem `docs/camera.md`).
+- **GPU**: rootfs không có DRI driver/ICD Vulkan; kgsl hoạt động nhưng UI CPU.
+- **Fingerprint**: DT khai báo FPC + Goodix, cmdline `fpsensor=fpc`;
+  `/sys/bus/platform/drivers/fpc1020` tồn tại nhưng **không có**
+  `/dev/fpc1020` hay `/dev/goodix_fp`; không HAL/userspace.
+- **Sensors**: chỉ 2 IIO VADC; SSC driver có nhưng không có cảm biến bind.
+- **GNSS**: `# CONFIG_GNSS is not set`.
+- **Pin/suspend**: gauge kẹt 2% khi sạc. Suspend thực tế **thất bại 10 lần**
+  (`/sys/power/suspend_stats`: `fail=10`, `last_failed_dev=a600000.ssusb`,
+  `last_failed_errno=-16`). Nguyên nhân: mã unbind UDC ghi 0 byte nên không
+  có tác dụng; đã sửa trong `nova-shell-vq.c` (ghi `"\n"`, kiểm tra UDC rỗng
+  trước khi ghi `mem`, rebind sau resume) — cần flash và test lại. Đọc
+  `/sys/power/wakeup_count` có thể block; script diagnostics dùng timeout.
+
+Báo cáo đầy đủ: `HARDWARE_AUDIT.md`.
+
+### Tiến độ driver so với audit 2026-12-10
+
+| Subsystem | 2026-12-10 | 2026-12-16 | Thay đổi chính |
+|---|---|---|---|
+| Display / Touch | VERIFIED | VERIFIED | Làm rõ panel **NT36672A Shenchao**, touch bind **NVT** (FT8719 không dùng) |
+| Audio | BLOCKED | PARTIAL | Soundcard `sm6150idpsndcar` đã đăng ký; tai nghe WCD937x phát được; loa TAS2563/mic còn mở |
+| USB MTP | IMPLEMENTED | VERIFIED | Windows nhận; ~35–40 MB/s; hash hai chiều khớp; storage size hiển thị đúng |
+| Wi-Fi | VERIFIED | VERIFIED (có lỗi) | Kết nối WPA2 + DHCP; phát hiện IPA WDI `ret=-14` và WCSS chập chờn |
+| Idle drain | ~1.12–1.19 A | ~0.27–0.38 A | Sửa btattach quay vô hạn + llama-server luôn bật |
+| Suspend / Power | PARTIAL | PARTIAL | `fail=10`, `a600000.ssusb` −16; tìm ra unbind UDC ghi 0 byte, đã sửa (chưa flash) |
+| Power menu | chưa có | VERIFIED (preview) | 5 mục đủ nhãn; sửa lỗi nền nút vẽ đè chữ |
+| Bluetooth | BLOCKED | BLOCKED | Thu hẹp nguyên nhân: cần `btqca` WCN3990 từ mainline + GPIO reset/enable |
+| Camera nội bộ | BLOCKED | PARTIAL | Đủ node Spectra/sensor/actuator/flash/eeprom; capture chưa chạy |
+| Camera UVC | IMPLEMENTED | IMPLEMENTED | Chưa có webcam để test |
+| Sensors | MISSING | MISSING | Chỉ VADC; chưa có driver cảm biến bind |
+| Modem / SIM | PARTIAL | PARTIAL | UIM GET_CARD_STATUS result=0; chưa có telephony userspace |
+| GNSS | MISSING | MISSING | `CONFIG_GNSS` không bật; modem có QMI LOC tiềm năng |
+| Fingerprint | MISSING | PARTIAL | Driver FPC trong kernel, không node/HAL |
+| GPU userspace | BLOCKED | PARTIAL | kgsl chạy; rootfs không có DRI/ICD → UI CPU |
+| eMMC / USB gadget | VERIFIED | VERIFIED | Không đổi |
+
 ## 3. Quy tắc cập nhật driver
 
 1. Không sửa kernel nếu chưa có log `dmesg` trước/sau.

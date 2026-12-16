@@ -1,5 +1,9 @@
 # Âm thanh trên violet (SM6150)
 
+> **Cập nhật 2026-12-16:** soundcard `sm6150idpsndcar` hiện **đã đăng ký**;
+> route tai nghe WCD937x phát được (PCM RUNNING). Loa TAS2563 vẫn chưa nối vào
+> card và mic chưa được đo. Trạng thái chuẩn: `HARDWARE_AUDIT.md`.
+
 ## 1. Kiến trúc
 
 - **ADSP (LPASS)**: PIL nạp `adsp.mdt` + `adsp.b00..b27` từ `/lib/firmware`

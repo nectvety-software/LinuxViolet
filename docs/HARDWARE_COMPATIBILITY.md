@@ -42,6 +42,28 @@ Bảng dưới chỉ dùng trạng thái có bằng chứng. Các mục ghi "the
 | Flashlight | VERIFIED | `/sys/class/leds/led:torch_0|1/brightness` (0–900) và `led:flash_0|1` (0–1500); nova-hw `torch`, Control Center | Chưa đồng bộ nhiệt độ LED |
 | GNSS/cell定位 | MISSING | — | — |
 
+## Cập nhật audit 2026-12-16
+
+Bảng trên giữ nguyên làm lịch sử (audit 2026-12-10). Các dòng đã đổi sau khi
+đối chiếu kernel tree, `.config` đầy đủ và runtime hôm nay (chi tiết + bằng
+chứng trong `HARDWARE_AUDIT.md`, `KERNEL_DRIVER_MATRIX.md`):
+
+| Phần cứng | Trạng thái mới | Ghi chú |
+|---|---|---|
+| Touchscreen | VERIFIED | Driver bind thực tế là **NVT** (`NVTCapacitiveTouchScreen`, event1); FT8719 driver có build nhưng không dùng |
+| Display | VERIFIED | Panel đang dùng: **NT36672A Shenchao** (cmdline `dsi_nt36672a_shenchao_vid_display`) |
+| Audio nội bộ | PARTIAL | Soundcard `sm6150idpsndcar` **đã đăng ký**; tai nghe phát được (PCM RUNNING); loa TAS2563 và mic chưa |
+| Wi-Fi | VERIFIED (có lỗi runtime) | wlan0 WPA2 + DHCP hoạt động; IPA WDI offload báo `ret=-14` khi nối lại; WCSS bring-up có lúc thất bại |
+| Bluetooth | BLOCKED | DT có 3 regulator; thiếu **GPIO reset/enable**; 4.14 CAF thiếu mã WCN3990 của mainline `btqca` |
+| MTP | VERIFIED | Windows nhận thiết bị; ~35–40 MB/s; hash khớp hai chiều |
+| Suspend/Resume | PARTIAL | Runtime `fail=10 success=0`, `last_failed_dev=a600000.ssusb` errno −16. Root cause: unbind UDC ghi 0 byte (no-op); đã sửa ghi `"\n"` + kiểm tra UDC rỗng (chưa flash) |
+| Fingerprint | PARTIAL | Phần cứng FPC1020 (cmdline `fpsensor=fpc`), driver kernel có, thiếu HAL/userspace |
+| Sensors | MISSING | Chỉ VADC PMIC; IC khả dĩ LSM6DS3C + STK3X3X (theo LineageOS device info), chưa có driver Linux bind |
+| GNSS | MISSING | Kernel không bật `CONFIG_GNSS`; modem GNSS có thể mở qua QMI LOC nếu có userspace |
+| NFC | UNSUPPORTED/UNKNOWN | `CONFIG_NFC` không bật, không node; chưa có bằng chứng phần cứng |
+| Camera nội bộ | PARTIAL | Node Spectra + sensor/actuator/flash/eeprom tồn tại; capture chưa chạy, `nova-camera` mới UVC |
+| GPU userspace | MISSING | Rootfs OS không có DRI/ICD; `libEGL/GLES/vulkan` chỉ có trong chroot trình duyệt |
+
 ## 1. Quy trình kiểm chứng phần cứng
 
 Mỗi mục khi muốn nâng lên VERIFIED phải có:
