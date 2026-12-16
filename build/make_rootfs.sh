@@ -266,7 +266,7 @@ install -m 0755 /mnt/d/os-system/LinuxViolet/rootfs-overlay/usr/bin/qeaf-install
 # MTP responder (USB file transfer over FunctionFS)
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/mtp-responder" \
-    /mnt/d/os-system/LinuxViolet/tools/mtp/mtp-responder.c
+    /mnt/d/os-system/LinuxViolet/tools/mtp/mtp-responder.c -lpthread
 
 # Bluetooth HCI attach helper
 aarch64-linux-gnu-gcc-12 -static -Os -s \

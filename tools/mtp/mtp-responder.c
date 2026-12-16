@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,11 +35,26 @@ static void mlog(const char *fmt, ...)
 	fflush(stderr);
 }
 
+/* mlog with a monotonic seconds prefix, for transfer timing */
+static void mlog_ts(const char *fmt, ...)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	fprintf(stderr, "[%ld.%03ld] ",
+		(long)ts.tv_sec, (long)(ts.tv_nsec / 1000000));
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+	fflush(stderr);
+}
+
 #define STORAGE_ID 0x00010001u
 #define ROOT_HANDLE 1u
 #define MAX_OBJ 512
 #define BULK 512          /* HS bulk max packet */
-#define CHUNK 16384
+#define CHUNK 262144
 
 /* ---------------- MTP constants ---------------- */
 
@@ -107,24 +123,73 @@ static FILE *test_in, *test_out;
 static int use_ffs;
 static int ffs_ep0 = -1, ffs_out = -1, ffs_in = -1, ffs_evt = -1;
 
-static uint8_t rxbuf[16384];
+static uint8_t rxbuf[262144];
 static int rxlen, rxpos;
+
+/* Wait until an endpoint is ready for the given operation.
+ * Returns 1 ready, 0 timeout, -1 error. A hung FunctionFS write must
+ * never wedge the responder forever: callers log and the session
+ * resets instead of stalling the host transfer indefinitely. */
+static int ep_wait(int fd, int for_write)
+{
+	fd_set rf, wf;
+	struct timeval tv;
+	FD_ZERO(for_write ? &wf : &rf);
+	if (for_write)
+		FD_SET(fd, &wf);
+	else
+		FD_SET(fd, &rf);
+	tv.tv_sec = 10;
+	tv.tv_usec = 0;
+	int r = select(fd + 1, for_write ? NULL : &rf, for_write ? &wf : NULL,
+		       NULL, &tv);
+	if (r > 0)
+		return 1;
+	if (r == 0)
+		return 0;
+	return -1;
+}
 
 static int io_read(void *buf, int n)
 {
 	if (use_ffs) {
 		/* FunctionFS delivers one USB packet per read: bytes past the
 		 * requested count in that packet would be lost, so always read
-		 * whole packets into a buffer and serve from it. */
+		 * whole packets into a buffer and serve from it. A zero-length
+		 * packet is a normal transfer terminator (ZLP / short-packet
+		 * end of a data phase), NOT an error: keep waiting for the
+		 * next packet instead of reporting EOF. Treating it as EOF
+		 * used to tear down the whole session right after a
+		 * completed SendObject data phase. */
 		uint8_t *p = buf;
 		int done = 0;
 		while (done < n) {
 			if (rxpos >= rxlen) {
-				int r = (int)read(ffs_out, rxbuf, sizeof(rxbuf));
-				if (r <= 0)
-					return done ? done : -1;
-				rxlen = r;
-				rxpos = 0;
+				int guard = 0;
+				for (;;) {
+					if (ep_wait(ffs_out, 0) <= 0) {
+						mlog("io_read: ep1 not readable (timeout/err)");
+						return done ? done : -1;
+					}
+					int r = (int)read(ffs_out, rxbuf, sizeof(rxbuf));
+					if (r < 0) {
+						if (errno == EINTR)
+							continue;
+						mlog("io_read: read=%d errno=%d", r, errno);
+						return done ? done : -1;
+					}
+					if (r == 0) {
+						/* ZLP: end-of-transfer marker, not EOF. */
+						if (++guard > 1000) {
+							mlog("io_read: too many zero-length packets");
+							return -1;
+						}
+						continue;
+					}
+					rxlen = r;
+					rxpos = 0;
+					break;
+				}
 			}
 			int take = rxlen - rxpos;
 			if (take > n - done)
@@ -138,18 +203,144 @@ static int io_read(void *buf, int n)
 	return (int)fread(buf, 1, n, test_in);
 }
 
+static int io_write(const void *buf, int n);
+
+/* ---------------- IN writer thread ----------------
+ * FunctionFS IN writes block until the host accepts the transfer.
+ * On this kernel (4.14 + DWC3) a write issued at the wrong moment
+ * killed above can stall indefinitely: the host meanwhile waits for
+ * us to drain its OUT data phase (SendObject), we wait for it to
+ * accept our IN response — classic two-way deadlock that presented
+ * as multi-minute "slow" transfers. Fix: all IN traffic goes through
+ * a queue drained by a dedicated thread; the main thread only ever
+ * reads OUT and enqueues, so it can always make progress. Ordering
+ * is preserved (single consumer, FIFO). */
+
+#define WRQ_CAP 64
+struct wrq_item {
+	uint8_t *buf;
+	int len;
+	int seq;
+};
+static struct wrq_item wrq[WRQ_CAP];
+static int wrq_head, wrq_tail, wrq_count;
+static pthread_mutex_t wrq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wrq_not_empty = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t wrq_not_full = PTHREAD_COND_INITIALIZER;
+static volatile int wrq_stop;
+static pthread_t wrq_thread;
+static int wrq_started;
+static int wrq_seq_next = 1;
+
+static void *wrq_worker(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		struct wrq_item it;
+		pthread_mutex_lock(&wrq_lock);
+		while (wrq_count == 0 && !wrq_stop)
+			pthread_cond_wait(&wrq_not_empty, &wrq_lock);
+		if (wrq_stop && wrq_count == 0) {
+			pthread_mutex_unlock(&wrq_lock);
+			break;
+		}
+		it = wrq[wrq_head];
+		wrq_head = (wrq_head + 1) % WRQ_CAP;
+		wrq_count--;
+		pthread_cond_signal(&wrq_not_full);
+		pthread_mutex_unlock(&wrq_lock);
+
+		/* write the whole item, retrying transient errors */
+		int done = 0;
+		int tries = 0;
+		while (done < it.len && tries < 50) {
+			int r = (int)write(ffs_in, it.buf + done,
+					   (size_t)(it.len - done));
+			if (r < 0) {
+				if (errno == EINTR)
+					continue;
+				mlog("wrq: write=%d errno=%d seq=%d",
+				     r, errno, it.seq);
+				usleep(10000);
+				tries++;
+				continue;
+			}
+			if (r == 0) {
+				usleep(1000);
+				tries++;
+				continue;
+			}
+			done += r;
+		}
+		free(it.buf);
+	}
+	return NULL;
+}
+
+static int wrq_push(const void *buf, int n)
+{
+	if (!wrq_started)
+		return io_write(buf, n);
+	uint8_t *copy = malloc((size_t)n ? (size_t)n : 1);
+	if (!copy)
+		return -1;
+	memcpy(copy, buf, (size_t)n);
+	pthread_mutex_lock(&wrq_lock);
+	while (wrq_count == WRQ_CAP && !wrq_stop)
+		pthread_cond_wait(&wrq_not_full, &wrq_lock);
+	if (wrq_stop) {
+		pthread_mutex_unlock(&wrq_lock);
+		free(copy);
+		return -1;
+	}
+	wrq[wrq_tail].buf = copy;
+	wrq[wrq_tail].len = n;
+	wrq[wrq_tail].seq = wrq_seq_next++;
+	wrq_tail = (wrq_tail + 1) % WRQ_CAP;
+	wrq_count++;
+	pthread_cond_signal(&wrq_not_empty);
+	pthread_mutex_unlock(&wrq_lock);
+	return 0;
+}
+
+static int wrq_start(void)
+{
+	if (wrq_started)
+		return 0;
+	wrq_stop = 0;
+	if (pthread_create(&wrq_thread, NULL, wrq_worker, NULL) != 0)
+		return -1;
+	wrq_started = 1;
+	return 0;
+}
+
+static void wrq_shutdown(void)
+{
+	if (!wrq_started)
+		return;
+	pthread_mutex_lock(&wrq_lock);
+	wrq_stop = 1;
+	pthread_cond_broadcast(&wrq_not_empty);
+	pthread_cond_broadcast(&wrq_not_full);
+	pthread_mutex_unlock(&wrq_lock);
+	pthread_cancel(wrq_thread);
+	pthread_join(wrq_thread, NULL);
+	wrq_started = 0;
+	/* free leftovers */
+	pthread_mutex_lock(&wrq_lock);
+	while (wrq_count > 0) {
+		free(wrq[wrq_head].buf);
+		wrq_head = (wrq_head + 1) % WRQ_CAP;
+		wrq_count--;
+	}
+	wrq_head = wrq_tail = 0;
+	pthread_mutex_unlock(&wrq_lock);
+}
+
 static int io_write(const void *buf, int n)
 {
 	if (use_ffs) {
-		const uint8_t *p = buf;
-		int done = 0;
-		while (done < n) {
-			int r = (int)write(ffs_in, p + done, n - done);
-			if (r <= 0)
-				return -1;
-			done += r;
-		}
-		return 0;
+		return wrq_push(buf, n);
 	}
 	int ok = fwrite(buf, 1, n, test_out) == (size_t)n ? 0 : -1;
 	fflush(test_out);   /* unbuffered stream: the reader waits on every container */
@@ -424,10 +615,10 @@ static int storage_info(uint8_t *p)
 	put16(p + o, 2); o += 2;         /* removable RAM */
 	put16(p + o, 2); o += 2;         /* generic hierarchical */
 	put16(p + o, 0); o += 2;         /* read-write */
+	put32(p + o, (uint32_t)cap); o += 4;              /* low word first (Windows MTP 1.0 parser) */
 	put32(p + o, (uint32_t)(cap >> 32)); o += 4;
-	put32(p + o, (uint32_t)cap); o += 4;
-	put32(p + o, (uint32_t)(fre >> 32)); o += 4;
 	put32(p + o, (uint32_t)fre); o += 4;
+	put32(p + o, (uint32_t)(fre >> 32)); o += 4;
 	put32(p + o, 0xFFFFFFFF); o += 4;
 	o += put_str(p + o, "Bộ nhớ trong");
 	o += put_str(p + o, "NovaLinux");
@@ -468,6 +659,7 @@ static int object_info(uint8_t *p, uint32_t handle, struct stat *st, const char 
 
 static void stream_file(FILE *f, uint32_t len, uint32_t total, uint16_t code, uint32_t tid)
 {
+	setvbuf(f, NULL, _IOFBF, 262144);
 	data_header(total, code, tid);
 	static uint8_t buf[CHUNK];
 	uint32_t left = len;
@@ -574,26 +766,40 @@ static void op_send_object_info(uint32_t storage, uint32_t parent, uint32_t tid,
 	respond(RC_OK, tid, rp, 3);
 }
 
-static void op_send_object(uint32_t handle, uint32_t tid, uint32_t len)
+/* Data phase of SendObject. The OK response has ALREADY been sent by
+ * the dispatcher (see OP_SEND_OBJECT): per the MTP spec the response
+ * accepts the handle and precedes the data container, and the Windows
+ * WUDF driver waits for that response before sending any data.
+ * Answering only after the data (the old flow) deadlocks against
+ * Windows until its ~60 s operation timeout — which presented to
+ * users as an extremely slow/hung transfer. */
+static void op_send_object_data(uint32_t len)
 {
-	if (!pending_ok || handle != pending_handle) {
-		respond(RC_INVALID_HANDLE, tid, NULL, 0);
-		return;
-	}
 	FILE *f = fopen(pending_path, "wb");
-	if (!f) { respond(RC_ACCESS_DENIED, tid, NULL, 0); return; }
 	static uint8_t buf[CHUNK];
 	uint32_t left = len;
+	if (!f) {
+		/* Response already sent; drain the data phase to stay in
+		 * sync with the host stream. */
+		while (left) {
+			int want = left > sizeof(buf) ? (int)sizeof(buf) : (int)left;
+			int r = io_read(buf, want);
+			if (r <= 0) break;
+			left -= (uint32_t)r;
+		}
+		pending_ok = 0;
+		return;
+	}
+	setvbuf(f, NULL, _IOFBF, 262144);
 	while (left) {
 		int want = left > sizeof(buf) ? (int)sizeof(buf) : (int)left;
 		int r = io_read(buf, want);
 		if (r <= 0) break;
-		fwrite(buf, 1, r, f);
-		left -= r;
+		fwrite(buf, 1, (size_t)r, f);
+		left -= (uint32_t)r;
 	}
 	fclose(f);
 	pending_ok = 0;
-	respond(RC_OK, tid, NULL, 0);
 }
 
 static void op_delete(uint32_t handle, uint32_t tid)
@@ -741,12 +947,26 @@ static int dispatch(uint16_t op, uint32_t tid, const uint32_t *p, int np)
 		}
 		return 0;
 	case OP_SEND_OBJECT:
-		if (np < 1) { respond(RC_INVALID_PARAM, tid, NULL, 0); return 0; }
 		{
-			uint8_t h[12];
-			if (read_exact(h, 12) != 0) return -1;
-			uint32_t len = get32(h) - 12;
-			op_send_object(p[0], tid, len);
+			/* Windows' WUDF driver sends SendObject with NO handle
+			 * parameter (len == 12): the handle was already returned
+			 * by SendObjectInfo and the driver expects the responder
+			 * to use that pending handle. Accept both forms. */
+			uint32_t handle = np >= 1 ? p[0] : pending_handle;
+			if (!pending_ok || handle != pending_handle) {
+				respond(RC_INVALID_HANDLE, tid, NULL, 0);
+				return 0;
+			}
+			/* Response BEFORE the data phase (see op_send_object_data). */
+			respond(RC_OK, tid, NULL, 0);
+			{
+				uint8_t h[12];
+				if (read_exact(h, 12) != 0) return -1;
+				if (get32(h) < 12) return -1;
+				mlog_ts("sendobj: data header len=%u", get32(h) - 12);
+				op_send_object_data(get32(h) - 12);
+				mlog_ts("sendobj: data phase done");
+			}
 		}
 		return 0;
 	case OP_RESET_DEVICE:
@@ -888,6 +1108,7 @@ static void handle_setup(const uint8_t *s)
 
 static void ffs_close_eps(void)
 {
+	wrq_shutdown();
 	if (ffs_out >= 0) close(ffs_out);
 	if (ffs_in >= 0) close(ffs_in);
 	if (ffs_evt >= 0) close(ffs_evt);
@@ -949,6 +1170,8 @@ static int ffs_run(const char *dir)
 						ffs_close_eps();
 					} else {
 						use_ffs = 1;
+						if (wrq_start() != 0)
+							mlog("mtp: writer thread failed, IN writes stay synchronous");
 						mlog("mtp: enabled");
 					}
 				} else if (type == FFS_DISABLE || type == FFS_UNBIND) {
@@ -960,9 +1183,17 @@ static int ffs_run(const char *dir)
 			}
 		}
 		if (nf == 2 && (pf[1].revents & (POLLIN | POLLERR | POLLHUP))) {
-			if (mtp_step() != 0) {
-				mlog("mtp: bulk stopped");
+			if (pf[1].revents & (POLLERR | POLLHUP)) {
+				mlog("mtp: bulk endpoint gone (events=%04x)",
+				     pf[1].revents);
 				ffs_close_eps();
+			} else if (mtp_step() != 0) {
+				/* Transient read failure (e.g. a ZLP burst or a
+				 * raced packet boundary) must not tear the
+				 * session down: log and keep serving. The
+				 * host will either send the next command or
+				 * close the session itself. */
+				mlog("mtp: step error, keeping session");
 			}
 		}
 	}

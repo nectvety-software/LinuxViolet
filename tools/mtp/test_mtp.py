@@ -164,15 +164,31 @@ def main():
         n = struct.unpack("<I", d[3][:4])[0]
         check(n == 1, "subfolder lists its child")
 
-        # upload
+        # upload: SendObject is command -> response -> data container
+        # (the response accepts the handle BEFORE the data phase;
+        # answering after the data deadlocks against real drivers)
         payload = b"uploaded via mtp\n"
         r = s.xfer(SEND_OBJECT_INFO, STORAGE, 1, data=object_info("up.txt", len(payload)),
                    ncont=1)[0]
         up_handle = struct.unpack("<III", r[3])[2]
         check(r[1] == 0x2001, "SendObjectInfo OK")
-        check(s.xfer(SEND_OBJECT, up_handle, data=payload, ncont=1)[0][1] == 0x2001,
-              "SendObject OK")
+        tid = s.send(SEND_OBJECT, up_handle)
+        r = s.recv()
+        check(r[1] == 0x2001, "SendObject response precedes data")
+        s.wf.write(s._container(CT_DATA, SEND_OBJECT, tid, b"", payload))
+        s.xfer(GET_STORAGE_IDS, ncont=2)  # flush: responder is sequential
         check((root / "up.txt").read_bytes() == payload, "uploaded file matches")
+
+        # Windows WUDF sends SendObject with no handle parameter
+        r = s.xfer(SEND_OBJECT_INFO, STORAGE, 1, data=object_info("up2.txt", len(payload)),
+                   ncont=1)[0]
+        check(r[1] == 0x2001, "second SendObjectInfo OK")
+        tid = s.send(SEND_OBJECT)
+        r = s.recv()
+        check(r[1] == 0x2001, "SendObject without handle param accepted")
+        s.wf.write(s._container(CT_DATA, SEND_OBJECT, tid, b"", payload))
+        s.xfer(GET_STORAGE_IDS, ncont=2)  # flush: responder is sequential
+        check((root / "up2.txt").read_bytes() == payload, "second upload matches")
 
         # PC-supplied names must stay inside the shared tree
         r = s.xfer(SEND_OBJECT_INFO, STORAGE, 1,

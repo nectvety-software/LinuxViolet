@@ -100,10 +100,22 @@ cat /opt/state/usb_mode; cat /tmp/usb-mode.log
 
 ## 6. Hạn chế đã biết
 
-- **MTP chưa test chuyển chế độ trên máy**: ảnh boot đã nạp ngày
-  2026-12-11 (sha256 `3eecadd7…`, recovery đọc lại `VERIFIED`), nhưng MTP
-  mới kiểm bằng test host (pipe mode); chưa đo truyền file thật, chưa xác
-  nhận teardown/rebuild configfs nhiều lần.
+- **Tốc độ copy PC → máy (đo 2026-12-16)**: pha dữ liệu của
+  SendObject đạt ~35–40 MB/s (64 MB trong ~1.7 s theo đồng hồ đơn
+  điệu của responder, hash khớp). Ba lỗi đã sửa để đạt được mức này:
+  (1) SendObject phải trả response OK **trước** pha dữ liệu (Windows
+  WUDF chờ response mới gửi dữ liệu; làm ngược lại deadlock tới
+  timeout ~60 s/op và trông như “chậm”); (2) Windows gửi SendObject
+  không kèm tham số handle — phải dùng handle pending từ
+  SendObjectInfo; (3) ghi IN chạy trên thread riêng có hàng đợi để
+  luồng chính luôn đọc được OUT, và packet rỗng (ZLP) kết thúc pha
+  dữ liệu không còn bị coi là lỗi đóng phiên.
+- `GetStorageInfo` ghi hai trường 64-bit **low-word trước** (parser
+  của Windows 10/11 MTP 1.0 đọc theo thứ tự đó; ghi high trước làm
+  Explorer hiện “7.20 EB free of 26 bytes”).
+- Shell COM của Windows cache `Size` của file MTP rất lâu (có thể báo
+  0 dù file đã đủ trên thiết bị); tốc độ nên đo bằng timestamp của
+  thiết bị hoặc hash, không dựa vào `FolderItem.Size`.
 - Phát hiện cắm cáp dựa trên `power_supply`; **sạc bằng củ sạc (không có
   data)** cũng có thể mở sheet vì không phân biệt được nguồn sạc và PC.
 - Ở chế độ MTP không có ACM console/RNDIS; muốn SSH phải đổi lại tether.
