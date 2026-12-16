@@ -1435,9 +1435,12 @@ static void power_button(vqe_node_t *root, int x, int y, int w, int h,
     vqe_color_t ink = danger ? C(0xFFFFFF) : P->ink;
     vqe_node_t *btn = vq_nd(root);
     vq_box(btn, x, y, w, h);
-    vq_fill(btn, x, y, w, h, bgc, 255, SDP(16));
+    /* background fill is a sibling at the same absolute rect (vq_fill
+     * positions by absolute coords), the label is a child centred in
+     * the button's own box. */
+    vq_fill(root, x, y, w, h, bgc, 255, SDP(16));
     vqe_node_t *l = vq_lab(btn, label, SDP(16), ink, VQE_TEXT_CENTER);
-    if(l) vq_text_in(l, x, y + SDP(2), w, h - SDP(6), VQE_TEXT_CENTER);
+    if(l) vq_text_in(l, 0, 0, w, h, VQE_TEXT_CENTER);
     vqe_node_set_tap(btn, fn, NULL);
 }
 
