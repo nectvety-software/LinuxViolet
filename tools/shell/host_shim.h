@@ -23,6 +23,7 @@ struct nv_fb {
 #define NV_EV_SCREENSHOT  7
 #define NV_EV_PINCH       8
 #define NV_EV_KEYUP       9
+#define NV_EV_DOWN        10
 
 /* Theme token used by the folder rename/PIN screens (dark panel colour). */
 #define NV_PANEL 0x171C22
@@ -37,7 +38,9 @@ enum {
     NV_GESTURE_PAGE_PREV,
     NV_GESTURE_SCROLL_UP,
     NV_GESTURE_SCROLL_DOWN,
-    NV_GESTURE_APP_SWITCH
+    NV_GESTURE_APP_SWITCH,
+    NV_GESTURE_APP_PREV,
+    NV_GESTURE_APP_NEXT
 };
 
 int  nv_ui_init(void);
@@ -49,16 +52,31 @@ int  nv_poll(int *x, int *y);
 int  nv_wait(int ms);
 int  nv_gesture_kind(void);
 void nv_capture_region(int x, int y, int w, int h);
+void nv_capture_long_press(int on);
+void nv_capture_down_event(int on);
 void nv_drag_origin(int *x, int *y);
 void nv_drag_velocity(int *x, int *y);
 int  nv_gesture_strip_height(void);
+#include "../ui-kit/nova-volume.h"
 int  nv_volume_level(void);
+int  nv_volume_ring_level(void);
 int  nv_volume_call_level(void);
 int  nv_volume_alarm_level(void);
+int  nv_volume_stream_level(int stream);
 int  nv_volume_muted(void);
 int  nv_volume_dnd(void);
 int  nv_volume_tick(void);
 int  nv_volume_active(void);
+int  nv_volume_holding(void);
+int  nv_volume_selected_stream(void);
+int  nv_volume_route_stream(void);
+int  nv_volume_set_stream(int stream, int level);
+int  nv_volume_set_stream_ex(int stream, int level, int flags);
+int  nv_volume_select_stream(int stream);
+void nv_volume_set_override(int stream);
+void nv_volume_set_active(int stream, int active);
+int  nv_volume_stream_active(int stream);
+int  nv_volume_step(int delta);
 void nv_drain_input(void);
 int  nv_back_strip_width(void);
 int  nv_status_strip_height(void);
@@ -68,15 +86,6 @@ void nv_set_rotation(int deg);
 int  nv_rotation(void);
 
 /* shared status strip (nova-status.c) */
-struct nv_status_info {
-	int cap;
-	int charging;
-	int wifi;
-	int wifi_bars;
-	int bars;
-};
-int  nv_status_height(void);
-void nv_status_collect(struct nv_status_info *si);
-int  nv_batt_capacity(void);
+#include "../ui-kit/nova-status.h"
 
 #endif

@@ -1,5 +1,7 @@
 # Bộ nhớ tạm hệ thống (clipboard dùng chung)
 
+> Thành phần này được đóng gói thành `.vqe` `org.novalinux.clipboard` (0.1.0); xem [`os-libraries.md`](os-libraries.md).
+
 NovaLinux có **một** clipboard cho toàn hệ điều hành. Mọi app (Files,
 trình duyệt C/Rust, editor, launcher) đọc/ghi cùng một kho, nên copy ở app
 này dán được ở app kia, và lịch sử được giữ qua khởi động lại máy.

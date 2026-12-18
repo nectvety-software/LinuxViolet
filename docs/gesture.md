@@ -1,5 +1,7 @@
 # NovaGesture Core - hướng dẫn kỹ thuật
 
+> Thành phần này được đóng gói thành `.vqe` `org.novalinux.gesture` (0.1.0); xem [`os-libraries.md`](os-libraries.md).
+
 Thư viện nhận diện cử chỉ điều hướng native của LinuxViolet (milestone
 **LinuxViolet Gesture Navigation Engine v1.0**), nằm trong
 `tools/ui-kit/nova-gesture.{h,c}` và được `nova-ui` gọi qua `nv_poll()`.
@@ -69,3 +71,30 @@ xoay màn hình cập nhật vùng cạnh, đa ngón huỷ, tắt từng tính n
 
 Trên máy: `tools/vtouch.c` (/dev/uinput) gửi chạm thật, kiểm tra qua
 `/opt/state/debug/state.txt` và khung hình.
+
+
+## ## Home Indicator bottom arbitration (2026-12-18)
+
+The bottom gesture zone (57 dp) is now owned by `org.novalinux.home-indicator`
+through `nv_hi_gesture_t`:
+
+- Quick upward swipe past 87 dp -> `NG_HOME`.
+- Upward swipe past 87 dp then stationary 350 ms -> `NG_RECENTS` (live via
+  `ng_peek`/`nv_hi_peek`).
+- Horizontal swipe along the bar > 36 dp -> `NG_PREV_APP` (right) or
+  `NG_NEXT_APP` (left); apps hand off via `/opt/state/after_app` `prev`/`next`
+  and the shell resumes the neighbouring recent app.
+- Touch slop 10 dp locks the axis; touches outside the bottom inset are never
+  claimed; `gesture.conf` `commit_px`/`hold_ms` still override the defaults.
+
+`nova-ui` exposes these as `NV_GESTURE_APP_PREV/NEXT` and draws the pill in
+`nv_present()`. Tests: `test_home_indicator` (`HOME_INDICATOR_TEST_PASS`) and
+`test_gesture` (added horizontal bar cases).
+
+## Home Screen icon drag (2026-12-18)
+
+Long-press on a Home icon then hold/move streams `NV_EV_LONG` + `NV_EV_DRAG` +
+`NV_EV_DROP` to the shell. While a drag is active the shell ignores page-swipe
+gestures and uses a 28 dp edge zone (16–40 dp) with 450 ms dwell to flip pages
+or create a new page at the last page; `shell debug drag x y` / `drop x y` can
+replay the sequence. See `docs/ui.md` §15.21 and `CHANGELOG/2026-12-18.md`.

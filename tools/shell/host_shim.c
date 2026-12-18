@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE 1
 #include "host_shim.h"
 #include "nova-kb.h"
+#include "nova-home-indicator.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,11 @@ int nv_ui_init(void)
     if(!pixels) {
         FB.w = 1080;
         FB.h = 2340;
+        if(getenv("NOVA_HOST_LAND") && atoi(getenv("NOVA_HOST_LAND"))) {
+            FB.w = 2340;
+            FB.h = 1080;
+            rotation_deg = 90;
+        }
         FB.bpp = 32;
         FB.stride = FB.w * 4;
         FB.len = (size_t)FB.stride * (size_t)FB.h;
@@ -39,6 +45,11 @@ const struct nv_fb *nv_fb(void) { return &FB; }
 
 void nv_present(void)
 {
+    if(FB.mem && FB.w > 0 && FB.h > 0) {
+        nv_hi_config_t hc;
+        nv_hi_config_default(&hc);
+        nv_hi_draw_fb(FB.mem, FB.w, FB.h, FB.stride, 0, &hc);
+    }
     const char *shot = getenv("NOVA_SHOT");
     if(!shot) return;
 
@@ -80,6 +91,16 @@ int nv_status_strip_height(void) { return 150; }
 void nv_capture_region(int x, int y, int w, int h)
 {
     (void)x; (void)y; (void)w; (void)h;
+}
+
+void nv_capture_long_press(int on)
+{
+    (void)on;
+}
+
+void nv_capture_down_event(int on)
+{
+    (void)on;
 }
 
 void nv_drag_origin(int *x, int *y)
@@ -163,12 +184,35 @@ void nv_icon(int cx, int cy, int size, uint32_t rgb, unsigned cp)
     (void)cx; (void)cy; (void)size; (void)rgb; (void)cp;
 }
 
-/* OS volume HUD stubs (real implementation lives in nova-ui.c). */
-int nv_volume_level(void) { return nv_read_int("/opt/state/volume", 50); }
-int nv_volume_call_level(void) { return nv_read_int("/opt/state/volume_call", 50); }
-int nv_volume_alarm_level(void) { return nv_read_int("/opt/state/volume_alarm", 50); }
-int nv_volume_muted(void) { return 0; }
-int nv_volume_dnd(void) { return 0; }
+/* OS volume HUD stubs (real implementation lives in nova-ui.c / nova-volume.c). */
+static int host_volume = 50, host_vol_selected = 0, host_vol_muted = 0, host_vol_dnd = 0;
+int nv_volume_level(void) { return host_volume; }
+int nv_volume_ring_level(void) { return host_volume; }
+int nv_volume_call_level(void) { return host_volume; }
+int nv_volume_alarm_level(void) { return host_volume; }
+int nv_volume_stream_level(int stream) { (void)stream; return host_volume; }
+int nv_volume_muted(void) { return host_vol_muted; }
+int nv_volume_dnd(void) { return host_vol_dnd; }
 int nv_volume_tick(void) { return 0; }
 int nv_volume_active(void) { return 0; }
+int nv_volume_holding(void) { return 0; }
+int nv_volume_selected_stream(void) { return host_vol_selected; }
+int nv_volume_route_stream(void) { return host_vol_selected; }
+int nv_volume_set_stream(int stream, int level) { return nv_volume_set_stream_ex(stream, level, 0); }
+int nv_volume_set_stream_ex(int stream, int level, int flags) {
+    (void)flags;
+    if (level < 0) level = 0;
+    if (level > 100) level = 100;
+    host_vol_selected = stream;
+    host_volume = level;
+    return host_volume;
+}
+int nv_volume_select_stream(int stream) { host_vol_selected = stream; return 0; }
+void nv_volume_set_override(int stream) { (void)stream; }
+void nv_volume_set_active(int stream, int active) { (void)stream; (void)active; }
+int nv_volume_stream_active(int stream) { (void)stream; return 0; }
+int nv_volume_step(int delta) { return nv_volume_set_stream(host_vol_selected, host_volume + delta); }
 void nv_drain_input(void) { }
+
+int nv_theme_is_dark(void) { return 1; }
+int ng_commit_distance(int zone) { (void)zone; return 180; }

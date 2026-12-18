@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 #include "nova-music-player.h"
 
 #define STB_IMAGE_IMPLEMENTATION

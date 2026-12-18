@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include "nova-status.h"
 
 static vqe_display_t *g_disp;
 static vqe_node_t *g_root;
@@ -647,6 +648,8 @@ static unsigned tint_for_app(const char *name)
         { "clock", 0x186AE0 }, { "calendar", 0x1A73E8 }, { "calc", 0x186AE0 },
         { "file", 0x186AE0 }, { "contact", 0x1A73E8 }, { "terminal", 0x202124 },
         { "assistant", 0x7A5BD6 }, { "wi", 0x2A8FA8 }, { "recent", 0x8158C8 },
+        { "iot", 0x2A8FA8 }, { "usb", 0x2A8FA8 }, { "bluetooth", 0x1A73E8 },
+        { "esp", 0x1E8E3E },
     };
     char low[64];
     int i = 0;

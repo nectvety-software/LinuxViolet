@@ -69,6 +69,14 @@ pub enum EngEvent {
         state: String,
         path: String,
     },
+    /// Result of an asynchronous QEAF package installation started from the
+    /// browser Downloads sheet (qeaf-install). Shows a success/error screen.
+    InstallResult {
+        ok: bool,
+        code: String,
+        message: String,
+        name: String,
+    },
 }
 
 fn find_addr(port: u16) -> Option<SocketAddr> {

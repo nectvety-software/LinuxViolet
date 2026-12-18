@@ -2,6 +2,8 @@
 #include "shell_vq.h"
 #include "screens.h"
 #include "nova-kb.h"
+#include "nova-gesture.h"
+#include "nova-scroll.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +23,7 @@ static int last_empty_x, last_empty_y;
 static int64_t mono_ms(void);
 static void apply_capture(void);
 static void cc_begin(int reveal);
+static void anim_clear_origin(void);
 
 static uint32_t *shadow;
 static uint32_t *drawn;
@@ -80,9 +83,15 @@ static void scroll_apps(int dy)
 }
 #endif
 
-/* ---------- app drawer kinetic scroll ---------- */
+/* ---------- shared list scrolling (org.novalinux.scrolling) ---------- */
 static int app_drag, app_oy, app_y0, app_vel, app_fling;
 static vqe_node_t *drag_view;
+static nv_scroll_t list_scroll;
+static int list_scroll_ready;
+static vqe_node_t *list_scroll_view;
+static int list_scroll_vp = -1, list_scroll_content = -1;
+static int list_touch_active;
+static int list_tap_suppressed;
 
 static int view_max_scroll(vqe_node_t *v)
 {
@@ -102,20 +111,53 @@ static void view_scroll_to(vqe_node_t *v, int pos)
     redraw();
 }
 
-/* Fling decay mirrors Homo/LVGL: ~10% velocity loss per 16 ms frame. */
+/* Prepare the shared scrolling engine for the active VQE list view.  The
+ * engine owns touch slop/axis lock, fling deceleration and touch-down
+ * cancellation; view->scroll_y remains the rendering offset. */
+static int list_scroll_prepare(vqe_node_t *v, int sync_offset)
+{
+    if(!v) return 0;
+    if(!list_scroll_ready || list_scroll_view != v) {
+        nv_scroll_config_t c;
+        nv_scroll_config_default(&c);
+        c.axis = NV_SCROLL_AXIS_VERTICAL;
+        c.touch_slop = SDP(8);
+        c.bounce = 0; /* VQE clamps scroll_y; direct-draw apps can enable */
+        c.refresh_hz = 60;
+        nv_scroll_init(&list_scroll, &c);
+        list_scroll_ready = 1;
+        list_scroll_view = v;
+        list_scroll_vp = -1;
+        list_scroll_content = -1;
+        sync_offset = 1;
+    }
+    if(list_scroll_vp != v->h || list_scroll_content != v->content_h) {
+        nv_scroll_set_metrics(&list_scroll, v->h, v->content_h);
+        list_scroll_vp = v->h;
+        list_scroll_content = v->content_h;
+        sync_offset = 1;
+    }
+    if(sync_offset && !list_touch_active && !nv_scroll_is_animating(&list_scroll))
+        nv_scroll_set_offset(&list_scroll, v->scroll_y);
+    return 1;
+}
+
 static void app_fling_step(int dt)
 {
     vqe_node_t *v = drag_view;
     if(!app_fling || !v) return;
+    if(list_scroll_view != v) {
+        app_fling = 0;
+        return;
+    }
     if(dt < 1) dt = 1;
-    if(dt > 32) dt = 32;
-    int step = app_vel * dt / 1000;
-    if(step == 0) step = app_vel > 0 ? 1 : -1;
     int before = v->scroll_y;
-    view_scroll_to(v, before + step);
-    app_vel -= app_vel * dt * 6 / 1000;
-    int av = app_vel < 0 ? -app_vel : app_vel;
-    if(av < 60 || v->scroll_y == before) app_fling = 0;
+    (void)nv_scroll_tick(&list_scroll, dt);
+    int pos = nv_scroll_offset(&list_scroll);
+    if(pos != before)
+        view_scroll_to(v, pos);
+    if(!nv_scroll_is_animating(&list_scroll))
+        app_fling = 0;
 }
 
 /* Let the input layer stream drags from the regions this screen owns:
@@ -124,9 +166,16 @@ static void app_fling_step(int dt)
 static void apply_capture(void)
 {
     if(screen_off) {
+        nv_capture_long_press(0);
+        nv_capture_down_event(0);
         nv_capture_region(0, 0, 0, 0);
         return;
     }
+    /* Control Center tiles need NV_EV_LONG while the whole sheet captures
+     * drags; every other screen keeps the old silent-hold behavior. */
+    nv_capture_long_press(shell_screen == S_CONTROL ? 1 : 0);
+    nv_capture_down_event(shell_screen == S_APPS ||
+                          shell_screen == S_SETTINGS);
     if(shell_screen == S_CONTROL) {
         /* The sheet owns the whole screen while open (including the side
          * edges) so the brightness/volume knobs near the right edge can be
@@ -238,8 +287,154 @@ static int cc_reveal;    /* 0..sheet height */
 static int cc_from, cc_to, cc_dur;
 static int64_t cc_t0;
 static int cc_prev_screen = S_HOME;   /* screen to restore when closing */
+static int cc_app_idx = -1;   /* suspended app under the overlay, -1 = shell */
 #define CC_OPEN_VEL   500   /* px/s: a flick this fast opens the shade */
 #define CC_CLOSE_VEL  500   /* px/s: a flick this fast closes the shade */
+
+/* Cached fully-open Control Center frame + opaque backdrop. Sliding the sheet
+ * then becomes two row-range memcpys + present (~2-4 ms) instead of a full
+ * VQE relayout/redraw (~66 ms), keeping touch drags at 60 fps. */
+static uint32_t *cc_frame;
+static int cc_frame_w, cc_frame_h;
+static int cc_cache_gen = -1;
+static int cc_shadow_split = -1;   /* last reveal composed into shadow */
+static int cc_shadow_gen = -1;
+
+static int cc_cache_valid(void)
+{
+    return cc_frame && cc_frame_w == SW() && cc_frame_h == SH() &&
+           cc_cache_gen == vq_cc_generation();
+}
+
+static void cc_cache_drop(void)
+{
+    cc_cache_gen = -1;
+    cc_shadow_gen = -1;
+    cc_shadow_split = -1;
+}
+
+static void cc_cache_capture(void)
+{
+    int w = SW(), h = SH();
+    if(w <= 0 || h <= 0) return;
+    if(!cc_frame || cc_frame_w != w || cc_frame_h != h) {
+        free(cc_frame);
+        cc_frame = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
+        cc_frame_w = cc_frame ? w : 0;
+        cc_frame_h = cc_frame ? h : 0;
+    }
+    if(!cc_frame) {
+        cc_cache_gen = -1;
+        return;
+    }
+    memcpy(cc_frame, shadow, (size_t)w * (size_t)h * 4);
+    cc_cache_gen = vq_cc_generation();
+    cc_shadow_gen = cc_cache_gen;
+    cc_shadow_split = h;
+}
+
+/* Render the full-open sheet once offscreen (without flushing to DRM) so the
+ * cache is complete regardless of the current reveal. */
+static void cc_cache_build(void)
+{
+    int w = SW(), h = SH();
+    if(w <= 0 || h <= 0) return;
+    if(!cc_frame || cc_frame_w != w || cc_frame_h != h) {
+        free(cc_frame);
+        cc_frame = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
+        cc_frame_w = cc_frame ? w : 0;
+        cc_frame_h = cc_frame ? h : 0;
+    }
+    if(!cc_frame) {
+        cc_cache_gen = -1;
+        return;
+    }
+    int top = 0, ph = 0, opa = 0;
+    vq_cc_geometry(&top, &ph, &opa);
+    int saved = cc_reveal;
+    vqe_display_set_flush(disp, NULL, NULL);
+    vq_cc_set_reveal(ph);
+    vqe_display_refresh(disp);
+    vqe_display_set_flush(disp, present, NULL);
+    memcpy(cc_frame, shadow, (size_t)w * (size_t)h * 4);
+    cc_frame_w = w;
+    cc_frame_h = h;
+    cc_cache_gen = vq_cc_generation();
+    /* shadow already holds the full-open render, so the first partial frame
+     * only has to restore the backdrop below the new edge. */
+    cc_shadow_gen = cc_cache_gen;
+    cc_shadow_split = h;
+    cc_reveal = saved;
+    vq_cc_set_reveal(saved);
+}
+
+static int cc_present_reveal(int reveal)
+{
+    if(!cc_cache_valid()) return 0;
+    int w = SW(), h = SH();
+    int top = 0, ph = 0, opa = 0;
+    vq_cc_geometry(&top, &ph, &opa);
+    if(reveal < 0) reveal = 0;
+    if(reveal > ph) reveal = ph;
+    int split = top + reveal;
+    if(split < 0) split = 0;
+    if(split > h) split = h;
+    vqe_area_t area = { 0, 0, w - 1, h - 1 };
+    if(split >= h) {
+        /* Fully open: present the cached frame directly (one fb copy). */
+        cc_shadow_gen = -1;
+        present(NULL, &area, cc_frame);
+        return 1;
+    }
+    int bw = 0, bh = 0;
+    const uint32_t *base = vq_cc_base_pixels(&bw, &bh);
+    if(!base || bw != w || bh != h) return 0;
+    if(cc_shadow_gen != cc_cache_gen || cc_shadow_split < 0 ||
+       cc_shadow_split > h) {
+        /* First partial frame: compose the whole canvas once. */
+        if(split > 0)
+            memcpy(shadow, cc_frame, (size_t)split * (size_t)w * 4);
+        memcpy(shadow + (size_t)split * (size_t)w,
+               base + (size_t)split * (size_t)w,
+               (size_t)(h - split) * (size_t)w * 4);
+        cc_shadow_split = split;
+        cc_shadow_gen = cc_cache_gen;
+    } else if(split > cc_shadow_split) {
+        /* Sheet grew: expose cc_frame rows below the previous edge. */
+        memcpy(shadow + (size_t)cc_shadow_split * (size_t)w,
+               cc_frame + (size_t)cc_shadow_split * (size_t)w,
+               (size_t)(split - cc_shadow_split) * (size_t)w * 4);
+        cc_shadow_split = split;
+    } else if(split < cc_shadow_split) {
+        /* Sheet retracted: restore backdrop rows above the new edge. */
+        memcpy(shadow + (size_t)split * (size_t)w,
+               base + (size_t)split * (size_t)w,
+               (size_t)(cc_shadow_split - split) * (size_t)w * 4);
+        cc_shadow_split = split;
+    }
+    present(NULL, &area, shadow);
+    return 1;
+}
+
+static void cc_build_and_show(int reveal)
+{
+    int ph = vq_cc_height();
+    if(reveal < 0) reveal = 0;
+    if(reveal > ph) reveal = ph;
+    cc_cache_build();
+    cc_reveal = reveal;
+    vq_cc_set_reveal(reveal);
+    if(!cc_present_reveal(reveal)) redraw();
+}
+
+static void cc_fast_slider_changed(int id, int pct)
+{
+    if(cc_cache_valid() &&
+       vq_cc_slider_fast_update(id, pct, cc_frame, cc_frame_w, cc_frame_h) &&
+       cc_present_reveal(cc_reveal))
+        return;
+    redraw();
+}
 
 static void cc_set(int reveal)
 {
@@ -248,13 +443,17 @@ static void cc_set(int reveal)
     if(reveal > h) reveal = h;
     cc_reveal = reveal;
     vq_cc_set_reveal(reveal);
-    redraw();
+    if(!cc_present_reveal(reveal)) redraw();
 }
 
 static void cc_begin(int reveal)
 {
     if(shell_screen != S_CONTROL)
         cc_prev_screen = shell_screen;
+    /* Opened from a shell screen: the violet gradient backdrop is used, not
+     * a leftover app snapshot. */
+    cc_app_idx = -1;
+    vq_cc_backdrop_clear();
     shell_cc_backdrop(NULL, NULL);
     cc_session = 1;
     cc_opening = 0;
@@ -262,9 +461,7 @@ static void cc_begin(int reveal)
     cc_anim = 0;
     shell_screen = S_CONTROL;
     shell_rebuild();
-    cc_reveal = reveal;
-    vq_cc_set_reveal(reveal);
-    redraw();
+    cc_build_and_show(reveal);
     apply_capture();
 }
 
@@ -292,14 +489,30 @@ static void cc_anim_step(void)
             cc_session = 0;
             cc_opening = 0;
             cc_dragging = 0;
+            int app = cc_app_idx;
+            cc_app_idx = -1;
+            if(app >= 0 && shell_job_stopped_app(app)) {
+                /* Overlay dismissed: bring the app that was under the sheet
+                 * straight back (its process/state were never closed). The
+                 * final frame shows the opaque backdrop until it resumes. */
+                if(!cc_present_reveal(0)) redraw();
+                shell_launch_no_anim = 1;
+                pending_launch = app;
+                shell_dirty = 0;
+                return;
+            }
+            vq_cc_backdrop_clear();
+            cc_cache_drop();
             int back = cc_prev_screen;
             if(back == S_CONTROL || back < S_LOCK || back > S_POWER)
                 back = S_HOME;
             shell_screen = back;
             shell_dirty = 1;
             apply_capture();
+            redraw();
+            return;
         }
-        redraw();
+        if(!cc_present_reveal(cc_to)) redraw();
         return;
     }
     float t = (float)el / (float)cc_dur;
@@ -308,7 +521,7 @@ static void cc_anim_step(void)
     int r = cc_from + (int)((float)(cc_to - cc_from) * e);
     cc_reveal = r;
     vq_cc_set_reveal(r);
-    redraw();
+    if(!cc_present_reveal(r)) redraw();
 }
 
 static void cc_open_now(void)
@@ -319,15 +532,33 @@ static void cc_open_now(void)
     cc_settle(vq_cc_height());
 }
 
-static void volume_from_x(int x)
+static int vol_drag_pending; /* CC slider changed state; push mixer on drop */
+
+static void volume_from_x(int x, int apply)
 {
     int v = (x - vol_x) * 100 / (vol_w > 1 ? vol_w : 1);
     if(v < 0) v = 0;
     if(v > 100) v = 100;
-    if(v == shell_volume) return;
-    shell_set_volume(v);
+    int s = nv_volume_selected_stream();
+    if(v == nv_volume_stream_level(s)) {
+        if(apply && vol_drag_pending) vol_drag_pending = 0;
+        return;
+    }
+    /* The CC slider is the visible indicator while dragging; persist to the
+     * central state on every move and push the mixer on release (avoid
+     * forking volume-set/tinymix for every touch sample). */
+    shell_volume = nv_volume_set_stream_ex(s, v, apply ? NV_VOL_SET_APPLY : 0);
+    vol_drag_pending = apply ? 0 : 1;
     vq_cc_slider_set(1, shell_volume);
-    redraw();
+    cc_fast_slider_changed(1, shell_volume);
+}
+
+static void volume_commit_drag(void)
+{
+    if(!vol_drag_pending) return;
+    vol_drag_pending = 0;
+    int s = nv_volume_selected_stream();
+    nv_volume_set_stream_ex(s, shell_volume, NV_VOL_SET_APPLY);
 }
 
 static void brightness_from_x(int x)
@@ -337,8 +568,11 @@ static void brightness_from_x(int x)
     if(v > 4095) v = 4095;
     if(v == shell_bright) return;
     shell_set_brightness(v);
-    vq_cc_slider_set(0, (shell_bright - 40) * 100 / (4095 - 40));
-    redraw();
+    int pct = (shell_bright - 40) * 100 / (4095 - 40);
+    if(pct < 0) pct = 0;
+    if(pct > 100) pct = 100;
+    vq_cc_slider_set(0, pct);
+    cc_fast_slider_changed(0, pct);
 }
 
 static int y_in_band(int y, int top, int h)
@@ -375,11 +609,20 @@ static void go(int screen)
 
 static void gesture(int g)
 {
+    if(vq_faceid_gate_active()) {
+        if(g == NV_GESTURE_BACK) vq_faceid_gate_cancel();
+        return;
+    }
     if(shell_screen == S_OOBE) {
         if(g == NV_GESTURE_BACK) vq_oobe_back();
         return;
     }
     if(shell_screen == S_LOCK && vq_lock_pin_set()) return;
+    if(shell_screen == S_HOME && vq_home_edit_active() &&
+       g == NV_GESTURE_BACK) {
+        vq_home_edit_exit();
+        return;
+    }
     if(shell_screen == S_SETTINGS && vq_oobe_wifi &&
        (g == NV_GESTURE_BACK || g == NV_GESTURE_HOME)) {
         vq_oobe_wifi = 0;
@@ -412,6 +655,18 @@ static void gesture(int g)
         /* Edge swipe inward and hold: app switcher, nothing is killed. */
         go(S_RECENTS);
         break;
+    case NV_GESTURE_APP_NEXT:
+        if(shell_screen == S_RECENTS) {
+            vq_rec_page++;
+            shell_dirty = 1;
+        }
+        break;
+    case NV_GESTURE_APP_PREV:
+        if(shell_screen == S_RECENTS) {
+            if(vq_rec_page > 0) vq_rec_page--;
+            shell_dirty = 1;
+        }
+        break;
     case NV_GESTURE_SCROLL_UP:
         if(shell_screen == S_LOCK) go(S_HOME);
         else if(shell_screen == S_HOME) go(S_APPS);
@@ -425,8 +680,7 @@ static void gesture(int g)
         if(shell_screen == S_CONTROL) cc_settle(0);
         else if(shell_screen == S_SETTINGS) {
             if(vq_settings_sub)
-                vq_settings_sub = (vq_settings_sub == 4 || vq_settings_sub == 5)
-                                  ? 1 : 0;
+                vq_settings_sub = vq_faceid_settings_parent(vq_settings_sub);
             else {
                 int to = vq_settings_from;
                 if(to == S_SETTINGS || to == S_LOCK) to = S_HOME;
@@ -440,6 +694,8 @@ static void gesture(int g)
         if(shell_screen == S_HOME) {
             int pages = vq_home_pages();
             if(home_page + 1 < pages) { home_page++; shell_dirty = 1; }
+        } else if(shell_screen == S_CONTROL) {
+            vq_cc_page_step(1);
         } else if(shell_screen == S_RECENTS) {
             vq_rec_page++;
             shell_dirty = 1;
@@ -449,6 +705,8 @@ static void gesture(int g)
         if(shell_screen == S_HOME && home_page > 0) {
             home_page--;
             shell_dirty = 1;
+        } else if(shell_screen == S_CONTROL) {
+            vq_cc_page_step(-1);
         } else if(shell_screen == S_RECENTS) {
             if(vq_rec_page > 0) vq_rec_page--;
             shell_dirty = 1;
@@ -604,7 +862,13 @@ static void debug_cmd(const char *cmd)
                  * inside nv_poll for every app) */
                 nv_volume_key(c, 1);
                 nv_volume_key(c, 0);
-                shell_volume = nv_volume_level();
+                shell_volume = nv_volume_stream_level(nv_volume_selected_stream());
+                shell_volume_sync(shell_volume);
+                if(shell_screen == S_CONTROL) {
+                    nv_volume_set_override(nv_volume_selected_stream());
+                    vq_cc_slider_set(1, shell_volume);
+                    cc_fast_slider_changed(1, shell_volume);
+                }
                 shell_dirty = 1;
                 return;
             }
@@ -629,6 +893,18 @@ static void debug_cmd(const char *cmd)
         int x = 0, y = 0;
         if(sscanf(cmd + 5, "%d %d", &x, &y) == 2)
             handle_event(NV_EV_LONG, x, y);
+        return;
+    }
+    if(!strncmp(cmd, "drag ", 5)) {
+        int x = 0, y = 0;
+        if(sscanf(cmd + 5, "%d %d", &x, &y) == 2)
+            handle_event(NV_EV_DRAG, x, y);
+        return;
+    }
+    if(!strncmp(cmd, "drop ", 5)) {
+        int x = 0, y = 0;
+        if(sscanf(cmd + 5, "%d %d", &x, &y) == 2)
+            handle_event(NV_EV_DROP, x, y);
         return;
     }
     if(!strncmp(cmd, "sub ", 4)) {
@@ -688,6 +964,12 @@ static void debug_cmd(const char *cmd)
                 fprintf(o, "apps_scroll=%d content=%d h=%d\n",
                         apps_view->scroll_y, apps_view->content_h,
                         apps_view->h);
+            int cgx = 0, cgy = 0, cgw = 0, cgh = 0, ccw = 0, cch = 0;
+            int cpg = 0, cpgs = 0, ced = 0;
+            vq_cc_debug_geom(&cgx, &cgy, &cgw, &cgh, &ccw, &cch,
+                             &cpg, &cpgs, &ced);
+            fprintf(o, "cc grid=%d,%d,%d,%d cell=%d,%d page=%d pages=%d edit=%d\n",
+                    cgx, cgy, cgw, cgh, ccw, cch, cpg, cpgs, ced);
             fclose(o);
         }
         return;
@@ -770,7 +1052,29 @@ static void debug_poll(void) { }
 
 static void handle_event(int ev, int x, int y)
 {
+    if(vq_faceid_gate_active()) {
+        if(ev == NV_EV_TAP) {
+            shell_tap_x = x;
+            shell_tap_y = y;
+            vq_faceid_gate_tap(x, y);
+        } else if(ev == NV_EV_GESTURE &&
+                  nv_gesture_kind() == NV_GESTURE_BACK) {
+            vq_faceid_gate_cancel();
+        }
+        return;
+    }
     if(ev == NV_EV_TAP) {
+        if(shell_screen == S_APPS || shell_screen == S_SETTINGS) {
+            if(list_touch_active) {
+                nv_scroll_touch_cancel(&list_scroll);
+                list_touch_active = 0;
+                app_drag = 0;
+            }
+            if(list_tap_suppressed) {
+                list_tap_suppressed = 0;
+                return;
+            }
+        }
         if(vq_usb_tap(x, y))
             return;
         if(vq_clip_picker_active()) {
@@ -783,6 +1087,12 @@ static void handle_event(int ev, int x, int y)
             vq_oobe_tap(x, y);
             return;
         }
+        if(shell_screen == S_SETTINGS && vq_faceid_pin_active()) {
+            if(vq_faceid_pin_tap(x, y)) {
+                shell_dirty = 1;
+                return;
+            }
+        }
         if(shell_screen == S_LOCK && vq_lock_pin_set()) {
             int r = vq_lock_pin_tap(x, y);
             if(r == 2) unlock_home();
@@ -791,12 +1101,19 @@ static void handle_event(int ev, int x, int y)
         if(shell_screen == S_CONTROL) {
             /* Ignore touches on the clipped/off-screen part of the sheet. */
             if(cc_anim || !vq_cc_touchable(x, y)) return;
+            if(vq_cc_edit_active()) {
+                /* Edit mode: taps on tiles do nothing; Xong or an outside tap
+                 * leaves jiggle mode (Home Screen edit semantics). */
+                if(vq_cc_edit_done_hit(x, y) || !vq_cc_grid_hit(x, y))
+                    vq_cc_edit_exit();
+                return;
+            }
             if(slider_hit(x, y, bright_x, bright_y, bright_w, bright_h)) {
                 brightness_from_x(x);
                 return;
             }
             if(slider_hit(x, y, vol_x, vol_y, vol_w, vol_h)) {
-                volume_from_x(x);
+                volume_from_x(x, 1);
                 return;
             }
         }
@@ -823,8 +1140,15 @@ static void handle_event(int ev, int x, int y)
                 return;
             }
         }
+        if(shell_screen == S_HOME && vq_home_edit_active()) {
+            if(vq_home_edit_done_hit(x, y) ||
+               (vq_icon_at(x, y) < 0 && vq_folder_at(x, y) < 0))
+                vq_home_edit_exit();
+            return;
+        }
         shell_tap_x = x;
         shell_tap_y = y;
+        anim_clear_origin();
         vqe_input_pointer(disp, x, y, true);
         vqe_input_pointer(disp, x, y, false);
         if(vq_ctx_open) {
@@ -885,25 +1209,31 @@ static void handle_event(int ev, int x, int y)
         }
         if(shell_screen != S_CONTROL) return;
         if(cc_anim || !vq_cc_touchable(x, y)) return;
-        if(x >= wifi_tile_x && x < wifi_tile_x + wifi_tile_w &&
-           y >= wifi_tile_y && y < wifi_tile_y + wifi_tile_h) {
-            shell_tap_x = x;
-            shell_tap_y = y;
-            extern int vq_settings_sub, vq_settings_from;
-            vq_settings_from = S_CONTROL;
-            vq_settings_sub = 1;
-            shell_screen = S_SETTINGS;
-            shell_dirty = 1;
-        } else if(x >= bt_tile_x && x < bt_tile_x + bt_tile_w &&
-                  y >= bt_tile_y && y < bt_tile_y + bt_tile_h) {
-            shell_toast(shell_bt_on() ? "Bluetooth đang bật" : "Bluetooth đang tắt");
-            shell_dirty = 1;
+        /* Holding a feature tile enters jiggle/edit mode; movement then
+         * drags that tile (handled by NV_EV_DRAG below). */
+        vq_cc_long_press(x, y);
+    }
+    else if(ev == NV_EV_DOWN) {
+        if((shell_screen == S_APPS && apps_view) ||
+           (shell_screen == S_SETTINGS && settings_view)) {
+            vqe_node_t *v = shell_screen == S_APPS ? apps_view : settings_view;
+            list_scroll_prepare(v, 1);
+            int was_anim = app_fling || nv_scroll_is_animating(&list_scroll);
+            if(nv_scroll_touch_down(&list_scroll, x, y, mono_ms())) {
+                list_touch_active = 1;
+                list_tap_suppressed = was_anim ? 1 : 0;
+                app_fling = 0;   /* touch_down already cancelled the fling */
+                app_drag = 0;
+                drag_view = v;
+            } else {
+                list_touch_active = 0;
+                list_tap_suppressed = 0;
+            }
         }
     }
     else if(ev == NV_EV_DRAG) {
         int ox = 0, oy = 0;
         nv_drag_origin(&ox, &oy);
-        (void)ox;
 
         /* A held home icon turns into a drag of that icon. */
         if(home_press_wid >= 0) {
@@ -944,6 +1274,30 @@ static void handle_event(int ev, int x, int y)
         }
         if(shell_screen == S_CONTROL) {
             if(!vq_cc_touchable(ox, oy)) return;
+            if(vq_cc_press_active()) {
+                vq_cc_press_move(x, y);
+                return;
+            }
+            int dx = x - ox, dy = y - oy;
+            int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+            /* In edit mode a tile can be dragged immediately without waiting
+             * for another long-press (Home jiggle behavior). */
+            if(vq_cc_edit_active() &&
+               vq_cc_edit_drag_handle(ox, oy, x, y))
+                return;
+            /* Side-edge Back takes priority over sliders: in landscape the
+             * full-width slider rows can overlap the Back strip, but a swipe
+             * that starts within the edge zone and travels past the commit
+             * distance must always close the sheet (rules 1 & 2). */
+            int edge = nv_back_strip_width();
+            int cm = ng_commit_distance(NG_ZONE_LEFT);
+            if(cm <= 0) cm = 220;
+            if(adx >= cm && adx > 2 * ady &&
+               (ox < edge || ox >= SW() - edge)) {
+                cc_dragging = 0;
+                cc_settle(0);
+                return;
+            }
             if(!cc_anim && slider_hit(ox, oy, bright_x, bright_y,
                                       bright_w, bright_h)) {
                 brightness_from_x(x);
@@ -951,21 +1305,12 @@ static void handle_event(int ev, int x, int y)
             }
             if(!cc_anim && slider_hit(ox, oy, vol_x, vol_y,
                                       vol_w, vol_h)) {
-                volume_from_x(x);
+                volume_from_x(x, 0);
                 return;
             }
+            if(vq_cc_swipe_drag(ox, oy, x, y))
+                return;
             if(cc_anim) return;
-            int dx = x - ox, dy = y - oy;
-            int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
-            /* Side-edge swipe (Back) closes the sheet even though the sheet
-             * captures the full screen for its sliders. */
-            int edge = nv_back_strip_width();
-            if(adx >= 220 && adx > 2 * ady &&
-               (ox < edge || ox >= SW() - edge)) {
-                cc_dragging = 0;
-                cc_settle(0);
-                return;
-            }
             cc_dragging = 1;
             cc_set(vq_cc_height() + dy);
         }
@@ -981,17 +1326,27 @@ static void handle_event(int ev, int x, int y)
         else if((shell_screen == S_APPS && apps_view) ||
                 (shell_screen == S_SETTINGS && settings_view)) {
             vqe_node_t *v = shell_screen == S_APPS ? apps_view : settings_view;
-            if(!app_drag) {
-                app_drag = 1;
-                app_oy = oy;
-                app_y0 = v->scroll_y;
-                app_fling = 0;
-                drag_view = v;
+            if(!list_touch_active) {
+                /* Fallback when no NV_EV_DOWN was delivered: synthesize the
+                 * down at the gesture origin, then feed the current point. */
+                list_scroll_prepare(v, 1);
+                if(nv_scroll_touch_down(&list_scroll, ox, oy, mono_ms())) {
+                    list_touch_active = 1;
+                    app_fling = 0;
+                    drag_view = v;
+                }
             }
-            view_scroll_to(v, app_y0 - (y - oy));
+            if(list_touch_active) {
+                int before = v->scroll_y;
+                (void)nv_scroll_touch_move(&list_scroll, x, y, mono_ms());
+                int pos = nv_scroll_offset(&list_scroll);
+                if(pos != before)
+                    view_scroll_to(v, pos);
+            }
         }
     }
     else if(ev == NV_EV_DROP) {
+        volume_commit_drag();
         if(home_press_wid >= 0) {
             if(home_press_moved)
                 vq_widget_drag_end(x, y);
@@ -1014,6 +1369,11 @@ static void handle_event(int ev, int x, int y)
             home_press_moved = 0;
             return;
         }
+        if(shell_screen == S_CONTROL) {
+            vq_cc_swipe_end();
+            if(vq_cc_touch_drop(x, y))
+                return;
+        }
         if(unlock_swallowed) {
             unlock_swallowed = 0;
             if(mono_ms() < unlock_swallowed_until) return;
@@ -1035,26 +1395,97 @@ static void handle_event(int ev, int x, int y)
         if(cc_opening) {
             cc_opening = 0;
             int h = vq_cc_height();
+            /* Use the actual release point too: when the overlay rendering
+             * coalesces DRAG samples, cc_reveal can still be near the start
+             * of a fast top-edge pull even though the finger ended far down. */
+            int ox = 0, oy = 0;
+            nv_drag_origin(&ox, &oy);
+            int fin = y - oy - 8;
+            if(fin < 0) fin = 0;
+            if(fin > h) fin = h;
+            cc_reveal = fin;
+            vq_cc_set_reveal(fin);
             int open;
             if(vy < -CC_CLOSE_VEL) open = 0;
             else if(vy > CC_OPEN_VEL) open = 1;
-            else open = cc_reveal > h * 30 / 100;
+            else open = fin > h * 30 / 100;
             cc_settle(open ? h : 0);
-        } else if(shell_screen == S_CONTROL && cc_dragging) {
-            cc_dragging = 0;
-            int h = vq_cc_height();
-            int open;
-            if(vy < -CC_CLOSE_VEL) open = 0;
-            else if(vy > CC_OPEN_VEL) open = 1;
-            else open = cc_reveal > h / 2;
-            cc_settle(open ? h : 0);
-        } else if((shell_screen == S_APPS || shell_screen == S_SETTINGS)
-                  && app_drag) {
+        } else if(shell_screen == S_CONTROL) {
+            /* Side-edge Back always has priority over sheet drag/slider
+             * settle, evaluated from origin -> release so it works even when
+             * intermediate DRAG samples were coalesced (rules 1 & 2, any
+             * rotation). Otherwise finish a panel drag with velocity/reveal. */
+            int ox = 0, oy = 0;
+            nv_drag_origin(&ox, &oy);
+            int dx = x - ox, dy = y - oy;
+            int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+            int edge = nv_back_strip_width();
+            int cm = ng_commit_distance(NG_ZONE_LEFT);
+            if(cm <= 0) cm = 220;
+            if(adx >= cm && adx > 2 * ady &&
+               (ox < edge || ox >= SW() - edge)) {
+                cc_dragging = 0;
+                cc_settle(0);
+            } else if(cc_dragging) {
+                cc_dragging = 0;
+                int h = vq_cc_height();
+                int open;
+                if(vy < -CC_CLOSE_VEL) open = 0;
+                else if(vy > CC_OPEN_VEL) open = 1;
+                else open = cc_reveal > h / 2;
+                cc_settle(open ? h : 0);
+            }
+        } else if(shell_screen == S_HOME) {
+            /* Home top-strip pulls stream as DRAGs; if a fast swipe was
+             * coalesced into a single DROP, still open Control Center when
+             * the origin was in the top zone and the swipe passed the
+             * NovaGesture commit distance (rule 5). */
+            int ox = 0, oy = 0;
+            nv_drag_origin(&ox, &oy);
+            int dx = x - ox, dy = y - oy;
+            int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+            (void)adx;
+            int top = nv_status_strip_height();
+            int cm = ng_commit_distance(NG_ZONE_TOP);
+            if(cm <= 0) cm = 240;
+            if(!cc_anim && oy < top && dy >= cm && ady > 2 * adx)
+                cc_open_now();
+        } else if((shell_screen == S_APPS || shell_screen == S_SETTINGS) &&
+                  list_touch_active) {
+            vqe_node_t *v = drag_view ? drag_view :
+                            (shell_screen == S_APPS ? apps_view : settings_view);
+            int before = v ? v->scroll_y : 0;
+            (void)nv_scroll_touch_up(&list_scroll, x, y, mono_ms());
+            list_touch_active = 0;
             app_drag = 0;
-            app_vel = -vy;
-            if(app_vel > 6000) app_vel = 6000;
-            if(app_vel < -6000) app_vel = -6000;
-            app_fling = (app_vel > 80 || app_vel < -80);
+            if(v) {
+                int pos = nv_scroll_offset(&list_scroll);
+                if(pos != before)
+                    view_scroll_to(v, pos);
+            }
+            if(v && nv_scroll_is_animating(&list_scroll)) {
+                app_fling = 1;
+                drag_view = v;
+            } else {
+                app_fling = 0;
+                drag_view = NULL;
+            }
+        } else if(shell_screen == S_APPS || shell_screen == S_SETTINGS) {
+            /* Coalesced vertical swipe without a DOWN event: feed the
+             * displacement through the same clamped scroll engine. */
+            int ox = 0, oy = 0;
+            nv_drag_origin(&ox, &oy);
+            int dx = x - ox, dy = y - oy;
+            int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+            if(ady > adx) {
+                vqe_node_t *v = shell_screen == S_APPS ? apps_view : settings_view;
+                if(v) {
+                    list_scroll_prepare(v, 1);
+                    nv_scroll_scroll_by(&list_scroll, -dy);
+                    view_scroll_to(v, nv_scroll_offset(&list_scroll));
+                    shell_dirty = 1;
+                }
+            }
         }
     }
     else if(ev == NV_EV_GESTURE) {
@@ -1086,8 +1517,43 @@ static void handle_event(int ev, int x, int y)
 }
 
 /* ---------- launch transition ---------- */
+/* Homo-OS-inspired app/game launch transition.
+ * Open: a rounded card in the active theme background grows from the tapped
+ * icon's exact rectangle to the full display in 320 ms with a cubic ease-out.
+ * The corner radius stays at the icon radius until the card is close to the
+ * screen edges, then squares off as it fills the display. The card uses the
+ * same theme background as the app's first splash frame so opening an app
+ * never flashes white.
+ * Close: the same card shrinks back into that icon in 250 ms, restoring the
+ * corners early (the reverse curve). The home snapshot stays behind it. */
+#define ANIM_OPEN_MS 320
+#define ANIM_CLOSE_MS 250
+#define ANIM_EASE_MAX 1024
+#define ANIM_CORNER_EDGE 160
+
 static uint32_t *tsnap;
 static int tsnap_w, tsnap_h;
+static int anim_icon_x, anim_icon_y, anim_icon_w, anim_icon_h;
+static int anim_icon_valid;
+static int anim_origin_x, anim_origin_y, anim_origin_w, anim_origin_h;
+static int anim_origin_valid;
+
+void shell_anim_origin(int x, int y, int w, int h)
+{
+    if(w <= 0 || h <= 0) return;
+    anim_origin_x = x;
+    anim_origin_y = y;
+    anim_origin_w = w;
+    anim_origin_h = h;
+    anim_origin_valid = 1;
+    shell_tap_x = x + w / 2;
+    shell_tap_y = y + h / 2;
+}
+
+static void anim_clear_origin(void)
+{
+    anim_origin_valid = 0;
+}
 
 static uint32_t *front_buffer(size_t *stride)
 {
@@ -1105,8 +1571,27 @@ static uint32_t *back_buffer(size_t *stride)
     return (uint32_t *)f->mem;
 }
 
+static uint32_t blend_card(uint32_t bg, uint32_t card, int alpha)
+{
+    if(alpha <= 0) return bg;
+    if(alpha >= 255) return card;
+    int ia = 255 - alpha;
+    int r = (int)((bg >> 16) & 0xFF);
+    int g = (int)((bg >> 8) & 0xFF);
+    int b = (int)(bg & 0xFF);
+    int cr = (int)((card >> 16) & 0xFF);
+    int cg = (int)((card >> 8) & 0xFF);
+    int cb = (int)(card & 0xFF);
+    r = (r * ia + cr * alpha + 127) / 255;
+    g = (g * ia + cg * alpha + 127) / 255;
+    b = (b * ia + cb * alpha + 127) / 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/* Antialiased rounded launch card (same horizontal coverage math as Homo-OS
+ * fb_transition.c:fill_card_row, but blending XRGB8888 directly). */
 static void fill_card(uint32_t *dst, size_t stride, int x, int y, int w, int h,
-                      int r)
+                      int r, uint32_t card)
 {
     if(w <= 0 || h <= 0) return;
     int x0 = x < 0 ? 0 : x;
@@ -1118,26 +1603,47 @@ static void fill_card(uint32_t *dst, size_t stride, int x, int y, int w, int h,
     if(r * 2 > h) r = h / 2;
 
     for(int yy = y0; yy < y1; yy++) {
-        int inset = 0;
-        if(r > 0) {
-            int dy = -1;
-            if(yy < y + r) dy = (y + r) - yy - 1;
-            else if(yy >= y + h - r) dy = yy - (y + h - r);
-            if(dy >= 0) {
-                int d2 = r * r - dy * dy;
-                int d = d2 > 0 ? (int)sqrtf((float)d2) : 0;
-                inset = r - d;
-            }
+        float edge = 0.0f;
+        int row = yy - y;
+        int corner_y = row < r ? row : (row >= h - r ? h - row - 1 : -1);
+        if(corner_y >= 0 && r > 0) {
+            float dy = (float)r - ((float)corner_y + 0.5f);
+            float inside = (float)r * (float)r - dy * dy;
+            if(inside < 0.0f) inside = 0.0f;
+            edge = (float)r - sqrtf(inside);
         }
-        int lx = x + inset, rx = x + w - inset;
+        float left = (float)x + edge;
+        float right = (float)(x + w) - edge;
+        if(right <= (float)x0 || left >= (float)x1) continue;
+
+        uint32_t *rowp = dst + (size_t)yy * stride;
+        int left_px = (int)floorf(left);
+        int right_px = (int)floorf(right);
+        int lx = (int)ceilf(left);
+        if(lx < left_px + 1) lx = left_px + 1;
         if(lx < x0) lx = x0;
+        int rx = (int)floorf(right);
         if(rx > x1) rx = x1;
-        uint32_t *row = dst + (size_t)yy * stride;
-        for(int xx = lx; xx < rx; xx++) row[xx] = 0x00FFFFFF;
+
+        if(left_px >= x0 && left_px < x1 && left_px < rx) {
+            float cov = right - left;
+            if(cov > 1.0f) cov = 1.0f;
+            if(cov > 0.0f)
+                rowp[left_px] = blend_card(rowp[left_px], card,
+                                           (int)(cov * 255.0f + 0.5f));
+        }
+        for(int xx = lx; xx < rx; xx++) rowp[xx] = card;
+        if(right_px >= x0 && right_px < x1 && right_px != left_px) {
+            float cov = right - (float)right_px;
+            if(cov > 1.0f) cov = 1.0f;
+            if(cov > 0.0f)
+                rowp[right_px] = blend_card(rowp[right_px], card,
+                                            (int)(cov * 255.0f + 0.5f));
+        }
     }
 }
 
-static void anim_step(float e, int shrink, int cx, int cy)
+static void anim_step(int progress, int opening)
 {
     size_t stride;
     uint32_t *dst = back_buffer(&stride);
@@ -1147,36 +1653,68 @@ static void anim_step(float e, int shrink, int cx, int cy)
         memcpy(dst + (size_t)y * stride, tsnap + (size_t)y * tsnap_w,
                (size_t)tsnap_w * 4);
 
-    int icon = SW() * 60 / 390;
-    if(icon < SDP(40)) icon = SDP(40);
-    float p = shrink ? 1.0f - e : e;
-    float sx = (float)cx - icon / 2.0f;
-    float sy = (float)cy - icon / 2.0f;
-    float x = sx + (0.0f - sx) * p;
-    float y = sy + (0.0f - sy) * p;
-    float w = icon + ((float)SW() - icon) * p;
-    float h = icon + ((float)SH() - icon) * p;
-    float r = icon * 0.22f * (1.0f - p);
+    /* The final closing frame reveals the home snapshot (and its real icon)
+     * directly instead of flashing one more card, like Homo-OS
+     * direct_draw(..., reveal_target=true). */
+    if(!opening && progress >= ANIM_EASE_MAX)
+        return;
 
-    fill_card(dst, stride, (int)x, (int)y, (int)w, (int)h, (int)r);
+    int ix = anim_icon_x, iy = anim_icon_y, iw = anim_icon_w, ih = anim_icon_h;
+    if(!anim_icon_valid || iw <= 0 || ih <= 0) {
+        int icon = SW() * 60 / 390;
+        if(icon < SDP(40)) icon = SDP(40);
+        ix = SW() / 2 - icon / 2;
+        iy = SH() / 2 - icon / 2;
+        iw = ih = icon;
+    }
+
+    float p = (float)progress / (float)ANIM_EASE_MAX;
+    float fx = opening ? (float)ix : 0.0f;
+    float fy = opening ? (float)iy : 0.0f;
+    float fw = opening ? (float)iw : (float)SW();
+    float fh = opening ? (float)ih : (float)SH();
+    float tx = opening ? 0.0f : (float)ix;
+    float ty = opening ? 0.0f : (float)iy;
+    float tw = opening ? (float)SW() : (float)iw;
+    float th = opening ? (float)SH() : (float)ih;
+    float x = fx + (tx - fx) * p;
+    float y = fy + (ty - fy) * p;
+    float w = fw + (tw - fw) * p;
+    float h = fh + (th - fh) * p;
+
+    int maxr = (int)(iw * 22 / 100);
+    if(maxr < 1) maxr = 1;
+    int edge_distance = opening ? ANIM_EASE_MAX - progress : progress;
+    int radius = edge_distance * maxr / ANIM_CORNER_EDGE;
+    if(radius < 0) radius = 0;
+    if(radius > maxr) radius = maxr;
+
+    /* Same background as nv_theme()->bg (nova-ui) so the launch card
+     * matches the app splash on both host preview and device. */
+    uint32_t card = shell_theme_dark ? 0x0f1317u : 0xf4f6f7u;
+    fill_card(dst, stride, (int)(x + 0.5f), (int)(y + 0.5f),
+              (int)(w + 0.5f), (int)(h + 0.5f), radius, card);
 }
 
-static void anim_run(int shrink, int cx, int cy, int dur)
+static void anim_run(int opening, int dur)
 {
     if(!tsnap) return;
     int64_t t0 = mono_ms();
     int64_t last = 0;
     for(;;) {
         int64_t el = mono_ms() - t0;
-        float t = dur > 0 ? (float)el / (float)dur : 1.0f;
-        if(t > 1.0f) t = 1.0f;
-        float u = 1.0f - t;
-        float ease = 1.0f - u * u * u;
+        int t = dur > 0 ? (int)(el * ANIM_EASE_MAX / dur) : ANIM_EASE_MAX;
+        if(t > ANIM_EASE_MAX) t = ANIM_EASE_MAX;
+        if(t < 0) t = 0;
+        int rem = ANIM_EASE_MAX - t;
+        int eased = ANIM_EASE_MAX -
+                    (int)((int64_t)rem * rem * rem /
+                          ((int64_t)ANIM_EASE_MAX * ANIM_EASE_MAX));
 
-        anim_step(ease, shrink, cx, cy);
+        anim_step(eased, opening);
         nv_present();
 
-        if(t >= 1.0f) break;
+        if(t >= ANIM_EASE_MAX) break;
         int64_t n = mono_ms();
         if(last && n - last < 16)
             usleep((useconds_t)(16 - (n - last)) * 1000);
@@ -1205,14 +1743,35 @@ void shell_anim_open(int cx, int cy)
         memcpy(tsnap + (size_t)y * w, src + (size_t)y * stride,
                (size_t)w * 4);
 
-    anim_run(0, cx, cy, 220);
+    if(anim_origin_valid) {
+        anim_icon_x = anim_origin_x;
+        anim_icon_y = anim_origin_y;
+        anim_icon_w = anim_origin_w;
+        anim_icon_h = anim_origin_h;
+        anim_origin_valid = 0;
+    } else {
+        int icon = w * 60 / 390;
+        if(icon < SDP(40)) icon = SDP(40);
+        anim_icon_x = cx - icon / 2;
+        anim_icon_y = cy - icon / 2;
+        anim_icon_w = anim_icon_h = icon;
+    }
+    anim_icon_valid = 1;
+    anim_run(1, ANIM_OPEN_MS);
 }
 
 void shell_anim_close(int cx, int cy)
 {
     if(!tsnap || tsnap_w != SW() || tsnap_h != SH()) return;
-    if(cx < 0 || cy < 0) { cx = SW() / 2; cy = SH() / 2; }
-    anim_run(1, cx, cy, 200);
+    if(!anim_icon_valid) {
+        int icon = SW() * 60 / 390;
+        if(icon < SDP(40)) icon = SDP(40);
+        if(cx < 0 || cy < 0) { cx = SW() / 2; cy = SH() / 2; }
+        anim_icon_x = cx - icon / 2;
+        anim_icon_y = cy - icon / 2;
+        anim_icon_w = anim_icon_h = icon;
+    }
+    anim_run(0, ANIM_CLOSE_MS);
 }
 
 int main(void)
@@ -1265,6 +1824,10 @@ int main(void)
             recent_push("settings");
         }
         else if(!strcmp(want, "settings")) shell_screen = S_SETTINGS;
+        else if(!strcmp(want, "widgets")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 16;
+        }
         else if(!strcmp(want, "power")) shell_screen = S_POWER;
         else if(!strcmp(want, "wifi")) {
             shell_screen = S_SETTINGS;
@@ -1274,6 +1837,114 @@ int main(void)
             shell_screen = S_SETTINGS;
             vq_wifi_host_setup(atoi(want + 5));
         }
+        else if(!strcmp(want, "faceid")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 20;
+        }
+        else if(!strcmp(want, "faceid-apps")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 21;
+        }
+        else if(!strcmp(want, "faceid-access")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 22;
+        }
+        else if(!strcmp(want, "faceid-enroll") ||
+                !strcmp(want, "faceid-alt") ||
+                !strcmp(want, "faceid-pin")) {
+            shell_screen = S_SETTINGS;
+            vq_faceid_host_preview(want);
+        }
+        else if(!strcmp(want, "faceid-gate") ||
+                !strcmp(want, "faceid-gate-pin")) {
+            shell_screen = S_HOME;
+            vq_faceid_host_preview(want);
+        }
+    }
+#endif
+
+#ifdef NOVA_SHELL_HOST
+    const char *fidtest = getenv("SHELL_FACEID_TEST");
+    if(fidtest && *fidtest)
+        return vq_faceid_host_test();
+
+    const char *walltest = getenv("SHELL_WALL_TEST");
+    if(walltest && *walltest) {
+        int rc = vq_home_host_wallpaper_test();
+        fprintf(rc ? stderr : stdout, "WALLPAPER_WIDGET_TEST_%s fails=%d\n",
+                rc ? "FAIL" : "PASS", rc);
+        return rc ? 1 : 0;
+    }
+
+    const char *docktest = getenv("SHELL_DOCK_TEST");
+    if(docktest && *docktest) {
+        int rc = vq_home_host_dock_test();
+        fprintf(rc ? stderr : stdout, "HOME_DOCK_TEST_%s fails=%d\n",
+                rc ? "FAIL" : "PASS", rc);
+        return rc ? 1 : 0;
+    }
+
+    const char *cctest = getenv("SHELL_CC_TEST");
+    if(cctest && *cctest) {
+        /* Host-only layout state-machine smoke test (no touch device):
+         * same-page move + drag to right edge to create/enter page 2 + drop. */
+        int fails = 0;
+        shell_screen = S_CONTROL;
+        shell_rebuild();
+        int gx = 0, gy = 0, gw = 0, gh = 0, cw = 0, ch = 0;
+        int pg = 0, pgs = 0, ed = 0;
+        vq_cc_debug_geom(&gx, &gy, &gw, &gh, &cw, &ch, &pg, &pgs, &ed);
+        if(!cw || !ch) { fprintf(stderr, "CC_TEST no grid\n"); return 9; }
+        int x0 = gx + cw / 2, y0 = gy + ch / 2;
+        int x5 = gx + cw + cw / 2, y5 = gy + ch + ch / 2;
+        if(!vq_cc_long_press(x0, y0)) fails++;
+        if(!vq_cc_edit_active()) fails++;
+        vq_cc_press_move(x0 + SDP(20), y0);
+        vq_cc_press_move(x5, y5);
+        int moved = vq_cc_touch_drop(x5, y5);
+        if(!moved) fails++;
+        FILE *lf = fopen(getenv("NOVA_CC_LAYOUT") ? getenv("NOVA_CC_LAYOUT")
+                                                 : "/opt/state/cc_layout", "r");
+        char ltxt[4096] = "";
+        if(lf) { size_t n = fread(ltxt, 1, sizeof(ltxt) - 1, lf); ltxt[n] = 0; fclose(lf); }
+        else fails++;
+        if(!strstr(ltxt, "0 1 1 wifi")) fails++;
+        if(!strstr(ltxt, "0 0 0 bluetooth")) fails++;
+        /* lock is shifted to row1 col0 (cell 4); drag it to the right edge
+         * long enough to append page 1, then drop at its row0 col0. */
+        int x4 = gx + cw / 2, y4 = gy + ch + ch / 2;
+        if(!vq_cc_long_press(x4, y4)) fails++;
+        vq_cc_press_move(x4 + SDP(20), y4);
+        vq_cc_press_move(SW() - 2, y4);
+        usleep(520 * 1000);
+        vq_cc_anim_tick();
+        int npg = 0, npgs = 0;
+        vq_cc_debug_geom(&gx, &gy, &gw, &gh, &cw, &ch, &npg, &npgs, &ed);
+        if(npg != 1 || npgs != 2) fails++;
+        vq_cc_press_move(gx + cw / 2, gy + ch / 2);
+        vq_cc_touch_drop(gx + cw / 2, gy + ch / 2);
+        memset(ltxt, 0, sizeof(ltxt));
+        lf = fopen(getenv("NOVA_CC_LAYOUT") ? getenv("NOVA_CC_LAYOUT")
+                                            : "/opt/state/cc_layout", "r");
+        if(lf) { size_t n = fread(ltxt, 1, sizeof(ltxt) - 1, lf); ltxt[n] = 0; fclose(lf); }
+        if(!strstr(ltxt, "1 0 0 lock")) fails++;
+        vq_cc_edit_exit();
+        if(vq_cc_edit_active()) fails++;
+        fprintf(fails ? stderr : stdout, "CC_HOST_TEST_%s fails=%d\n",
+                fails ? "FAIL" : "PASS", fails);
+        return fails ? 1 : 0;
+    }
+
+    const char *ccedit = getenv("SHELL_CC_EDIT");
+    if(ccedit && *ccedit && shell_screen == S_CONTROL) {
+        /* Host-preview helper: enter jiggle mode at the first grid cell so
+         * the edit visuals can be reviewed without a touch device. */
+        shell_rebuild();
+        int gx = 0, gy = 0, gw = 0, gh = 0, cw = 0, ch = 0;
+        int pg = 0, pgs = 0, ed = 0;
+        vq_cc_debug_geom(&gx, &gy, &gw, &gh, &cw, &ch, &pg, &pgs, &ed);
+        if(cw > 0 && ch > 0)
+            vq_cc_long_press(gx + cw / 2, gy + ch / 2);
     }
 #endif
 
@@ -1398,12 +2069,29 @@ int main(void)
         /* The shared OS volume HUD lives in nova-ui (nv_poll/nv_present):
          * tick it for hold-to-slide and HUD redraws, keep the Control
          * Center slider in step, and let a volume press wake the screen. */
-        if(nv_volume_tick()) {
-            shell_volume = nv_volume_level();
-            shell_volume_sync(shell_volume);
-            shell_dirty = 1;
+        {
+            int vol_changed = nv_volume_tick();
+            int vs = nv_volume_selected_stream();
+            int lv = nv_volume_stream_level(vs);
+            if(lv != shell_volume) vol_changed = 1;
+            if(vol_changed) {
+                shell_volume = lv;
+                shell_volume_sync(shell_volume);
+                if(shell_screen == S_CONTROL && !screen_off) {
+                    /* Keep hardware-key routing, the slider and HUD on the
+                     * exact same selected stream/level in real time. */
+                    nv_volume_set_override(vs);
+                    vq_cc_slider_set(1, shell_volume);
+                    cc_fast_slider_changed(1, shell_volume);
+                }
+                shell_dirty = 1;
+            }
         }
+        if(shell_torch_poll()) shell_dirty = 1;
         shell_async_tick();
+        if(shell_screen == S_CONTROL && !screen_off && !cc_anim &&
+           !cc_opening && !cc_dragging && vq_cc_media_poll())
+            shell_dirty = 1;
         if(screen_off && nv_volume_active()) {
             screen_off = 0;
             nv_backlight(shell_bright);
@@ -1415,29 +2103,93 @@ int main(void)
          * in step so a stale panel pointer is never moved after rebuild. */
         static int last_screen = -1;
         if(shell_screen != last_screen) {
+            if(last_screen == S_HOME && shell_screen != S_HOME &&
+               vq_home_edit_active())
+                vq_home_edit_exit();
+            if(last_screen >= 0) {
+                list_scroll_ready = 0;
+                list_scroll_view = NULL;
+                list_scroll_vp = list_scroll_content = -1;
+                list_touch_active = 0;
+                list_tap_suppressed = 0;
+                app_fling = 0;
+                drag_view = NULL;
+            }
+            if(last_screen == S_CONTROL && shell_screen != S_CONTROL) {
+                vq_cc_swipe_end();
+                vq_cc_edit_exit();
+            }
             if(shell_screen == S_CONTROL) {
                 cc_session = 1;
+                shell_volume = nv_volume_stream_level(nv_volume_selected_stream());
+                nv_volume_set_override(nv_volume_selected_stream());
             } else {
+                nv_volume_set_override(-1);
                 cc_session = 0;
                 cc_opening = 0;
                 cc_dragging = 0;
                 cc_anim = 0;
+                if(last_screen == S_CONTROL) {
+                    /* Leaving Control Center for another shell screen (e.g.
+                     * Settings): drop the overlay backdrop and app link. */
+                    cc_app_idx = -1;
+                    vq_cc_backdrop_clear();
+                    cc_cache_drop();
+                }
             }
             last_screen = shell_screen;
+        }
+
+        if(!screen_off) {
+            if(vq_faceid_tick(nowt))
+                shell_dirty = 1;
+            if(vq_faceid_take_unlock())
+                unlock_home();
         }
 
         if(pending_launch >= 0) {
             int i = pending_launch;
             pending_launch = -1;
+            if(vq_faceid_launch_blocked(i)) {
+                vq_faceid_gate_open(i);
+                shell_dirty = 1;
+            } else {
 #ifdef NOVA_SHELL_HOST
-            (void)i;
+                (void)i;
 #else
-            int prev_screen = shell_screen;
-            shell_launch(i);
-            if(shell_screen == S_CONTROL && prev_screen != S_CONTROL)
-                cc_prev_screen = prev_screen;
-            shell_dirty = 1;
+                int prev_screen = shell_screen;
+                shell_launch(i);
+                if(shell_screen == S_CONTROL) {
+                    if(prev_screen != S_CONTROL)
+                        cc_prev_screen = prev_screen;
+                    cc_session = 1;
+                    cc_opening = 0;
+                    cc_dragging = 0;
+                    cc_anim = 0;
+                    int from_app = shell_cc_handoff_app;
+                    shell_cc_handoff_app = -1;
+                    if(from_app >= 0) {
+                        cc_app_idx = from_app;
+                        if(vq_cc_backdrop_load() != 0)
+                            vq_cc_backdrop_clear();
+                    } else {
+                        cc_app_idx = -1;
+                        vq_cc_backdrop_clear();
+                    }
+                    /* Build the sheet at reveal 0 and slide it down over the
+                     * app-styled backdrop: the app never appears to close. */
+                    shell_rebuild();
+                    cc_build_and_show(0);
+                    apply_capture();
+                    cc_settle(vq_cc_height());
+                    shell_dirty = 0;
+                } else {
+                    cc_app_idx = -1;
+                    vq_cc_backdrop_clear();
+                    shell_dirty = 1;
+                }
 #endif
+            }
         }
 
         now = time(NULL);
@@ -1553,6 +2305,24 @@ int main(void)
             }
         }
 
+        if(!screen_off && vq_home_anim_tick())
+            shell_dirty = 1;
+
+        if(!screen_off && shell_screen == S_CONTROL && !cc_anim &&
+           !cc_opening && vq_cc_anim_tick())
+            shell_dirty = 1;
+
+        if(!screen_off && !cc_opening && !cc_dragging && !cc_anim &&
+           (shell_screen == S_HOME || shell_screen == S_LOCK) &&
+           shell_livewall_active() && shell_livewall_tick())
+            shell_dirty = 1;
+
+        /* Wallpaper app/CLI applies can land while shell caches are warm;
+         * keep widget preview + home/lock backgrounds synchronized. */
+        if(!screen_off && (shell_screen == S_HOME || shell_screen == S_LOCK) &&
+           vq_wallpaper_poll())
+            shell_dirty = 1;
+
         if(!screen_off && (!cc_opening && !cc_dragging && !cc_anim) &&
            shell_dirty) {
             int keep_scroll = apps_view ? apps_view->scroll_y : 0;
@@ -1565,6 +2335,7 @@ int main(void)
             if(shell_screen == S_CONTROL && !cc_anim)
                 cc_reveal = vq_cc_height();
             redraw();
+            if(shell_screen == S_CONTROL) cc_cache_capture();
             /* Layout has just computed apps_view/settings_view bounds, which
              * apply_capture() needs; calling it before redraw used stale/zero
              * geometry and disabled scroll/slider capture on those screens. */
@@ -1575,7 +2346,18 @@ int main(void)
         (void)last_draw;
 
         if(shell_quit) break;
-        nv_wait((cc_anim || app_fling) ? 6 : (screen_off ? 300 : 120));
+        int live_wait = !screen_off && (shell_screen == S_HOME || shell_screen == S_LOCK) &&
+                        shell_livewall_active();
+        int home_anim = !screen_off && shell_screen == S_HOME &&
+                        (vq_home_drag_active() || vq_home_edit_active());
+        /* Volume keys/HUD and Control Center need short loop ticks so the
+         * slider, hold-repeat and cross-process state updates stay live. */
+        int vol_loop = shell_screen == S_CONTROL ||
+                       nv_volume_holding() || nv_volume_active();
+        int fid_anim = !screen_off && vq_faceid_animating();
+        nv_wait((cc_anim || app_fling) ? 6 :
+                (screen_off ? 300 : ((live_wait || home_anim || fid_anim) ? 40 :
+                 (vol_loop ? 20 : 120))));
     }
 
     shell_job_cleanup();

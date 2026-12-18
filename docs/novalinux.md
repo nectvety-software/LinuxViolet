@@ -55,6 +55,11 @@ trong lúc build).
 `rootfs-overlay/init` (PID 1) thực hiện:
 
 1. Mount `proc`, `sysfs`, `devtmpfs`, `devpts`, tmpfs cho `/tmp` và `/run`.
+   Sau đó chạy nền `/usr/bin/nova-boot` để vẽ màn hình khởi động (logo chữ lớn
+   font Ubuntu, log nhỏ, 3 khối trạng thái Di động/Wi-Fi/Driver–Firmware; xem
+   [boot-screen.md](boot-screen.md)). `/init` ghi `/run/boot-log` +
+   `/run/boot-st.{mobile,wifi,fw}` trong lúc bring-up và tạo `/run/boot-ready`
+   ngay trước khi mở VQE shell để `nova-boot` thoát và nhả DRM.
 2. Hostname `violet-linux`, `/etc/resolv.conf` → `1.1.1.1`.
 3. USB gadget `g1` qua configfs: **RNDIS** (`rndis.usb0`) + **ACM**
    (`acm.usb0`), VID:PID `1d6b:0104`. Đây là chế độ **tether** mặc định; sau
@@ -65,7 +70,10 @@ trong lúc build).
 5. `getty` trên `/dev/ttyGS0` (serial console qua cổng COM của Windows).
 6. Dropbear SSH cổng 22, tự khởi động lại mỗi 20 s nếu bind thất bại.
    Đăng nhập: `ssh root@192.168.42.1`, mật khẩu `novalinux`.
-7. Mount phân vùng `userdata` (ext4) vào `/opt`, tạo `/opt/apps`; tạo
+7. Mount phân vùng `userdata` (ext4) vào `/opt`, tạo `/opt/apps` và
+   `/opt/state`; chạy `/usr/bin/qeaf-preload` để cài các ứng dụng mặc định
+   đi kèm ảnh (xem §4.1; hiện có **VQEAF Store** →
+   `/opt/apps/org.vqeaf.store`, log `/opt/state/preload.log`); tạo
    `/mnt/sdcard` và chạy watcher mount thẻ microSD ngoài (`mmcblk1`, exFAT
    hoặc VFAT) mỗi 10 s, nên cắm/rút thẻ giữa chừng vẫn dùng được.
 8. Mount `modem` (vfat, ro) vào `/modem`, symlink `modem.*` vào
@@ -95,6 +103,59 @@ trong lúc build).
   - còn lại → giao cho `/usr/bin/qeaf-install` (`.qeapp` / `.vqea`).
 - Mỗi app trong `/opt/apps/<id>` có `app.conf` (`NAME=`, `EXEC=`, `ICON=`)
   và script chạy; launcher quét thư mục này để dựng lưới ứng dụng.
+
+### 4.1 VQEAF Store — ứng dụng mặc định của hệ thống
+
+- Gói arm64 `vqeaf-store.qeapp` (`org.vqeaf.store` 1.0.0, ABI v9, quyền
+  `ui.display`, `input.receive`, `net.internet`) nằm sẵn trong ảnh tại
+  `/usr/share/qeaf/preload/vqeaf-store.qeapp` (trong repo:
+  `rootfs-overlay/usr/share/qeaf/preload/`). Đây là bản release từ
+  `D:/desktop-webapps/VQEAFEngine/examples/VQEAFStore/build/releases/vqeaf-store.qeapp`
+  (ký HMAC-SHA256 bằng khoá dev của OS; sha256
+  `6f0fd790bc3668e89595b4689227c30ea5a048b745433412332d841bbe0656a3`). Khi
+  cập nhật app: build lại bản arm64 rồi chép đè file này.
+- `rootfs-overlay/init` chạy `/usr/bin/qeaf-preload` sau khi mount `/opt` và
+  **trước khi** `nova-shell` khởi động. Với mỗi `*.qeapp` trong
+  `/usr/share/qeaf/preload/`:
+  - chưa cài → `QEAF_INSTALLER=preload /usr/bin/qeaf-install <pkg>` (verify
+    chữ ký, cài vào `/opt/apps/<id>`);
+  - đã cài đúng version **và** có `system=1` → bỏ qua; ảnh mới hơn → cập
+    nhật từ ảnh;
+  - đúng version nhưng thiếu `system=1` (bản cài tay/portable từ trước) → cài
+    lại từ ảnh qua installer để `.qeaf-install` có `installer=preload` +
+    `system=1` (giữ nguyên nội dung app cùng version);
+  - bản đã cài mới hơn (người dùng cập nhật từ store) → giữ bản người dùng,
+    bổ sung `system=1` vào `.qeaf-install` nếu thiếu;
+  - thư mục tồn tại nhưng thiếu `.qeaf-install` → cài lại thành app được
+    quản lý;
+  - ghi marker `/opt/state/preload/<id>` — nguồn xác định "ứng dụng hệ
+    thống" của shell, bền qua các lần app tự cập nhật; log ở
+    `/opt/state/preload.log`; lỗi không chặn boot. Marker của app không còn
+    trong ảnh bị dọn.
+  - Khi `QEAF_INSTALLER=preload`, `qeaf-install` ghi thêm `system=1` trong
+    `/opt/apps/<id>/.qeaf-install`.
+- Hành vi trong Nova shell:
+  - VQEAF Store xuất hiện ở lưới Màn hình chính ngay lần boot đầu (icon
+    `assets/icon.rgba` 64×64, tên `VQEAF Store`), chạy bằng
+    `/usr/bin/qeaf-run /opt/apps/org.vqeaf.store`.
+  - Là **app hệ thống**: long-press chỉ có "Thông tin"; trang Thông tin ứng
+    dụng hiển thị "Nguồn cài đặt: Hệ thống" và chỉ có nút "Đóng" (không có
+    "Gỡ cài đặt"); nếu thư mục bị xoá khỏi `/opt/apps`, lần boot sau
+    `qeaf-preload` cài lại.
+  - Trên máy đang dùng (18/12 17:19 UTC+7): `/opt/state/preload/org.vqeaf.store`
+    có (1.0.0 / `vqeaf-store.qeapp`), `/opt/apps/org.vqeaf.store/.qeaf-install`
+    đã sửa từ bản cài tay cũ (`installer=files`, thiếu `system=1`) thành
+    `installer=preload`, `system=1` bằng `qeaf-preload` mới; `package_sha256`
+    và `native/arm64/app.qen` (`a5dccebc…`) khớp gói trong ảnh.
+- Dịch vụ cửa hàng (`examples/VQEAFStore/tools/catalog_server.py`) là Python
+  3 và **không có** trong ảnh Alpine (không thêm python3 vào initramfs). App
+  vẫn mở và duyệt danh mục nhúng sẵn (offline); cài/gỡ thật và đồng bộ danh
+  mục trực tuyến cần dịch vụ chạy trên thiết bị ở `127.0.0.1:8099` (hoặc một
+  dịch vụ native tương lai). Khi vắng dịch vụ app hiển thị trạng thái
+  "Không kết nối được dịch vụ cửa hàng (mã …)".
+- Kiểm tra nhanh trên thiết bị (SSH):
+  `cat /opt/state/preload.log`, `ls /opt/apps/org.vqeaf.store`,
+  `cat /opt/apps/org.vqeaf.store/.qeaf-install`.
 
 Chi tiết định dạng gói và runtime: xem [qeaf.md](qeaf.md).
 

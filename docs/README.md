@@ -5,7 +5,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 
 | Tài liệu | Nội dung |
 |---|---|
-| [CHANGELOG.md](../CHANGELOG.md) | Nhật ký thay đổi theo phiên bản ABI/SDK QEAF (v8/v7/v6…) và các đợt UI Browser, Gallery, Music, download manager; bản build mới nhất |
+| [CHANGELOG.md](../CHANGELOG.md) | Nhật ký thay đổi theo phiên bản ABI/SDK QEAF (v9/v8/v7/v6…) và các đợt UI Browser, Gallery, Music, download manager; bản build mới nhất |
 | [PROJECT_AUDIT.md](PROJECT_AUDIT.md) | Milestone 0: kiểm kê toàn repo, trạng thái từng thành phần, bằng chứng runtime, blocker |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Kiến trúc as-is/to-be, ánh xạ thành phần, quyết định và khoảng trống |
 | [HARDWARE_AUDIT.md](HARDWARE_AUDIT.md) | Kiểm toán phần cứng đầy đủ 2026-12-16: mức bằng chứng E1–E8, bảng toàn subsystem, khoảng trống, việc cần máy thật |
@@ -26,16 +26,31 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |
 | [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, bàn phím ảo + Telex tiếng Việt, OOBE/PIN, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy |
 | [camera.md](camera.md) | Ứng dụng camera UVC (`nova-camera`): V4L2 trên `/dev/video*`, preview, chụp JPEG, quay AVI MJPG/YUY2, lưu `/opt/state/DCIM`, build/test và giới hạn |
+| [NOVABROWSER_ROADMAP.md](NOVABROWSER_ROADMAP.md) | Lộ trình trình duyệt Rust sạch `novabrowser` (không Chromium/V8/Gecko): 4 phase có Exit Gate, ma trận crate, workspace Cargo.toml, prompt con Phase 0, 5 câu hỏi chốt cấu hình |
 | [browser.md](browser.md) | Trình duyệt Rust `nova-browser`: Chromium trong `/opt/chromeroot` + CDP, UI Vivaldi-style (bottom toolbar, start page, tabs, menu, sheets), download manager, store bền vững, build/deploy, debug channel và giới hạn |
 | [nova-browser-c-updates.md](nova-browser-c-updates.md) | Trình duyệt C dự phòng `nova-browser-c`: menu nhấn giữ tải ảnh/sao chép link-văn bản, metadata/favicon, copy-paste dùng kho chung, giao diện Chrome-like |
 | [youtube.md](youtube.md) | App YouTube: chế độ Chromium không chrome, tile hệ thống, playback 360p đã đo, audio tai nghe và giới hạn DRM/hiệu năng |
-| [media-libraries.md](media-libraries.md) | Thư viện OS native: `nova-music-player` (Rust, MP3/WAV, mpg123/aplay) và `nova-video-player` (MP4/WebM qua Chromium), app `nova-music`/`nova-music-player`/`nova-gallery`, Material Icons, test và giới hạn |
+| [media-libraries.md](media-libraries.md) | Thư viện OS native: `nova-music-player` (Rust, MP3/WAV, mpg123/aplay), video native `nova-video` (Rust + FFmpeg 9 dlopen, YUV fast path đa luồng, thư viện mô hình `vqeafengine-plyr-0.1.0.vqe`), app `nova-music`/`nova-gallery`, Material Icons, test và giới hạn |
+| [os-libraries.md](os-libraries.md) | Thành phần UI hệ điều hành dạng thư viện `.vqe`: `org.novalinux.statusbar` (status bar/pin/glyph dùng chung), `keyboard`, `clipboard`, `gesture`, `ui`, `scrolling`, `home-indicator`, `flashlight` + bundle `osui`; resolve/link trong rootfs, đồng bộ VQEAFEngine, quy trình cập nhật |
+| [scrolling.md](scrolling.md) | Thư viện cuộn màn hình `org.novalinux.scrolling`: touch slop/khóa trục, cộng dồn delta + clamp, hủy quán tính khi chạm, guard/nested scroll, reflow giữ anchor, fling giảm tốc hàm mũ + overscroll đàn hồi, VSync pacer 60/120 Hz, `work_allowed`, culling/tái sử dụng view, tích hợp shell (`NV_EV_DOWN`) và bảng lỗi thường gặp |
+| [home-indicator.md](home-indicator.md) | Thư viện `org.novalinux.home-indicator`: thanh Home Indicator overlay mặc định trên mọi app (tự tương phản sáng/tối), safe area đáy 24 dp, input arbitration trong gesture inset (touch slop, vuốt lên Home, giữ Recents, vuốt ngang chuyển app trước/kế), handoff shell `prev`/`next`, tích hợp nova-ui/NovaGesture/QEAF/apps |
+| [flashlight.md](flashlight.md) | Thư viện `org.novalinux.flashlight`: port `drv-power::flashlight` (PM6150L) qua LED class, node `led:switch_0|1` để đèn sáng thực, 3-bit level, Torch/Flash loại trừ, derate nhiệt 1000/500/200 mA tại 60/80 °C, fault bits; tích hợp Control Center/màn hình khóa/`nova-hw torch` |
+| [app-startup.md](app-startup.md) | Chống màn hình trắng khi mở app: prefill nền theme, `nv_splash_draw()` dùng chung, launch card shell theo theme, splash + tải thumbnail dần cho app hệ thống (C/Rust), splash tổng quát trong `qeaf-run` cho mọi app QEAF, hợp đồng splash-first/incremental cho app/game QEAF |
+| [face-id.md](face-id.md) | Face ID & Mật mã: màn hình quản lý Face ID/mật mã, công tắc mở khóa điện thoại & tự động điền mật khẩu, diện mạo thay thế, tạo/đặt lại Face ID, đổi mật mã, danh sách ứng dụng dùng Face ID & cài đặt truy cập, khóa ứng dụng và mở khóa màn hình khóa bằng Face ID |
+| [boot-screen.md](boot-screen.md) | Màn hình khởi động `nova-boot`: logo chữ lớn font Ubuntu + fallback Roboto cho tiếng Việt, log chữ nhỏ, 3 khối trạng thái Di động/Wi-Fi/Driver–Firmware, giao thức `/run/boot-*` với `/init`, preview host và giới hạn |
+| [wallpaper.md](wallpaper.md) | Ứng dụng hệ thống `nova-wallpaper`: đặt ảnh/video làm hình nền tĩnh, hình nền động (NVLP Ken Burns / video lặp), hình nền màn hình chờ; định dạng gói NVLP v1, helper `nova-livewall`, kiến trúc cache/animation trong shell và kết quả kiểm thử thiết bị |
+| [iot.md](iot.md) | Ứng dụng hệ thống `nova-iot` kết nối ESP32 / ESP32-S3 / ESP32-C6 qua Wi-Fi (UDP discovery + TCP console), Bluetooth (SPP RFCOMM + BLE GATT FFE0) và USB Type-C (ttyACM/ttyUSB, reset DTR/RTS); giao thức NovaIoT/1, giao diện cảm ứng, lưu trữ `/opt/state/iot_*`, build/preview/test host và blocker phần cứng (hci0 WCN3990, USB OTG/kernel config) |
+| [nova-ai.md](nova-ai.md) | Ứng dụng **Nova AI** (`nova-ai`): chatbox trên model GGUF cục bộ (`/opt/model`, `llama-server` 127.0.0.1:8080, `-c 4096 -t 6 -np 1`), AI Agent định tuyến tất định (`ai_intent.c`) + retry chat, bảng công cụ OS/thiết bị (`ai_tools.c`), MCP server `nova-mcp` (stdio/`--listen 127.0.0.1:7331`), sheet xác nhận `exec`/`write_file`, kênh debug `appcmd`/`dump`, build rootfs và kết quả kiểm chứng trên máy |
 | [BROWSER_AUDIT.md](BROWSER_AUDIT.md) | Milestone 0 của trình duyệt: kiểm kê chức năng với nhãn Implemented/Partially/Blocked/Not Implemented, bằng chứng đo trên máy 2026-12-13 và khoảng trống |
 | [ui-prompt.md](ui-prompt.md) | Prompt spec ngắn gọn cho việc chỉnh UI launcher bằng AI: lưới bắt buộc, quy tắc code, quy trình kiểm chứng |
-| [qeaf.md](qeaf.md) | Runtime QEAF: định dạng `.qeapp` / `.vqea` / `.vqea-run`, module `.qen`, ABI v2–v8, fixed-base 0x40000000, lifecycle, quyền, installer, công cụ build |
-| [rust-qeapp-prompt.md](rust-qeapp-prompt.md) | Prompt spec tự chứa để tích hợp Rust vào đường build QEAPP: khoảng trống đã đo, ràng buộc ABI v6, bẫy linker/libc, tiêu chí nghiệm thu |
+| [qeaf.md](qeaf.md) | Runtime QEAF: định dạng `.qeapp` / `.vqea` / `.vqea-run`, module `.qen`, ABI v2–v9 (v9 socket `net.internet`), fixed-base 0x40000000, lifecycle, quyền, installer không giới hạn kích thước, công cụ build |
+| [qeaf-libraries.md](qeaf-libraries.md) | Thư viện SDK QEAF header-only được mirror byte-for-byte từ VQEAFEngine vào `tools/qeaf/include/` (34 header, gồm thư viện mới `haptic`, `visual-feedback`, `cellular`, `audiofy`, `permissions`, `volume`, `fonts`, `render`, `json`, `http/http2`, ...); giới hạn ABI v9 và kiểm chứng mirror/compile |
+| [rust-qeapp-prompt.md](rust-qeapp-prompt.md) | Prompt spec tự chứa để tích hợp Rust vào đường build QEAPP: khoảng trống đã đo, ràng buộc ABI v6 prefix (ABI hiện hành v9), bẫy linker/libc, tiêu chí nghiệm thu |
 | [bluetooth.md](bluetooth.md) | Kiến trúc WCN3990 (Wi-Fi + BT), HSUART/regulator/Device Tree, khác biệt mainline vs downstream CAF, BlueZ userspace, trạng thái bring-up thực tế và hướng port |
 | [telephony.md](telephony.md) | SIM/telephony trên SM6150: UIM trong modem baseband, QRTR/QMI, trạng thái đo được trên NovaLinux và hướng hoàn thiện |
+| [media-volume.md](media-volume.md) | Thư viện `.vqe` `org.novalinux.media-volume`: volume riêng cho Nhạc/Video — marker Media, gain phần mềm PCM S16 có ramp qua PCM `mediaplay`, tích hợp C Music/Rust Music/Video (mpg123 `VOLUME`, video chunk hook) |
+| [audio-alert.md](audio-alert.md) | Thư viện `.vqe` `org.novalinux.alert`: điều khiển riêng chuông/thông báo và báo thức (PCM `ring`/`alarm` + `RingMaster`/`AlarmMaster` tách khỏi Media `SoftMaster`), built-in tone WAV, file WAV/MP3, loop/stop/DND, volume riêng qua central state |
+| [audio-volume.md](audio-volume.md) | Cơ chế âm lượng trung tâm 4 luồng (Media/Nhạc, Chuông/Thông báo, Báo thức, Cuộc gọi): `nova-volume` state/seq/routing/mute/DND, HUD 4 luồng, phím cứng/headset giữ lặp, Control Center slider + chip chọn luồng, mixer `/usr/bin/volume-set`, package `.vqe` `org.novalinux.volume` |
 | [audio.md](audio.md) | Âm thanh: ADSP/Bolero/WCD937x/TAS2563, BlueALSA A2DP (nhạc qua Bluetooth), soundcard nội bộ, chẩn đoán và giới hạn ACDB |
 | [downloads.md](downloads.md) | Thư viện/download manager của browser: `browser-download`, CDP Page/Browser download events, tiến trình, huỷ, đồng bộ thư mục, UI Tải xuống, bảo mật và cài gói `.qeapp` |
 | [gesture.md](gesture.md) | NovaGesture Core: kiến trúc nhận diện cử chỉ điều hướng, state machine, phân xử xung đột, cấu hình và kiểm thử |
@@ -59,6 +74,11 @@ Mã nguồn chính:
 - `tools/browser/` — trình duyệt C cũ (WML/HTML + QuickJS), giữ làm fallback;
   `/opt/test/nova-browser.c` trên máy là bản dự phòng.
 - `tools/camera/` — camera UVC `nova-camera` (V4L2 + chụp/quay).
+- `tools/iot/` — ứng dụng IoT `nova-iot` (ESP32/ESP32-S3/ESP32-C6 qua Wi-Fi,
+  Bluetooth SPP/BLE, USB Type-C; giao thức NovaIoT/1, preview host, unit test).
+- `tools/nova-ai/` — ứng dụng Nova AI `nova-ai` (chatbox + AI Agent trên model
+  GGUF cục bộ) và MCP server `nova-mcp` phơi bảng công cụ OS/thiết bị qua
+  JSON-RPC 2.0; tài liệu `docs/nova-ai.md`.
 - `tools/qeaf/` — runtime QEAF (`qeaf-run`), loader `.qen`, công cụ đóng gói.
 - `out/` — ảnh boot/recovery và repo ứng dụng tĩnh (`out/apps`).
 

@@ -28,6 +28,8 @@
 #endif
 
 #include "nova-ui.h"
+#include "nova-status.h"
+#include "nova-home-indicator.h"
 #include "nova-kb.h"
 #include "nova-clipboard.h"
 #define STB_IMAGE_IMPLEMENTATION
@@ -68,7 +70,7 @@ static int top_h(void) { return sbh + dp(BAR_TOP); }
 static int row_h(void) { return dp(ROW_H); }
 static int row_pitch(void) { return row_h(); }
 static int nav_h(void) { return dp(BAR_NAV); }
-static int nav_y(void) { return H() - dp(BAR_NAV + 8); }
+static int nav_y(void) { return H() - dp(BAR_NAV) - nv_hi_default_safe_bottom(W(), H()); }
 static int body_top(void) { return top_h() + dp(8); }
 static int crumb_h(void) { return dp(32); }
 static int seg_h(void) { return dp(34); }
@@ -557,8 +559,11 @@ static void refilter(void)
 
 #define DBG_DIR "/opt/state/debug"
 
+static void thumb_q_clear(void);
+
 static int load_dir(void)
 {
+	thumb_q_clear();
 	DIR *d = opendir(cwd);
 	if (!d)
 		return -1;
@@ -1075,13 +1080,51 @@ struct thumb {
 	unsigned seq;
 };
 
-static struct thumb thumbs[8];
+#define THUMB_SLOTS 16
+#define THUMB_QMAX 64
+struct thumb_qent { char path[640]; int kind; };
+static struct thumb thumbs[THUMB_SLOTS];
 static unsigned thumb_clock;
+static struct thumb_qent thumb_q[THUMB_QMAX];
+static int thumb_q_head, thumb_q_tail, thumb_q_n;
+
+static void thumb_q_clear(void)
+{
+	thumb_q_head = thumb_q_tail = thumb_q_n = 0;
+}
+static int thumb_q_has(const char *path)
+{
+	for (int i = 0; i < thumb_q_n; i++)
+		if (!strcmp(thumb_q[(thumb_q_head + i) % THUMB_QMAX].path, path))
+			return 1;
+	return 0;
+}
+static void thumb_enqueue(const char *path, int kind)
+{
+	if (thumb_q_n >= THUMB_QMAX || thumb_q_has(path))
+		return;
+	struct thumb_qent *e = &thumb_q[thumb_q_tail];
+	snprintf(e->path, sizeof(e->path), "%s", path);
+	e->kind = kind;
+	thumb_q_tail = (thumb_q_tail + 1) % THUMB_QMAX;
+	thumb_q_n++;
+}
+static int thumb_pop(char *path, size_t cap, int *kind)
+{
+	if (thumb_q_n <= 0)
+		return 0;
+	struct thumb_qent *e = &thumb_q[thumb_q_head];
+	snprintf(path, cap, "%s", e->path);
+	*kind = e->kind;
+	thumb_q_head = (thumb_q_head + 1) % THUMB_QMAX;
+	thumb_q_n--;
+	return 1;
+}
 
 static struct thumb *thumb_slot(const char *key, long long size, time_t mtime)
 {
 	struct thumb *lru = &thumbs[0];
-	for (int i = 0; i < 8; i++) {
+	for (int i = 0; i < THUMB_SLOTS; i++) {
 		struct thumb *t = &thumbs[i];
 		if (!strcmp(t->key, key) && t->size == size && t->mtime == mtime) {
 			t->seq = ++thumb_clock;
@@ -1154,6 +1197,199 @@ static unsigned char *run_unzip_p(const char *arch, const char *entry,
 	return buf;
 }
 
+
+/* Extract one ZIP entry to a file. Used only for nested .vqea payloads,
+ * whose .qeapp manifest/icon must be read without keeping the payload in
+ * RAM (packages have no size ceiling). */
+static int zip_entry_to_file(const char *arch, const char *entry, const char *dst)
+{
+	int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return -1;
+	pid_t pid = fork();
+	if (pid == 0) {
+		dup2(fd, 1);
+		close(fd);
+		execlp("unzip", "unzip", "-p", arch, entry, (char *)NULL);
+		_exit(127);
+	}
+	close(fd);
+	if (pid < 0)
+		return -1;
+	int st = 0;
+	waitpid(pid, &st, 0);
+	return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+}
+
+/* Find a JSON string field by key without depending on a JSON library. */
+static int json_str_field(const char *txt, size_t len, const char *key,
+			  char *out, size_t cap)
+{
+	char pat[64];
+	int pl = snprintf(pat, sizeof(pat), "\"%s\"", key);
+	if (pl <= 0 || pl >= (int)sizeof(pat) || !cap)
+		return -1;
+	out[0] = 0;
+	const char *end = txt + len;
+	const char *p = txt;
+	while (p < end) {
+		const char *hit = NULL;
+		for (const char *q = p; q + pl <= end; q++)
+			if (!memcmp(q, pat, (size_t)pl)) {
+				hit = q;
+				break;
+			}
+		if (!hit)
+			break;
+		const char *q = hit + pl;
+		while (q < end && (*q == ' ' || *q == '\t' ||
+				   *q == '\r' || *q == '\n'))
+			q++;
+		if (q < end && *q == ':') {
+			q++;
+			while (q < end && (*q == ' ' || *q == '\t' ||
+					   *q == '\r' || *q == '\n'))
+				q++;
+			if (q < end && *q == '"') {
+				q++;
+				size_t n = 0;
+				while (q < end && *q != '"') {
+					char c = *q++;
+					if (c == '\\' && q < end)
+						c = *q++;
+					if (n + 1 >= cap)
+						return -1;
+					out[n++] = c;
+				}
+				if (q >= end)
+					return -1;
+				out[n] = 0;
+				return 0;
+			}
+		}
+		p = hit + pl;
+	}
+	return -1;
+}
+
+static int icon_path_ok(const char *p)
+{
+	if (!p || !*p || p[0] == '/' || strlen(p) > 220)
+		return 0;
+	if (strstr(p, "..") || strchr(p, '\\'))
+		return 0;
+	return 1;
+}
+
+/* Decode a .qeapp icon entry. Per docs/qeaf.md and qeaf-verify, raw
+ * assets/icon.rgba is 64x64 BGRA; PNG icons are also accepted by the
+ * existing thumbnail path. Output is always RGBA so drawing can blend alpha. */
+static unsigned char *decode_package_icon(const char *entry,
+					  unsigned char *raw, size_t len,
+					  int *ow, int *oh)
+{
+	if (!raw || !len || !ow || !oh)
+		return NULL;
+	if (ends_ci(entry, ".rgba") && len % 4 == 0) {
+		size_t np = len / 4;
+		int side = (int)sqrt((double)np);
+		if (side >= 8 && side <= 1024 &&
+		    (size_t)side * (size_t)side == np) {
+			unsigned char *out = malloc(len);
+			if (!out)
+				return NULL;
+			for (size_t k = 0; k < np; k++) {
+				/* raw is B,G,R,A -> output R,G,B,A */
+				out[4 * k + 0] = raw[4 * k + 2];
+				out[4 * k + 1] = raw[4 * k + 1];
+				out[4 * k + 2] = raw[4 * k + 0];
+				out[4 * k + 3] = raw[4 * k + 3];
+			}
+			*ow = *oh = side;
+			return out;
+		}
+	}
+	int iw = 0, ih = 0;
+	unsigned char *px = stbi_load_from_memory(raw, (int)len, &iw, &ih,
+						  NULL, 4);
+	if (px && iw > 0 && ih > 0 && iw <= 1024 && ih <= 1024) {
+		*ow = iw;
+		*oh = ih;
+		return px;
+	}
+	if (px)
+		stbi_image_free(px);
+	return NULL;
+}
+
+/* Read manifest.json "icon" (default assets/icon.rgba) and return RGBA pixels.
+ * A .vqea wrapper has manifest.vqea.json -> entry payload/*.qeapp; extract the
+ * inner .qeapp to a temp file and read its own manifest icon. */
+static unsigned char *load_package_icon_rgba(const char *pkg, int depth,
+					     int *ow, int *oh)
+{
+	if (!pkg || depth > 1 || !ow || !oh)
+		return NULL;
+	size_t mlen = 0;
+	unsigned char *man = run_unzip_p(pkg, "manifest.json", &mlen);
+	if (man) {
+		char entry[256] = "assets/icon.rgba";
+		char val[256];
+		char *txt = malloc(mlen + 1);
+		if (txt) {
+			memcpy(txt, man, mlen);
+			txt[mlen] = 0;
+			if (json_str_field(txt, mlen, "icon", val,
+					   sizeof(val)) == 0 &&
+			    icon_path_ok(val))
+				snprintf(entry, sizeof(entry), "%s", val);
+			free(txt);
+		}
+		free(man);
+		size_t ilen = 0;
+		unsigned char *raw = run_unzip_p(pkg, entry, &ilen);
+		if (!raw)
+			return NULL;
+		unsigned char *px = decode_package_icon(entry, raw, ilen, ow, oh);
+		free(raw);
+		return px;
+	}
+	if (depth != 0)
+		return NULL;
+	size_t vlen = 0;
+	unsigned char *vm = run_unzip_p(pkg, "manifest.vqea.json", &vlen);
+	if (!vm)
+		return NULL;
+	char payload[256] = "";
+	char *txt = malloc(vlen + 1);
+	if (txt) {
+		memcpy(txt, vm, vlen);
+		txt[vlen] = 0;
+		if (json_str_field(txt, vlen, "entry", payload,
+				   sizeof(payload)) != 0)
+			json_str_field(txt, vlen, "path", payload,
+				       sizeof(payload));
+		free(txt);
+	}
+	free(vm);
+	if (!icon_path_ok(payload))
+		return NULL;
+	char temp[256];
+	snprintf(temp, sizeof(temp), "/opt/state/.files-icon-%d.qeapp",
+		 (int)getpid());
+	int ok = zip_entry_to_file(pkg, payload, temp) == 0;
+	if (!ok) {
+		snprintf(temp, sizeof(temp), "/tmp/.files-icon-%d.qeapp",
+			 (int)getpid());
+		ok = zip_entry_to_file(pkg, payload, temp) == 0;
+	}
+	if (!ok)
+		return NULL;
+	unsigned char *px = load_package_icon_rgba(temp, depth + 1, ow, oh);
+	unlink(temp);
+	return px;
+}
+
 static unsigned char *thumb_scale(unsigned char *src, int sw, int sh, int *ow,
 				  int *oh)
 {
@@ -1182,113 +1418,145 @@ static unsigned char *thumb_scale(unsigned char *src, int sw, int sh, int *ow,
 	return out;
 }
 
-static struct thumb *thumb_for(const char *path, int kind)
+static int thumb_decode_now(const char *path, int kind)
 {
 	struct stat st;
-	if (stat(path, &st) != 0 || st.st_size > 32 * 1024 * 1024)
-		return NULL;
+	if (stat(path, &st) != 0)
+		return 0;
 	int qeapp = is_qeapp(path);
-	if (!qeapp && kind != 1)
-		return NULL;
+	/* Large .qeapp/.vqea packages must still show their icon; only direct
+	 * image thumbnails keep the 32 MiB decode guard (streams via unzip). */
+	if (!qeapp && (kind != 1 || st.st_size > 32 * 1024 * 1024))
+		return 0;
 	struct thumb *t = thumb_slot(path, (long long)st.st_size, st.st_mtime);
 	if (t->w < 0)
-		return NULL;	/* failed before; do not retry every frame */
+		return 0;
 	if (t->rgba && t->rgba != (unsigned char *)-1)
-		return t;
+		return 1;
 	if (qeapp) {
-		char entry[256] = "assets/icon.rgba";
-		size_t mlen = 0;
-		unsigned char *man = run_unzip_p(path, "manifest.json", &mlen);
-		if (man) {
-			char *txt = malloc(mlen + 1);
-			if (txt) {
-				memcpy(txt, man, mlen);
-				txt[mlen] = 0;
-				char *ip = strstr(txt, "\"icon\"");
-				if (ip) {
-					char *q1 = strchr(ip + 6, '"');
-					char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
-					if (q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(entry)) {
-						memcpy(entry, q1 + 1, q2 - q1 - 1);
-						entry[q2 - q1 - 1] = 0;
-					}
-				}
-				free(txt);
-			}
-			free(man);
-		}
-		size_t ilen = 0;
-		unsigned char *raw = run_unzip_p(path, entry, &ilen);
-		if (!raw) {
-			t->w = t->h = -1;
-			return NULL;
-		}
-		if (ends_ci(entry, ".rgba") && ilen % 4 == 0) {
-			int side = (int)sqrt((double)(ilen / 4));
-			if (side > 0 && (size_t)side * side * 4 == ilen) {
-				t->rgba = thumb_scale(raw, side, side, &t->w, &t->h);
-				if (t->rgba)
-					return t;
-			}
-		}
 		int iw = 0, ih = 0;
-		unsigned char *px = stbi_load_from_memory(raw, (int)ilen, &iw, &ih,
-							  NULL, 4);
-		free(raw);
-		if (px) {
-			t->rgba = thumb_scale(px, iw, ih, &t->w, &t->h);
-			if (t->rgba)
-				return t;
+		unsigned char *px = load_package_icon_rgba(path, 0, &iw, &ih);
+		if (!px) {
+			t->w = t->h = -1;
+			return 0;
 		}
+		t->rgba = thumb_scale(px, iw, ih, &t->w, &t->h);
+		if (t->rgba)
+			return 1;
 		t->w = t->h = -1;
-		return NULL;
+		return 0;
 	}
 	int iw = 0, ih = 0;
 	unsigned char *px = stbi_load(path, &iw, &ih, NULL, 4);
 	if (!px) {
 		t->w = t->h = -1;
-		return NULL;
+		return 0;
 	}
 	t->rgba = thumb_scale(px, iw, ih, &t->w, &t->h);
-	return t->rgba ? t : NULL;
+	if (!t->rgba) {
+		t->w = t->h = -1;
+		return 0;
+	}
+	return 1;
 }
 
-/* Cover-fit the thumbnail into the square tile slot. */
-static void draw_thumb_cover(struct thumb *t, int x, int y, int sz)
+/* Cache-only lookup: a miss is queued and a placeholder tile is drawn on
+ * this frame, so opening a folder never blocks on image/package decoding. */
+static struct thumb *thumb_for(const char *path, int kind)
+{
+	struct stat st;
+	if (stat(path, &st) != 0)
+		return NULL;
+	int qeapp = is_qeapp(path);
+	if (!qeapp && (kind != 1 || st.st_size > 32 * 1024 * 1024))
+		return NULL;
+	struct thumb *t = thumb_slot(path, (long long)st.st_size, st.st_mtime);
+	if (t->w < 0)
+		return NULL;
+	if (t->rgba && t->rgba != (unsigned char *)-1)
+		return t;
+	thumb_enqueue(path, kind);
+	return NULL;
+}
+
+static int thumb_load_one(void)
+{
+	char path[640];
+	int kind = 0;
+	if (!thumb_pop(path, sizeof(path), &kind))
+		return 0;
+	(void)thumb_decode_now(path, kind);
+	return 1;
+}
+
+/* Draw RGBA pixels cover-fitted into a square slot, alpha-blending over
+ * whatever is already on the framebuffer. Handles 32-bit and RGB565 scanout. */
+static void draw_rgba_fit(const unsigned char *rgba, int iw, int ih,
+			  int x, int y, int sz)
 {
 	const struct nv_fb *fb = nv_fb();
-	int side = t->w < t->h ? t->w : t->h;
-	int ox = (t->w - side) / 2, oy = (t->h - side) / 2;
+	if (!rgba || !fb || !fb->mem || iw <= 0 || ih <= 0 || sz <= 0)
+		return;
+	int side = iw < ih ? iw : ih;
+	int ox = (iw - side) / 2, oy = (ih - side) / 2;
 	for (int dy = 0; dy < sz; dy++) {
 		int yy = y + dy;
 		if (yy < 0 || yy >= fb->h)
 			continue;
-		const unsigned char *srow =
-			t->rgba + (size_t)(oy + dy * side / sz) * t->w * 4;
-		if (fb->rgb565) {
-			uint16_t *row = (uint16_t *)(fb->mem +
-				(size_t)yy * fb->stride) + x;
-			for (int dx = 0; dx < sz; dx++) {
-				if (x + dx < 0 || x + dx >= fb->w)
-					continue;
-				const unsigned char *p =
-					srow + (size_t)(ox + dx * side / sz) * 4;
-				row[dx] = (uint16_t)(((p[0] >> 3) << 11) |
-						     ((p[1] >> 2) << 5) | (p[2] >> 3));
-			}
-		} else {
-			uint32_t *row = (uint32_t *)(fb->mem +
-				(size_t)yy * fb->stride) + x;
-			for (int dx = 0; dx < sz; dx++) {
-				if (x + dx < 0 || x + dx >= fb->w)
-					continue;
-				const unsigned char *p =
-					srow + (size_t)(ox + dx * side / sz) * 4;
-				row[dx] = ((uint32_t)p[0] << 16) |
-					  ((uint32_t)p[1] << 8) | p[2];
+		const unsigned char *srow = rgba +
+			(size_t)(oy + dy * side / sz) * (size_t)iw * 4;
+		for (int dx = 0; dx < sz; dx++) {
+			int xx = x + dx;
+			if (xx < 0 || xx >= fb->w)
+				continue;
+			const unsigned char *p = srow +
+				(size_t)(ox + dx * side / sz) * 4;
+			int a = p[3];
+			if (a <= 0)
+				continue;
+			int r = p[0], g = p[1], b = p[2];
+			if (fb->rgb565) {
+				uint16_t *dp = (uint16_t *)(fb->mem +
+					(size_t)yy * (size_t)fb->stride) + xx;
+				int dr = ((*dp >> 11) & 0x1f) << 3;
+				int dg = ((*dp >> 5) & 0x3f) << 2;
+				int db = (*dp & 0x1f) << 3;
+				if (a < 255) {
+					dr += (r - dr) * a / 255;
+					dg += (g - dg) * a / 255;
+					db += (b - db) * a / 255;
+				} else {
+					dr = r; dg = g; db = b;
+				}
+				*dp = (uint16_t)(((dr >> 3) << 11) |
+						 ((dg >> 2) << 5) | (db >> 3));
+			} else {
+				uint32_t *dp = (uint32_t *)(fb->mem +
+					(size_t)yy * (size_t)fb->stride) + xx;
+				uint32_t bg = *dp;
+				int dr = (int)((bg >> 16) & 255);
+				int dg = (int)((bg >> 8) & 255);
+				int db = (int)(bg & 255);
+				if (a < 255) {
+					dr += (r - dr) * a / 255;
+					dg += (g - dg) * a / 255;
+					db += (b - db) * a / 255;
+				} else {
+					dr = r; dg = g; db = b;
+				}
+				*dp = ((uint32_t)dr << 16) |
+				      ((uint32_t)dg << 8) | (uint32_t)db;
 			}
 		}
 	}
+}
+
+/* Cover-fit a cached thumbnail into its square tile slot. */
+static void draw_thumb_cover(struct thumb *t, int x, int y, int sz)
+{
+	if (!t || !t->rgba || t->w <= 0 || t->h <= 0)
+		return;
+	draw_rgba_fit(t->rgba, t->w, t->h, x, y, sz);
 }
 
 static void lock_glyph(int cx, int cy, int sz, uint32_t col)
@@ -1539,7 +1807,7 @@ static void draw_settings(void)
 			break;
 		default:
 			label = "NovaFiles";
-			snprintf(val, sizeof(val), "1.0 · ABI v6");
+			snprintf(val, sizeof(val), "1.0 · ABI v9");
 			break;
 		}
 		nv_text(margin + dp(16), vtext(y, h, 3), 3, NV_TEXT, label);
@@ -1702,13 +1970,14 @@ static void debug_frame(void)
 		return;
 	unlink(DBG_DIR "/want_frame");
 	const struct nv_fb *f = nv_fb();
+	const uint8_t *base = (f->dbl && f->mem2) ? f->mem2 : f->mem;
 	FILE *fp = fopen(DBG_DIR "/frame.ppm", "wb");
 	if (!fp)
 		return;
 	fprintf(fp, "P6\n%d %d\n255\n", f->w, f->h);
 	for (int y = 0; y < f->h; y++) {
 		if (f->rgb565) {
-			const uint16_t *row = (const uint16_t *)(f->mem +
+			const uint16_t *row = (const uint16_t *)(base +
 				(size_t)y * f->stride);
 			for (int x = 0; x < f->w; x++) {
 				uint16_t v = row[x];
@@ -1719,7 +1988,7 @@ static void debug_frame(void)
 				fwrite(p, 1, 3, fp);
 			}
 		} else {
-			const uint32_t *row = (const uint32_t *)(f->mem +
+			const uint32_t *row = (const uint32_t *)(base +
 				(size_t)y * f->stride);
 			for (int x = 0; x < f->w; x++) {
 				uint32_t v = row[x];
@@ -1745,73 +2014,216 @@ static void open_editor(const char *name);
 static void open_path(const char *p);
 
 static const char *INST_STEPS[5] = {
-	"Kiểm tra gói",
-	"Kiểm tra cấu trúc",
+	"Xác minh chữ ký số",
+	"Kiểm tra gói & kiến trúc",
 	"Giải nén ứng dụng",
-	"Đăng ký vào hệ thống",
+	"Đăng ký với hệ thống",
 	"Hoàn tất cài đặt",
 };
+enum { INST_CONFIRM, INST_BUSY, INST_OK, INST_ERROR };
 static int inst_step;       /* stage in progress, 5 = done */
 static int inst_progress;   /* 0..100 */
 static int inst_busy;
+static int inst_state = INST_CONFIRM;
 static int inst_pid = -1;
+static int inst_done;
 static char inst_ver[32] = "?";
 static char inst_type[16] = "QEAF";
 static long long inst_bytes;
+static char inst_id[160];
+static char inst_err_code[48];
+static char inst_err_msg[320];
+static char inst_sig_scheme[64];
+static char inst_pub_name[128];
+static char inst_pub_fp[65];
+static int inst_pub_signed;
+static int inst_pub_trusted;
+static int inst_abi;
+static char inst_perms[256];
+
+static unsigned char *inst_icon_px;
+static int inst_icon_w, inst_icon_h, inst_icon_tried;
+
+static void inst_icon_free(void)
+{
+	free(inst_icon_px);
+	inst_icon_px = NULL;
+	inst_icon_w = inst_icon_h = 0;
+	inst_icon_tried = 0;
+}
+
+static int inst_icon_ensure(void)
+{
+	if (inst_icon_tried)
+		return inst_icon_px != NULL;
+	inst_icon_tried = 1;
+	if (!inst_path[0])
+		return 0;
+	int w = 0, h = 0;
+	unsigned char *px = load_package_icon_rgba(inst_path, 0, &w, &h);
+	if (px) {
+		inst_icon_px = px;
+		inst_icon_w = w;
+		inst_icon_h = h;
+	}
+	return inst_icon_px != NULL;
+}
 
 static void inst_meta_reset(const struct ent *e)
 {
+	inst_icon_free();
 	inst_step = 0;
 	inst_progress = 0;
 	inst_busy = 0;
+	inst_state = INST_CONFIRM;
+	inst_done = 0;
 	inst_pid = -1;
 	snprintf(inst_ver, sizeof(inst_ver), "?");
 	snprintf(inst_type, sizeof(inst_type), "%s",
 		 ends_ci(e->name, ".vqea") ? "VQEA" : "QEAPP");
 	inst_bytes = e->size;
+	inst_id[0] = 0;
+	inst_err_code[0] = 0;
+	inst_err_msg[0] = 0;
+	inst_sig_scheme[0] = 0;
+	inst_pub_name[0] = 0;
+	inst_pub_fp[0] = 0;
+	inst_pub_signed = 0;
+	inst_pub_trusted = 0;
+	inst_abi = 0;
+	inst_perms[0] = 0;
+}
+
+static int inst_field(const char *line, const char *key, char *out, size_t cap)
+{
+	size_t kl = strlen(key);
+	if (strncmp(line, "VERIFY ", 7) != 0 || strncmp(line + 7, key, kl) != 0 ||
+	    line[7 + kl] != '=')
+		return 0;
+	snprintf(out, cap, "%s", line + 7 + kl + 1);
+	return 1;
+}
+
+static int draw_wrap_text(const char *s, int x, int y, int maxw, int lh,
+			  int sc, uint32_t col)
+{
+	const char *p = s;
+	int lines = 0;
+	while (*p && lines < 12) {
+		while (*p == ' ' || *p == '\n')
+			p++;
+		if (!*p)
+			break;
+		const char *start = p, *end = p, *last_space = NULL;
+		char buf[256];
+		while (*end && *end != '\n') {
+			unsigned char c = (unsigned char)*end;
+			size_t n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+			size_t cand = (size_t)(end - start) + n;
+			if (cand >= sizeof(buf))
+				break;
+			memcpy(buf, start, cand);
+			buf[cand] = 0;
+			if (nv_textw(sc, buf) > maxw && end > start) {
+				if (last_space && last_space > start)
+					end = last_space;
+				break;
+			}
+			if (c == ' ')
+				last_space = end + 1;
+			end += n;
+		}
+		size_t len = (size_t)(end - start);
+		while (len > 0 && (start[len - 1] == ' ' ||
+				   start[len - 1] == '\n'))
+			len--;
+		if (len == 0) {
+			len = 1;
+			if ((unsigned char)start[0] >= 0x80)
+				while (len < 4 &&
+				       ((unsigned char)start[len] & 0xC0) == 0x80)
+					len++;
+		}
+		if (len >= sizeof(buf))
+			len = sizeof(buf) - 1;
+		memcpy(buf, start, len);
+		buf[len] = 0;
+		int lw = nv_textw(sc, buf);
+		nv_text(x + (maxw - lw) / 2, y, sc, col, buf);
+		y += lh;
+		lines++;
+		p = end;
+		if (*p == '\n')
+			p++;
+		while (*p == ' ')
+			p++;
+	}
+	return y;
 }
 
 static void inst_rects(int *cx, int *cy, int *cw, int *ch,
 		       int *by, int *bw, int *bh)
 {
 	int x = dp(20), w = W() - 2 * dp(20);
-	int y = dp(110), h = H() - y - dp(30);
+	int y = dp(78), h = H() - y - dp(20);
 	if (cx) *cx = x;
 	if (cy) *cy = y;
 	if (cw) *cw = w;
 	if (ch) *ch = h;
 	*bw = (w - dp(44)) / 2;
-	*bh = dp(46);
-	*by = y + h - *bh - dp(16);
+	*bh = dp(52);
+	*by = y + h - *bh - dp(14);
 }
 
 static void install_start(void)
 {
-	int pfd[2];
-	if (pipe(pfd) != 0)
+	if (inst_busy)
 		return;
+	int pfd[2];
+	if (pipe(pfd) != 0) {
+		inst_state = INST_ERROR;
+		snprintf(inst_err_code, sizeof(inst_err_code), "PIPE_FAILED");
+		snprintf(inst_err_msg, sizeof(inst_err_msg),
+			 "Không thể khởi động tiến trình cài đặt");
+		return;
+	}
 	pid_t pid = fork();
 	if (pid == 0) {
 		dup2(pfd[1], 1);
 		dup2(pfd[1], 2);
 		close(pfd[0]);
 		close(pfd[1]);
+		setenv("QEAF_INSTALLER", "files", 1);
 		execl("/usr/bin/qeaf-install", "qeaf-install", inst_path, (char *)NULL);
 		_exit(127);
 	}
 	if (pid < 0) {
 		close(pfd[0]);
 		close(pfd[1]);
+		inst_state = INST_ERROR;
+		snprintf(inst_err_code, sizeof(inst_err_code), "FORK_FAILED");
+		snprintf(inst_err_msg, sizeof(inst_err_msg),
+			 "Không thể chạy tiến trình cài đặt");
 		return;
 	}
 	close(pfd[1]);
 	inst_pid = pid;
 	inst_busy = 1;
+	inst_state = INST_BUSY;
+	inst_done = 0;
 	inst_step = 0;
 	inst_progress = 0;
+	inst_err_code[0] = 0;
+	inst_err_msg[0] = 0;
+	inst_sig_scheme[0] = 0;
+	inst_pub_name[0] = 0;
+	inst_pub_fp[0] = 0;
+	inst_pub_signed = 0;
+	inst_pub_trusted = 0;
+	inst_perms[0] = 0;
 	draw();
 
-	char line[256];
+	char line[512];
 	FILE *r = fdopen(pfd[0], "r");
 	while (r && fgets(line, sizeof(line), r)) {
 		char *nl = strchr(line, '\n');
@@ -1827,6 +2239,28 @@ static void install_start(void)
 			char *sz = strstr(line, "size=");
 			if (sz)
 				inst_bytes = atoll(sz + 5);
+			char *nm = strstr(line, "name=");
+			if (nm)
+				sscanf(nm + 5, "%255s", inst_name);
+		} else if (!strncmp(line, "VERIFY ", 7)) {
+			char val[256];
+			inst_field(line, "id", inst_id, sizeof(inst_id));
+			inst_field(line, "name", inst_name, sizeof(inst_name));
+			inst_field(line, "version", inst_ver, sizeof(inst_ver));
+			inst_field(line, "signature", inst_sig_scheme,
+				   sizeof(inst_sig_scheme));
+			inst_field(line, "publisher_name", inst_pub_name,
+				   sizeof(inst_pub_name));
+			inst_field(line, "publisher_fingerprint", inst_pub_fp,
+				   sizeof(inst_pub_fp));
+			inst_field(line, "permissions", inst_perms,
+				   sizeof(inst_perms));
+			if (inst_field(line, "publisher_signed", val, sizeof(val)))
+				inst_pub_signed = atoi(val);
+			if (inst_field(line, "publisher_trusted", val, sizeof(val)))
+				inst_pub_trusted = atoi(val);
+			if (inst_field(line, "abi", val, sizeof(val)))
+				inst_abi = atoi(val);
 		} else if (!strncmp(line, "STAGE ", 6)) {
 			const char *s = line + 6;
 			int idx = !strcmp(s, "verify") ? 0 :
@@ -1837,7 +2271,18 @@ static void install_start(void)
 			if (inst_progress < idx * 20)
 				inst_progress = idx * 20;
 			draw();
+		} else if (!strncmp(line, "ERROR ", 6)) {
+			const char *p = line + 6;
+			const char *sp = strchr(p, ' ');
+			size_t cn = sp ? (size_t)(sp - p) : strlen(p);
+			if (cn >= sizeof(inst_err_code))
+				cn = sizeof(inst_err_code) - 1;
+			memcpy(inst_err_code, p, cn);
+			inst_err_code[cn] = 0;
+			snprintf(inst_err_msg, sizeof(inst_err_msg), "%s",
+				 sp ? sp + 1 : "");
 		} else if (!strncmp(line, "INSTALL-OK", 10)) {
+			inst_done = 1;
 			inst_step = 5;
 			inst_progress = 100;
 			draw();
@@ -1849,11 +2294,23 @@ static void install_start(void)
 	waitpid(pid, &stt, 0);
 	inst_pid = -1;
 	inst_busy = 0;
-	mode = M_LIST;
-	if (WIFEXITED(stt) && WEXITSTATUS(stt) == 0)
-		toast("Đã cài đặt ứng dụng");
-	else
-		toast("Cài đặt thất bại");
+	int ok = WIFEXITED(stt) && WEXITSTATUS(stt) == 0;
+	if (ok && inst_done) {
+		inst_state = INST_OK;
+	} else {
+		inst_state = INST_ERROR;
+		if (!inst_err_code[0]) {
+			snprintf(inst_err_code, sizeof(inst_err_code),
+				 "INSTALL_FAILED");
+			if (WIFEXITED(stt))
+				snprintf(inst_err_msg, sizeof(inst_err_msg),
+					 "Trình cài đặt kết thúc với mã %d",
+					 WEXITSTATUS(stt));
+			else
+				snprintf(inst_err_msg, sizeof(inst_err_msg),
+					 "Trình cài đặt dừng bất thường");
+		}
+	}
 	draw();
 }
 
@@ -1870,63 +2327,168 @@ static void install_cancel(void)
 	mode = M_LIST;
 }
 
-static void draw_install(void)
+static void draw_install_error(int x, int y, int w, int h, int by, int bw,
+			       int bh)
 {
-	int x, y, w, h, by, bw, bh;
-	inst_rects(&x, &y, &w, &h, &by, &bw, &bh);
 	nv_fill(0, 0, W(), H(), NV_BG);
 	draw_status();
-
-	const char *title = inst_busy ? "Đang cài đặt" : "Cài đặt ứng dụng";
-	int tw = nv_textw(4, title);
-	nv_text((W() - tw) / 2, dp(46), 4, NV_TEXT, title);
+	const char *title = "Không thể cài đặt";
+	int tw = nv_textw(5, title);
+	nv_text((W() - tw) / 2, dp(32), 5, NV_TEXT, title);
 
 	nv_rrect(x, y, w, h, dp(RAD_CARD), NV_PANEL);
 	nv_rrect_outline(x, y, w, h, dp(RAD_CARD), 1, NV_PANEL2);
 
-	/* icon tile with the package's first letter */
-	int isz = dp(72), ix = W() / 2 - isz / 2, iy = y + dp(20);
-	nv_rrect(ix, iy, isz, isz, dp(16), NV_ACCENT_SOFT);
-	char letter[2] = { inst_name[0] ? inst_name[0] : '?', 0 };
-	int lw = nv_textw(4, letter);
-	nv_text(ix + (isz - lw) / 2, iy + (isz - dp(64)) / 2, 4, NV_ACCENT, letter);
-
-	int ty = iy + isz + dp(10);
-	int namew = w - dp(40);
-	int nw = nv_textw(3, inst_name);
-	if (nw > namew) {
-		nv_text((W() - namew) / 2, ty, 3, NV_TEXT,
-			trunc_name(inst_name, namew, 3));
+	int isz = dp(78), ix = W() / 2 - isz / 2, iy = y + dp(12);
+	if (inst_icon_ensure()) {
+		draw_rgba_fit(inst_icon_px, inst_icon_w, inst_icon_h,
+			      ix, iy, isz);
 	} else {
-		nv_text((W() - nw) / 2, ty, 3, NV_TEXT, inst_name);
+		nv_rrect(ix, iy, isz, isz, dp(18), 0x4A2020);
+		const char *mark = "!";
+		int lw = nv_textw(4, mark);
+		nv_text(ix + (isz - lw) / 2, iy + (isz - dp(64)) / 2, 4,
+			0xFF8A80, mark);
 	}
-	char meta[128], sz[32];
+
+	int ty = iy + isz + dp(8);
+	const char *nm_show = trunc_name(inst_name, w - dp(40), 4);
+	int nw = nv_textw(4, nm_show);
+	nv_text((W() - nw) / 2, ty, 4, NV_TEXT, nm_show);
+	ty += dp(36);
+
+	char code[80];
+	snprintf(code, sizeof(code), "Mã lỗi: %s",
+		 inst_err_code[0] ? inst_err_code : "INSTALL_FAILED");
+	int cw = nv_textw(4, code);
+	nv_text((W() - cw) / 2, ty, 4, 0xFF8A80, code);
+	ty += dp(38);
+
+	ty = draw_wrap_text(inst_err_msg[0] ? inst_err_msg :
+				    "Cài đặt thất bại. Ứng dụng chưa được cài.",
+			    x + dp(26), ty, w - dp(52), dp(28), 4, NV_TEXT);
+	ty += dp(12);
+	draw_wrap_text("Ứng dụng đã cài trước đó (nếu có) không bị thay đổi.",
+		       x + dp(26), ty, w - dp(52), dp(24), 3, NV_DIM);
+
+	/* Buttons: Đóng / Thử lại */
+	nv_rrect(x + dp(16), by, bw, bh, bh / 2, NV_PANEL2);
+	const char *cl = "Đóng";
+	int clw = nv_textw(4, cl);
+	nv_text(x + dp(16) + (bw - clw) / 2, by + dp(15), 4, NV_TEXT, cl);
+	int rx = x + dp(28) + bw;
+	nv_rrect(rx, by, bw, bh, bh / 2, NV_ACCENT);
+	const char *rl = "Thử lại";
+	int rw = nv_textw(4, rl);
+	nv_text(rx + (bw - rw) / 2, by + dp(15), 4, NV_ON_ACCENT, rl);
+}
+
+static void draw_install(void)
+{
+	int x, y, w, h, by, bw, bh;
+	inst_rects(&x, &y, &w, &h, &by, &bw, &bh);
+	if (inst_state == INST_ERROR) {
+		draw_install_error(x, y, w, h, by, bw, bh);
+		return;
+	}
+	nv_fill(0, 0, W(), H(), NV_BG);
+	draw_status();
+
+	const char *title = inst_state == INST_OK ? "Đã cài đặt" :
+			    inst_busy ? "Đang cài đặt" : "Cài đặt ứng dụng";
+	int tw = nv_textw(5, title);
+	nv_text((W() - tw) / 2, dp(32), 5, NV_TEXT, title);
+
+	nv_rrect(x, y, w, h, dp(RAD_CARD), NV_PANEL);
+	nv_rrect_outline(x, y, w, h, dp(RAD_CARD), 1, NV_PANEL2);
+
+	/* Real package icon from manifest "icon" metadata (raw BGRA / PNG).
+	 * Fall back to the old letter/OK tile only if metadata cannot load. */
+	int isz = dp(78), ix = W() / 2 - isz / 2, iy = y + dp(12);
+	if (inst_icon_ensure()) {
+		draw_rgba_fit(inst_icon_px, inst_icon_w, inst_icon_h,
+			      ix, iy, isz);
+	} else {
+		nv_rrect(ix, iy, isz, isz, dp(18),
+			 inst_state == INST_OK ? 0x1E4D2B : NV_ACCENT_SOFT);
+		const char *letter = inst_state == INST_OK ? "OK" :
+			(inst_name[0] ? inst_name : "?");
+		char letter_buf[2];
+		if (inst_state != INST_OK) {
+			letter_buf[0] = inst_name[0] ? inst_name[0] : '?';
+			letter_buf[1] = 0;
+			letter = letter_buf;
+		}
+		int lw = nv_textw(4, letter);
+		nv_text(ix + (isz - lw) / 2, iy + (isz - dp(64)) / 2, 4,
+			inst_state == INST_OK ? 0x7EE787 : NV_ACCENT, letter);
+	}
+
+	int ty = iy + isz + dp(8);
+	const char *nm_show = trunc_name(inst_name, w - dp(40), 4);
+	int nw = nv_textw(4, nm_show);
+	nv_text((W() - nw) / 2, ty, 4, NV_TEXT, nm_show);
+
+	char meta[256], sz[32];
 	human_size((size_t)inst_bytes, sz, sizeof(sz));
 	snprintf(meta, sizeof(meta), "Phiên bản %s", inst_ver);
-	int mw = nv_textw(3, meta);
-	nv_text((W() - mw) / 2, ty + dp(32), 3, NV_DIM, meta);
+	int mw = nv_textw(4, meta);
+	nv_text((W() - mw) / 2, ty + dp(34), 4, NV_DIM, meta);
 	snprintf(meta, sizeof(meta), "Dung lượng: %s", sz);
-	mw = nv_textw(3, meta);
-	nv_text((W() - mw) / 2, ty + dp(58), 3, NV_DIM, meta);
+	mw = nv_textw(4, meta);
+	nv_text((W() - mw) / 2, ty + dp(70), 4, NV_DIM, meta);
 	snprintf(meta, sizeof(meta), "Loại: %s Package", inst_type);
-	mw = nv_textw(3, meta);
-	nv_text((W() - mw) / 2, ty + dp(84), 3, NV_DIM, meta);
+	mw = nv_textw(4, meta);
+	nv_text((W() - mw) / 2, ty + dp(106), 4, NV_DIM, meta);
+
+	if (inst_state == INST_OK) {
+		int my = ty + dp(146);
+		my = draw_wrap_text(
+			"Ứng dụng đã được xác minh và cài đặt thành công.",
+			x + dp(26), my, w - dp(52), dp(28), 4, NV_TEXT);
+		my += dp(14);
+		char sec[256];
+		snprintf(sec, sizeof(sec), "Chữ ký số: Đã xác minh (%s)",
+			 inst_sig_scheme[0] ? inst_sig_scheme : "hmac-sha256");
+		my = draw_wrap_text(sec, x + dp(26), my, w - dp(52),
+				    dp(21), 3, NV_DIM);
+		if (inst_pub_signed && inst_pub_name[0]) {
+			snprintf(sec, sizeof(sec), "Nhà phát triển: %s%s",
+				 inst_pub_name,
+				 inst_pub_trusted ? " (tin cậy)" : "");
+			my = draw_wrap_text(sec, x + dp(26), my, w - dp(52),
+					    dp(21), 3, NV_DIM);
+		}
+		if (inst_id[0]) {
+			snprintf(sec, sizeof(sec), "ID: %s · ABI v%d",
+				 inst_id, inst_abi);
+			draw_wrap_text(sec, x + dp(26), my, w - dp(52),
+				       dp(21), 3, NV_FAINT);
+		}
+		int sxx = x + dp(28), swid = w - dp(56);
+		nv_rrect(sxx, by, swid, bh, bh / 2, NV_ACCENT);
+		const char *okl = "Xong";
+		int olw = nv_textw(4, okl);
+		nv_text(sxx + (swid - olw) / 2, by + dp(15), 4, NV_ON_ACCENT,
+			okl);
+		return;
+	}
 
 	/* progress bar */
-	int py = ty + dp(118);
+	int py = ty + dp(136);
 	int px = x + dp(24), pw = w - dp(48), ph = dp(10);
 	nv_rrect(px, py, pw, ph, ph / 2, NV_PANEL3);
 	int fw = pw * inst_progress / 100;
 	if (fw > dp(4))
 		nv_rrect(px, py, fw, ph, ph / 2, NV_TEXT);
-	char ptxt[48];
+	char ptxt[64];
 	snprintf(ptxt, sizeof(ptxt), "%s... %d%%",
 		 inst_busy ? "Đang cài đặt" : "Sẵn sàng", inst_progress);
-	mw = nv_textw(3, ptxt);
-	nv_text((W() - mw) / 2, py + dp(18), 3, NV_TEXT, ptxt);
+	mw = nv_textw(4, ptxt);
+	nv_text((W() - mw) / 2, py + dp(20), 4, NV_TEXT, ptxt);
 
 	/* checklist */
-	int ly = py + dp(52);
+	int ly = py + dp(50);
 	for (int i = 0; i < 5; i++) {
 		const char *mark = i < inst_step ? "[x]" :
 				   i == inst_step && inst_busy ? "[>]" : "[ ]";
@@ -1934,25 +2496,66 @@ static void draw_install(void)
 			       i == inst_step && inst_busy ? NV_ACCENT : NV_FAINT;
 		char row[160];
 		snprintf(row, sizeof(row), "%s %s", mark, INST_STEPS[i]);
-		nv_text(x + dp(28), ly + i * dp(26), 3, col, row);
+		nv_text(x + dp(28), ly + i * dp(30), 4, col, row);
+	}
+
+	/* Android-like security/permissions summary */
+	int sy = ly + 5 * dp(30) + dp(6);
+	if (inst_sig_scheme[0]) {
+		char sec[256];
+		snprintf(sec, sizeof(sec), "Chữ ký số: Đã xác minh (%s)",
+			 inst_sig_scheme);
+		sy = draw_wrap_text(sec, x + dp(26), sy, w - dp(52),
+				    dp(21), 3, NV_DIM);
+		if (inst_pub_signed) {
+			char pn[160];
+			snprintf(pn, sizeof(pn), "Nhà phát triển: %s%s",
+				 inst_pub_name[0] ? inst_pub_name : "Không tên",
+				 inst_pub_trusted ? " (tin cậy)" : "");
+			sy = draw_wrap_text(pn, x + dp(26), sy, w - dp(52),
+					    dp(21), 3, NV_DIM);
+			if (inst_pub_fp[0]) {
+				char fp[110];
+				snprintf(fp, sizeof(fp), "Fingerprint: %.16s…",
+					 inst_pub_fp);
+				sy = draw_wrap_text(fp, x + dp(26), sy,
+						    w - dp(52), dp(21), 3,
+						    NV_FAINT);
+			}
+		} else {
+			sy = draw_wrap_text(
+				"Chưa có chữ ký nhà phát triển (chỉ xác minh toàn vẹn HMAC).",
+				x + dp(26), sy, w - dp(52), dp(21), 3,
+				0xE0A040);
+		}
+		if (inst_perms[0]) {
+			char pm[320];
+			snprintf(pm, sizeof(pm), "Quyền: %s", inst_perms);
+			sy = draw_wrap_text(pm, x + dp(26), sy, w - dp(52),
+					    dp(21), 3, NV_DIM);
+		}
+	} else if (inst_state == INST_CONFIRM) {
+		draw_wrap_text(
+			"Chữ ký số và kiến trúc sẽ được xác minh trước khi giải nén.",
+			x + dp(26), sy, w - dp(52), dp(24), 3, NV_DIM);
 	}
 
 	/* buttons */
 	nv_rrect(x + dp(16), by, bw, bh, bh / 2, NV_PANEL2);
 	const char *cl = "Huỷ";
-	int cw2 = nv_textw(3, cl);
-	nv_text(x + dp(16) + (bw - cw2) / 2, by + dp(15), 3, NV_TEXT, cl);
+	int cw2 = nv_textw(4, cl);
+	nv_text(x + dp(16) + (bw - cw2) / 2, by + dp(15), 4, NV_TEXT, cl);
 	int rx = x + dp(28) + bw;
 	nv_rrect(rx, by, bw, bh, bh / 2, inst_busy ? NV_PANEL3 : NV_ACCENT);
 	const char *rl = inst_busy ? "Đang cài..." : "Cài đặt";
-	int rw = nv_textw(3, rl);
-	nv_text(rx + (bw - rw) / 2, by + dp(15), 3,
-		 inst_busy ? NV_DIM : NV_ON_ACCENT, rl);
+	int rw = nv_textw(4, rl);
+	nv_text(rx + (bw - rw) / 2, by + dp(15), 4,
+		inst_busy ? NV_DIM : NV_ON_ACCENT, rl);
 }
 
 /* ---------------- context menu and file operations ---------------- */
 
-enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR, CTX_HIDE, CTX_PIN, CTX_TARGZ, CTX_UNZIP, CTX_SETPIN, CTX_UNPIN, CTX_UNLOCK };
+enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR, CTX_HIDE, CTX_PIN, CTX_TARGZ, CTX_UNZIP, CTX_SETPIN, CTX_UNPIN, CTX_UNLOCK, CTX_TOGGLE_HIDDEN };
 
 static int ctx_sel = -1;          /* vis[] index the menu acts on */
 static int ctx_ax, ctx_ay;        /* anchor point of the long press */
@@ -1977,6 +2580,15 @@ static void ent_full(int i, char *buf, size_t n)
 static int ctx_ids(int *ids)
 {
 	int n = 0;
+	/* Empty-area long press in a folder: offer paste (when the shared
+	 * clipboard has a file/folder/image entry) plus folder actions. */
+	if (ctx_sel < 0) {
+		if (nv_clip_latest_file_idx() >= 0)
+			ids[n++] = CTX_PASTE;
+		ids[n++] = CTX_NEWDIR;
+		ids[n++] = CTX_TOGGLE_HIDDEN;
+		return n;
+	}
 	const char *nm = (ctx_sel >= 0 && ctx_sel < nvis) ?
 			 ents[vis[ctx_sel]].name : "";
 	ids[n++] = CTX_MOVE;
@@ -2027,6 +2639,8 @@ static const char *ctx_label(int id, char *buf, size_t n)
 	}
 	case CTX_TARGZ: return "Nén (.tar.gz)";
 	case CTX_UNZIP: return "Giải nén";
+	case CTX_NEWDIR: return "Thư mục mới";
+	case CTX_TOGGLE_HIDDEN: return show_hidden ? "Ẩn tệp ẩn" : "Hiện tệp ẩn";
 	}
 	return "";
 }
@@ -2089,6 +2703,16 @@ static void ctx_glyph(int id, int cx, int cy, int sz, uint32_t col)
 		line(cx, cy - r, cx - r / 2, cy - r / 3, t, col);
 		line(cx, cy - r, cx + r / 2, cy - r / 3, t, col);
 		break;
+	case CTX_NEWDIR:
+		line(cx - r, cy, cx + r, cy, t, col);
+		line(cx, cy - r, cx, cy + r, t, col);
+		break;
+	case CTX_TOGGLE_HIDDEN: {
+		int w = sz, hh = sz * 3 / 5;
+		nv_rrect_outline(cx - w / 2, cy - hh / 2, w, hh, hh / 2, t, col);
+		circle(cx, cy, sz / 7 > 0 ? sz / 7 : 1, col);
+		break;
+	}
 	}
 }
 
@@ -2129,12 +2753,35 @@ static void draw_ctx(void)
 
 /* recursive copy / remove ------------------------------------------------ */
 
+/* True when path `target` is `dir` itself or lies underneath it. Handles
+ * the filesystem root specially so pasting into a descendant of the copied
+ * folder can be rejected before copy_path() recurses forever. */
+static int path_inside(const char *dir, const char *target)
+{
+	size_t n = strlen(dir);
+	if (n == 1 && dir[0] == '/')
+		return target[0] == '/';
+	return !strncmp(target, dir, n) &&
+	       (target[n] == '/' || target[n] == '\0');
+}
+
 static int copy_path(const char *src, const char *dst)
 {
 	struct stat st;
-	if (stat(src, &st) != 0)
+	if (lstat(src, &st) != 0)
 		return -1;
+	if (S_ISLNK(st.st_mode)) {
+		char target[1024];
+		ssize_t n = readlink(src, target, sizeof(target) - 1);
+		if (n < 0)
+			return -1;
+		target[n] = 0;
+		unlink(dst);
+		return symlink(target, dst) == 0 ? 0 : -1;
+	}
 	if (S_ISDIR(st.st_mode)) {
+		if (path_inside(src, dst))
+			return -1;
 		if (mkdir(dst, 0755) != 0 && errno != EEXIST)
 			return -1;
 		DIR *d = opendir(src);
@@ -2145,15 +2792,19 @@ static int copy_path(const char *src, const char *dst)
 		while ((de = readdir(d))) {
 			if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
 				continue;
-			char s[700], t[700];
+			char s[768], t[768];
 			snprintf(s, sizeof(s), "%s/%s", src, de->d_name);
 			snprintf(t, sizeof(t), "%s/%s", dst, de->d_name);
 			if (copy_path(s, t) != 0)
 				rc = -1;
 		}
 		closedir(d);
+		if (rc == 0)
+			chmod(dst, st.st_mode & 0777);
 		return rc;
 	}
+	if (!S_ISREG(st.st_mode))
+		return -1;
 	FILE *in = fopen(src, "rb");
 	if (!in)
 		return -1;
@@ -2162,13 +2813,116 @@ static int copy_path(const char *src, const char *dst)
 		fclose(in);
 		return -1;
 	}
-	char buf[8192];
+	char buf[65536];
 	size_t n;
-	while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
-		fwrite(buf, 1, n, out);
+	int ok = 1;
+	while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+		if (fwrite(buf, 1, n, out) != n) {
+			ok = 0;
+			break;
+		}
+	}
+	if (ferror(in))
+		ok = 0;
 	fclose(in);
-	fclose(out);
+	if (fclose(out) != 0)
+		ok = 0;
+	if (!ok) {
+		unlink(dst);
+		return -1;
+	}
+	chmod(dst, st.st_mode & 0777);
 	return 0;
+}
+
+/* Pick a non-colliding destination name in `dir`: "photo.jpg" becomes
+ * "photo (1).jpg" (directories get the suffix at the end). Keeps copied
+ * folders intact instead of merging or overwriting existing data. */
+static void unique_dest_path(const char *dir, const char *name, int isdir,
+			     char *out, size_t n)
+{
+	char cand[900];
+	struct stat st;
+	path_join(cand, sizeof(cand), dir, name);
+	if (lstat(cand, &st) != 0) {
+		snprintf(out, n, "%s", cand);
+		return;
+	}
+	size_t stem = strlen(name);
+	const char *ext = "";
+	if (!isdir) {
+		const char *dot = strrchr(name, '.');
+		if (dot && dot != name) {
+			stem = (size_t)(dot - name);
+			ext = dot;
+		}
+	}
+	for (int i = 1; i < 10000; i++) {
+		char tn[400];
+		snprintf(tn, sizeof(tn), "%.*s (%d)%s", (int)stem, name, i, ext);
+		path_join(cand, sizeof(cand), dir, tn);
+		if (lstat(cand, &st) != 0)
+			break;
+	}
+	snprintf(out, n, "%s", cand);
+}
+
+/* Paste every path of the newest file/image clipboard entry into `dest_dir`.
+ * Uses the shared OS clipboard so copies survive app switches and reboots;
+ * the clipboard entry stays intact, so the same file can be pasted into
+ * several folders. Returns number of pasted items (0 = nothing). */
+static int paste_clipboard_to(const char *dest_dir)
+{
+	static char paths_buf[32768];
+	int ci = nv_clip_latest_file_idx();
+	if (ci < 0 || nv_clip_paths(ci, paths_buf, sizeof(paths_buf)) != 0) {
+		toast("Clipboard không có tệp");
+		return -1;
+	}
+	struct stat dst_st;
+	if (stat(dest_dir, &dst_st) != 0 || !S_ISDIR(dst_st.st_mode)) {
+		toast("Thư mục đích không tồn tại");
+		return -1;
+	}
+	int ok = 0, fail = 0, blocked = 0;
+	char *save = NULL;
+	for (char *line = strtok_r(paths_buf, "\n", &save); line;
+	     line = strtok_r(NULL, "\n", &save)) {
+		while (*line == ' ' || *line == '\t' || *line == '\r')
+			line++;
+		size_t ll = strlen(line);
+		while (ll > 0 && (line[ll - 1] == ' ' || line[ll - 1] == '\t' ||
+				  line[ll - 1] == '\r'))
+			line[--ll] = 0;
+		if (!line[0])
+			continue;
+		struct stat st;
+		if (stat(line, &st) != 0) {
+			fail++;
+			continue;
+		}
+		if (S_ISDIR(st.st_mode) && path_inside(line, dest_dir)) {
+			blocked++;
+			fail++;
+			continue;
+		}
+		char dst[900];
+		unique_dest_path(dest_dir, base_name(line), S_ISDIR(st.st_mode),
+				 dst, sizeof(dst));
+		if (copy_path(line, dst) == 0)
+			ok++;
+		else
+			fail++;
+	}
+	if (ok && fail)
+		toast("Đã dán %d mục, %d lỗi", ok, fail);
+	else if (ok)
+		toast(ok == 1 ? "Đã dán" : "Đã dán %d mục", ok);
+	else if (blocked)
+		toast("Không thể dán thư mục vào chính nó");
+	else
+		toast("Dán thất bại");
+	return ok;
 }
 
 static int rm_path(const char *p)
@@ -2426,7 +3180,22 @@ static void ctx_action(int id)
 			toast("Sao chép thất bại");
 		break;
 	case CTX_PASTE:
-		pick_open(CTX_PASTE, cwd);
+		/* Direct paste into the folder currently open. Move still uses the
+		 * destination picker; Paste is one tap like Android/Windows. */
+		paste_clipboard_to(cwd);
+		load_dir();
+		break;
+	case CTX_NEWDIR:
+		snprintf(inp_title, sizeof(inp_title), "Thư mục mới");
+		inp_text[0] = 0;
+		inp_action = CTX_NEWDIR;
+		mode = M_INPUT;
+		break;
+	case CTX_TOGGLE_HIDDEN:
+		show_hidden = !show_hidden;
+		state_set_int(HID_FILE, show_hidden);
+		load_dir();
+		toast(show_hidden ? "Đang hiện tệp ẩn" : "Đang ẩn tệp ẩn");
 		break;
 	case CTX_FAV:
 		favorite_toggle(path);
@@ -3093,6 +3862,55 @@ static int crumb_hit(int x, int y)
 	return CRUMB_NONE;
 }
 
+static void write_after_app(const char *dest)
+{
+	FILE *f = fopen("/opt/state/after_app", "w");
+	if (f) {
+		fprintf(f, "%s\n", dest);
+		fclose(f);
+	}
+}
+
+static int ui_reacquire(void)
+{
+	/* Re-acquiring the display can lose a race with the app exiting
+	 * (Chromium shutdown is slow and its renderers linger on the DRM
+	 * node); retry for a while instead of drawing into a dead
+	 * framebuffer, and give up cleanly if it never comes back. */
+	for (int i = 0; i < 60; i++) {
+		if (nv_ui_init() == 0)
+			return 0;
+		usleep(250 * 1000);
+	}
+	return -1;
+}
+
+/* System handoff (top-edge Control Center, bottom swipe Home, or bottom
+ * swipe-and-hold Recents): release the display and SIGSTOP ourselves so the
+ * shell can show the destination while this process (and the whole Files UI
+ * state: folder, editor buffer, dialog) stays alive and is resumed in place
+ * from the launcher, Recents card or when Control Center closes. */
+static void suspend_app(const char *dest)
+{
+	write_after_app(dest);
+	if (!strcmp(dest, "control"))
+		nv_save_backdrop();
+	sync();
+	nv_ui_release();
+	raise(SIGSTOP);
+	if (ui_reacquire() != 0)
+		_exit(1);
+	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
+	if (ui_u < 1)
+		ui_u = 1;
+	margin = dp(16);
+	sbh = nv_status_height();
+	if (sbh < dp(20))
+		sbh = dp(24);
+	nv_drain_input();
+	draw();
+}
+
 static void play_external(const char *bin, const char *path)
 {
 	if (access(bin, X_OK) != 0) {
@@ -3107,24 +3925,74 @@ static void play_external(const char *bin, const char *path)
 		_exit(127);
 	}
 	if (p > 0) {
-		int st;
-		waitpid(p, &st, 0);
+		int st = 0;
+		pid_t r;
+		for (;;) {
+			do {
+				r = waitpid(p, &st, WUNTRACED);
+			} while (r < 0 && errno == EINTR);
+			if (r == p && WIFSTOPPED(st)) {
+				/* The player handed the screen to the shell (Control
+				 * Center / Home / Recents) and suspended itself. Read the
+				 * destination it wrote and mirror the same handoff so the
+				 * shell wakes; suspend Files too: the player's process,
+				 * media session and Files state all stay alive. When the
+				 * shell resumes Files (CC close / app reopen) we continue
+				 * the same player process. */
+				char dest[16] = "control";
+				FILE *pf = fopen("/opt/state/after_app", "r");
+				if (pf) {
+					char line[16] = "";
+					if (fgets(line, sizeof(line), pf)) {
+						char *nl = strchr(line, '\n');
+						if (nl) *nl = 0;
+						if (!strcmp(line, "home") ||
+						    !strcmp(line, "recents") ||
+						    !strcmp(line, "control"))
+							snprintf(dest, sizeof(dest), "%s", line);
+					}
+					fclose(pf);
+				}
+				write_after_app(dest);
+				sync();
+				raise(SIGSTOP);
+				kill(p, SIGCONT);
+				continue;
+			}
+			break;
+		}
+	}
+	/* A player that exited after writing a handoff destination (Control
+	 * Center / Recents) leaves that file for the shell; exit Files without
+	 * clearing it or stealing the display back. */
+	{
+		char nx[16] = "";
+		FILE *f = fopen("/opt/state/after_app", "r");
+		if (f) {
+			if (fgets(nx, sizeof(nx), f)) {
+				char *nl = strchr(nx, '\n');
+				if (nl)
+					*nl = 0;
+			}
+			fclose(f);
+		}
+		if (!strcmp(nx, "control") || !strcmp(nx, "recents") ||
+		    !strcmp(nx, "home")) {
+			running = 0;
+			return;
+		}
 	}
 	unlink("/opt/state/after_app");
-	/* Re-acquiring the display can lose a race with the child exiting
-	 * (Chromium shutdown is slow and its renderers linger on the DRM
-	 * node); retry for a while instead of drawing into a dead
-	 * framebuffer, and give up cleanly if it never comes back. */
-	for (int i = 0; i < 60; i++) {
-		if (nv_ui_init() == 0)
-			break;
-		usleep(250 * 1000);
-		if (i == 59)
-			_exit(1);
-	}
+	if (ui_reacquire() != 0)
+		_exit(1);
+	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
+	if (ui_u < 1)
+		ui_u = 1;
+	margin = dp(16);
 	sbh = nv_status_height();
 	if (sbh < dp(20))
 		sbh = dp(24);
+	nv_drain_input();
 	load_dir();
 }
 
@@ -3231,7 +4099,7 @@ static void settings_tap(int x, int y)
 		nfav = 0;
 		toast("Đã xóa danh sách yêu thích");
 	} else {
-		toast("NovaFiles 1.0 · QEAF ABI v6");
+		toast("NovaFiles 1.0 · QEAF ABI v9");
 	}
 }
 
@@ -3505,35 +4373,7 @@ static void pick_confirm(void)
 	char path[640], dst[700];
 	ent_full(ctx_sel, path, sizeof(path));
 	if (pick_action == CTX_PASTE) {
-		/* Paste every path of the newest file/image clipboard entry
-		 * into the picked folder (the entry stays on the clipboard). */
-		static char paths_buf[16384];
-		int ci = nv_clip_latest_file_idx();
-		if (ci < 0 || nv_clip_paths(ci, paths_buf, sizeof(paths_buf)) != 0) {
-			toast("Bảng nhớ trống");
-			mode = M_LIST;
-			load_dir();
-			return;
-		}
-		int ok = 0, fail = 0;
-		char *save = NULL;
-		for (char *line = strtok_r(paths_buf, "\n", &save); line;
-		     line = strtok_r(NULL, "\n", &save)) {
-			if (!*line)
-				continue;
-			char d2[768];
-			path_join(d2, sizeof(d2), pick_path, base_name(line));
-			if (copy_path(line, d2) == 0)
-				ok++;
-			else
-				fail++;
-		}
-		if (ok && fail)
-			toast("Đã dán %d mục, %d lỗi", ok, fail);
-		else if (ok)
-			toast(ok == 1 ? "Đã dán" : "Đã dán %d mục", ok);
-		else
-			toast("Dán thất bại");
+		paste_clipboard_to(pick_path);
 		mode = M_LIST;
 		load_dir();
 		return;
@@ -3916,11 +4756,38 @@ static void tap(int x, int y)
 	if (mode == M_INSTALL) {
 		int x0, y0, w0, h0, by, bw, bh;
 		inst_rects(&x0, &y0, &w0, &h0, &by, &bw, &bh);
+		if (inst_busy) {
+			if (y >= by && y < by + bh &&
+			    x >= x0 + dp(16) && x < x0 + dp(16) + bw)
+				install_cancel();
+			return;
+		}
+		if (inst_state == INST_ERROR) {
+			if (y >= by && y < by + bh) {
+				if (x >= x0 + dp(16) &&
+				    x < x0 + dp(16) + bw) {
+					mode = M_LIST;
+				} else if (x >= x0 + dp(28) + bw &&
+					   x < x0 + dp(28) + 2 * bw) {
+					install_start();
+				}
+			}
+			return;
+		}
+		if (inst_state == INST_OK) {
+			int sxx = x0 + dp(28), swid = w0 - dp(56);
+			if (y >= by && y < by + bh && x >= sxx &&
+			    x < sxx + swid) {
+				mode = M_LIST;
+				load_dir();
+			}
+			return;
+		}
 		if (y >= by && y < by + bh) {
 			if (x >= x0 + dp(16) && x < x0 + dp(16) + bw)
-				install_cancel();
+				mode = M_LIST;
 			else if (x >= x0 + dp(28) + bw &&
-				 x < x0 + dp(28) + 2 * bw && !inst_busy)
+				 x < x0 + dp(28) + 2 * bw)
 				install_start();
 		}
 		return;
@@ -4083,7 +4950,22 @@ static void scroll_animate(int delta)
 static void gesture(int kind)
 {
 	switch (kind) {
+	case NV_GESTURE_NOTIF:
+		suspend_app("control");
+		break;
 	case NV_GESTURE_HOME:
+		/* Home/Recents preserve the running Files job (and editor). */
+		suspend_app("home");
+		break;
+	case NV_GESTURE_RECENTS:
+		suspend_app("recents");
+		break;
+	case NV_GESTURE_APP_PREV:
+		suspend_app("prev");
+		break;
+	case NV_GESTURE_APP_NEXT:
+		suspend_app("next");
+		break;
 	case NV_GESTURE_BACK:
 		if (mode == M_EDIT) {
 			if (edit_dirty)
@@ -4101,15 +4983,6 @@ static void gesture(int kind)
 		}
 		running = 0;
 		break;
-	case NV_GESTURE_RECENTS: {
-		FILE *f = fopen("/opt/state/after_app", "w");
-		if (f) {
-			fprintf(f, "recents\n");
-			fclose(f);
-		}
-		running = 0;
-		break;
-	}
 	case NV_GESTURE_SCROLL_UP:
 		scroll_animate(H() / 2);
 		break;
@@ -4118,6 +4991,24 @@ static void gesture(int kind)
 		break;
 	default:
 		break;
+	}
+}
+
+/* Long-press opens the item menu on a row, or the folder menu (Paste / New
+ * folder / hidden toggle) on empty list space so an empty destination folder
+ * can still receive clipboard items. */
+static void open_ctx_at(int x, int y)
+{
+	if (mode != M_LIST || tab == TAB_SETTINGS)
+		return;
+	int i = row_hit(x, y);
+	if (i >= 0 || ((tab == TAB_FILES || tab == TAB_DL) &&
+		       y >= list_top() && y < list_bottom())) {
+		ctx_sel = i;
+		ctx_ax = x;
+		ctx_ay = y;
+		mode = M_CTX;
+		draw();
 	}
 }
 
@@ -4138,16 +5029,7 @@ static void debug_cmd(void)
 			tap(x, y);
 			draw();
 		} else if (sscanf(buf, "long %d %d", &x, &y) == 2) {
-			if (mode == M_LIST && tab != TAB_SETTINGS) {
-				int i = row_hit(x, y);
-				if (i >= 0) {
-					ctx_sel = i;
-					ctx_ax = x;
-					ctx_ay = y;
-					mode = M_CTX;
-					draw();
-				}
-			}
+			open_ctx_at(x, y);
 		} else if (!strcmp(buf, "quit")) {
 			running = 0;
 		}
@@ -4167,6 +5049,7 @@ int main(void)
 	sbh = nv_status_height();
 	if (sbh < dp(20))
 		sbh = dp(24);
+	nv_splash_draw("Tệp", "Đang tải thư mục...", 0, 15);
 	load_state();
 	seed_download_fav();
 
@@ -4249,14 +5132,7 @@ int main(void)
 				}
 				draw();
 			} else if (mode == M_LIST && tab != TAB_SETTINGS) {
-				int i = row_hit(x, y);
-				if (i >= 0) {
-					ctx_sel = i;
-					ctx_ax = x;
-					ctx_ay = y;
-					mode = M_CTX;
-					draw();
-				}
+				open_ctx_at(x, y);
 			}
 		} else if (ev == NV_EV_DRAG) {
 			if ((mode == M_LIST || mode == M_PICK || mode == M_EDIT) && drag_last >= 0) {
@@ -4272,9 +5148,11 @@ int main(void)
 			toast_until = 0;
 			draw();
 		} else {
-			nv_wait(30);
+			nv_wait(thumb_q_n ? 16 : 30);
 			debug_cmd();
 			debug_frame();
+			if (thumb_load_one())
+				draw();
 			now = time(NULL);
 			localtime_r(&now, &clock_tm);
 			if (clock_tm.tm_min != last_min) {

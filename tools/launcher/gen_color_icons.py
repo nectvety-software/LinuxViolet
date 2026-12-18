@@ -1,4 +1,4 @@
-"""Export the 20 NovaLinux app icons from VPEPixel .vpe art into a C header.
+"""Export the 22 NovaLinux app icons from VPEPixel .vpe art into a C header.
 
 Reads the 128x128 color .vpe files drawn by
 D:/desktop-webapps/VPEPixel/tools/make_nova_app_icons.py and writes
@@ -26,6 +26,7 @@ NAMES = [
     "phone", "messages", "camera", "gallery", "browser", "settings",
     "files", "music", "terminal", "clock", "notes", "maps", "mail",
     "calc", "weather", "store", "apps", "calendar", "recents", "assistant",
+    "iot", "ai",
 ]
 
 

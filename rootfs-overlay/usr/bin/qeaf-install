@@ -1,27 +1,62 @@
 #!/bin/sh
-# qeaf-install: install a QEAF package (.qeapp or .vqea) into /opt/apps/<id>.
-# Runs on the device with busybox unzip; the launcher calls it for store apps
-# that are not plain .tgz bundles. The UI reads the META/STAGE lines to show
-# progress, and INSTALL-OK <id> marks success.
+# qeaf-install: Android-style installer for QEAF packages (.qeapp/.vqea).
+#
+# Security gate (qeaf-verify) runs before anything is extracted:
+#   * safe ZIP (no traversal/symlink/duplicate/encrypted entries, ZIP64 rejected)
+#   * HMAC-SHA256 SIGNATURE and optional Ed25519 PUBLISHER.SIG verification
+#   * manifest/id/version/entry/icon/ABI/architecture (arm64) and .qen header
+#   * .vqea outer bundle signature + payload SHA-256/size, then inner .qeapp
+# Update policy: publisher signature must match the installed app, version
+# downgrade is rejected unless --allow-downgrade.
+#
+# There is no package-size or entry-count limit. Staging lives on /opt (ext4
+# userdata), never in /tmp (tmpfs is only ~2.7 GiB on violet).
 set -e
 
-pkg="$1"
-[ -n "$pkg" ] || { echo "qeaf-install: usage: qeaf-install <package>"; exit 1; }
-[ -f "$pkg" ] || { echo "qeaf-install: no such package"; exit 1; }
+allow_downgrade=0
+verify_only=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --allow-downgrade) allow_downgrade=1; shift ;;
+        --verify-only) verify_only=1; shift ;;
+        --help|-h)
+            echo "usage: qeaf-install [--verify-only] [--allow-downgrade] <package.qeapp|.vqea>"
+            exit 0 ;;
+        --) shift; break ;;
+        -*) echo "ERROR ARG Tùy chọn không hợp lệ: $1"; exit 1 ;;
+        *) break ;;
+    esac
+done
+
+pkg="${1:-}"
+[ -n "$pkg" ] || { echo "ERROR ARG usage: qeaf-install [--verify-only] [--allow-downgrade] <package>"; exit 1; }
+[ -f "$pkg" ] || { echo "ERROR PACKAGE_NOT_FOUND Không tìm thấy tệp gói"; exit 1; }
+
+verify_bin="${QEAF_VERIFY_BIN:-/usr/bin/qeaf-verify}"
+[ -x "$verify_bin" ] || { echo "ERROR VERIFIER_MISSING Không tìm thấy trình xác minh $verify_bin"; exit 1; }
 
 # Sideloaded packages honour the "unknown sources" switch (Settings).
 case "$pkg" in
     */Downloads/*)
         if [ "$(cat /opt/state/unknown_sources 2>/dev/null || echo 1)" = "0" ]; then
-            echo "qeaf-install: nguồn không xác định đang tắt"
+            echo "ERROR UNKNOWN_SOURCES_DISABLED Cài đặt từ nguồn không xác định đang tắt trong Cài đặt"
             exit 1
         fi
         ;;
 esac
 
-tmp="/tmp/qeaf-inst.$$"
-rm -rf "$tmp"
-mkdir -p "$tmp/unpack"
+base="/opt/state/.qeaf-inst.$$"
+rm -rf "$base"
+if ! mkdir -p "$base/app" 2>/dev/null; then
+    base="/tmp/qeaf-inst.$$"
+    rm -rf "$base"
+    mkdir -p "$base/app"
+fi
+cleanup() { rm -rf "$base"; }
+trap cleanup 0
+trap 'exit 130' 2
+trap 'exit 143' 15
+trap 'exit 129' 1
 
 case "$pkg" in
     *.vqea) ptype="VQEA" ;;
@@ -32,64 +67,206 @@ psize=$(wc -c < "$pkg")
 echo "META name=$(basename "$pkg") version=? size=$psize type=$ptype"
 
 echo "STAGE verify"
-unzip -q -o "$pkg" -d "$tmp/unpack"
+vfile="$base/verify1.txt"
+if ! "$verify_bin" "$pkg" > "$vfile" 2>"$base/verify.err"; then
+    if grep -q '^ERROR ' "$vfile" 2>/dev/null; then
+        cat "$vfile"
+    elif [ -s "$base/verify.err" ]; then
+        echo "ERROR VERIFY_FAILED $(head -1 "$base/verify.err")"
+    else
+        echo "ERROR VERIFY_FAILED Xác minh gói thất bại"
+    fi
+    exit 1
+fi
 
-echo "STAGE structure"
-if [ -f "$tmp/unpack/manifest.json" ]; then
-    app="$tmp/unpack"
+vtype=$(sed -n 's/^VERIFY type=//p' "$vfile" | head -1)
+inner=""
+if [ "$vtype" = "VQEA" ]; then
+    payload_rel=$(sed -n 's/^VERIFY payload=//p' "$vfile" | head -1)
+    [ -n "$payload_rel" ] || { echo "ERROR PAYLOAD_MISSING .vqea thiếu payload"; exit 1; }
+    echo "STAGE structure"
+    mkdir -p "$base/outer"
+    if ! unzip -q -o "$pkg" -d "$base/outer"; then
+        echo "ERROR EXTRACT_FAILED Không giải nén được gói .vqea"
+        exit 1
+    fi
+    inner="$base/outer/$payload_rel"
+    [ -f "$inner" ] || { echo "ERROR PAYLOAD_MISSING Không tìm thấy payload $payload_rel"; exit 1; }
+    # Verify the inner .qeapp completely (signature, manifest, arch, module).
+    if ! "$verify_bin" "$inner" > "$base/verify2.txt" 2>"$base/verify.err"; then
+        if grep -q '^ERROR ' "$base/verify2.txt" 2>/dev/null; then
+            cat "$base/verify2.txt"
+        elif [ -s "$base/verify.err" ]; then
+            echo "ERROR VERIFY_FAILED $(head -1 "$base/verify.err")"
+        else
+            echo "ERROR VERIFY_FAILED Xác minh gói thất bại"
+        fi
+        exit 1
+    fi
+    cat "$base/verify2.txt"
+    vfile="$base/verify2.txt"
 else
-    inner=$(ls "$tmp/unpack"/payload/*.qeapp 2>/dev/null | head -1)
-    [ -n "$inner" ] || inner=$(ls "$tmp/unpack"/*.qeapp 2>/dev/null | head -1)
-    [ -n "$inner" ] || { echo "qeaf-install: no .qeapp payload"; rm -rf "$tmp"; exit 1; }
-    mkdir -p "$tmp/app"
-    unzip -q -o "$inner" -d "$tmp/app"
-    app="$tmp/app"
+    echo "STAGE structure"
+    cat "$vfile"
 fi
 
-man="$app/manifest.json"
-[ -f "$man" ] || { echo "qeaf-install: package has no manifest.json"; rm -rf "$tmp"; exit 1; }
+vget() { sed -n "s/^VERIFY $1=//p" "$vfile" | head -1; }
+id=$(vget id)
+name=$(vget name)
+ver=$(vget version)
+entry=$(vget entry)
+abi=$(vget abi)
+arch=$(vget arch)
+signed=$(vget signed)
+sig_scheme=$(vget signature)
+pub_signed=$(vget publisher_signed)
+pub_kid=$(vget publisher_key_id)
+pub_name=$(vget publisher_name)
+pub_fp=$(vget publisher_fingerprint)
+pub_trusted=$(vget publisher_trusted)
+perms=$(vget permissions)
 
-id=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
-name=$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
-ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
-entry=$(sed -n 's/.*"entry"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$man" | head -1)
-[ -n "$id" ] || { echo "qeaf-install: manifest has no id"; rm -rf "$tmp"; exit 1; }
-[ -n "$entry" ] || entry="native/arm64/app.qen"
-[ -f "$app/$entry" ] || entry="native/arm64/app.qen"
-[ -f "$app/$entry" ] || { echo "qeaf-install: no arm64 module"; rm -rf "$tmp"; exit 1; }
+[ -n "$id" ] && [ -n "$name" ] && [ -n "$ver" ] && [ -n "$entry" ] ||
+    { echo "ERROR MANIFEST_INVALID Không đọc được thông tin ứng dụng đã xác minh"; exit 1; }
+[ "$signed" = "1" ] || { echo "ERROR SIGNATURE_MISSING Gói chưa được xác minh chữ ký"; exit 1; }
 
-case "$id" in
-    */*|*..*|.*) echo "qeaf-install: unsafe app id"; rm -rf "$tmp"; exit 1 ;;
-esac
+# Updated metadata line for UI (keeps the old META key=value protocol).
+echo "META name=$name version=$ver size=$psize type=$ptype"
 
-echo "STAGE extract"
+if [ "$verify_only" = "1" ]; then
+    echo "VERIFY-ONLY $id $ver $sig_scheme"
+    exit 0
+fi
+
+# ---- Android-style update policy ----------------------------------------
 dest="/opt/apps/$id"
-saved=""
-# v7 app-private storage lives under <app>/data. Preserve it across updates;
-# the rest of the package directory is replaceable.
-if [ -d "$dest/data" ]; then
-    saved="$tmp/appdata"
-    mv "$dest/data" "$saved"
+meta="$dest/.qeaf-install"
+old_ver=""
+old_fp=""
+if [ -f "$meta" ]; then
+    old_ver=$(sed -n 's/^version=//p' "$meta" | head -1)
+    old_fp=$(sed -n 's/^publisher_fingerprint=//p' "$meta" | head -1)
 fi
-rm -rf "$dest"
-mkdir -p "$dest"
-cp -a "$app"/. "$dest"/
-if [ -n "$saved" ]; then
-    rm -rf "$dest/data"
-    mv "$saved" "$dest/data"
+if [ -n "$old_fp" ]; then
+    if [ -z "$pub_fp" ]; then
+        echo "ERROR SIGNATURE_MISMATCH ứng dụng đã cài có chữ ký nhà phát triển; bản cập nhật thiếu chữ ký"
+        exit 1
+    fi
+    if [ "$old_fp" != "$pub_fp" ]; then
+        echo "ERROR SIGNATURE_MISMATCH Chữ ký nhà phát triển không khớp với ứng dụng đã cài (cần cùng khóa)"
+        exit 1
+    fi
 fi
+vercmp() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".");
+        for (i = 1; i <= 3; i++) {
+            xi = x[i] + 0; yi = y[i] + 0;
+            if (xi > yi) { print 1; exit }
+            if (xi < yi) { print -1; exit }
+        }
+        print 0
+    }'
+}
+if [ -n "$old_ver" ] && [ "$allow_downgrade" != "1" ]; then
+    case "$old_ver" in
+        [0-9]*.[0-9]*.[0-9]*)
+            cmp=$(vercmp "$ver" "$old_ver")
+            if [ "$cmp" = "-1" ]; then
+                echo "ERROR VERSION_DOWNGRADE Không thể hạ cấp từ $old_ver xuống $ver (dùng --allow-downgrade để ép buộc)"
+                exit 1
+            fi
+            ;;
+    esac
+fi
+
+# ---- extract into ext4 staging -----------------------------------------
+echo "STAGE extract"
+if [ "$vtype" = "VQEA" ]; then
+    if ! unzip -q -o "$inner" -d "$base/app"; then
+        echo "ERROR EXTRACT_FAILED Không giải nén được payload .qeapp"
+        exit 1
+    fi
+    app="$base/app"
+else
+    if ! unzip -q -o "$pkg" -d "$base/app"; then
+        echo "ERROR EXTRACT_FAILED Không giải nén được gói .qeapp"
+        exit 1
+    fi
+    app="$base/app"
+fi
+[ -f "$app/manifest.json" ] || { echo "ERROR MANIFEST_MISSING Giải nén xong nhưng thiếu manifest.json"; exit 1; }
 
 echo "STAGE register"
 # fonts/ and advanced/ live in the .vqea container, not in the payload
-if [ -d "$tmp/unpack/fonts" ]; then cp -a "$tmp/unpack/fonts" "$dest"/; fi
-if [ -d "$tmp/unpack/advanced" ]; then cp -a "$tmp/unpack/advanced" "$dest"/; fi
+if [ "$vtype" = "VQEA" ]; then
+    if [ -d "$base/outer/fonts" ]; then cp -a "$base/outer/fonts" "$app"/; fi
+    if [ -d "$base/outer/advanced" ]; then cp -a "$base/outer/advanced" "$app"/; fi
+fi
 
-printf '#!/bin/sh\nexec /usr/bin/qeaf-run "$(cd "$(dirname "$0")" && pwd)"\n' > "$dest/run.sh"
-chmod +x "$dest/run.sh"
+printf '#!/bin/sh\nexec /usr/bin/qeaf-run "$(cd "$(dirname "$0")" && pwd)"\n' > "$app/run.sh"
+chmod +x "$app/run.sh"
 
-[ -n "$name" ] || name="$id"
-printf 'NAME=%s\nEXEC=run.sh\nICON=%s\nVERSION=%s\n' "$name" "$(printf %s "$name" | cut -c1)" "$ver" > "$dest/app.conf"
+printf 'NAME=%s\nEXEC=run.sh\nICON=%s\nVERSION=%s\n' "$name" "$(printf %s "$name" | cut -c1)" "$ver" > "$app/app.conf"
+
+# Installer metadata (hidden file; preserves update/signature state).
+psha=$(sha256sum "$pkg" | awk '{print $1}')
+now=$(date +%s 2>/dev/null || echo 0)
+{
+    printf 'format_version=1\n'
+    printf 'id=%s\n' "$id"
+    printf 'name=%s\n' "$name"
+    printf 'version=%s\n' "$ver"
+    printf 'entry=%s\n' "$entry"
+    printf 'abi=%s\n' "$abi"
+    printf 'arch=%s\n' "$arch"
+    printf 'signed=1\n'
+    printf 'signature=%s\n' "$sig_scheme"
+    printf 'publisher_signed=%s\n' "$pub_signed"
+    printf 'publisher_key_id=%s\n' "$pub_kid"
+    printf 'publisher_name=%s\n' "$pub_name"
+    printf 'publisher_fingerprint=%s\n' "$pub_fp"
+    printf 'publisher_trusted=%s\n' "$pub_trusted"
+    printf 'permissions=%s\n' "$perms"
+    printf 'package_sha256=%s\n' "$psha"
+    printf 'installed_at=%s\n' "$now"
+    printf 'installer=%s\n' "${QEAF_INSTALLER:-cli}"
+    # Apps preloaded from the image are system apps: the shell hides the
+    # uninstall action for them. /opt/state/preload/<id> (written by
+    # qeaf-preload) is the durable marker; this line keeps the metadata
+    # self-describing.
+    if [ "${QEAF_INSTALLER:-cli}" = "preload" ]; then
+        printf 'system=1\n'
+    fi
+} > "$app/.qeaf-install"
 
 echo "STAGE finalize"
-rm -rf "$tmp"
+mkdir -p /opt/apps
+old="$base/old"
+if [ -e "$dest" ]; then
+    mv "$dest" "$old"
+fi
+if mv "$app" "$dest" 2>/dev/null; then
+    :
+elif cp -a "$app" "$dest"; then
+    :
+else
+    if [ -e "$old" ]; then mv "$old" "$dest"; fi
+    echo "ERROR INSTALL_FAILED Không thể chuyển ứng dụng vào $dest"
+    exit 1
+fi
+# v7 app-private storage lives under <app>/data. Preserve it across updates;
+# the rest of the package directory is replaceable.
+if [ -d "$old/data" ]; then
+    rm -rf "$dest/data"
+    if ! mv "$old/data" "$dest/data" 2>/dev/null; then
+        if ! cp -a "$old/data" "$dest/data"; then
+            rm -rf "$dest"
+            if [ -e "$old" ]; then mv "$old" "$dest"; fi
+            echo "ERROR INSTALL_FAILED Không thể giữ dữ liệu ứng dụng cũ"
+            exit 1
+        fi
+    fi
+fi
+rm -rf "$old"
 echo "INSTALL-OK $id"

@@ -9,12 +9,14 @@
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <signal.h>
 #include <dirent.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <math.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
 
@@ -61,20 +63,53 @@ struct thumb {
 	int64_t used;
 	unsigned char *rgb;
 	int w, h;
+	int failed;
 };
 static struct thumb thumbs[THUMB_SLOTS];
 static int64_t thumb_clock;
+#define THUMB_QMAX 96
+static int thumb_q[THUMB_QMAX];
+static int thumb_qh, thumb_qt, thumb_qn;
+
+static void thumb_q_reset(void) { thumb_qh = thumb_qt = thumb_qn = 0; }
+static int thumb_q_has(int idx)
+{
+	for (int i = 0; i < thumb_qn; i++)
+		if (thumb_q[(thumb_qh + i) % THUMB_QMAX] == idx)
+			return 1;
+	return 0;
+}
+static void thumb_enqueue(int idx)
+{
+	if (idx < 0 || idx >= nphoto || thumb_qn >= THUMB_QMAX || thumb_q_has(idx))
+		return;
+	thumb_q[thumb_qt] = idx;
+	thumb_qt = (thumb_qt + 1) % THUMB_QMAX;
+	thumb_qn++;
+}
+static int thumb_pop(void)
+{
+	if (thumb_qn <= 0)
+		return -1;
+	int idx = thumb_q[thumb_qh];
+	thumb_qh = (thumb_qh + 1) % THUMB_QMAX;
+	thumb_qn--;
+	return idx;
+}
 
 static void free_thumb(struct thumb *t)
 {
 	free(t->rgb);
 	t->rgb = NULL;
 	t->idx = -1;
+	t->w = t->h = 0;
+	t->failed = 0;
 }
 static void thumbs_reset(void)
 {
 	for (int i = 0; i < THUMB_SLOTS; i++)
 		free_thumb(&thumbs[i]);
+	thumb_q_reset();
 }
 
 static int ends_ci(const char *s, const char *suf)
@@ -205,6 +240,8 @@ static unsigned char *load_scaled(const char *path, int *ow, int *oh,
 	return out;
 }
 
+/* Cache-only lookup: missing visible cells are queued so the main loop can
+ * decode one thumbnail per idle tick while the grid stays interactive. */
 static unsigned char *thumb_for(int idx, int *out_w, int *out_h)
 {
 	if (idx < 0 || idx >= nphoto)
@@ -212,10 +249,24 @@ static unsigned char *thumb_for(int idx, int *out_w, int *out_h)
 	for (int i = 0; i < THUMB_SLOTS; i++)
 		if (thumbs[i].idx == idx) {
 			thumbs[i].used = ++thumb_clock;
+			if (thumbs[i].failed || !thumbs[i].rgb)
+				return NULL;
 			*out_w = thumbs[i].w;
 			*out_h = thumbs[i].h;
 			return thumbs[i].rgb;
 		}
+	thumb_enqueue(idx);
+	return NULL;
+}
+
+static int thumb_load_one(void)
+{
+	int idx = thumb_pop();
+	if (idx < 0 || idx >= nphoto)
+		return 0;
+	for (int i = 0; i < THUMB_SLOTS; i++)
+		if (thumbs[i].idx == idx && thumbs[i].rgb)
+			return 0;
 	int slot = 0;
 	for (int i = 1; i < THUMB_SLOTS; i++)
 		if (thumbs[i].used < thumbs[slot].used)
@@ -228,9 +279,13 @@ static unsigned char *thumb_for(int idx, int *out_w, int *out_h)
 	thumbs[slot].w = w;
 	thumbs[slot].h = h;
 	thumbs[slot].used = ++thumb_clock;
-	*out_w = w;
-	*out_h = h;
-	return rgb;
+	thumbs[slot].failed = (!rgb || w <= 0 || h <= 0) ? 1 : 0;
+	if (thumbs[slot].failed) {
+		free(rgb);
+		thumbs[slot].rgb = NULL;
+		thumbs[slot].w = thumbs[slot].h = 0;
+	}
+	return 1;
 }
 
 static void load_full(int i)
@@ -1006,6 +1061,38 @@ static void tap(int x, int y)
 	}
 }
 
+/* Top-edge Control Center / bottom Home / bottom hold Recents: keep the
+ * process, gallery tab/viewer state and image list alive while suspended. */
+static void suspend_app(const char *dest)
+{
+	if (!strcmp(dest, "control"))
+		nv_save_backdrop();
+	FILE *f = fopen("/opt/state/after_app", "w");
+	if (f) {
+		fprintf(f, "%s\n", dest);
+		fclose(f);
+	}
+	sync();
+	nv_ui_release();
+	raise(SIGSTOP);
+	for (int i = 0; i < 60; i++) {
+		if (nv_ui_init() == 0)
+			break;
+		usleep(100 * 1000);
+		if (i == 59)
+			_exit(1);
+	}
+	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
+	if (ui_u < 1)
+		ui_u = 1;
+	margin = dp(16);
+	sbh = nv_status_height();
+	if (sbh < dp(20))
+		sbh = dp(24);
+	nv_drain_input();
+	draw();
+}
+
 static void gesture(int kind)
 {
 	switch (kind) {
@@ -1019,18 +1106,15 @@ static void gesture(int kind)
 			running = 0;
 		}
 		break;
+	case NV_GESTURE_NOTIF:
+		suspend_app("control");
+		break;
 	case NV_GESTURE_HOME:
-		running = 0;
+		suspend_app("home");
 		break;
-	case NV_GESTURE_RECENTS: {
-		FILE *f = fopen("/opt/state/after_app", "w");
-		if (f) {
-			fprintf(f, "recents\n");
-			fclose(f);
-		}
-		running = 0;
+	case NV_GESTURE_RECENTS:
+		suspend_app("recents");
 		break;
-	}
 	case NV_GESTURE_PAGE_NEXT:
 		if (viewer)
 			viewer_step(1);
@@ -1104,6 +1188,7 @@ int main(void)
 	for (int i = 0; i < THUMB_SLOTS; i++)
 		thumbs[i].idx = -1;
 
+	nv_splash_draw("Thư viện ảnh", "Đang tìm ảnh...", 0xE413, 15);
 	scan_all();
 	draw();
 	while (running) {
@@ -1119,9 +1204,11 @@ int main(void)
 		} else if (ev == NV_EV_KEY && x == 116) {
 			running = 0;
 		} else {
-			nv_wait(40);
+			nv_wait(thumb_qn ? 16 : 40);
 			debug_cmd();
 			debug_frame();
+			if (thumb_load_one())
+				draw();
 			if (toast_msg[0] && now_ms() > toast_until) {
 				toast_msg[0] = 0;
 				draw();

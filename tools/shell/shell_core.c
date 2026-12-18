@@ -17,6 +17,8 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
+#include <sys/mman.h>
+#include <time.h>
 #include <net/if.h>
 
 #ifndef NOVA_FONT_FILE
@@ -30,9 +32,10 @@
 #endif
 
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
 #include "../launcher/vendor/stb_image.h"
 #include "../launcher/icons/nova_app_icons.h"
+#include "nova-status.h"
+#include "nova-flashlight.h"
 
 #define APPS_DIR   "/opt/apps"
 #define STATE_DIR  "/opt/state"
@@ -55,6 +58,8 @@ int shell_cpu_mode = 0;
 int shell_deepsleep = 0;
 int shell_volume = 50;
 int pending_launch = -1;
+int shell_cc_handoff_app = -1;
+int shell_launch_no_anim = 0;
 int shell_quit = 0;
 
 static char toast_buf[96];
@@ -70,18 +75,56 @@ int SDP(int dp)
     return dp * (a < b ? a : b) / 360;
 }
 
-/* Wallpaper is decoded once and kept as 0xAARRGGBB so VQE can own it in an
- * image node without another copy per screen rebuild. */
-static uint32_t *wall_px;
-static int wall_w, wall_h;
-static int wall_tried;
+/* ---------- wallpaper: separate home/lock, static or live pack ----------
+ * Home slot 0, lock slot 1. Each slot can be:
+ *   - live pack  /opt/state/[lock_]wallpaper_live.pack  (NVLP raw frames)
+ *   - static     /opt/state/wallpaper.jpg or lock_wallpaper.jpg
+ * Lock falls back to home when it has no wallpaper of its own. */
+#define WALL_SLOTS 2
+#define WALL_PACK_HEADER 64
+static int64_t wall_now_ms(void)
+{
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
-/* Screen-sized composite of the wallpaper plus the theme tints. Rebuilding it
- * once per size/theme turns every redraw into a plain row copy instead of a
- * scaled blit with two full-frame alpha blends. */
-static uint32_t *wall_fit;
-static int wall_fit_w, wall_fit_h;
-static int wall_fit_dark = -1;
+static uint16_t wall_rd16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t wall_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+typedef struct {
+    int static_tried;
+    uint32_t *px;
+    int w, h;
+    int live_tried, live_ok;
+    int fd;
+    uint8_t *map;
+    size_t map_size;
+    int lw, lh, lfps, lframes, lfbytes;
+    int live_idx, live_buf;
+    uint32_t *live_argb[2];
+    int64_t live_start;
+    uint32_t *fit;
+    int fit_w, fit_h, fit_dark;
+    const uint32_t *fit_src;
+    unsigned fit_gen;
+} wall_slot_t;
+
+static wall_slot_t wall[WALL_SLOTS] = { { .fd = -1 }, { .fd = -1 } };
+static unsigned wall_generation = 1;
+
+static int wall_active_slot(void)
+{
+    return shell_screen == S_LOCK ? 1 : 0;
+}
 
 static inline uint32_t blend_px(uint32_t dst, unsigned rgb, int a)
 {
@@ -96,74 +139,272 @@ static inline uint32_t blend_px(uint32_t dst, unsigned rgb, int a)
            (uint32_t)((b * a + db * ia) / 255);
 }
 
-/* Drop the decoded wallpaper so a new file applies without a restart. */
-void shell_wallpaper_reload(void)
+static void wall_slot_clear(wall_slot_t *s)
 {
-    free(wall_px);
-    wall_px = NULL;
-    wall_tried = 0;
-    free(wall_fit);
-    wall_fit = NULL;
-    wall_fit_dark = -1;
+    free(s->px);
+    free(s->fit);
+    free(s->live_argb[0]);
+    free(s->live_argb[1]);
+    if(s->map && s->map != MAP_FAILED) munmap(s->map, s->map_size);
+    if(s->fd > 2) close(s->fd);
+    memset(s, 0, sizeof(*s));
+    s->fd = -1;
 }
 
-const uint32_t *shell_wallpaper(int *w, int *h)
-{    if(!wall_tried) {
-        wall_tried = 1;
-        const char *paths[] = { STATE_DIR "/wallpaper.jpg", NOVA_WALLPAPER_FILE };
-        for(size_t p = 0; p < sizeof(paths) / sizeof(paths[0]); p++) {
-            int iw = 0, ih = 0, n = 0;
-            unsigned char *rgb = stbi_load(paths[p], &iw, &ih, &n, 3);
-            if(!rgb || iw <= 0 || ih <= 0) {
-                stbi_image_free(rgb);
-                continue;
-            }
-            wall_px = (uint32_t *)malloc((size_t)iw * (size_t)ih * 4);
-            if(!wall_px) {
-                stbi_image_free(rgb);
-                break;
-            }
-            for(size_t i = 0; i < (size_t)iw * (size_t)ih; i++)
-                wall_px[i] = 0xFF000000u |
-                             ((uint32_t)rgb[i * 3] << 16) |
-                             ((uint32_t)rgb[i * 3 + 1] << 8) |
-                             rgb[i * 3 + 2];
-            wall_w = iw;
-            wall_h = ih;
+void shell_wallpaper_reload(void)
+{
+    for(int i = 0; i < WALL_SLOTS; i++) wall_slot_clear(&wall[i]);
+    wall_generation++;
+}
+
+unsigned shell_wallpaper_generation(void)
+{
+    return wall_generation;
+}
+
+static void wall_load_static(int slot)
+{
+    wall_slot_t *s = &wall[slot];
+    if(s->static_tried) return;
+    s->static_tried = 1;
+    const char *paths[3];
+    int np = 0;
+    if(slot == 0) {
+        paths[np++] = STATE_DIR "/wallpaper.jpg";
+        paths[np++] = NOVA_WALLPAPER_FILE;
+    } else {
+        paths[np++] = STATE_DIR "/lock_wallpaper.jpg";
+    }
+    for(int p = 0; p < np; p++) {
+        int iw = 0, ih = 0, n = 0;
+        unsigned char *rgb = stbi_load(paths[p], &iw, &ih, &n, 3);
+        if(!rgb || iw <= 0 || ih <= 0) {
+            stbi_image_free(rgb);
+            continue;
+        }
+        uint32_t *px = (uint32_t *)malloc((size_t)iw * (size_t)ih * 4);
+        if(!px) {
             stbi_image_free(rgb);
             break;
         }
+        for(size_t i = 0; i < (size_t)iw * (size_t)ih; i++)
+            px[i] = 0xFF000000u | ((uint32_t)rgb[i * 3] << 16) |
+                    ((uint32_t)rgb[i * 3 + 1] << 8) | rgb[i * 3 + 2];
+        s->px = px;
+        s->w = iw;
+        s->h = ih;
+        stbi_image_free(rgb);
+        wall_generation++;
+        break;
     }
-    if(!wall_px) return NULL;
+}
 
+static void wall_load_live(int slot)
+{
+    wall_slot_t *s = &wall[slot];
+    if(s->live_tried) return;
+    s->live_tried = 1;
+    s->fd = -1;
+    const char *path = slot == 0 ? STATE_DIR "/wallpaper_live.pack"
+                                 : STATE_DIR "/lock_wallpaper_live.pack";
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if(fd < 0) return;
+    struct stat st;
+    if(fstat(fd, &st) != 0 || st.st_size < WALL_PACK_HEADER) {
+        close(fd);
+        return;
+    }
+    size_t size = (size_t)st.st_size;
+    uint8_t *m = (uint8_t *)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if(m == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+    int ok = 0;
+    if(memcmp(m, "NVLP", 4) == 0 && wall_rd16(m + 4) == 1 &&
+       wall_rd16(m + 6) == WALL_PACK_HEADER) {
+        int w = wall_rd16(m + 8), h = wall_rd16(m + 10);
+        int fps = wall_rd16(m + 12), flags = wall_rd16(m + 14);
+        uint32_t frames = wall_rd32(m + 16), fbytes = wall_rd32(m + 20);
+        if(flags == 0 && w > 0 && h > 0 && w <= 4096 && h <= 4096 &&
+           fps >= 1 && fps <= 60 && frames >= 1 && frames <= 20000 &&
+           fbytes == (uint32_t)w * (uint32_t)h * 2u &&
+           WALL_PACK_HEADER + (uint64_t)frames * fbytes <= size) {
+            s->fd = fd;
+            s->map = m;
+            s->map_size = size;
+            s->lw = w;
+            s->lh = h;
+            s->lfps = fps;
+            s->lframes = (int)frames;
+            s->lfbytes = (int)fbytes;
+            s->live_idx = -1;
+            s->live_buf = 0;
+            s->live_start = wall_now_ms();
+            s->live_ok = 1;
+            ok = 1;
+        }
+    }
+    if(!ok) {
+        munmap(m, size);
+        close(fd);
+    }
+}
+
+/* Advance a live pack to the frame for the current monotonic time. */
+static void wall_live_advance(int slot)
+{
+    wall_slot_t *s = &wall[slot];
+    if(!s->live_ok) return;
+    size_t bytes = (size_t)s->lw * (size_t)s->lh * 4u;
+    if(!s->live_argb[0] || !s->live_argb[1]) {
+        free(s->live_argb[0]);
+        free(s->live_argb[1]);
+        s->live_argb[0] = (uint32_t *)malloc(bytes);
+        s->live_argb[1] = (uint32_t *)malloc(bytes);
+        if(!s->live_argb[0] || !s->live_argb[1]) {
+            free(s->live_argb[0]);
+            free(s->live_argb[1]);
+            s->live_argb[0] = s->live_argb[1] = NULL;
+            s->live_ok = 0;
+            return;
+        }
+        s->live_idx = -1;
+        s->live_buf = 0;
+    }
+    int64_t t = wall_now_ms() - s->live_start;
+    if(t < 0) t = 0;
+    int idx = (int)((t * (int64_t)s->lfps / 1000) % s->lframes);
+    if(idx == s->live_idx && s->live_idx >= 0) return;
+    int nb = 1 - s->live_buf;
+    const uint8_t *fp = s->map + WALL_PACK_HEADER + (size_t)idx * (size_t)s->lfbytes;
+    uint32_t *dst = s->live_argb[nb];
+    size_t np = (size_t)s->lw * (size_t)s->lh;
+    for(size_t i = 0; i < np; i++) {
+        uint16_t v = (uint16_t)(fp[i * 2] | ((uint16_t)fp[i * 2 + 1] << 8));
+        uint32_t r = (v >> 11) & 0x1F, g = (v >> 5) & 0x3F, b = v & 0x1F;
+        dst[i] = 0xFF000000u | (((r << 3) | (r >> 2)) << 16) |
+                 (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+    }
+    s->live_buf = nb;
+    s->live_idx = idx;
+    wall_generation++;
+}
+
+/* Resolve the active pixel source for a slot (live > static > lock->home). */
+static const uint32_t *wall_source(int slot, int *w, int *h, int *is_live)
+{
+    wall_slot_t *s = &wall[slot];
+    wall_load_live(slot);
+    if(s->live_ok) {
+        wall_live_advance(slot);
+        if(s->live_argb[0]) {
+            if(w) *w = s->lw;
+            if(h) *h = s->lh;
+            if(is_live) *is_live = 1;
+            return s->live_argb[s->live_buf];
+        }
+    }
+    wall_load_static(slot);
+    if(s->px) {
+        if(w) *w = s->w;
+        if(h) *h = s->h;
+        if(is_live) *is_live = 0;
+        return s->px;
+    }
+    if(slot == 1) {
+        wall_slot_t *hs = &wall[0];
+        wall_load_live(0);
+        if(hs->live_ok) {
+            wall_live_advance(0);
+            if(hs->live_argb[0]) {
+                if(w) *w = hs->lw;
+                if(h) *h = hs->lh;
+                if(is_live) *is_live = 1;
+                return hs->live_argb[hs->live_buf];
+            }
+        }
+        wall_load_static(0);
+        if(hs->px) {
+            if(w) *w = hs->w;
+            if(h) *h = hs->h;
+            if(is_live) *is_live = 0;
+            return hs->px;
+        }
+    }
+    if(w) *w = 0;
+    if(h) *h = 0;
+    if(is_live) *is_live = 0;
+    return NULL;
+}
+
+int shell_livewall_active(void)
+{
+    int slot = wall_active_slot();
+    int w = 0, h = 0, is_live = 0;
+    wall_load_live(slot);
+    if(wall[slot].live_ok) return 1;
+    wall_load_static(slot);
+    if(wall[slot].px) return 0;
+    if(slot == 1) {
+        wall_load_live(0);
+        if(wall[0].live_ok) return 1;
+    }
+    (void)w; (void)h; (void)is_live;
+    return 0;
+}
+
+int shell_livewall_tick(void)
+{
+    int slot = wall_active_slot();
+    unsigned before = wall_generation;
+    int w = 0, h = 0, is_live = 0;
+    wall_source(slot, &w, &h, &is_live);
+    (void)w; (void)h; (void)is_live;
+    return wall_generation != before;
+}
+
+const uint32_t *shell_wallpaper(int *w, int *h)
+{
+    int slot = wall_active_slot();
+    int sw = 0, sh = 0, is_live = 0;
+    const uint32_t *src = wall_source(slot, &sw, &sh, &is_live);
+    (void)is_live;
+    if(!src) {
+        if(w) *w = 0;
+        if(h) *h = 0;
+        return NULL;
+    }
     int tw = nv_fb()->w, th = nv_fb()->h;
     if(tw <= 0 || th <= 0) {
-        *w = wall_w;
-        *h = wall_h;
-        return wall_px;
+        if(w) *w = sw;
+        if(h) *h = sh;
+        return src;
     }
-    if(!wall_fit || wall_fit_w != tw || wall_fit_h != th ||
-       wall_fit_dark != shell_theme_dark) {
-        uint32_t *buf = (uint32_t *)malloc((size_t)tw * (size_t)th * 4);
-        if(!buf) {
-            *w = wall_w;
-            *h = wall_h;
-            return wall_px;
+    wall_slot_t *s = &wall[slot];
+    if(!s->fit || s->fit_w != tw || s->fit_h != th ||
+       s->fit_dark != shell_theme_dark || s->fit_src != src ||
+       s->fit_gen != wall_generation) {
+        if(!s->fit || s->fit_w != tw || s->fit_h != th) {
+            uint32_t *nbuf = (uint32_t *)malloc((size_t)tw * (size_t)th * 4);
+            if(!nbuf) {
+                if(w) *w = sw;
+                if(h) *h = sh;
+                return src;
+            }
+            free(s->fit);
+            s->fit = nbuf;
         }
-
-        /* centre-crop to cover, then the same two tints base_screen applied
-         * as nodes: light-theme brightening, then the status strip shade */
-        int cw = wall_w, ch = wall_h;
-        long sa = (long)wall_w * th, ta = (long)tw * wall_h;
-        if(sa > ta) cw = (int)((long)wall_h * tw / th);
-        else ch = (int)((long)wall_w * th / tw);
-        int cx = (wall_w - cw) / 2, cy = (wall_h - ch) / 2;
+        uint32_t *buf = s->fit;
+        int cw = sw, ch = sh;
+        long sa = (long)sw * th, ta = (long)tw * sh;
+        if(sa > ta) cw = (int)((long)sh * tw / th);
+        else ch = (int)((long)sw * th / tw);
+        int cx = (sw - cw) / 2, cy = (sh - ch) / 2;
         int strip = 40 * tw / 360;
         int dark = shell_theme_dark;
-
         for(int y = 0; y < th; y++) {
-            const uint32_t *srow =
-                wall_px + (size_t)(cy + (long)y * ch / th) * (size_t)wall_w;
+            const uint32_t *srow = src + (size_t)(cy + (long)y * ch / th) * (size_t)sw;
             uint32_t *orow = buf + (size_t)y * (size_t)tw;
             int in_strip = y < strip;
             for(int x = 0; x < tw; x++) {
@@ -173,54 +414,55 @@ const uint32_t *shell_wallpaper(int *w, int *h)
                 orow[x] = v;
             }
         }
-
-        free(wall_fit);
-        wall_fit = buf;
-        wall_fit_w = tw;
-        wall_fit_h = th;
-        wall_fit_dark = dark;
+        s->fit_w = tw;
+        s->fit_h = th;
+        s->fit_dark = dark;
+        s->fit_src = src;
+        s->fit_gen = wall_generation;
     }
-    *w = wall_fit_w;
-    *h = wall_fit_h;
-    return wall_fit;
+    if(w) *w = s->fit_w;
+    if(h) *h = s->fit_h;
+    return s->fit;
 }
 
-/* Wallpaper pre-blended with a black scrim, cached per slot. Two slots keep
- * the control (150) and recents (170) backgrounds alive across screen
- * switches so dimming costs one bake, not one blend per frame. */
+/* Pre-blended dim cache; separate entries for the control/recents opacities. */
 static uint32_t *wall_dim[2];
 static int wall_dim_opa[2] = { -1, -1 };
 static int wall_dim_dark[2];
+static int wall_dim_slot[2] = { -1, -1 };
 static int wall_dim_w[2], wall_dim_h[2];
+static const uint32_t *wall_dim_src[2];
+static unsigned wall_dim_gen[2];
 static size_t wall_dim_cap[2];
 
 const uint32_t *shell_wallpaper_dim(int opa, int *w, int *h)
 {
+    int slot = wall_active_slot();
     int ww = 0, wh = 0;
     const uint32_t *src = shell_wallpaper(&ww, &wh);
     if(!src) return NULL;
     *w = ww;
     *h = wh;
-
+    unsigned gen = wall_generation;
     for(int i = 0; i < 2; i++)
         if(wall_dim[i] && wall_dim_opa[i] == opa &&
            wall_dim_dark[i] == shell_theme_dark &&
+           wall_dim_slot[i] == slot && wall_dim_src[i] == src &&
+           wall_dim_gen[i] == gen &&
            wall_dim_w[i] == ww && wall_dim_h[i] == wh)
             return wall_dim[i];
-
     static int next;
-    int slot = next;
+    int c = next;
     next ^= 1;
     size_t need = (size_t)ww * (size_t)wh * 4;
-    if(wall_dim_cap[slot] < need) {
-        uint32_t *buf = (uint32_t *)realloc(wall_dim[slot], need);
+    if(wall_dim_cap[c] < need) {
+        uint32_t *buf = (uint32_t *)realloc(wall_dim[c], need);
         if(!buf) return src;
-        wall_dim[slot] = buf;
-        wall_dim_cap[slot] = need;
+        wall_dim[c] = buf;
+        wall_dim_cap[c] = need;
     }
-
     int ia = 255 - (opa & 0xFF);
-    uint32_t *dst = wall_dim[slot];
+    uint32_t *dst = wall_dim[c];
     for(size_t i = 0; i < (size_t)ww * (size_t)wh; i++) {
         uint32_t v = src[i];
         int r = (int)((v >> 16) & 0xFF) * ia / 255;
@@ -229,10 +471,13 @@ const uint32_t *shell_wallpaper_dim(int opa, int *w, int *h)
         dst[i] = 0xFF000000u | ((uint32_t)r << 16) |
                  ((uint32_t)g << 8) | (uint32_t)b;
     }
-    wall_dim_opa[slot] = opa;
-    wall_dim_dark[slot] = shell_theme_dark;
-    wall_dim_w[slot] = ww;
-    wall_dim_h[slot] = wh;
+    wall_dim_opa[c] = opa;
+    wall_dim_dark[c] = shell_theme_dark;
+    wall_dim_slot[c] = slot;
+    wall_dim_src[c] = src;
+    wall_dim_gen[c] = gen;
+    wall_dim_w[c] = ww;
+    wall_dim_h[c] = wh;
     return dst;
 }
 
@@ -349,16 +594,19 @@ int batt_charging(void)
 {
     char st[32] = "";
     nv_read_str("/sys/class/power_supply/battery/status", st, sizeof(st));
-    return strstr(st, "Charg") || strstr(st, "Full") || strstr(st, "Unknown");
+    /* Exact match: "Not charging" contains "Charg", and "Unknown" is not
+     * charging. Full uses battery_full instead of the charging bolt. */
+    return strncmp(st, "Charging", 8) == 0;
 }
 
 void batt_text(char *buf, int len)
 {
     int cap = batt_cap();
     if(cap < 0) { snprintf(buf, len, "Pin không có"); return; }
-    if(cap == 100) snprintf(buf, len, "100%% · Đã đầy");
+    if(cap > 100) cap = 100;
+    if(batt_charging()) snprintf(buf, len, "%d%% · Đang sạc", cap);
+    else if(cap == 100) snprintf(buf, len, "100%% · Đã đầy");
     else if(cap <= 15) snprintf(buf, len, "%d%% · Sắp hết pin", cap);
-    else if(batt_charging()) snprintf(buf, len, "%d%% · Đang sạc", cap);
     else snprintf(buf, len, "%d%%", cap);
 }
 
@@ -402,10 +650,13 @@ static const struct { const char *id, *name; } BUILTINS[] = {
     { "gallery",   "Gallery"   },
     { "calendar",  "Calendar"  },
     { "weather",   "Weather"   },
+    { "iot",       "IoT"       },
+    { "ai",        "Nova AI"   },
     { "browser",   "Browser"   },
     { "youtube",   "YouTube"   },
     { "settings",  "Settings"  },
     { "files",     "Files"     },
+    { "wallpaper", "Wallpaper" },
     { "music",     "Music"     },
     { "recents",   "Recent"    },
 };
@@ -474,7 +725,8 @@ void shell_scan_apps(void)
                 else if(!strcmp(line, "EXEC")) snprintf(a->exec, sizeof(a->exec), "%s", eq);
             }
             fclose(f);
-            /* Metadata icon from the package (raw RGBA, square). */
+            /* Metadata icon from the package (raw 64x64 BGRA, square;
+             * QEAF spec in docs/qeaf.md / qeaf-verify). */
             {
                 char ip[600];
                 snprintf(ip, sizeof(ip), "%s/%s/assets/icon.rgba", APPS_DIR, de->d_name);
@@ -491,8 +743,8 @@ void shell_scan_apps(void)
                     uint32_t *pix = side ? malloc((size_t)np * 4) : NULL;
                     if(raw && pix && fread(raw, 1, (size_t)sz, ic) == (size_t)sz) {
                         for(long k = 0; k < np; k++) {
-                            unsigned r = raw[4 * k], g = raw[4 * k + 1];
-                            unsigned b = raw[4 * k + 2], al = raw[4 * k + 3];
+                            unsigned b = raw[4 * k], g = raw[4 * k + 1];
+                            unsigned r = raw[4 * k + 2], al = raw[4 * k + 3];
                             pix[k] = (al << 24) | (r << 16) | (g << 8) | b;
                         }
                         a->icon_px = pix;
@@ -556,17 +808,61 @@ void shell_scan_apps(void)
     }
 
     for(int i = 0; i < 4; i++) dock_idx[i] = -1;
-    static const char *want[] = { "browser", "camera", "files", "settings" };
-    for(int w = 0; w < 4; w++) {
-        for(int i = 0; i < napps; i++) {
-            if(strstr(apps[i].id, want[w]) || strstr(apps[i].name, want[w])) {
-                int used = 0;
-                for(int k = 0; k < 4; k++) if(dock_idx[k] == i) used = 1;
-                if(!used) { dock_idx[w] = i; break; }
+    /* Persisted dock: four lines of app ids (blank line = empty slot).
+     * Missing/empty file falls back to the default four apps. */
+    int dock_loaded = 0;
+    {
+        struct stat dst;
+        FILE *df = NULL;
+        if(stat(STATE_DIR "/home_dock", &dst) == 0 && dst.st_size > 0)
+            df = fopen(STATE_DIR "/home_dock", "r");
+        if(df) {
+            dock_loaded = 1;
+            for(int i = 0; i < 4; i++) {
+                char line[64];
+                if(!fgets(line, sizeof(line), df)) {
+                    dock_idx[i] = -1;
+                    continue;
+                }
+                char *nl = strpbrk(line, "\r\n");
+                if(nl) *nl = 0;
+                char *st = line;
+                while(*st == ' ' || *st == '\t') st++;
+                dock_idx[i] = *st ? app_find(st) : -1;
             }
+            fclose(df);
         }
-        if(dock_idx[w] < 0 && w < napps) dock_idx[w] = w;
     }
+    if(!dock_loaded) {
+        static const char *want[] = { "browser", "camera", "files", "settings" };
+        for(int w = 0; w < 4; w++) {
+            for(int i = 0; i < napps; i++) {
+                if(strstr(apps[i].id, want[w]) || strstr(apps[i].name, want[w])) {
+                    int used = 0;
+                    for(int k = 0; k < 4; k++) if(dock_idx[k] == i) used = 1;
+                    if(!used) { dock_idx[w] = i; break; }
+                }
+            }
+            if(dock_idx[w] < 0 && w < napps) dock_idx[w] = w;
+        }
+    }
+}
+
+void shell_dock_save(void)
+{
+    FILE *f = fopen(STATE_DIR "/home_dock.tmp", "w");
+    if(!f) return;
+    for(int i = 0; i < 4; i++) {
+        int ai = dock_idx[i];
+        if(ai >= 0 && ai < napps)
+            fprintf(f, "%s\n", apps[ai].id);
+        else
+            fputc('\n', f);
+    }
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    rename(STATE_DIR "/home_dock.tmp", STATE_DIR "/home_dock");
 }
 
 int app_find(const char *id)
@@ -574,6 +870,18 @@ int app_find(const char *id)
     for(int i = 0; i < napps; i++)
         if(!strcmp(apps[i].id, id)) return i;
     return -1;
+}
+
+/* Default apps shipped in the image. qeaf-preload installs them into
+ * /opt/apps on every boot and writes /opt/state/preload/<id>; the marker
+ * survives store updates, so the app stays a system app (no uninstall
+ * action, restored by init if the folder is removed). */
+int shell_app_is_system(const char *id)
+{
+    if(!id || !*id || strchr(id, '/')) return 0;
+    char p[160];
+    snprintf(p, sizeof(p), STATE_DIR "/preload/%s", id);
+    return access(p, F_OK) == 0;
 }
 
 void recent_push(const char *id)
@@ -640,7 +948,7 @@ void shell_set_brightness(int v)
 void shell_set_theme(int dark)
 {
     shell_theme_dark = dark ? 1 : 0;
-    wall_fit_dark = -1; /* the baked wallpaper carries the theme tint */
+    shell_wallpaper_reload(); /* baked wallpaper, cover and home-bg carry the theme tint */
     state_write(THEME_FILE, dark ? "dark\n" : "light\n");
 }
 
@@ -658,38 +966,42 @@ void shell_rotate(void)
 
 int shell_torch(int on)
 {
-    static const char *leds[] = {
-        "/sys/class/leds/led:torch_0/brightness",
-        "/sys/class/leds/led:torch_1/brightness", NULL
-    };
-    char b[16];
-    int n = snprintf(b, sizeof(b), "%d\n", on ? 900 : 0);
-    int ok = 0;
-    for(int i = 0; leds[i]; i++) {
-        int fd = open(leds[i], O_WRONLY | O_CLOEXEC);
-        if(fd < 0) continue;
-        ssize_t wr = write(fd, b, (size_t)n);
-        close(fd);
-        if(wr == n) ok++;
+    int rc = on ? nv_flash_torch_on() : nv_flash_torch_off();
+    if(rc == 0) {
+        st_torch = nv_flash_is_on() ? 1 : 0;
+        state_write(STATE_DIR "/torch", st_torch ? "1\n" : "0\n");
+    } else if(!on) {
+        st_torch = 0;
+        state_write(STATE_DIR "/torch", "0\n");
     }
-    if(!ok) {
-        /* some kernels expose only the generic white LED */
-        int fd = open("/sys/class/leds/white/brightness",
-                      O_WRONLY | O_CLOEXEC);
-        if(fd >= 0) {
-            ssize_t wr = write(fd, b, (size_t)n);
-            close(fd);
-            if(wr == n) ok++;
-        }
-    }
-    if(ok || !on) {
-        st_torch = on ? 1 : 0;
-        state_write(STATE_DIR "/torch", on ? "1\n" : "0\n");
-    }
-    return ok ? 0 : -1;
+    return rc == 0 ? 0 : -1;
 }
 
 int torch_on(void) { return st_torch; }
+
+/* Keep the cached torch state in step with the hardware switches and apply
+ * the PM6150L thermal derating table (drv-power::flashlight semantics) while
+ * the torch is lit.  Throttled so the shell loop can call it every frame
+ * without sysfs reads per frame. */
+int shell_torch_poll(void)
+{
+    static int64_t last;
+    int64_t now = mono_ms();
+    if(last && now - last < 2000) return 0;
+    last = now;
+    if(!nv_flash_available()) return 0;
+    int was = st_torch;
+    int on = nv_flash_is_on() ? 1 : 0;
+    if(on && st_torch && nv_flash_poll() < 0) {
+        nv_flash_take_faults();
+        on = 0;
+    }
+    int changed = (on != was);
+    st_torch = on;
+    if(changed)
+        state_write(STATE_DIR "/torch", st_torch ? "1\n" : "0\n");
+    return changed;
+}
 
 /* Control-centre radios: Wi-Fi is the wlan interface flag; Bluetooth is the
  * rfkill switch the firmware exposes after btattach created hci0. */
@@ -926,69 +1238,13 @@ void shell_run_bg(const char *cmd)
 #endif
 }
 
-/* Volume changes are debounced (60 ms after the last change) and throttled
- * (one helper at most every 120 ms), with only one helper alive at a time.
- * Dragging the slider therefore never forks on every input event and never
- * blocks the render loop on tinymix. */
-static int vol_pending = -1;
-static int vol_hw_applied = -1;
-static int64_t vol_change_ms;
-static int64_t vol_last_apply_ms;
-static pid_t vol_child = -1;
-static int64_t vol_child_ms;
-
-static void volume_apply_now(int v)
-{
-#ifndef NOVA_SHELL_HOST
-    if(access("/usr/bin/volume-set", X_OK) != 0) return;
-    char arg[16];
-    snprintf(arg, sizeof(arg), "%d", v);
-    pid_t p = fork();
-    if(p < 0) return;
-    if(p == 0) {
-        setsid();
-        int fd = open("/dev/null", O_RDWR);
-        if(fd >= 0) {
-            dup2(fd, 0);
-            dup2(fd, 1);
-            dup2(fd, 2);
-            if(fd > 2) close(fd);
-        }
-        char *argv[] = { (char *)"/usr/bin/volume-set", arg, NULL };
-        execv(argv[0], argv);
-        _exit(127);
-    }
-    vol_child = p;
-    vol_child_ms = mono_ms();
-#else
-    (void)v;
-#endif
-}
-
+/* Volume state lives in the central nova-volume component (nova-volume.c).
+ * The shell only mirrors the currently selected stream's level for drawing;
+ * every controller (hardware keys, HUD, CC slider, apps) updates the same
+ * shared state and the shell reacts to its seq/event in nv_volume_tick(). */
 void shell_async_tick(void)
 {
     bg_reap();
-    int64_t now = mono_ms();
-    if(vol_child > 0) {
-        int st;
-        pid_t r = waitpid(vol_child, &st, WNOHANG);
-        if(r == vol_child || (r < 0 && errno == ECHILD)) {
-            vol_child = -1;
-        } else if(now - vol_child_ms > 2000) {
-            kill(vol_child, SIGKILL);
-            (void)waitpid(vol_child, &st, 0);
-            vol_child = -1;
-        }
-    }
-    if(vol_pending < 0 || vol_child > 0) return;
-    int due = (now - vol_change_ms >= 60) ||
-              (vol_last_apply_ms == 0 || now - vol_last_apply_ms >= 120);
-    if(!due) return;
-    int v = vol_pending;
-    vol_hw_applied = v;
-    vol_pending = -1;
-    vol_last_apply_ms = now;
-    volume_apply_now(v);
 }
 
 void shell_volume_sync(int v)
@@ -996,33 +1252,21 @@ void shell_volume_sync(int v)
     if(v < 0) v = 0;
     if(v > 100) v = 100;
     shell_volume = v;
-    vol_pending = -1;
 }
 
 void shell_set_volume(int v)
 {
     if(v < 0) v = 0;
     if(v > 100) v = 100;
-    if(v == shell_volume && v == vol_hw_applied)
-        return;
-    shell_volume = v;
-    /* Persist immediately: every app/UI reads /opt/state/volume. Hardware
-     * (SoftMaster + HP PA) is applied asynchronously by volume-set. */
-    char b[16];
-    snprintf(b, sizeof(b), "%d\n", v);
-    state_write(STATE_DIR "/volume", b);
-    if(v != vol_hw_applied) {
-        vol_pending = v;
-        vol_change_ms = mono_ms();
-    }
+    int s = nv_volume_selected_stream();
+    shell_volume = nv_volume_set_stream_ex(s, v, NV_VOL_SET_APPLY);
 }
 
-/* Adjust from the value on disk: the browser and launcher also write it, so
- * the shell's in-memory copy can be stale. */
+/* Adjust the stream selected in the central state; other controllers see
+ * the same value immediately. */
 void shell_volume_step(int delta)
 {
-    int v = nv_read_int(STATE_DIR "/volume", shell_volume) + delta;
-    shell_set_volume(v);
+    shell_volume = nv_volume_step(delta);
 }
 
 #ifndef NOVA_SHELL_HOST
@@ -1080,6 +1324,13 @@ int shell_job_find(const char *id)
     return -1;
 }
 
+int shell_job_stopped_app(int app_index)
+{
+    if(app_index < 0 || app_index >= napps) return 0;
+    int j = shell_job_find(apps[app_index].id);
+    return j >= 0 && shell_jobs[j].stopped;
+}
+
 static void job_remove_at(int i)
 {
     if(i < 0 || i >= shell_njobs) return;
@@ -1126,6 +1377,28 @@ void shell_job_cleanup(void) { shell_job_clear(); }
 
 /* Returns 1 when the app put itself in the background (SIGSTOP), 0 when it
  * exited. WUNTRACED is what lets the shell wake up on the suspend. */
+/* Neighbour in the recent list, wrapping and skipping the current app.
+ * dir = +1 -> next/older app (bar swipe left), -1 -> previous/newer app
+ * (bar swipe right). */
+static int recent_neighbor(int cur_i, int dir)
+{
+    if(cur_i < 0 || cur_i >= napps || nrecent <= 1)
+        return -1;
+    const char *cur = apps[cur_i].id;
+    int pos = -1;
+    for(int k = 0; k < nrecent; k++)
+        if(!strcmp(recent_ids[k], cur)) { pos = k; break; }
+    if(pos < 0) pos = 0;
+    for(int step = 1; step < nrecent; step++) {
+        int idx = (pos + dir * step) % nrecent;
+        if(idx < 0) idx += nrecent;
+        int ai = app_find(recent_ids[idx]);
+        if(ai >= 0 && ai != cur_i)
+            return ai;
+    }
+    return -1;
+}
+
 static int wait_foreground(pid_t p)
 {
     for(;;) {
@@ -1176,6 +1449,9 @@ void shell_launch(int i)
     (void)i;
 #else
     if(i < 0 || i >= napps) return;
+    int no_anim = shell_launch_no_anim;
+    shell_launch_no_anim = 0;
+    shell_cc_handoff_app = -1;
 
     struct sapp *a = &apps[i];
     int bi = strcmp(a->exec, "@builtin") ? -1 : builtin_index(a->id);
@@ -1225,8 +1501,14 @@ void shell_launch(int i)
             snprintf(path, sizeof(path), "/usr/bin/nova-calendar");
         else if(!strcmp(id, "weather"))
             snprintf(path, sizeof(path), "/usr/bin/nova-weather");
+        else if(!strcmp(id, "iot"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-iot");
+        else if(!strcmp(id, "ai"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-ai");
         else if(!strcmp(id, "music"))
             snprintf(path, sizeof(path), "/usr/bin/nova-music");
+        else if(!strcmp(id, "wallpaper"))
+            snprintf(path, sizeof(path), "/usr/bin/nova-wallpaper");
         else {
             shell_toast("%s: chưa hỗ trợ", a->name);
             return;
@@ -1259,7 +1541,7 @@ void shell_launch(int i)
         shell_jobs[ji].stopped = 0;
         shell_jobs[ji].cx = cxp;
         shell_jobs[ji].cy = cyp;
-        shell_anim_open(cxp, cyp);
+        if(!no_anim) shell_anim_open(cxp, cyp);
         nv_ui_release();
         p = shell_jobs[ji].pid;
         if(kill(p, SIGCONT) != 0) {
@@ -1281,7 +1563,7 @@ void shell_launch(int i)
             gate = p > 0;
         }
 
-        shell_anim_open(cxp, cyp);
+        if(!no_anim) shell_anim_open(cxp, cyp);
         nv_ui_release();
 
         if(!gate) {
@@ -1308,12 +1590,32 @@ void shell_launch(int i)
     nv_read_str(STATE_DIR "/after_app", nx, sizeof(nx));
     unlink(STATE_DIR "/after_app");
 
+    int from_cc = !strcmp(nx, "control");
+    int want_prev = !strcmp(nx, "prev");
+    int want_next = !strcmp(nx, "next");
+    int switch_app = want_prev || want_next;
+    int switch_target = switch_app
+                            ? recent_neighbor(i, want_next ? 1 : -1) : -1;
+    int still_stopped = suspended && shell_job_stopped_app(i);
     nv_ui_init();
-    shell_anim_close(cxp, cyp);
+    shell_wallpaper_reload();
+    /* Top-edge Control Center handoff is an overlay over the app's last
+     * frame: do NOT play the close-card animation, which made apps look
+     * closed before the sheet appeared.  Horizontal bar app switches also
+     * hand off without the close card so the next app appears immediately. */
+    if(!from_cc && !switch_app && !no_anim) shell_anim_close(cxp, cyp);
     nv_drain_input();
     shell_scan_apps();
-    shell_screen = !strcmp(nx, "recents") ? S_RECENTS :
-                   !strcmp(nx, "control") ? S_CONTROL : S_HOME;
+    if(switch_app && switch_target >= 0) {
+        pending_launch = switch_target;
+        shell_launch_no_anim = 1;
+        shell_screen = S_HOME;
+    } else {
+        shell_screen = switch_app ? S_RECENTS :
+                       !strcmp(nx, "recents") ? S_RECENTS :
+                       from_cc ? S_CONTROL : S_HOME;
+    }
+    if(from_cc && still_stopped) shell_cc_handoff_app = i;
     shell_dirty = 1;
 #endif
 }
@@ -1333,12 +1635,14 @@ void shell_init_state(void)
     if(shell_bright > 4095) shell_bright = 4095;
     nv_backlight(shell_bright);
 
-    st_torch = nv_read_int(STATE_DIR "/torch", 0);
+    nv_flash_init();
+    st_torch = nv_flash_is_on() ? 1 : 0;
+    state_write(STATE_DIR "/torch", st_torch ? "1\n" : "0\n");
     shell_haptics = nv_read_int(STATE_DIR "/haptics", 1);
     shell_deepsleep = nv_read_int(STATE_DIR "/deepsleep", 0);
     shell_cpu_mode = nv_read_int(STATE_DIR "/cpumode", 0);
     if(shell_cpu_mode < 0 || shell_cpu_mode > 2) shell_cpu_mode = 0;
-    shell_volume = nv_read_int(STATE_DIR "/volume", 50);
+    shell_volume = nv_volume_stream_level(nv_volume_selected_stream());
     if(shell_volume < 0) shell_volume = 0;
     if(shell_volume > 100) shell_volume = 100;
 

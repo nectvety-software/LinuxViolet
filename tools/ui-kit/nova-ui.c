@@ -19,6 +19,7 @@
 #include "nova-ui.h"
 #include "font8x16.h"
 #include "nova-gesture.h"
+#include "nova-home-indicator.h"
 #include "nova-xlit.h"
 
 #ifndef NOVA_UI_NO_TTF
@@ -110,7 +111,11 @@ static int rot_norm(int deg)
 
 int nv_rotation(void) { return fb.rot; }
 
-/* raw panel touch -> logical canvas, inverse of the present-time rotation */
+/* raw panel touch -> logical canvas, inverse of the present-time rotation.
+ * The raw panel is always pw x ph; fb.w/fb.h are the rotated logical size.
+ * nv_ui_init()/nv_set_rotation() rebuild the display, call
+ * ng_set_screen(fb.w, fb.h) and then every zone/threshold below is derived
+ * from these rotated dimensions, so edge coordinates stay in display space. */
 void nv_touch_map(int *x, int *y)
 {
 	int rx = *x, ry = *y;
@@ -157,7 +162,17 @@ void nv_fill(int x, int y, int w, int h, uint32_t rgb)
 	if (y + h > fb.h) h = fb.h - y;
 	if (w <= 0 || h <= 0)
 		return;
-	if (fb.rgb565) {
+	if (rgb == 0) {
+		/* Black clears are the common large fill (video letterbox and
+		 * whole-screen redraws); use libc's vectorized memset instead of
+		 * a scalar per-pixel store loop. */
+		size_t bytes = (size_t)w * (fb.rgb565 ? 2 : 4);
+		for (int j = 0; j < h; j++) {
+			uint8_t *row = fb.mem + (size_t)(y + j) * fb.stride
+				       + (size_t)x * (fb.rgb565 ? 2 : 4);
+			memset(row, 0, bytes);
+		}
+	} else if (fb.rgb565) {
 		uint8_t r = (rgb >> 16) & 0xff, g = (rgb >> 8) & 0xff, b = rgb & 0xff;
 		uint16_t v = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 		for (int j = 0; j < h; j++) {
@@ -1085,6 +1100,13 @@ void nv_present(void)
 {
 	if (!use_drm)
 		return;
+	/* System overlay: Home Indicator pill (auto contrast, safe-area geometry),
+	 * drawn above every app/shell frame and below the volume HUD. */
+	if (fb.mem && fb.w > 0 && fb.h > 0 && (fb.bpp == 32 || fb.bpp == 16)) {
+		nv_hi_config_t hc;
+		nv_hi_config_default(&hc);
+		nv_hi_draw_fb(fb.mem, fb.w, fb.h, fb.stride, fb.rgb565, &hc);
+	}
 	/* The OS volume HUD is painted here so every app shows the same one
 	 * without wiring anything; apps may still call nv_volume_draw()
 	 * explicitly beforehand (same pixels, drawn twice in that case). */
@@ -1154,6 +1176,71 @@ void nv_present(void)
 	memset(&d, 0, sizeof(d));
 	d.fb_id = fb.drm_fb_id;
 	ioctl(fb.fd, DRM_IOCTL_MODE_DIRTYFB, &d);
+}
+
+void nv_save_backdrop(void)
+{
+	if (!use_drm || !fb.mem || fb.w <= 0 || fb.h <= 0 || fb.bpp != 32 ||
+	    fb.rgb565 || fb.stride <= 0)
+		return;
+	/* Displayed logical canvas: with rotation, fb.mem is the logical
+	 * canvas copied into the scan buffer at present; with unrotated
+	 * double buffering, present() swaps mem/mem2 so the scanned-out
+	 * frame is fb.mem2. */
+	const uint32_t *src = (const uint32_t *)(fb.rot ? fb.mem :
+				((fb.dbl && fb.mem2) ? fb.mem2 : fb.mem));
+	size_t sp = (size_t)fb.stride / 4;
+	int w = fb.w, h = fb.h;
+	FILE *f = fopen("/run/nova_cc_backdrop.tmp", "wb");
+	if (!f)
+		return;
+	static const char magic[8] = { 'N', 'V', 'C', 'C', 'B', '1', 0, 0 };
+	fwrite(magic, 1, 8, f);
+	int32_t hdr[3] = { w, h, g_rot };
+	fwrite(hdr, sizeof(int32_t), 3, f);
+	uint8_t *row = (uint8_t *)malloc((size_t)w * 4);
+	if (row) {
+		for (int y = 0; y < h; y++) {
+			const uint32_t *sr = src + (size_t)y * sp;
+			uint32_t *dr = (uint32_t *)row;
+			for (int x = 0; x < w; x++)
+				dr[x] = 0xFF000000u | (sr[x] & 0x00FFFFFFu);
+			fwrite(row, 1, (size_t)w * 4, f);
+		}
+	}
+	fclose(f);
+	if (!row) {
+		unlink("/run/nova_cc_backdrop.tmp");
+		return;
+	}
+	free(row);
+	rename("/run/nova_cc_backdrop.tmp", "/run/nova_cc_backdrop");
+}
+
+static void init_fill_bg(uint8_t *mem, int pitch, int w, int h, int bpp,
+                         uint32_t rgb)
+{
+	if (!mem || pitch <= 0 || w <= 0 || h <= 0)
+		return;
+	rgb &= 0x00FFFFFFu;
+	if (bpp == 16) {
+		uint16_t v = (uint16_t)((((rgb >> 16) & 0xFF) >> 3) << 11 |
+					(((rgb >> 8) & 0xFF) >> 2) << 5 |
+					((rgb & 0xFF) >> 3));
+		for (int y = 0; y < h; y++) {
+			uint16_t *row = (uint16_t *)(mem + (size_t)y *
+						    (size_t)pitch);
+			for (int x = 0; x < w; x++)
+				row[x] = v;
+		}
+		return;
+	}
+	uint32_t px = 0xFF000000u | rgb;
+	for (int y = 0; y < h; y++) {
+		uint32_t *row = (uint32_t *)(mem + (size_t)y * (size_t)pitch);
+		for (int x = 0; x < w; x++)
+			row[x] = px;
+	}
 }
 
 /* Direct KMS setup on /dev/dri/card0: connector -> mode -> dumb fb -> crtc. */
@@ -1361,11 +1448,14 @@ static int drm_init(void)
 		}
 	}
 
-	/* Pre-fill both pages white: the modeset can show one frame before the
-	 * app has drawn anything. White reads as the launch card, not a black
-	 * gap, and hides the handoff while the first frame is rendered. */
-	memset(mem, 0xFF, cd.size);
-	if (mem2) memset(mem2, 0xFF, cd2.size);
+	/* Pre-fill both pages with the active theme background instead of a
+	 * stark white frame: the modeset can briefly show one page before the
+	 * app's first splash/frame, and the shell launch card uses the same
+	 * theme background, so the handoff is seamless and never flashes white. */
+	uint32_t boot_bg = nv_theme_state.bg;
+	init_fill_bg(mem, cd.pitch, cd.width, cd.height, 32, boot_bg);
+	if (mem2) init_fill_bg(mem2, cd2.pitch, cd2.width, cd2.height, 32, boot_bg);
+	if (lmem) init_fill_bg(lmem, lpitch, lw, lh, 32, boot_bg);
 
 	stage = 7;
 	struct drm_mode_crtc crt;
@@ -1446,6 +1536,8 @@ static int fbdev_init(void)
 		fb.rgb565 = (fb.bpp == 16);
 		fb.mem = mmap(NULL, fb.len, PROT_READ | PROT_WRITE, MAP_SHARED, fb.fd, 0);
 		if (fb.mem != MAP_FAILED && (fb.bpp == 32 || fb.bpp == 16)) {
+			init_fill_bg(fb.mem, (int)fb.stride, fb.w, fb.h, fb.bpp,
+				     nv_theme_state.bg);
 			ioctl(fb.fd, FBIOBLANK, 0);
 			return 0;
 		}
@@ -1488,8 +1580,8 @@ static int active_fingers(void)
 	return n;
 }
 
-/* NovaGesture Core is optional: binaries that link nova-gesture.c get the
- * full engine, the rest keep the built-in classifier below. */
+/* nova-gesture.c is optional in tools that do not link it; fallbacks keep
+ * the built-in classifier below working. */
 __attribute__((weak)) void ng_begin(int x, int y, long long t, int fingers)
 { (void)x; (void)y; (void)t; (void)fingers; }
 __attribute__((weak)) void ng_move(int x, int y, long long t)
@@ -1497,6 +1589,12 @@ __attribute__((weak)) void ng_move(int x, int y, long long t)
 __attribute__((weak)) int ng_end(int x, int y, long long t)
 { (void)x; (void)y; (void)t; return 0; }
 __attribute__((weak)) int ng_zone(void) { return 0; }
+__attribute__((weak)) int ng_peek(long long t) { (void)t; return 0; }
+__attribute__((weak)) int ng_commit_distance(int zone) { (void)zone; return 0; }
+__attribute__((weak)) int ng_hold_ms(void) { return 0; }
+__attribute__((weak)) int ng_bottom_height(void) { return 0; }
+__attribute__((weak)) int ng_top_height(void) { return 0; }
+__attribute__((weak)) int ng_edge_width(void) { return 0; }
 __attribute__((weak)) void ng_set_multitouch(int m) { (void)m; }
 __attribute__((weak)) void ng_set_screen(int w, int h) { (void)w; (void)h; }
 
@@ -1506,6 +1604,7 @@ static int g_down;
 static int g_sx, g_sy;
 static long long g_cross;
 static int g_kind;
+static int g_nav_fired;   /* live Recent Apps already emitted for this touch */
 
 /* long press -> drag state */
 static int g_long;
@@ -1645,7 +1744,7 @@ static void panel_dims(int *pw, int *ph)
 
 /* region where touches stream as drags (sliders) */
 static int g_cap_x, g_cap_y, g_cap_w, g_cap_h;
-static int g_capture;
+static int g_capture, g_capture_long, g_capture_down;
 
 void nv_capture_region(int x, int y, int w, int h)
 {
@@ -1653,6 +1752,16 @@ void nv_capture_region(int x, int y, int w, int h)
 	g_cap_y = y;
 	g_cap_w = w;
 	g_cap_h = h;
+}
+
+void nv_capture_long_press(int on)
+{
+	g_capture_long = on ? 1 : 0;
+}
+
+void nv_capture_down_event(int on)
+{
+	g_capture_down = on ? 1 : 0;
 }
 
 static int in_capture(int x, int y)
@@ -1679,11 +1788,14 @@ static void input_reset_state(void)
 	g_sx = g_sy = 0;
 	g_cross = 0;
 	g_kind = NV_GESTURE_NONE;
+	g_nav_fired = 0;
 	g_long = 0;
 	g_t0 = 0;
 	g_lastx = g_lasty = 0;
 	g_cap_x = g_cap_y = g_cap_w = g_cap_h = 0;
 	g_capture = 0;
+	g_capture_long = 0;
+	g_capture_down = 0;
 	vel_reset();
 }
 
@@ -1702,9 +1814,35 @@ static void gesture_begin(void)
 	ng_begin(g_sx, g_sy, g_t0, 1);
 }
 
-int nv_gesture_strip_height(void) { return 170; }
-int nv_back_strip_width(void) { return 90; }
-int nv_status_strip_height(void) { return 150; }
+/* Live gesture strips in logical display pixels. They come from NovaGesture
+ * (which derives them from the rotated screen), not from fixed panel pixels,
+ * so landscape/portrait rotation and the 1080x2340 -> 2340x1080 swap are
+ * handled automatically. */
+int nv_gesture_strip_height(void)
+{
+	int v = ng_bottom_height();
+	return v > 0 ? v : 170;
+}
+int nv_back_strip_width(void)
+{
+	int v = ng_edge_width();
+	return v > 0 ? v : 90;
+}
+int nv_status_strip_height(void)
+{
+	int v = ng_top_height();
+	return v > 0 ? v : 150;
+}
+static int commit_threshold(int zone, int fallback)
+{
+	int v = ng_commit_distance(zone);
+	return v > 0 ? v : fallback;
+}
+static int recent_hold_ms_value(void)
+{
+	int v = ng_hold_ms();
+	return v > 0 ? v : NG_RECENT_HOLD_MS;
+}
 
 static int gesture_classify(int x, int y)
 {
@@ -1718,6 +1856,8 @@ static int gesture_classify(int x, int y)
 		case NG_BACK: return NV_GESTURE_BACK;
 		case NG_NOTIF: return NV_GESTURE_NOTIF;
 		case NG_APP_SWITCH: return NV_GESTURE_APP_SWITCH;
+		case NG_PREV_APP: return NV_GESTURE_APP_PREV;
+		case NG_NEXT_APP: return NV_GESTURE_APP_NEXT;
 		default: return NV_GESTURE_NONE;
 		}
 	}
@@ -1728,24 +1868,32 @@ static int gesture_classify(int x, int y)
 	const int edge = nv_back_strip_width();
 	const int top = nv_status_strip_height();
 	const int bot = nv_gesture_strip_height();
+	const int cm_side = commit_threshold(NG_ZONE_LEFT, 220);
+	const int cm_top = commit_threshold(NG_ZONE_TOP, 240);
+	const int cm_bot = commit_threshold(NG_ZONE_BOTTOM, 260);
 
-	if (g_sy < top && dy >= 240 && ady > 2 * adx)
+	if (g_sy < top && dy >= cm_top && ady > 2 * adx)
 		return NV_GESTURE_NOTIF;
-	if (g_sy >= h - bot && dy <= -260 && ady > 2 * adx) {
-		if (g_cross && now_ms() - g_cross >= 350)
+	if (g_sy >= h - bot && dy <= -cm_bot && ady > 2 * adx) {
+		if (g_cross && now_ms() - g_cross >= recent_hold_ms_value())
 			return NV_GESTURE_RECENTS;
 		return NV_GESTURE_HOME;
 	}
 	if (g_sy > top && g_sy < h - bot) {
-		if (g_sx < edge && dx >= 220 && adx > 2 * ady)
+		if (g_sx < edge && dx >= cm_side && adx > 2 * ady)
 			return NV_GESTURE_BACK;
-		if (g_sx > w - edge && dx <= -220 && adx > 2 * ady)
+		if (g_sx > w - edge && dx <= -cm_side && adx > 2 * ady)
 			return NV_GESTURE_BACK;
+		/* Middle-screen horizontal swipe: page change only when the app/
+		 * carousel has not captured the region; never Back. */
+		if (adx >= cm_side && adx > 2 * ady &&
+		    g_sx >= edge && g_sx <= w - edge)
+			return dx < 0 ? NV_GESTURE_PAGE_NEXT : NV_GESTURE_PAGE_PREV;
+		/* Middle-screen vertical swipe: content scroll, not a system
+		 * navigation action; delivered to the app/scroll handler. */
+		if (ady >= cm_side && ady > 2 * adx)
+			return dy < 0 ? NV_GESTURE_SCROLL_UP : NV_GESTURE_SCROLL_DOWN;
 	}
-	if (adx >= 220 && adx > 2 * ady && g_sx >= edge && g_sx <= w - edge)
-		return dx < 0 ? NV_GESTURE_PAGE_NEXT : NV_GESTURE_PAGE_PREV;
-	if (ady >= 220 && ady > 2 * adx && g_sy > top && g_sy < h - bot)
-		return dy < 0 ? NV_GESTURE_SCROLL_UP : NV_GESTURE_SCROLL_DOWN;
 	return NV_GESTURE_NONE;
 }
 
@@ -1760,6 +1908,14 @@ static int finish_touch(void)
 		int newest = (g_hist_i + 7) % 8;
 		if (now_ms() - g_hist[newest].t > 100)
 			g_vel_x = g_vel_y = 0;
+	}
+	if (g_nav_fired) {     /* live Recent Apps already delivered on hold */
+		g_nav_fired = 0;
+		g_capture = 0;
+		g_long = 0;
+		g_down = 0;
+		tactive = 0;
+		return 0;
 	}
 	if (multi_touch) {     /* multi-finger contact never presses anything */
 		/* If a drag was already streaming (slider/sheet/scroll), release
@@ -1778,10 +1934,12 @@ static int finish_touch(void)
 	if (g_capture) {       /* scroll/slider: drags stream, still tap if still */
 		int dx = tcur_x - g_sx, dy = tcur_y - g_sy;
 		int moved = dx * dx + dy * dy >= NV_DRAG_SLOP * NV_DRAG_SLOP;
+		int was_long = g_long;
 		g_capture = 0;
+		g_long = 0;
 		g_down = 0;
 		tactive = 0;
-		return moved ? NV_EV_DROP : NV_EV_TAP;
+		return (moved || was_long) ? NV_EV_DROP : NV_EV_TAP;
 	}
 	if (g_long) {          /* end of a drag: report the drop, not a tap */
 		g_long = 0;
@@ -1853,10 +2011,14 @@ static int nv_poll_raw(int *cx, int *cy)
 					tcur_y = slot_y[cur_slot];
 					/* remember when the bottom-edge upward swipe
 					 * becomes a home gesture; a later hold turns it
-					 * into recents */
-					if (g_down && !g_cross) {
+					 * into recents (fallback path only; NovaGesture
+					 * tracks the same crossing internally) */
+					if (g_down && !g_cross &&
+					    ng_zone() == 0) {
 						int h = fb.h > 0 ? fb.h : 2340;
-						if (g_sy >= h - nv_gesture_strip_height() && tcur_y <= g_sy - 260)
+						int cm = commit_threshold(NG_ZONE_BOTTOM, 260);
+						if (g_sy >= h - nv_gesture_strip_height() &&
+						    tcur_y <= g_sy - cm)
 							g_cross = now_ms();
 					}
 					if (g_down)
@@ -1864,8 +2026,14 @@ static int nv_poll_raw(int *cx, int *cy)
 				}
 			} else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
 				if (tactive && !g_down && active_fingers() < 2 &&
-				    !multi_touch)
+				    !multi_touch) {
 					gesture_begin();
+					if (g_capture && g_capture_down) {
+						*cx = g_sx;
+						*cy = g_sy;
+						got = NV_EV_DOWN;
+					}
+				}
 			} else if (ev.type == EV_KEY) {
 				if (ev.code == BTN_TOUCH) {
 					if (ev.value == 0) {
@@ -1956,11 +2124,42 @@ static int nv_poll_raw(int *cx, int *cy)
 		pinch_on = 0;
 	}
 
+	/* Bottom-edge live Recents: once the finger crosses the commit
+	 * distance and rests for recent_hold_ms (350 ms) without movement,
+	 * notify the caller immediately instead of waiting for release. */
+	if (!got && g_down && !g_capture && !pinch_on && !multi_touch &&
+	    active_fingers() <= 1 && !g_nav_fired &&
+	    ng_zone() == NG_ZONE_BOTTOM) {
+		if (ng_peek(now_ms()) == NG_RECENTS) {
+			g_nav_fired = 1;
+			g_kind = NV_GESTURE_RECENTS;
+			*cx = tcur_x;
+			*cy = tcur_y;
+			return NV_EV_GESTURE;
+		}
+	}
 	/* a held finger becomes a drag; evaluated even without new events.
 	 * Two-finger contact is a pinch, never a long press or drag. */
 	if (!got && g_down && g_capture && !pinch_on && !multi_touch &&
 	    active_fingers() <= 1) {
-		/* slider/sheet: stream every move, no long-press needed */
+		/* slider/sheet: stream every move; Control Center opts into
+		 * a long-press before movement so tiles can enter edit mode. */
+		if (!g_long && g_capture_long) {
+			long long now = now_ms();
+			int adx = tcur_x - g_sx, ady = tcur_y - g_sy;
+			if (adx < 0) adx = -adx;
+			if (ady < 0) ady = -ady;
+			int lp = nv_read_int("/opt/state/long_press_ms", NV_LONG_MS);
+			if (now - g_t0 >= lp && adx < NV_DRAG_SLOP &&
+			    ady < NV_DRAG_SLOP) {
+				g_long = 1;
+				g_lastx = tcur_x;
+				g_lasty = tcur_y;
+				*cx = tcur_x;
+				*cy = tcur_y;
+				return NV_EV_LONG;
+			}
+		}
 		if (tcur_x != g_lastx || tcur_y != g_lasty) {
 			g_lastx = tcur_x;
 			g_lasty = tcur_y;
@@ -2024,6 +2223,66 @@ void nv_drain_input(void)
 		;
 }
 
+void nv_splash_draw(const char *title, const char *subtitle,
+                    unsigned icon_cp, int percent)
+{
+	if (!ui_live || !fb.mem || fb.w <= 0 || fb.h <= 0 || fb.bpp <= 0)
+		return;
+	int w = fb.w, h = fb.h;
+	int u = (w < h ? w : h) / 360;
+	if (u < 1) u = 1;
+	nv_fill(0, 0, w, h, NV_BG);
+
+	int tile = 92 * u;
+	int tile_x = (w - tile) / 2;
+	int tile_y = h * 38 / 100;
+	nv_rrect(tile_x, tile_y, tile, tile, 26 * u, NV_ACCENT_SOFT);
+	if (icon_cp) {
+		nv_icon(w / 2, tile_y + tile / 2, 50 * u, NV_ACCENT, icon_cp);
+	} else {
+		int gs = 7;
+		int gw = nv_textw(gs, "N");
+		nv_text((w - gw) / 2, tile_y + (tile - 16 * gs) / 2,
+			gs, NV_ACCENT, "N");
+	}
+
+	int y = tile_y + tile + 26 * u;
+	if (title && title[0]) {
+		int s = 5;
+		if (nv_textw(s, title) > w - 56 * u) s = 4;
+		if (nv_textw(s, title) > w - 40 * u) s = 3;
+		int tw = nv_textw(s, title);
+		nv_text((w - tw) / 2, y, s, NV_TEXT, title);
+		y += 16 * s + 10 * u;
+	}
+	if (subtitle && subtitle[0]) {
+		int s = 2;
+		if (nv_textw(s, subtitle) > w - 48 * u) s = 1;
+		int sw = nv_textw(s, subtitle);
+		nv_text((w - sw) / 2, y, s, NV_DIM, subtitle);
+		y += 16 * s + 28 * u;
+	} else {
+		y += 28 * u;
+	}
+
+	int bw = 216 * u;
+	if (bw > w - 64 * u) bw = w - 64 * u;
+	if (bw < 48) bw = 48;
+	int bh = 4 * u;
+	if (bh < 2) bh = 2;
+	int bx = (w - bw) / 2;
+	nv_rrect(bx, y, bw, bh, bh / 2, NV_PANEL2);
+	if (percent < 0) percent = 0;
+	if (percent > 100) percent = 100;
+	if (percent > 0) {
+		int fw = bw * percent / 100;
+		if (fw < bh) fw = bh;
+		if (fw > bw) fw = bw;
+		nv_rrect(bx, y, fw, bh, bh / 2, NV_ACCENT);
+	}
+	nv_present();
+}
+
 int nv_ui_init(void)
 {
 	if (ui_live)
@@ -2040,6 +2299,9 @@ int nv_ui_init(void)
 		return -1;
 	}
 	ui_live = 1;
+	/* Rotation update path: fb.w/fb.h are the rotated logical canvas; all
+	 * gesture zones/axes are recalculated from these values and touch
+	 * samples are mapped through nv_touch_map(fb.rot). */
 	ng_set_screen(fb.w, fb.h);
 	input_scan();
 	return 0;
@@ -2127,32 +2389,37 @@ int nv_read_str(const char *path, char *buf, int len)
 }
 
 /* ---------------- system volume overlay ----------------
- * One OS volume HUD for every app (shell, browser, standalone apps):
- * nv_poll() feeds the volume keys here and swallows taps/drags on the
- * HUD, and nv_present() paints it last, so no app wires anything itself.
- * Collapsed it is the slim pill (speaker cap, stream fill with glyph,
- * "..." expand affordance, round mute button below). Tapping the pill
- * expands the three-stream panel (media / ring+call / alarm) with mute
- * and do-not-disturb buttons, like the reference sheet.
+ * One shared central volume state (nova-volume.c) backs every controller:
+ * physical/headset keys via nv_poll(), Control Center slider, HUD bars,
+ * media apps, Browser and the QEAF host. Four streams: Media, Ring/
+ * Notification, Alarm, Call. nv_present() paints this HUD last; nv_poll()
+ * consumes volume keys and HUD taps/drags. Collapsed is the slim pill
+ * (speaker cap, stream fill with glyph, "..." expand affordance, round
+ * mute button). Tapping the pill expands the four-stream panel with mute
+ * and do-not-disturb buttons.
  *
- * Levels persist in /opt/state/volume (media), /opt/state/volume_call
- * (ring/call voice gains) and /opt/state/volume_alarm (alarm preset);
- * /usr/bin/volume-set applies them. While a voice call path is live the
- * volume keys drive the call stream instead of media. */
+ * The HUD only holds ephemeral UI state (visibility/hold/drag). Levels,
+ * mute, DND, selected stream and event seq live in /opt/state/volume_state;
+ * /usr/bin/volume-set pushes the selected state to the mixer. */
 
-enum { VS_MEDIA = 0, VS_CALL = 1, VS_ALARM = 2, VS_N = 3 };
+enum {
+	VS_MEDIA = NV_VOL_STREAM_MEDIA,
+	VS_RING  = NV_VOL_STREAM_RING,
+	VS_ALARM = NV_VOL_STREAM_ALARM,
+	VS_CALL  = NV_VOL_STREAM_CALL,
+	VS_N     = NV_VOL_STREAM_COUNT
+};
 
-static int vol_level = -1;
-static int vol_call_level = -1;
-static int vol_alarm_level = -1;
 static long long vol_until;
 static int vol_hold;
 static int vol_hold_stream = VS_MEDIA;
 static long long vol_next;
 static int vol_expanded;
-static int vol_focus = VS_MEDIA;
 static int vol_changed;
 static int vol_dragging;
+static int vol_override = -1;
+static unsigned long vol_seen_seq;
+static int vol_seq_init;
 
 static int vol_unit(void)
 {
@@ -2161,97 +2428,78 @@ static int vol_unit(void)
 	return u < 1 ? 1 : u;
 }
 
-static void vol_write(const char *path, int v)
-{
-	FILE *f = fopen(path, "w");
-	if (f) { fprintf(f, "%d\n", v); fclose(f); }
-}
+int nv_volume_level(void) { return nv_vol_get_level(VS_MEDIA); }
+int nv_volume_ring_level(void) { return nv_vol_get_level(VS_RING); }
+int nv_volume_call_level(void) { return nv_vol_get_level(VS_CALL); }
+int nv_volume_alarm_level(void) { return nv_vol_get_level(VS_ALARM); }
+int nv_volume_stream_level(int stream) { return nv_vol_get_level(stream); }
+int nv_volume_muted(void) { return nv_vol_is_muted(); }
+int nv_volume_dnd(void) { return nv_vol_is_dnd(); }
+int nv_volume_selected_stream(void) { return nv_vol_selected(); }
+int nv_volume_route_stream(void) { return nv_vol_route_stream(); }
+int nv_volume_stream_active(int stream) { return nv_vol_stream_active(stream); }
 
-int nv_volume_level(void)
+/* Persist one stream level through the central state. Hardware apply is
+ * deferred during hold repeats / slider drags and run on release. */
+static int vol_set_stream(int s, int v, int apply)
 {
-	int v = nv_read_int("/opt/state/volume", -1);
-	if (v >= 0) return v > 100 ? 100 : v;
-	return vol_level < 0 ? 50 : vol_level;
-}
-
-static int vol_call_level_get(void)
-{
-	int v = nv_read_int("/opt/state/volume_call", -1);
-	if (v >= 0) return v > 100 ? 100 : v;
-	return vol_call_level < 0 ? nv_volume_level() : vol_call_level;
-}
-
-static int vol_alarm_level_get(void)
-{
-	int v = nv_read_int("/opt/state/volume_alarm", -1);
-	if (v >= 0) return v > 100 ? 100 : v;
-	return vol_alarm_level < 0 ? 50 : vol_alarm_level;
-}
-
-int nv_volume_call_level(void) { return vol_call_level_get(); }
-int nv_volume_alarm_level(void) { return vol_alarm_level_get(); }
-int nv_volume_muted(void) { return nv_read_int("/opt/state/volume_muted", 0) != 0; }
-int nv_volume_dnd(void) { return nv_read_int("/opt/state/dnd", 0) != 0; }
-
-static int vol_stream_level(int s)
-{
-	return s == VS_CALL ? vol_call_level_get()
-	     : s == VS_ALARM ? vol_alarm_level_get() : nv_volume_level();
-}
-
-static const char *vol_stream_path(int s)
-{
-	return s == VS_CALL ? "/opt/state/volume_call"
-	     : s == VS_ALARM ? "/opt/state/volume_alarm" : "/opt/state/volume";
-}
-
-static void vol_apply_stream(int s, int v)
-{
-	char cmd[128];
-	if (s == VS_CALL)
-		snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set call %d", v);
-	else if (s == VS_ALARM)
-		snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set alarm %d", v);
-	else
-		snprintf(cmd, sizeof(cmd), "/usr/bin/volume-set %d", v);
-	if (system(cmd) != 0) { }
-}
-
-/* Persist one stream level. Applying to hardware forks volume-set, so
- * hold repeats and slider drags only persist and apply on release. */
-static void vol_set_stream(int s, int v, int apply)
-{
-	if (v < 0) v = 0;
-	if (v > 100) v = 100;
-	vol_write(vol_stream_path(s), v);
-	if (s == VS_MEDIA) vol_level = v;
-	else if (s == VS_CALL) vol_call_level = v;
-	else vol_alarm_level = v;
-	vol_focus = s;
+	int lvl = nv_vol_set_level(s, v, apply);
 	vol_until = now_ms() + (vol_expanded ? 4000 : 1600);
 	vol_changed = 1;
-	if (apply)
-		vol_apply_stream(s, v);
+	return lvl;
 }
 
 static int vol_move_stream(int s, int delta, int apply)
 {
-	vol_set_stream(s, vol_stream_level(s) + delta, apply);
-	return vol_stream_level(s);
+	int lvl = nv_vol_adjust(s, delta, apply);
+	vol_until = now_ms() + (vol_expanded ? 4000 : 1600);
+	vol_changed = 1;
+	return lvl;
 }
 
-/* While a voice call is live the volume keys drive the call stream. The
- * call app owns the signal: it creates /opt/state/call_active for the
- * duration of a call. (Probing tinymix for the voice control is unreliable
- * here - the control can exist with no call path open.) */
-static int vol_call_active(void)
+int nv_volume_set_stream_ex(int stream, int level, int flags)
 {
-	return access("/opt/state/call_active", F_OK) == 0;
+	int lvl = nv_vol_set_level(stream, level,
+				   (flags & NV_VOL_SET_APPLY) ? 1 : 0);
+	if ((flags & NV_VOL_SET_SHOW_HUD) && !(flags & NV_VOL_SET_QUIET)) {
+		vol_until = now_ms() + (vol_expanded ? 4000 : 1600);
+		vol_changed = 1;
+	}
+	return lvl;
+}
+
+int nv_volume_set_stream(int stream, int level)
+{
+	return nv_volume_set_stream_ex(stream, level,
+				       NV_VOL_SET_APPLY | NV_VOL_SET_SHOW_HUD);
+}
+
+int nv_volume_select_stream(int stream)
+{
+	int r = nv_vol_select(stream);
+	vol_changed = 1;
+	return r;
+}
+
+void nv_volume_set_override(int stream)
+{
+	vol_override = stream < 0 ? -1 : nv_vol_clamp_stream(stream);
+}
+
+void nv_volume_set_active(int stream, int active)
+{
+	if (active)
+		nv_vol_active_acquire(stream);
+	else
+		nv_vol_active_release(stream);
+	/* Apply the active routing (call > alarm > ring > media) so a
+	 * stream ending restores the previous path's hardware level. */
+	nv_vol_apply_all();
 }
 
 int nv_volume_step(int delta)
 {
-	return vol_move_stream(VS_MEDIA, delta, 1);
+	return vol_move_stream(nv_vol_selected(), delta, 1);
 }
 
 void nv_volume_key(int code, int down)
@@ -2259,22 +2507,37 @@ void nv_volume_key(int code, int down)
 	if (code != 114 && code != 115)
 		return;
 	if (down) {
-		int s = vol_call_active() ? VS_CALL
-		      : vol_expanded ? vol_focus : VS_MEDIA;
+		int s = vol_expanded ? nv_vol_selected()
+		      : vol_override >= 0 ? vol_override
+		      : nv_vol_route_stream();
 		vol_hold_stream = s;
 		vol_move_stream(s, code == 115 ? 10 : -10, 1);
 		vol_hold = code;
 		vol_next = now_ms() + 400;
 	} else {
-		if (vol_hold)
-			vol_apply_stream(vol_hold_stream,
-					 vol_stream_level(vol_hold_stream));
+		if (vol_hold) {
+			/* Only the held stream changed during repeats: push that one
+			 * control instead of re-applying all streams on release. */
+			int s = vol_hold_stream;
+			if (s != VS_CALL || nv_vol_call_active())
+				(void)nv_vol_apply(s, nv_vol_get_level(s));
+		}
 		vol_hold = 0;
 	}
 }
 
 int nv_volume_tick(void)
 {
+	int changed = 0;
+	struct nv_vol_state st;
+	nv_vol_state_load(&st);
+	if (!vol_seq_init) {
+		vol_seen_seq = st.seq;
+		vol_seq_init = 1;
+	} else if (st.seq != vol_seen_seq) {
+		vol_seen_seq = st.seq;
+		changed = 1;
+	}
 	if (vol_hold && now_ms() >= vol_next) {
 		vol_move_stream(vol_hold_stream, vol_hold == 115 ? 10 : -10, 0);
 		vol_next = now_ms() + 80;
@@ -2284,8 +2547,11 @@ int nv_volume_tick(void)
 		vol_expanded = 0;
 		vol_changed = 1;
 	}
-	if (vol_changed) { vol_changed = 0; return 1; }
-	return 0;
+	if (vol_changed) {
+		vol_changed = 0;
+		return 1;
+	}
+	return changed;
 }
 
 int nv_volume_holding(void) { return vol_hold != 0; }
@@ -2295,44 +2561,26 @@ int nv_volume_active(void)
 	return now_ms() <= vol_until;
 }
 
-/* Mute keeps the previous media/call levels to restore on unmute. */
+/* Mute silences media, ring and call together (alarm stays audible) and
+ * keeps the previous levels to restore on unmute. */
 static void vol_toggle_mute(void)
 {
-	if (!nv_volume_muted()) {
-		if (nv_volume_level() > 0)
-			vol_write("/opt/state/volume_prev", nv_volume_level());
-		if (vol_call_level_get() > 0)
-			vol_write("/opt/state/volume_call_prev", vol_call_level_get());
-		vol_write("/opt/state/volume_muted", 1);
-		vol_set_stream(VS_MEDIA, 0, 0);
-		vol_set_stream(VS_CALL, 0, 0);
-		vol_apply_stream(VS_MEDIA, 0);
-		vol_apply_stream(VS_CALL, 0);
-	} else {
-		int pm = nv_read_int("/opt/state/volume_prev", -1);
-		int pc = nv_read_int("/opt/state/volume_call_prev", -1);
-		vol_write("/opt/state/volume_muted", 0);
-		vol_set_stream(VS_MEDIA, pm >= 0 ? pm : 50, 1);
-		vol_set_stream(VS_CALL, pc >= 0 ? pc : nv_volume_level(), 1);
-	}
+	if (!nv_vol_is_muted())
+		nv_vol_set_muted(1, 1);
+	else
+		nv_vol_set_muted(0, 1);
 	vol_changed = 1;
 	vol_until = now_ms() + (vol_expanded ? 4000 : 1600);
 }
 
-/* Do-not-disturb silences the ring/call stream (and restores it after);
- * the flag itself is the state the rest of the OS can read. */
+/* Do-not-disturb silences Ring/Notification (and restores it after); the
+ * flag itself is the state the rest of the OS can read. */
 static void vol_toggle_dnd(void)
 {
-	if (!nv_volume_dnd()) {
-		if (vol_call_level_get() > 0)
-			vol_write("/opt/state/volume_call_prev", vol_call_level_get());
-		vol_write("/opt/state/dnd", 1);
-		vol_set_stream(VS_CALL, 0, 1);
-	} else {
-		int pc = nv_read_int("/opt/state/volume_call_prev", -1);
-		vol_write("/opt/state/dnd", 0);
-		vol_set_stream(VS_CALL, pc >= 0 ? pc : nv_volume_level(), 1);
-	}
+	if (!nv_vol_is_dnd())
+		nv_vol_set_dnd(1, 1);
+	else
+		nv_vol_set_dnd(0, 1);
 	vol_changed = 1;
 	vol_until = now_ms() + 4000;
 }
@@ -2348,31 +2596,33 @@ static int vol_in(const volrect_t *r, int x, int y)
 static void vol_pill_geo(volrect_t *pill, volrect_t *mute)
 {
 	int u = vol_unit();
-	int pw = 56 * u, ph = 212 * u;
-	int x = fb.w - pw - 12 * u;
-	int total = ph + 14 * u + 48 * u;
+	int pw = 64 * u, ph = 244 * u;
+	int x = fb.w - pw - 10 * u;
+	int total = ph + 12 * u + 48 * u;
 	int y = (fb.h - total) / 2;
 	if (y < 0) y = 0;
 	pill->x = x; pill->y = y; pill->w = pw; pill->h = ph;
 	mute->x = x + (pw - 48 * u) / 2;
-	mute->y = y + ph + 14 * u;
+	mute->y = y + ph + 12 * u;
 	mute->w = 48 * u; mute->h = 48 * u;
 }
 
 static void vol_panel_geo(volrect_t *card, volrect_t bars[VS_N], volrect_t *btns)
 {
 	int u = vol_unit();
-	int cw = 300 * u, chh = 232 * u;
+	int cw = 328 * u, chh = 224 * u;
 	int x = fb.w - cw - 12 * u;
 	int y = (fb.h - chh - 64 * u) / 2;
 	if (y < 0) y = 0;
 	card->x = x; card->y = y; card->w = cw; card->h = chh;
-	int slot = (cw - 4 * 16 * u) / 3;
+	int inner = cw - 32 * u;
+	int gap = 10 * u;
+	int slot = (inner - (VS_N - 1) * gap) / VS_N;
 	for (int i = 0; i < VS_N; i++) {
-		bars[i].w = 30 * u;
-		bars[i].h = 156 * u;
-		bars[i].x = x + 16 * u + i * (slot + 16 * u) + (slot - bars[i].w) / 2;
-		bars[i].y = y + 22 * u;
+		bars[i].w = 32 * u;
+		bars[i].h = 132 * u;
+		bars[i].x = x + 16 * u + i * (slot + gap) + (slot - bars[i].w) / 2;
+		bars[i].y = y + 42 * u;
 	}
 	btns->x = x; btns->y = y + chh + 12 * u; btns->w = cw; btns->h = 52 * u;
 }
@@ -2403,7 +2653,6 @@ int nv_volume_tap(int x, int y)
 {
 	if (!nv_volume_active())
 		return 0;
-	int u = vol_unit();
 	if (vol_expanded) {
 		volrect_t card, bars[VS_N], btns;
 		vol_panel_geo(&card, bars, &btns);
@@ -2424,7 +2673,6 @@ int nv_volume_tap(int x, int y)
 			vol_until = now_ms() + 4000;
 			return 1;
 		}
-		(void)u;
 		vol_expanded = 0;
 		vol_until = now_ms() + 1600;
 		vol_changed = 1;
@@ -2466,7 +2714,7 @@ int nv_volume_drag(int x, int y)
 void nv_volume_drop(void)
 {
 	if (vol_dragging) {
-		vol_apply_stream(vol_focus, vol_stream_level(vol_focus));
+		nv_vol_apply_all();
 		vol_dragging = 0;
 	}
 }
@@ -2480,161 +2728,166 @@ void nv_volume_expand(void)
 	vol_changed = 1;
 }
 
-/* ---------- HUD glyphs (tiny primitive drawings) ---------- */
-static void vol_disc(int cx, int cy, int r, uint32_t col)
-{
-	if (r > 0)
-		nv_rrect(cx - r, cy - r, 2 * r, 2 * r, r, col);
-}
+/* ---------- HUD icons: Google Material Icons (fonts.google.com/icons) ----------
+ * Codepoints verified against tools/ui-kit/fonts/MaterialIcons-Regular.ttf
+ * (the same MaterialIcons.ttf shipped at /usr/share/fonts on the device):
+ *   music_note E405, notifications E7F4, alarm E855, phone_in_talk E61D,
+ *   volume_off E04F, tune E429, graphic_eq E1B8,
+ *   do_not_disturb_on E644. */
+#define VOL_IC_MEDIA   0xE405u
+#define VOL_IC_RING    0xE7F4u
+#define VOL_IC_ALARM   0xE855u
+#define VOL_IC_CALL    0xE61Du
+#define VOL_IC_MUTE    0xE04Fu
+#define VOL_IC_TUNE    0xE429u
+#define VOL_IC_EQ      0xE1B8u
+#define VOL_IC_DND     0xE644u
 
-static void vol_line(int x0, int y0, int x1, int y1, uint32_t col, int t)
+static unsigned vol_stream_icon(int stream)
 {
-	int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
-	int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
-	int err = dx + dy;
-	if (t < 1) t = 1;
-	for (;;) {
-		nv_fill(x0 - t / 2, y0 - t / 2, t, t, col);
-		if (x0 == x1 && y0 == y1) break;
-		int e2 = 2 * err;
-		if (e2 >= dy) { err += dy; x0 += sx; }
-		if (e2 <= dx) { err += dx; y0 += sy; }
+	switch (stream) {
+	case VS_RING: return VOL_IC_RING;
+	case VS_ALARM: return VOL_IC_ALARM;
+	case VS_CALL: return VOL_IC_CALL;
+	default: return VOL_IC_MEDIA;
 	}
 }
 
-static void vol_glyph_speaker(int cx, int cy, int s, uint32_t col, int muted)
+static const char *vol_stream_label(int stream)
 {
-	nv_rrect(cx - s * 55 / 100, cy - s * 20 / 100, s * 26 / 100, s * 40 / 100,
-		 s * 8 / 100, col);
-	for (int i = 0; i < 10; i++) {
-		int yy = cy - s * 46 / 100 + i * s * 9 / 100;
-		int k = i < 5 ? i : 9 - i;
-		int wdt = s * (18 + k * 4) / 100;
-		nv_fill(cx - s * 29 / 100, yy, wdt + 1, s * 9 / 100 + 1, col);
+	switch (stream) {
+	case VS_RING: return "Chuông";
+	case VS_ALARM: return "Báo thức";
+	case VS_CALL: return "Gọi";
+	default: return "Nhạc";
 	}
-	if (muted) {
-		vol_line(cx + s * 34 / 100, cy - s * 48 / 100,
-			 cx + s * 78 / 100, cy + s * 48 / 100, col, s * 10 / 100 + 1);
-	} else {
-		vol_line(cx + s * 40 / 100, cy - s * 30 / 100,
-			 cx + s * 62 / 100, cy, col, s * 9 / 100 + 1);
-		vol_line(cx + s * 40 / 100, cy + s * 30 / 100,
-			 cx + s * 62 / 100, cy, col, s * 9 / 100 + 1);
-	}
-}
-
-static void vol_glyph_note(int cx, int cy, int s, uint32_t col)
-{
-	nv_rrect(cx + s * 8 / 100, cy - s * 56 / 100, s * 15 / 100, s * 84 / 100,
-		 s * 6 / 100, col);
-	nv_rrect(cx - s * 44 / 100, cy + s * 10 / 100, s * 54 / 100, s * 36 / 100,
-		 s * 17 / 100, col);
-	vol_line(cx + s * 10 / 100, cy - s * 56 / 100,
-		 cx + s * 50 / 100, cy - s * 36 / 100, col, s * 15 / 100);
-}
-
-static void vol_glyph_bell(int cx, int cy, int s, uint32_t col)
-{
-	for (int i = 0; i < 8; i++) {
-		int yy = cy - s * 52 / 100 + i * s * 11 / 100;
-		int wdt = s * (30 + i * 8) / 100;
-		nv_rrect(cx - wdt / 2, yy, wdt, s * 12 / 100, s * 5 / 100, col);
-	}
-	nv_rrect(cx - s * 52 / 100, cy + s * 36 / 100, s * 104 / 100, s * 15 / 100,
-		 s * 7 / 100, col);
-	vol_disc(cx, cy + s * 62 / 100, s * 11 / 100, col);
-}
-
-static void vol_glyph_alarm(int cx, int cy, int s, uint32_t col, uint32_t face)
-{
-	vol_disc(cx - s * 40 / 100, cy - s * 44 / 100, s * 15 / 100, col);
-	vol_disc(cx + s * 40 / 100, cy - s * 44 / 100, s * 15 / 100, col);
-	vol_disc(cx, cy, s * 42 / 100, col);
-	vol_disc(cx, cy, s * 32 / 100, face);
-	vol_line(cx, cy, cx, cy - s * 22 / 100, col, s * 8 / 100 + 1);
-	vol_line(cx, cy, cx + s * 16 / 100, cy + s * 10 / 100, col, s * 8 / 100 + 1);
-}
-
-static void vol_glyph_moon(int cx, int cy, int s, uint32_t col, uint32_t bg)
-{
-	vol_disc(cx, cy, s * 40 / 100, col);
-	vol_disc(cx + s * 18 / 100, cy - s * 10 / 100, s * 34 / 100, bg);
-}
-
-static void vol_glyph_stream(int stream, int cx, int cy, int s,
-			     uint32_t col, uint32_t face)
-{
-	if (stream == VS_CALL)
-		vol_glyph_bell(cx, cy, s, col);
-	else if (stream == VS_ALARM)
-		vol_glyph_alarm(cx, cy, s, col, face);
-	else
-		vol_glyph_note(cx, cy, s, col);
 }
 
 /* ---------- HUD painting ---------- */
+/* Collapsed: floating vertical Volume Slider Popup. Material stream icon
+ * badge at the top, vertical track + thumb, live percent, tune (expand)
+ * icon at the bottom, and a round mute button below. */
 static void vol_draw_collapsed(int u)
 {
 	volrect_t pill, mute;
 	vol_pill_geo(&pill, &mute);
 	int cx = pill.x + pill.w / 2;
-	int s = vol_call_active() ? VS_CALL : VS_MEDIA;
-	int lvl = vol_stream_level(s);
+	int s = nv_vol_selected();
+	int lvl = nv_vol_get_level(s);
+	int muted = nv_volume_muted();
 
 	nv_rrect(pill.x, pill.y, pill.w, pill.h, pill.w / 2, NV_PANEL);
 	nv_rrect_outline(pill.x, pill.y, pill.w, pill.h, pill.w / 2, 1, NV_BORDER);
 
-	int capr = 19 * u;
-	vol_disc(cx, pill.y + 40 * u, capr, NV_ACCENT);
-	vol_glyph_speaker(cx, pill.y + 40 * u, 22 * u, NV_ON_ACCENT, lvl == 0);
+	/* Stream badge (Material Icons font). */
+	int br = 21 * u;
+	int by = pill.y + 34 * u;
+	nv_rrect(cx - br, by - br, 2 * br, 2 * br, br,
+		 muted ? NV_PANEL2 : NV_ACCENT);
+	if (muted)
+		nv_rrect_outline(cx - br, by - br, 2 * br, 2 * br, br, 1,
+				 NV_BORDER);
+	nv_icon(cx, by, 24 * u, muted ? NV_DIM : NV_ON_ACCENT,
+		vol_stream_icon(s));
 
-	int tw = 20 * u, ty0 = pill.y + 68 * u, ty1 = pill.y + pill.h - 52 * u;
+	/* Vertical slider track, fill and thumb. */
+	int tw = 22 * u;
+	int ty0 = pill.y + 72 * u;
+	int ty1 = pill.y + pill.h - 72 * u;
 	nv_rrect(cx - tw / 2, ty0, tw, ty1 - ty0, tw / 2, NV_PANEL2);
 	int fh = (ty1 - ty0) * lvl / 100;
-	if (fh > 6 * u)
+	if (fh > 0)
 		nv_rrect(cx - tw / 2, ty1 - fh, tw, fh, tw / 2, NV_ACCENT);
-	uint32_t gc = fh > 44 * u ? NV_ON_ACCENT : NV_DIM;
-	vol_glyph_stream(s, cx, ty1 - 24 * u, 22 * u, gc, NV_PANEL2);
+	int ky = ty1 - fh;
+	if (ky < ty0) ky = ty0;
+	if (ky > ty1) ky = ty1;
+	int kr = 10 * u;
+	nv_rrect(cx - kr, ky - kr, 2 * kr, 2 * kr, kr, NV_TEXT);
+	int dr = 4 * u;
+	nv_rrect(cx - dr, ky - dr, 2 * dr, 2 * dr, dr,
+		 muted ? NV_DIM : NV_ACCENT);
 
-	int ds = u > 1 ? u - 1 : 1;
-	nv_text(cx - nv_textw(ds, "...") / 2, pill.y + pill.h - 38 * u, ds, NV_DIM, "...");
+	/* Live percentage (Roboto), adaptive on tiny panels. */
+	char pct[8];
+	snprintf(pct, sizeof(pct), "%d%%", lvl);
+	int psz = u >= 2 ? 2 : 1;
+	int ptw = nv_textw(psz, pct);
+	nv_text(cx - ptw / 2, ty1 + 10 * u, psz,
+		muted ? NV_DIM : NV_TEXT, pct);
 
+	/* Material `tune` icon: tap the pill to open the four-stream dialog. */
+	nv_icon(cx, pill.y + pill.h - 24 * u, 16 * u, NV_DIM, VOL_IC_TUNE);
+
+	/* Round mute button below (Material `volume_off`). */
 	int mcx = mute.x + mute.w / 2, mcy = mute.y + mute.h / 2, mr = mute.w / 2;
-	int muted = nv_volume_muted();
-	vol_disc(mcx, mcy, mr, muted ? NV_ACCENT : NV_PANEL);
+	nv_rrect(mcx - mr, mcy - mr, 2 * mr, 2 * mr, mr,
+		 muted ? NV_ACCENT : NV_PANEL);
 	if (!muted)
-		nv_rrect_outline(mcx - mr, mcy - mr, 2 * mr, 2 * mr, mr, 1, NV_BORDER);
-	vol_glyph_speaker(mcx, mcy, 20 * u, muted ? NV_ON_ACCENT : NV_TEXT, 1);
+		nv_rrect_outline(mcx - mr, mcy - mr, 2 * mr, 2 * mr, mr, 1,
+				 NV_BORDER);
+	nv_icon(mcx, mcy, 20 * u, muted ? NV_ON_ACCENT : NV_TEXT, VOL_IC_MUTE);
 }
 
+/* Expanded: Volume Dialog with Material icon header, four independent
+ * stream sliders (icons from Material Icons font in round badges), and
+ * mute / do-not-disturb pill buttons with Material icons. */
 static void vol_draw_expanded(int u)
 {
 	volrect_t card, bars[VS_N], btns;
 	vol_panel_geo(&card, bars, &btns);
+	int selected = nv_vol_selected();
+	int muted = nv_volume_muted(), dnd = nv_volume_dnd();
 
 	nv_rrect(card.x, card.y, card.w, card.h, 28 * u, NV_PANEL);
 	nv_rrect_outline(card.x, card.y, card.w, card.h, 28 * u, 1, NV_BORDER);
+
+	/* Header: graphic_eq icon + title + selected stream/percent. */
+	int hs = u >= 2 ? 3 : 2;
+	nv_icon(card.x + 24 * u, card.y + (u >= 2 ? 22 * u : 20 * u),
+		u >= 2 ? 22 * u : 18 * u, NV_ACCENT, VOL_IC_EQ);
+	nv_text(card.x + 40 * u, card.y + (u >= 2 ? 10 * u : 13 * u),
+		hs, NV_TEXT, "Âm lượng");
+	if (u >= 2) {
+		char rt[96];
+		snprintf(rt, sizeof(rt), "%s  %d%%", vol_stream_label(selected),
+			 nv_vol_get_level(selected));
+		int rw = nv_textw(2, rt);
+		nv_text(card.x + card.w - 18 * u - rw, card.y + 15 * u, 2,
+			NV_DIM, rt);
+	}
+
 	for (int s = 0; s < VS_N; s++) {
 		volrect_t *t = &bars[s];
-		int lvl = vol_stream_level(s);
+		int lvl = nv_vol_get_level(s);
 		nv_rrect(t->x, t->y, t->w, t->h, t->w / 2, NV_PANEL2);
 		int fh = t->h * lvl / 100;
 		if (fh > 4 * u)
-			nv_rrect(t->x, t->y + t->h - fh, t->w, fh, t->w / 2, NV_ACCENT);
-		if (s == vol_focus)
+			nv_rrect(t->x, t->y + t->h - fh, t->w, fh, t->w / 2,
+				 NV_ACCENT);
+		if (s == selected)
 			nv_rrect_outline(t->x - 3 * u, t->y - 3 * u, t->w + 6 * u,
-					 t->h + 6 * u, t->w / 2 + 3 * u, 2, NV_ACCENT);
+					 t->h + 6 * u, t->w / 2 + 3 * u, 2,
+					 NV_ACCENT);
 		int cx = t->x + t->w / 2;
-		uint32_t gc = fh > 44 * u ? NV_ON_ACCENT : NV_DIM;
-		uint32_t face = fh > 44 * u ? NV_ACCENT : NV_PANEL2;
-		vol_glyph_stream(s, cx, t->y + t->h - 26 * u, 22 * u, gc, face);
+		int ir = 13 * u;
+		int iy = t->y + t->h - 24 * u;
+		nv_rrect(cx - ir, iy - ir, 2 * ir, 2 * ir, ir,
+			 s == selected ? NV_PANEL : NV_PANEL2);
+		nv_icon(cx, iy, 18 * u,
+			s == selected ? NV_ACCENT : NV_DIM,
+			vol_stream_icon(s));
+		const char *lab = vol_stream_label(s);
+		int lsz = nv_textw(2, lab) > t->w + 24 * u ? 1 : 2;
+		int lw = nv_textw(lsz, lab);
+		nv_text(cx - lw / 2, t->y + t->h + 8 * u, lsz,
+			s == selected ? NV_TEXT : NV_DIM, lab);
 	}
 
 	nv_rrect(btns.x, btns.y, btns.w, btns.h, btns.h / 2, NV_PANEL);
-	nv_rrect_outline(btns.x, btns.y, btns.w, btns.h, btns.h / 2, 1, NV_BORDER);
+	nv_rrect_outline(btns.x, btns.y, btns.w, btns.h, btns.h / 2, 1,
+			 NV_BORDER);
 	int midx = btns.x + btns.w / 2;
 	nv_fill(midx, btns.y + 10 * u, 1, btns.h - 20 * u, NV_DIVIDER);
-	int muted = nv_volume_muted(), dnd = nv_volume_dnd();
 	if (muted)
 		nv_rrect(btns.x + 4 * u, btns.y + 4 * u, btns.w / 2 - 8 * u,
 			 btns.h - 8 * u, btns.h / 2 - 4 * u, NV_ACCENT_SOFT);
@@ -2643,21 +2896,24 @@ static void vol_draw_expanded(int u)
 			 btns.h - 8 * u, btns.h / 2 - 4 * u, NV_ACCENT_SOFT);
 
 	int ty = btns.y + (btns.h - 32) / 2;
+	int iw = 18 * u, gap = 6 * u;
 	{
 		const char *lab = "Im lặng";
 		int lw = nv_textw(2, lab);
 		int cx = btns.x + btns.w / 4;
+		int x0 = cx - (iw + gap + lw) / 2;
 		uint32_t tc = muted ? NV_ACCENT : NV_TEXT;
-		vol_glyph_speaker(cx - lw / 2 - 16 * u, btns.y + btns.h / 2, 16 * u, tc, 1);
-		nv_text(cx - lw / 2 + 18 * u, ty, 2, tc, lab);
+		nv_icon(x0 + iw / 2, btns.y + btns.h / 2, iw, tc, VOL_IC_MUTE);
+		nv_text(x0 + iw + gap, ty, 2, tc, lab);
 	}
 	{
 		const char *lab = "Không làm phiền";
 		int lw = nv_textw(2, lab);
 		int cx = midx + btns.w / 4;
+		int x0 = cx - (iw + gap + lw) / 2;
 		uint32_t tc = dnd ? NV_ACCENT : NV_TEXT;
-		vol_glyph_moon(cx - lw / 2 - 16 * u, btns.y + btns.h / 2, 16 * u, tc, NV_PANEL);
-		nv_text(cx - lw / 2 + 18 * u, ty, 2, tc, lab);
+		nv_icon(x0 + iw / 2, btns.y + btns.h / 2, iw, tc, VOL_IC_DND);
+		nv_text(x0 + iw + gap, ty, 2, tc, lab);
 	}
 }
 

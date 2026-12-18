@@ -2,7 +2,7 @@
 
 Linux thuần cho **Xiaomi Redmi Note 7 Pro** (`violet`, Snapdragon 675 / SM6150),
 không dùng Android userspace, không LVGL. UI vẽ trực tiếp qua DRM/KMS, app native
-chạy trên runtime QEAF (ABI v2–v8; hiện hành v8). Nhật ký thay đổi: [CHANGELOG.md](CHANGELOG.md).
+chạy trên runtime QEAF (ABI v2–v9; hiện hành v9, thêm socket TCP/UDP `net.internet`). Nhật ký thay đổi: [CHANGELOG.md](CHANGELOG.md).
 
 ## Thành phần
 

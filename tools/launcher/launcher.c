@@ -24,6 +24,7 @@
 #include <arpa/inet.h>
 #include <math.h>
 #include "nova-ui.h"
+#include "nova-status.h"
 #include "nova-kb.h"
 #include "icons/nova_icons.h"
 #include "icons/nova_app_icons.h"
@@ -1592,7 +1593,7 @@ static void usb_poll(void)
 
 static int is_charging(void)
 {
-	return strstr(si.bat_status, "Charg") != NULL || strstr(si.bat_status, "Full") != NULL;
+	return strncmp(si.bat_status, "Charging", 8) == 0;
 }
 
 /* shared battery text + colour: "78% Charging", "14% Low", "100% Full" */

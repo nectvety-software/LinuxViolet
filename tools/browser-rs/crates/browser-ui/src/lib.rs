@@ -9,6 +9,7 @@ extern "C" {
     fn vui_init() -> c_int;
     fn vui_release();
     fn vui_present();
+    fn vui_splash(title: *const c_char, subtitle: *const c_char, percent: c_int);
     fn vui_w() -> c_int;
     fn vui_h() -> c_int;
     fn vui_fill(x: c_int, y: c_int, w: c_int, h: c_int, c: c_uint);
@@ -42,6 +43,7 @@ extern "C" {
     fn vui_back_strip() -> c_int;
     fn vui_status_strip() -> c_int;
     fn vui_gesture_strip() -> c_int;
+    fn vui_safe_bottom() -> c_int;
     fn vui_read_int(p: *const c_char, d: c_int) -> c_int;
     fn vui_read_str(p: *const c_char, b: *mut c_char, n: c_int) -> c_int;
     fn vui_dark() -> c_int;
@@ -56,7 +58,22 @@ extern "C" {
     fn vui_volume_active() -> c_int;
     fn vui_volume_draw();
     fn vui_volume_expand();
+    fn vui_volume_stream_level(stream: c_int) -> c_int;
+    fn vui_volume_selected_stream() -> c_int;
+    fn vui_volume_route_stream() -> c_int;
+    fn vui_volume_set_stream(stream: c_int, level: c_int) -> c_int;
+    fn vui_volume_set_stream_ex(stream: c_int, level: c_int, flags: c_int) -> c_int;
+    fn vui_volume_select_stream(stream: c_int) -> c_int;
+    fn vui_volume_set_active(stream: c_int, active: c_int);
+    fn vui_volume_stream_active(stream: c_int) -> c_int;
+    fn vui_mvol_level() -> c_int;
+    fn vui_mvol_set_level(level: c_int) -> c_int;
+    fn vui_mvol_adjust(delta: c_int) -> c_int;
+    fn vui_mvol_set_active(active: c_int);
+    fn vui_mvol_is_active() -> c_int;
+    fn vui_mvol_process_s16(samples: *mut i16, frames: c_int, channels: c_int);
     fn vui_drain();
+    fn vui_save_backdrop();
     fn vui_jpeg(buf: *const c_uchar, len: c_int, w: *mut c_int, h: *mut c_int) -> *mut c_uchar;
     fn vui_jpeg_free(p: *mut std::os::raw::c_void);
     fn vui_dump_ppm(path: *const c_char);
@@ -138,10 +155,21 @@ pub const G_PAGE_PREV: i32 = 6;
 pub const G_SCROLL_UP: i32 = 7;
 pub const G_SCROLL_DOWN: i32 = 8;
 pub const G_APP_SWITCH: i32 = 9;
+pub const G_APP_PREV: i32 = 10;
+pub const G_APP_NEXT: i32 = 11;
 
 pub fn init() -> bool { unsafe { vui_init() == 0 } }
 pub fn release() { unsafe { vui_release() } }
 pub fn present() { unsafe { vui_present() } }
+/// First-frame launch splash shared with C/nova-ui (theme background + title +
+/// progress bar). Call right after init() and before expensive setup.
+pub fn splash(title: &str, subtitle: &str, percent: i32) {
+    let ct = cstr(title);
+    let cs = cstr(subtitle);
+    unsafe { vui_splash(ct.as_ptr(), cs.as_ptr(), percent as c_int) }
+}
+/// Save the displayed frame for the shell's Control Center overlay backdrop.
+pub fn save_backdrop() { unsafe { vui_save_backdrop() } }
 pub fn w() -> i32 { unsafe { vui_w() } }
 pub fn h() -> i32 { unsafe { vui_h() } }
 
@@ -311,6 +339,8 @@ pub fn drag_velocity() -> (i32, i32) {
 pub fn back_strip() -> i32 { unsafe { vui_back_strip() } }
 pub fn status_strip() -> i32 { unsafe { vui_status_strip() } }
 pub fn gesture_strip() -> i32 { unsafe { vui_gesture_strip() } }
+/// Bottom safe-area inset reserved for the OS Home Indicator. */
+pub fn safe_bottom() -> i32 { unsafe { vui_safe_bottom() } }
 pub fn read_int(path: &str, def: i32) -> i32 {
     let cs = cstr(path);
     unsafe { vui_read_int(cs.as_ptr(), def) }
@@ -356,6 +386,63 @@ pub fn volume_holding() -> bool { unsafe { vui_volume_holding() != 0 } }
 pub fn volume_active() -> bool { unsafe { vui_volume_active() != 0 } }
 pub fn volume_draw() { unsafe { vui_volume_draw() } }
 pub fn volume_expand() { unsafe { vui_volume_expand() } }
+
+pub const VOL_STREAM_MEDIA: i32 = 0;
+pub const VOL_STREAM_RING: i32 = 1;
+pub const VOL_STREAM_ALARM: i32 = 2;
+pub const VOL_STREAM_CALL: i32 = 3;
+pub const VOL_SET_APPLY: i32 = 1 << 0;
+pub const VOL_SET_SHOW_HUD: i32 = 1 << 1;
+pub const VOL_SET_QUIET: i32 = 1 << 2;
+pub fn volume_stream_level(stream: i32) -> i32 {
+    unsafe { vui_volume_stream_level(stream) }
+}
+pub fn volume_selected_stream() -> i32 {
+    unsafe { vui_volume_selected_stream() }
+}
+pub fn volume_route_stream() -> i32 {
+    unsafe { vui_volume_route_stream() }
+}
+pub fn volume_set_stream(stream: i32, level: i32) -> i32 {
+    unsafe { vui_volume_set_stream(stream, level) }
+}
+pub fn volume_set_stream_ex(stream: i32, level: i32, flags: i32) -> i32 {
+    unsafe { vui_volume_set_stream_ex(stream, level, flags) }
+}
+pub fn volume_select_stream(stream: i32) -> i32 {
+    unsafe { vui_volume_select_stream(stream) }
+}
+pub fn volume_set_active(stream: i32, active: bool) {
+    unsafe { vui_volume_set_active(stream, active as i32) }
+}
+pub fn volume_stream_active(stream: i32) -> bool {
+    unsafe { vui_volume_stream_active(stream) != 0 }
+}
+
+// ---------------- media playback volume (org.novalinux.media-volume) -------
+pub fn media_volume_level() -> i32 { unsafe { vui_mvol_level() } }
+pub fn media_volume_set_level(level: i32) -> i32 {
+    unsafe { vui_mvol_set_level(level) }
+}
+pub fn media_volume_adjust(delta: i32) -> i32 {
+    unsafe { vui_mvol_adjust(delta) }
+}
+pub fn media_volume_set_active(active: bool) {
+    unsafe { vui_mvol_set_active(active as i32) }
+}
+pub fn media_volume_is_active() -> bool {
+    unsafe { vui_mvol_is_active() != 0 }
+}
+/// Apply live, ramped software gain from the central Media level to
+/// interleaved S16 samples in place (frames = samples.len() / channels).
+pub fn media_volume_process_s16(samples: &mut [i16], channels: usize) {
+    let ch = channels.max(1);
+    let frames = samples.len() / ch;
+    if frames == 0 { return; }
+    unsafe {
+        vui_mvol_process_s16(samples.as_mut_ptr(), frames as c_int, ch as c_int);
+    }
+}
 
 /// Drop input queued while the process was suspended (stale touches from
 /// before the suspend must not act after resume).

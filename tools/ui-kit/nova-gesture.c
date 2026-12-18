@@ -1,5 +1,6 @@
 /* NovaGesture Core - navigation gesture engine (see nova-gesture.h). */
 #include "nova-gesture.h"
+#include "nova-home-indicator.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +16,8 @@ struct ng_ctx {
 	int state;
 	int zone;
 	int sx, sy, cx, cy;
-	long long t0, tlast, cross_t;
+	long long t0, tlast, cross_t, last_move_t;
+	int last_mx, last_my;
 	int fingers;
 	int crossed;
 	int committed;
@@ -23,6 +25,7 @@ struct ng_ctx {
 	int multi;
 };
 static struct ng_ctx g;
+static nv_hi_gesture_t hi;
 
 /* ---------- configuration ---------- */
 
@@ -105,8 +108,18 @@ void ng_reload_config(void)
 
 void ng_set_screen(int w, int h)
 {
-	if(w > 0) sw = w;
-	if(h > 0) sh = h;
+	int nw = w > 0 ? w : sw;
+	int nh = h > 0 ? h : sh;
+	if(nw != sw || nh != sh) {
+		/* Rotation/size change: drop any in-flight gesture so edge
+		 * coordinates from the old orientation can never commit. The
+		 * logical screen (and thus which edge is left/top/bottom) swaps
+		 * here; app input maps raw panel coords through nv_touch_map. */
+		sw = nw;
+		sh = nh;
+		memset(&g, 0, sizeof(g));
+		g.state = NG_IDLE;
+	}
 }
 
 static int unit(void)
@@ -115,35 +128,61 @@ static int unit(void)
 	return m / 360 > 0 ? m / 360 : 1;
 }
 
+/* All zone sizes derive from live logical sw/sh and are clamped so a
+ * rotated or unusual panel never turns most of the screen into a zone. */
 int ng_edge_width(void)
 {
 	const struct ng_config *c = conf();
-	return c->edge_w > 0 ? c->edge_w : 30 * unit();
+	int e = c->edge_w > 0 ? c->edge_w : NG_EDGE_DP * unit();
+	int max = sw / 5;
+	if(max < 1) max = 1;
+	return e > max ? max : e;
 }
 int ng_top_height(void)
 {
 	const struct ng_config *c = conf();
-	return c->top_h > 0 ? c->top_h : 50 * unit();
+	int t = c->top_h > 0 ? c->top_h : NG_TOP_DP * unit();
+	int max = sh / 4;
+	if(max < 1) max = 1;
+	return t > max ? max : t;
 }
-int ng_bottom_height(void) { return 57 * unit(); }
+int ng_bottom_height(void)
+{
+	int b = NG_BOTTOM_DP * unit();
+	int max = sh / 4;
+	if(max < 1) max = 1;
+	return b > max ? max : b;
+}
 
-static int commit_px(int zone)
+int ng_commit_distance(int zone)
 {
 	const struct ng_config *c = conf();
-	if(c->commit_px > 0)
-		return c->commit_px;
-	switch(zone) {
-	case NG_ZONE_BOTTOM: return 87 * unit();
-	case NG_ZONE_TOP:    return 80 * unit();
-	default:             return 73 * unit();
+	int cm;
+	if(c->commit_px > 0) {
+		cm = c->commit_px;
+	} else {
+		switch(zone) {
+		case NG_ZONE_BOTTOM: cm = NG_COMMIT_BOTTOM_DP * unit(); break;
+		case NG_ZONE_TOP:    cm = NG_COMMIT_TOP_DP * unit(); break;
+		default:             cm = NG_COMMIT_SIDE_DP * unit(); break;
+		}
 	}
+	int lim = (zone == NG_ZONE_TOP || zone == NG_ZONE_BOTTOM) ?
+	          sh / 2 : sw / 2;
+	if(lim < 1) lim = 1;
+	if(cm > lim) cm = lim;
+	return cm;
 }
 
-static int hold_ms(void)
+int ng_hold_ms(void)
 {
 	const struct ng_config *c = conf();
-	return c->hold_ms > 0 ? c->hold_ms : 350;
+	return c->hold_ms > 0 ? c->hold_ms : NG_RECENT_HOLD_MS;
 }
+
+static int commit_px(int zone) { return ng_commit_distance(zone); }
+static int hold_ms(void) { return ng_hold_ms(); }
+static int hold_slop(void) { return NG_HOLD_MOVE_DP * unit(); }
 
 /* ---------- state machine ---------- */
 
@@ -151,6 +190,21 @@ static void reset(void)
 {
 	memset(&g, 0, sizeof(g));
 	g.state = NG_IDLE;
+	nv_hi_cancel(&hi);
+}
+
+/* Build the Home Indicator config for the live logical screen, honouring
+ * NovaGesture's configured bottom inset/commit/hold overrides. */
+static nv_hi_config_t hi_config(void)
+{
+	nv_hi_config_t c;
+	nv_hi_config_default(&c);
+	const struct ng_config *nc = conf();
+	c.enabled = nc->enabled;
+	c.gesture_inset_px = ng_bottom_height();
+	c.commit_px = ng_commit_distance(NG_ZONE_BOTTOM);
+	c.hold_ms = ng_hold_ms();
+	return c;
 }
 
 int ng_state(void) { return g.state; }
@@ -163,6 +217,9 @@ void ng_begin(int x, int y, long long t_ms, int fingers)
 	g.sx = g.cx = x;
 	g.sy = g.cy = y;
 	g.t0 = g.tlast = t_ms;
+	g.last_move_t = t_ms;
+	g.last_mx = x;
+	g.last_my = y;
 	g.fingers = fingers;
 	g.state = NG_TOUCH_STARTED;
 	if(!c->enabled || fingers != 1)
@@ -179,6 +236,11 @@ void ng_begin(int x, int y, long long t_ms, int fingers)
 		g.zone = NG_ZONE_RIGHT;
 	if(g.zone != NG_ZONE_NONE)
 		g.state = NG_EDGE_DETECTED;
+	if(g.zone == NG_ZONE_BOTTOM) {
+		nv_hi_config_t hc = hi_config();
+		nv_hi_gesture_init(&hi, &hc);
+		nv_hi_touch_down(&hi, x, y, t_ms, sw, sh);
+	}
 }
 
 static int dist_for(int zone, int x, int y)
@@ -222,36 +284,70 @@ void ng_move(int x, int y, long long t_ms)
 		g.state = NG_TRACKING;
 		return;
 	}
+	if(g.zone == NG_ZONE_BOTTOM) {
+		nv_hi_touch_move(&hi, x, y, t_ms);
+		g.crossed = nv_hi_crossed(&hi);
+		int ax = nv_hi_axis(&hi);
+		if(ax == 1)
+			g.state = g.crossed ? NG_SWIPE_DETECTED : NG_TRACKING;
+		else if(ax == 2)
+			g.state = NG_TRACKING;
+		else
+			g.state = NG_EDGE_DETECTED;
+		return;
+	}
+	/* Only a real move (beyond jitter) resets the hold timer, so holding
+	 * a finger still after crossing the bottom threshold becomes Recents
+	 * after 350 ms; a slow continuous drag stays Home. */
+	int dx = x - g.last_mx, dy = y - g.last_my;
+	if(dx < 0) dx = -dx;
+	if(dy < 0) dy = -dy;
+	if(dx + dy >= hold_slop()) {
+		g.last_mx = x;
+		g.last_my = y;
+		g.last_move_t = t_ms;
+	}
 	if(!g.crossed && reached(g.zone, x, y)) {
 		g.crossed = 1;
 		g.cross_t = t_ms;
+		g.last_move_t = t_ms;
+		g.last_mx = x;
+		g.last_my = y;
 		g.state = NG_SWIPE_DETECTED;
 	}
 }
 
 static int held(long long t_ms)
 {
-	return g.crossed && t_ms - g.cross_t >= hold_ms();
+	return g.crossed && t_ms - g.last_move_t >= hold_ms();
 }
 
 int ng_peek(long long t_ms)
 {
 	if(g.state == NG_IDLE || g.committed)
 		return NG_NONE;
-	if(held(t_ms) && g.zone != NG_ZONE_NONE && g.zone != NG_ZONE_TOP) {
-		g.state = NG_HOLD_DETECTED;
-		return g.zone == NG_ZONE_BOTTOM ? NG_RECENTS : NG_APP_SWITCH;
+	const struct ng_config *c = conf();
+	if(g.zone == NG_ZONE_BOTTOM) {
+		int a = nv_hi_peek(&hi, t_ms);
+		if(a == NV_HI_ACTION_RECENTS && c->recents) {
+			g.state = NG_HOLD_DETECTED;
+			return NG_RECENTS;
+		}
+		return NG_NONE;
 	}
 	if(g.crossed) {
-		if(g.zone == NG_ZONE_BOTTOM) return NG_HOME;
-		if(g.zone == NG_ZONE_TOP) return NG_NOTIF;
-		return NG_BACK;
+		if(g.zone == NG_ZONE_BOTTOM && c->home) return NG_HOME;
+		if(g.zone == NG_ZONE_TOP && c->top_edge) return NG_NOTIF;
+		if((g.zone == NG_ZONE_LEFT || g.zone == NG_ZONE_RIGHT) && c->back)
+			return NG_BACK;
 	}
 	return NG_NONE;
 }
 
 int ng_holding(long long t_ms)
 {
+	if(g.zone == NG_ZONE_BOTTOM)
+		return nv_hi_holding(&hi, t_ms);
 	return held(t_ms);
 }
 
@@ -267,31 +363,62 @@ int ng_end(int x, int y, long long t_ms)
 		return NG_CANCEL;
 	}
 
-	int d = dist_for(g.zone, x, y);
-	(void)d;
+	if(g.zone == NG_ZONE_BOTTOM) {
+		int a = nv_hi_touch_up(&hi, x, y, t_ms);
+		int action = NG_CANCEL;
+		if(a == NV_HI_ACTION_HOME)
+			action = c->home ? NG_HOME : NG_CANCEL;
+		else if(a == NV_HI_ACTION_RECENTS)
+			action = c->recents ? NG_RECENTS :
+			         c->home ? NG_HOME : NG_CANCEL;
+		else if(a == NV_HI_ACTION_PREV_APP)
+			action = c->app_switch ? NG_PREV_APP : NG_CANCEL;
+		else if(a == NV_HI_ACTION_NEXT_APP)
+			action = c->app_switch ? NG_NEXT_APP : NG_CANCEL;
+		if(action != NG_CANCEL && action != NG_NONE) {
+			g.action = action;
+			g.committed = 1;
+			g.state = NG_GESTURE_COMMITTED;
+		} else {
+			g.state = NG_GESTURE_CANCELLED;
+		}
+		return action;
+	}
+
+	/* If move samples were coalesced, still recognize a fast release that
+	 * already lies past the commit distance. */
 	if(g.zone != NG_ZONE_NONE && !g.crossed && reached(g.zone, x, y)) {
 		g.crossed = 1;
 		g.cross_t = t_ms;
+		g.last_move_t = t_ms;
+		g.last_mx = x;
+		g.last_my = y;
 	}
+	/* The finger must finish inside the gesture corridor (forward swipe,
+	 * or held past threshold); reversing back cancels. */
+	int crossed_ok = g.crossed && g.zone != NG_ZONE_NONE &&
+			 reached(g.zone, x, y);
 
 	switch(g.zone) {
 	case NG_ZONE_BOTTOM:
-		if(g.crossed && (c->home || c->recents))
-			action = held(t_ms) && c->recents ? NG_RECENTS :
+		if(crossed_ok && (c->home || c->recents)) {
+			/* Hold stationary ~350 ms after crossing -> Recent Apps;
+			 * quick swipe up and release -> Home. */
+			action = (held(t_ms) && c->recents) ? NG_RECENTS :
 			         c->home ? NG_HOME : NG_CANCEL;
+		}
 		break;
 	case NG_ZONE_TOP:
-		if(g.crossed && c->top_edge)
+		/* Top edge pulls Control Center over the app without closing it. */
+		if(crossed_ok && c->top_edge)
 			action = NG_NOTIF;
 		break;
 	case NG_ZONE_LEFT:
 	case NG_ZONE_RIGHT:
-		if(g.crossed) {
-			if(held(t_ms) && c->app_switch)
-				action = NG_APP_SWITCH;
-			else if(c->back)
-				action = NG_BACK;
-		}
+		/* Both side edges always map to Back; holding never changes the
+		 * action (rules 1 and 2). */
+		if(crossed_ok && c->back)
+			action = NG_BACK;
 		break;
 	default:
 		action = NG_CANCEL;
@@ -312,6 +439,7 @@ void ng_cancel(void)
 {
 	if(!g.committed)
 		g.state = NG_GESTURE_CANCELLED;
+	nv_hi_cancel(&hi);
 }
 
 void ng_set_multitouch(int multi)
@@ -324,6 +452,8 @@ int ng_progress(void)
 {
 	if(g.zone == NG_ZONE_NONE)
 		return 0;
+	if(g.zone == NG_ZONE_BOTTOM)
+		return nv_hi_progress(&hi);
 	int cm = commit_px(g.zone);
 	int d = dist_for(g.zone, g.cx, g.cy);
 	if(d < 0) d = 0;

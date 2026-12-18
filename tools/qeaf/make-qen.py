@@ -49,7 +49,10 @@ def compile_module(src_dir, out_path, abi=6, arch="arm64"):
         objects = []
         for source in sources:
             obj = Path(tmp) / (source.stem + ".o")
-            cmd = [cc] + flags + ["-I", str(INCLUDE), "-I", str(src_dir),
+            # The mirror must stay byte-identical to VQEAFEngine, so include it
+            # as a system directory: GCC 12/15 warns on a couple of upstream
+            # header constructs that the SDK's zig/clang build accepts.
+            cmd = [cc] + flags + ["-isystem", str(INCLUDE), "-I", str(src_dir),
                                   "-c", str(source), "-o", str(obj)]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:

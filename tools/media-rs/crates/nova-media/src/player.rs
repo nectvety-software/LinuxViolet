@@ -94,13 +94,15 @@ struct AplayOut {
     stdin: ChildStdin,
     pid: i32,
     rate: i32,
+    swr_rate: i32,
 }
 
 fn spawn_aplay(rate: i32) -> Result<AplayOut, String> {
+    let pcm = std::env::var("NOVA_MEDIA_PCM").unwrap_or_else(|_| "mediaplay".to_string());
     let mut cmd = Command::new("aplay");
     cmd.args([
         "-D",
-        "default",
+        &pcm,
         "-t",
         "raw",
         "-f",
@@ -132,7 +134,7 @@ fn spawn_aplay(rate: i32) -> Result<AplayOut, String> {
     let mut child = cmd.spawn().map_err(|e| format!("aplay: {e}"))?;
     let stdin = child.stdin.take().unwrap();
     let pid = child.id() as i32;
-    Ok(AplayOut { child, stdin, pid, rate })
+    Ok(AplayOut { child, stdin, pid, rate, swr_rate: rate })
 }
 
 fn kill_reap(child: &mut Child) {
@@ -156,6 +158,14 @@ fn kill_reap(child: &mut Child) {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+    }
+}
+
+fn pause_child_if_paused(shared: &Arc<Mutex<Shared>>, pid: i32) {
+    if pid > 0 && shared.lock().unwrap().state == PlayState::Paused {
+        unsafe {
+            kill(pid, SIGSTOP);
         }
     }
 }
@@ -188,14 +198,21 @@ fn audio_thread(
                 (ff.swr_free)(&mut s);
                 *swr = std::ptr::null_mut();
             }
-            let out_rate = ((native_rate as i64 * speed as i64) / 100).max(8000) as i32;
+            // Speed playback: keep the aplay output rate fixed at the
+            // native rate and produce more/fewer samples with swresample
+            // (out_rate = native * 100 / speed). Playing out_rate samples
+            // directly (as the old code did) cancelled the speed change and
+            // always played at 1x; this shortens/lengthens real duration
+            // like a standard pitch-shifting speed control.
+            let swr_rate = ((native_rate as i64 * 100) / speed.max(1) as i64)
+                .clamp(8000, 192000) as i32;
             let in_layout = make_layout(native_channels);
             let out_layout = make_layout(2);
             let rc = (ff.swr_alloc_set_opts2)(
                 swr,
                 &out_layout,
                 ff::SF_S16,
-                out_rate,
+                swr_rate,
                 &in_layout,
                 ff::SF_S16,
                 native_rate,
@@ -208,7 +225,9 @@ fn audio_thread(
             if rc < 0 {
                 return Err(format!("swr init: {}", ff::strerror(ff, rc)));
             }
-            spawn_aplay(out_rate)
+            let mut o = spawn_aplay(native_rate)?;
+            o.swr_rate = swr_rate;
+            Ok(o)
         }
     };
 
@@ -228,6 +247,7 @@ fn audio_thread(
                             g.aplay_pid = o.pid;
                             g.pos_us = target_us;
                         }
+                        pause_child_if_paused(&shared, o.pid);
                         out = Some(o);
                     }
                     Err(e) => {
@@ -250,6 +270,7 @@ fn audio_thread(
             match open_out(ff, &mut swr, cur_speed) {
                 Ok(o) => {
                     shared.lock().unwrap().aplay_pid = o.pid;
+                    pause_child_if_paused(&shared, o.pid);
                     out = Some(o);
                 }
                 Err(_) => break 'outer,
@@ -267,6 +288,7 @@ fn audio_thread(
             match open_out(ff, &mut swr, cur_speed) {
                 Ok(o) => {
                     shared.lock().unwrap().aplay_pid = o.pid;
+                    pause_child_if_paused(&shared, o.pid);
                     out = Some(o);
                 }
                 Err(e) => {
@@ -278,7 +300,7 @@ fn audio_thread(
         let o = out.as_mut().unwrap();
         // Resample native interleaved s16 -> stereo at out_rate.
         let in_samples = (chunk.samples.len() / native_channels.max(1) as usize) as i32;
-        let cap = ((in_samples as i64 * o.rate as i64) / native_rate.max(1) as i64 + 1024) as usize;
+        let cap = ((in_samples as i64 * o.swr_rate as i64) / native_rate.max(1) as i64 + 1024) as usize;
         let mut obuf = vec![0i16; cap * 2];
         let mut out_ptrs: [*mut u8; 1] = [obuf.as_mut_ptr() as *mut u8];
         let in_plane: [*const u8; 1] = [chunk.samples.as_ptr() as *const u8];
@@ -293,6 +315,14 @@ fn audio_thread(
         };
         if got < 0 {
             continue 'outer;
+        }
+        if got > 0 {
+            // Live Media volume from org.novalinux.media-volume: scale the
+            // interleaved stereo S16 chunk in place before sending to aplay.
+            let samples = unsafe {
+                std::slice::from_raw_parts_mut(obuf.as_mut_ptr(), got as usize * 2)
+            };
+            crate::process_audio(samples, 2);
         }
         let bytes =
             unsafe { std::slice::from_raw_parts(obuf.as_ptr() as *const u8, got as usize * 4) };
@@ -341,7 +371,7 @@ impl VideoPlayer {
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (audio_ctrl_tx, audio_ctrl_rx) = channel::<AudioCmd>();
         let (aframe_tx, aframe_rx) = std::sync::mpsc::sync_channel::<AudioFrameData>(48);
-        let (vframe_tx, vframe_rx) = std::sync::mpsc::sync_channel::<(u64, VideoFrameData)>(4);
+        let (vframe_tx, vframe_rx) = std::sync::mpsc::sync_channel::<(u64, VideoFrameData)>(6);
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let sh2 = shared.clone();
@@ -480,31 +510,26 @@ impl VideoPlayer {
         self.shared.lock().unwrap().loop_ = on;
     }
 
-    /// Latest decoded frame queued for display (older ones are
-    /// dropped). Returns None when nothing new is ready.
+    /// Next decoded frame in presentation order. Unlike the old
+    /// implementation this does not drain and discard future frames:
+    /// the UI keeps a small queue and selects the newest frame whose
+    /// pts is due against the audio/wallclock, dropping only late ones.
     pub fn poll_frame(&mut self) -> Option<VideoFrameData> {
         let epoch = self.shared.lock().unwrap().epoch;
-        let mut latest: Option<VideoFrameData> = None;
         loop {
             match self.frame_rx.try_recv() {
                 Ok((ep, f)) => {
-                    if ep == epoch {
-                        latest = Some(f);
+                    if ep != epoch {
+                        continue;
                     }
+                    if self.first_pts_us < 0 {
+                        self.first_pts_us = f.pts_us;
+                    }
+                    return Some(f);
                 }
-                Err(_) => break,
+                Err(_) => return None,
             }
         }
-        if let Some(f) = &latest {
-            if self.first_pts_us < 0 {
-                self.first_pts_us = f.pts_us;
-            }
-            let mut g = self.shared.lock().unwrap();
-            if !g.has_audio && f.pts_us >= 0 {
-                g.pos_us = f.pts_us;
-            }
-        }
-        latest
     }
 
     pub fn stop(mut self) {
@@ -586,7 +611,9 @@ fn send_or_stop<T>(tx: &SyncSender<T>, mut item: T, stop: &AtomicBool) -> bool {
             Ok(()) => return true,
             Err(std::sync::mpsc::TrySendError::Full(v)) => {
                 item = v;
-                std::thread::sleep(Duration::from_millis(20));
+                // Keep the decode loop responsive so audio packets between
+                // video frames are not delayed by a full video queue.
+                std::thread::sleep(Duration::from_millis(4));
             }
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
         }
@@ -611,23 +638,68 @@ fn decode_thread(
             return;
         }
     };
-    loop {
+    let mut held_video: Option<(u64, VideoFrameData)> = None;
+    let mut decode_once = false;
+    let mut discard_before_us: i64 = -1;
+    'decode: loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         // Non-blocking command drain (seek/stop) before pulling more.
-        match cmd_rx.try_recv() {
-            Ok(Cmd::Seek(target)) => {
-                if let Err(e) = dec.seek_us(target) {
-                    shared.lock().unwrap().error = e;
+        let mut seeked = false;
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(Cmd::Seek(target)) => {
+                    if let Err(e) = dec.seek_us(target) {
+                        shared.lock().unwrap().error = e;
+                    }
+                    held_video = None;
+                    decode_once = true;
+                    // avformat seeks to the preceding keyframe; drop the
+                    // preroll frames/audio until the requested target so
+                    // A/V sync and paused preview start at the seek point.
+                    discard_before_us = target.saturating_sub(25_000);
+                    seeked = true;
                 }
-                continue;
+                Ok(Cmd::Stop) => {
+                    held_video = None;
+                    break 'decode;
+                }
+                Err(_) => break,
             }
-            Ok(Cmd::Stop) => break,
-            Err(_) => {}
+        }
+        if seeked {
+            continue;
+        }
+        // Deliver a held video frame without blocking the command loop:
+        // while the UI queue is full we keep polling seek/stop above.
+        if let Some((ep, f)) = held_video.take() {
+            match vframe_tx.try_send((ep, f)) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(item)) => {
+                    held_video = Some(item);
+                    std::thread::sleep(Duration::from_millis(4));
+                    continue;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'decode,
+            }
+        }
+        // While paused, keep polling commands without decoding ahead.
+        // A seek while paused sets decode_once so the target frame is
+        // decoded for the paused preview.
+        let state = shared.lock().unwrap().state;
+        if state == PlayState::Paused && !decode_once {
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
         }
         match dec.next() {
             Ok(PacketOut::Video(f)) => {
+                if discard_before_us >= 0
+                    && f.pts_us >= 0
+                    && f.pts_us < discard_before_us
+                {
+                    continue;
+                }
                 if f.rotation != 0 {
                     let mut g = shared.lock().unwrap();
                     if g.rotation != f.rotation {
@@ -635,28 +707,73 @@ fn decode_thread(
                     }
                 }
                 let epoch = shared.lock().unwrap().epoch;
-                if !send_or_stop(&vframe_tx, (epoch, f), &stop) {
-                    break;
-                }
+                decode_once = false;
+                held_video = Some((epoch, f));
             }
             Ok(PacketOut::Audio(a)) => {
+                // While paused-preview decoding, do not feed the stopped
+                // aplay: preroll audio would block its pipe and stall the
+                // decoder before the target video frame is reached.
+                if shared.lock().unwrap().state == PlayState::Paused && decode_once {
+                    continue;
+                }
+                if discard_before_us >= 0
+                    && a.pts_us >= 0
+                    && a.pts_us < discard_before_us
+                {
+                    continue;
+                }
                 let _ = send_or_stop(&aframe_tx, a, &stop);
             }
             Ok(PacketOut::Eof) => {
+                decode_once = false;
                 let loop_ = shared.lock().unwrap().loop_;
                 if loop_ {
                     let _ = dec.seek_us(0);
-                    // audio restart via epoch bump + ctrl handled by UI;
-                    // here just reset positions.
                     let mut g = shared.lock().unwrap();
                     g.epoch += 1;
                     g.pos_us = 0;
+                    discard_before_us = -1;
                     continue;
                 }
-                let mut g = shared.lock().unwrap();
-                g.state = PlayState::Stopped;
-                g.ended = true;
-                break;
+                {
+                    let mut g = shared.lock().unwrap();
+                    g.state = PlayState::Stopped;
+                    g.ended = true;
+                }
+                // Keep the decoder alive after EOF: the UI's replay/seek
+                // sends Cmd::Seek once the state flips back to Stopped.
+                let mut resume_seek: Option<i64> = None;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match cmd_rx.recv_timeout(Duration::from_millis(30)) {
+                        Ok(Cmd::Seek(target)) => {
+                            resume_seek = Some(target);
+                            break;
+                        }
+                        Ok(Cmd::Stop) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                match resume_seek {
+                    Some(target) => {
+                        if let Err(e) = dec.seek_us(target) {
+                            shared.lock().unwrap().error = e;
+                        }
+                        discard_before_us = target.saturating_sub(25_000);
+                        let mut g = shared.lock().unwrap();
+                        g.ended = false;
+                        if g.state == PlayState::Stopped {
+                            g.state = PlayState::Playing;
+                        }
+                        drop(g);
+                        continue 'decode;
+                    }
+                    None => break 'decode,
+                }
             }
             Err(e) => {
                 let mut g = shared.lock().unwrap();

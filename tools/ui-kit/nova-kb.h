@@ -5,6 +5,8 @@
 #ifndef NOVA_KB_H
 #define NOVA_KB_H
 
+#define NOVA_KB_COMPONENT_VERSION "0.1.0"
+
 #include <stdint.h>
 #include <stddef.h>
 

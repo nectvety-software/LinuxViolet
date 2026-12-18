@@ -340,11 +340,64 @@ static void pin_dots(vqe_node_t *p, int cx, int y, int filled, int bad)
 }
 
 /* ---------- PIN storage shared with the lock screen ---------- */
+static void pin_path(char *out, size_t n)
+{
+    const char *d = getenv("NOVA_FACEID_DIR");
+    if(!d || !*d) d = "/opt/state";
+    mkdir(d, 0755);
+    snprintf(out, n, "%s/pin_sha256", d);
+}
+
 static void pin_sync(void)
 {
-    char b[80] = "";
-    nv_read_str("/opt/state/pin_sha256", b, sizeof(b));
+    char p[256], b[80] = "";
+    pin_path(p, sizeof(p));
+    nv_read_str(p, b, sizeof(b));
     snprintf(pin_cached, sizeof(pin_cached), "%s", b);
+}
+
+int vq_pin_check(const char *pin)
+{
+    if(!pin) return 0;
+    pin_sync();
+    if(!pin_cached[0]) return 0;
+    char hex[65];
+    sha256_hex(pin, hex);
+    return !strcmp(hex, pin_cached);
+}
+
+void vq_pin_set_new(const char *pin)
+{
+    if(!pin) return;
+    char hex[65], p[256];
+    sha256_hex(pin, hex);
+    pin_path(p, sizeof(p));
+    FILE *f = fopen(p, "w");
+    if(f) {
+        fprintf(f, "%s\n", hex);
+        fclose(f);
+    }
+    snprintf(pin_cached, sizeof(pin_cached), "%s", hex);
+    lock_len = 0;
+    lock_bad_until = 0;
+}
+
+void vq_pin_clear(void)
+{
+    char p[256];
+    pin_path(p, sizeof(p));
+    unlink(p);
+    pin_cached[0] = 0;
+    lock_len = 0;
+    lock_bad_until = 0;
+}
+
+int vq_lock_pin_len(void) { return lock_len; }
+void vq_pinpad_draw(vqe_node_t *root) { pinpad_draw(root); }
+int vq_pinpad_hit(int x, int y) { return pinpad_hit(x, y); }
+void vq_pinpad_dots(vqe_node_t *root, int cx, int y, int filled, int bad)
+{
+    pin_dots(root, cx, y, filled, bad);
 }
 
 int vq_lock_pin_set(void)
@@ -752,8 +805,7 @@ void vq_oobe_tap(int x, int y)
     if(ob_step == OB_PIN) {
         if(x >= SW() - OB_M - ob_dp(90) && y >= ob_dp(24) &&
            y < ob_dp(24) + ob_dp(56)) {
-            unlink("/opt/state/pin_sha256");
-            pin_cached[0] = 0;
+            vq_pin_clear();
             ob_len = ob_stage = 0;
             ob_advance();
             return;
@@ -773,10 +825,7 @@ void vq_oobe_tap(int x, int y)
                 ob_len = 0;
                 ob_stage = 1;
             } else if(!strcmp(ob_pin, ob_first)) {
-                char hex[65];
-                sha256_hex(ob_pin, hex);
-                ob_save("pin_sha256", hex);
-                snprintf(pin_cached, sizeof(pin_cached), "%s", hex);
+                vq_pin_set_new(ob_pin);
                 ob_len = ob_stage = 0;
                 shell_vibrate(10);
                 ob_advance();

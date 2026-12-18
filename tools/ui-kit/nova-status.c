@@ -14,6 +14,7 @@
 #include <netinet/in.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 
 static int ui_unit(void)
 {
@@ -58,20 +59,50 @@ int nv_batt_capacity(void)
 	int cap = nv_read_int(BATT_DIR "/capacity", -1);
 	int uv = nv_read_int(BATT_DIR "/voltage_now", -1);
 	int ua = nv_read_int(BATT_DIR "/current_now", 0);
+	char st[32] = "";
+	nv_read_str(BATT_DIR "/status", st, sizeof(st));
 
-	/* The QG on violet trusts its SDAM shutdown record for the first 360 s
-	 * after a reboot, so a quick reboot can leave a full pack reading ~14%
-	 * while it sits at 4.43 V in taper with no current. Only override the
-	 * gauge when the pack is electrically relaxed and the values conflict
-	 * at the ends of the curve; the middle range is left to the gauge. */
-	if (uv <= 0 || ua <= -150000 || ua >= 150000)
+	if (cap > 100)
+		cap = 100;
+	if (cap < 0)
+		cap = -1;
+	if (strncmp(st, "Full", 4) == 0)
+		return 100;
+	if (uv <= 0)
 		return cap;
 
-	int est = soc_from_ocv_mv(uv / 1000);
+	/* The QG on violet trusts its SDAM shutdown record after a reboot, so
+	 * a full pack can still read ~2-14% while sitting at 4.4 V. Estimate
+	 * OCV after compensating resistive/polarization drop (negative
+	 * current_now = charging on this FG, ~150 mOhm pack resistance), then
+	 * override only gross conflicts at the ends of the curve. Do this
+	 * regardless of instantaneous current: gating on |I| made the shown
+	 * percentage jump between the raw gauge and the OCV estimate as the
+	 * charger/load changed. */
+	int mv = uv / 1000;
+	int adj = (int)((long long)ua * 150 / 1000000);
+	int ocv_mv = mv + adj;
+	if (ocv_mv < 3000)
+		ocv_mv = 3000;
+	if (ocv_mv > 4400)
+		ocv_mv = 4400;
+	int est = soc_from_ocv_mv(ocv_mv);
+	int est_show = est;
 	if (cap < 0)
-		return est;
+		return est_show;
+	/* A gauge that has been stuck near the bottom for a long time (the
+	 * violet QG can stay at 2% for hours while the pack charges from ~55%
+	 * to full) must not pin the display to 2% until the top-end override
+	 * kicks in. When the raw gauge is pinned at an extreme and the
+	 * IR-compensated OCV disagrees clearly, follow the OCV estimate across
+	 * the whole curve. */
+	if (cap <= 5 && est > cap + 2)
+		return est_show;
+	if (cap >= 98 && est < cap - 5)
+		return est_show;
+	/* Ends of the curve are always safer from the OCV estimate. */
 	if (est >= 95 && cap <= 80)
-		return est;
+		return est_show;
 	if (est <= 15 && cap >= 60)
 		return est;
 	return cap;
@@ -132,9 +163,15 @@ void nv_status_collect(struct nv_status_info *si)
 	memset(si, 0, sizeof(*si));
 	si->wifi_bars = -1;
 	si->cap = nv_batt_capacity();
+	if (si->cap > 100)
+		si->cap = 100;
+	if (si->cap < 0)
+		si->cap = -1;
 	char st[32] = "";
 	nv_read_str("/sys/class/power_supply/battery/status", st, sizeof(st));
-	si->charging = strstr(st, "Charg") != NULL || strstr(st, "Full") != NULL;
+	/* Exact match: "Not charging" contains "Charg", and "Unknown" is not
+	 * charging. Full is shown as full battery (no charging bolt). */
+	si->charging = strncmp(st, "Charging", 8) == 0;
 
 	for (int i = 0; i < 4; i++) {
 		char n[16];
@@ -176,27 +213,50 @@ void nv_status_collect(struct nv_status_info *si)
 }
 
 #ifndef NOVA_STATUS_NO_DRAW
-static void draw_battery(int xr, int cy, int u, const struct nv_status_info *si)
+/* Material Icons (Google Fonts, fonts.google.com/icons) battery family,
+ * verified in tools/ui-kit/fonts/MaterialIcons-Regular.ttf:
+ *   battery_0_bar 0xEBDC, battery_1_bar 0xEBD9, battery_2_bar 0xEBE0,
+ *   battery_3_bar 0xEBDD, battery_4_bar 0xEBE2, battery_5_bar 0xEBD4,
+ *   battery_6_bar 0xEBD2, battery_full 0xE1A4,
+ *   battery_charging_full 0xE1A3, battery_unknown 0xE1A6.
+ * Charging uses the bolt glyph; otherwise the number of filled bars follows
+ * the percentage (100% = solid battery_full). */
+unsigned nv_batt_glyph_cp(int cap, int charging)
 {
-	int bw = 25 * u, bh = 14 * u, tip = 2 * u;
-	int x = xr - bw - tip, y = cy - bh / 2;
-	uint32_t col = si->charging ? NV_ACCENT :
-		(si->cap >= 0 && si->cap <= 15 ? NV_DANGER : NV_TEXT);
-	nv_rrect_outline(x, y, bw, bh, bh / 2, 2 * u, NV_DIM);
-	nv_fill(xr - tip, cy - 3 * u, tip, 6 * u, NV_DIM);
-	if (si->cap < 0)
-		return;
-	int pad = 4 * u;
-	int fillw = (bw - 2 * pad) * si->cap / 100;
-	if (si->cap > 0 && fillw < 2 * u)
-		fillw = 2 * u;
-	if (fillw > 0)
-		nv_rrect(x + pad, y + pad, fillw, bh - 2 * pad, bh / 4, col);
-	if (si->charging) {
-		int bx = x + bw / 2, by = cy - 5 * u;
-		nv_fill(bx - u, by, 3 * u, 4 * u, 0x0c1013);
-		nv_fill(bx - 2 * u, by + 4 * u, 3 * u, 4 * u, 0x0c1013);
-	}
+	static const uint32_t bars[7] = {
+		0xEBDCu, 0xEBD9u, 0xEBE0u, 0xEBDDu, 0xEBE2u, 0xEBD4u, 0xEBD2u
+	};
+	if (charging)
+		return 0xE1A3u;
+	if (cap < 0)
+		return 0xE1A6u;
+	if (cap >= 100)
+		return 0xE1A4u;
+	int idx = cap / 15;
+	if (idx < 0)
+		idx = 0;
+	if (idx > 6)
+		idx = 6;
+	return bars[idx];
+}
+
+/* Exact semantic colours used by the VQE shell status bar (DARK/LIGHT
+ * palettes in shell_core.c) so charging/low/full battery visuals match on
+ * the home screen and inside every app. */
+uint32_t nv_batt_color(int cap, int charging, uint32_t normal, int dark)
+{
+	if (charging)
+		return dark ? 0x4C8DFFu : 0x2663D6u;
+	if (cap >= 0 && cap <= 15)
+		return dark ? 0xFF6363u : 0xC83434u;
+	if (cap >= 100)
+		return dark ? 0x53D692u : 0x168A58u;
+	return normal;
+}
+
+uint32_t nv_sb_accent(int dark)
+{
+	return dark ? 0x4C8DFFu : 0x2663D6u;
 }
 
 /* Status-bar glyphs from the Material Icons font shipped in the ROM
@@ -230,14 +290,14 @@ static void draw_wifi_cell(int cx, int cy, int u, int bars, uint32_t col,
 	(void)dim;
 }
 
-static void draw_signal_cell(int xr, int cy, int u, int bars, uint32_t col,
+static void draw_signal_cell(int cx, int cy, int u, int bars, uint32_t col,
 			     uint32_t dim)
 {
 	/* Single ascending-bars glyph in this font build: show it dim
 	 * when there is no cellular data route, in ink otherwise. */
 	uint32_t c = bars > 0 ? col : dim;
 	(void)bars;
-	nv_icon(xr - sb_icon_size(u) / 2, cy, sb_icon_size(u), c, CP_SB_CELL);
+	nv_icon(cx, cy, sb_icon_size(u), c, CP_SB_CELL);
 }
 
 void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
@@ -271,20 +331,24 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
 		snprintf(pc, sizeof(pc), "%d%%", si->cap > 100 ? 100 : si->cap);
 	else
 		snprintf(pc, sizeof(pc), "--");
-	uint32_t bcol = si->cap >= 0 && si->cap <= 15 ? NV_DANGER :
-		(si->cap >= 100 ? NV_DONE : fg);
-	nv_text_right(xr - 25 * u - 7 * u, cy - 8 * ps, ps, bcol, pc);
-
-	draw_battery(xr, cy, u, si);
+	int dark = nv_theme_is_dark();
+	uint32_t tcol = nv_batt_color(si->cap, 0, fg, dark);
+	uint32_t icol = nv_batt_color(si->cap, si->charging, fg, dark);
+	int cell = sb_icon_size(u);
+	int tw = nv_textw(ps, pc);
+	if (tw <= 0)
+		tw = 34 * u;
+	int tr = xr - cell - 4 * u;
+	nv_text_right(tr, cy - 8 * ps, ps, tcol, pc);
+	nv_icon(xr - cell / 2, cy, cell, icol,
+		nv_batt_glyph_cp(si->cap, si->charging));
 	{
-		int cell = sb_icon_size(u);
-		int gap = 6 * u;
-		int wifi_bars = si->wifi_bars;
-		int cx = xr - 25 * u - 7 * u - (si->cap >= 0 ? 34 * u : 22 * u) - cell / 2 - gap;
-		draw_wifi_cell(cx, cy, u, wifi_bars,
-			       si->wifi ? NV_ACCENT : dim, dim);
-		int sx = cx - cell - gap;
-		draw_signal_cell(sx + cell / 2, cy, u, si->bars, fg, dim);
+		int gap = 4 * u;
+		int wcx = tr - tw - 8 * u - cell / 2;
+		draw_wifi_cell(wcx, cy, u, si->wifi_bars,
+			       si->wifi ? nv_sb_accent(dark) : dim, dim);
+		int scx = wcx - cell - gap;
+		draw_signal_cell(scx, cy, u, si->bars, fg, dim);
 	}
 }
 #endif

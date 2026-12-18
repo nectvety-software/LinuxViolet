@@ -18,17 +18,23 @@ done
 for s in vqe vqe_draw vqe_font vqe_display vqe_path; do
     $CC $INC -c "$VQG/engine/$s.c" -o "$B/$s.o"
 done
-for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe folders shell_core shell_icons; do
+for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe screens_faceid folders shell_core shell_icons; do
     src="$ROOT/tools/shell-vq/$s.c"
     [ -f "$src" ] || src="$ROOT/tools/shell/$s.c"
     $CC $INC -DNOVA_SHELL_HOST $FONT $IFONT $WALL -c "$src" -o "$B/$s.o"
 done
-$CC -I"$ROOT/tools/ui-kit" -DNOVA_STATUS_NO_DRAW \
+$CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
     -c "$ROOT/tools/ui-kit/nova-status.c" -o "$B/nova-status.o"
 $CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
     -c "$ROOT/tools/ui-kit/nova-kb.c" -o "$B/nova-kb.o"
 $CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
     -c "$ROOT/tools/ui-kit/nova-clipboard.c" -o "$B/nova-clipboard.o"
+$CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
+    -c "$ROOT/tools/ui-kit/nova-scroll.c" -o "$B/nova-scroll.o"
+$CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
+    -c "$ROOT/tools/ui-kit/nova-home-indicator.c" -o "$B/nova-home-indicator.o"
+$CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
+    -c "$ROOT/tools/ui-kit/nova-flashlight.c" -o "$B/nova-flashlight.o"
 $CC $INC -c "$ROOT/tools/shell/host_shim.c" -o "$B/host_shim.o"
 gcc -O2 "$B"/*.o -lm -o "$B/nova-shell"
 for sc in lock home apps control recents settings; do

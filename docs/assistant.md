@@ -1,5 +1,11 @@
 # Trợ lý AI local (Assistant)
 
+> **Xem thêm [nova-ai.md](nova-ai.md):** ứng dụng **Nova AI** (`nova-ai`,
+> `/usr/bin/nova-ai`) hiện là trợ lý chính trong shell — chatbox + AI Agent
+> + MCP `nova-mcp` trên model GGUF cục bộ (`/opt/model`, `llama-server`
+> 127.0.0.1:8080). Tài liệu dưới đây mô tả trợ lý cũ trong launcher và
+> endpoint phát triển trên PC.
+
 ## Giới hạn dung lượng ROM và chỗ đặt model
 
 - Boot partition của violet chỉ **64 MiB** (image ROM hiện ~48 MB). Model AI

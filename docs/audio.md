@@ -1,8 +1,10 @@
 # Âm thanh trên violet (SM6150)
 
-> **Cập nhật 2026-12-16:** soundcard `sm6150idpsndcar` hiện **đã đăng ký**;
-> route tai nghe WCD937x phát được (PCM RUNNING). Loa TAS2563 vẫn chưa nối vào
-> card và mic chưa được đo. Trạng thái chuẩn: `HARDWARE_AUDIT.md`.
+> **Cập nhật 2026-12-18:** soundcard `sm6150idpsndcar` đã đăng ký; route tai
+> nghe WCD937x, **loa ngoài TAS2563** (`PRI_MI2S_RX`, aux codec
+> `tas2563.3-004c`) và **micro WCD937x AMIC1** (TX CDC DMA, ADC0/DEC0) đều
+> **đã phát/ghi thực tế** — phục vụ giọng nói Nova AI (`nova-audio-route`).
+> Trạng thái chuẩn: `HARDWARE_AUDIT.md`.
 
 ## 1. Kiến trúc
 
@@ -123,6 +125,43 @@ mixer (`tinymix`).
   hoặc chuyển sang driver qdsp6 mainline (q6afe/q6apm) vốn không cần ACDB cho
   PCM cơ bản.
 
+
+### Cập nhật 2026-12-18 — loa TAS2563 và mic WCD937x đã kiểm chứng
+
+- **Loa ngoài TAS2563 (VERIFIED):** amp là aux codec của card (`tas2563.3-004c`,
+  DAI `PRI_MI2S_RX`), có đủ kcontrol `Configuration` (0..255),
+  `Amp Output Level` (0..22), `Program`, `Calibration`; cổng `PRIM_MI2S_RX`
+  có `Channels` (`One..Eight`), `SampleRate` (`KHZ_8..KHZ_192`), `Format`
+  (`S16_LE..`). `/usr/bin/nova-audio-route speaker` đặt
+  `PRI_MI2S_RX Audio Mixer MultiMedia1 On`, `PRIM_MI2S_RX Channels One`,
+  `SampleRate KHZ_48`, `Format S16_LE`, `Configuration 0`, `Amp Output Level 0`
+  → phát WAV qua `aplay -D hw:0,0` nghe rõ; loopback qua mic đo peak 8306,
+  rms 386. Cây tham chiếu `D://os-system//REDMI-NOTE-7-PRO//drives`
+  (`drv-audio/tas2563.rs`, `lpass.rs`) cho tên control/DAI (Rust `no_std`,
+  không link vào LinuxViolet).
+- **Micro WCD937x (VERIFIED):** `nova-audio-route mic` đặt
+  `TX DEC0 MUX SWR_MIC`, `TX SMIC MUX0 ADC0`, `ADC1_MIXER Switch On`,
+  `TX_CDC_DMA_TX_3 Channels One`, `TX_AIF1_CAP Mixer DEC0 On`,
+  `MultiMedia1 Mixer TX_CDC_DMA_TX_3 On`, `ADC1 Volume 8`,
+  `TX_DEC0 Volume 84` (theo `wcd9375.rs`/`soundwire.rs` và path `amic1` của
+  `mixer_paths_idp.xml`). `arecord -D hw:0,0 -f S16_LE -r 16000 -c 1 -t wav -d 5`
+  ghi được tiếng nói rõ; loopback TTS 16 kHz mono rms 489 / peak 7594. Gain
+  ADC 15/DEC 110 gây clip → hạ về ADC 8 / DEC 84. Lưu ý `TX SMIC MUX0` phải
+  là `ADC0` (từng sót `ADC2` làm ghi im lặng).
+- **`tinyalsa`:** luôn `tinymix -D 0 …`; mỗi lệnh ≈ 0,16 s. `audio-route` (tai
+  nghe + `volume-set`) ≈ 4,5 s nên `nova-audio-route` chỉ gọi lại khi
+  `HPHL_RDAC Switch` chưa `On`.
+- **PCM mặc định im lặng:** `aplay -D default` đi qua plug → softvol
+  (`SoftMaster` tạo ở 99 khi mở im lặng) → dmix 48 kHz, trong khi `media=10`
+  → loopback chỉ peak 44. Ứng dụng giọng nói Nova AI phát trực tiếp
+  `hw:0,0` và tự tính biên độ espeak từ `/opt/state/volume_state`.
+- **Giọng nói:** `espeak-ng 1.52.0-r1` + `pcaudiolib` (kho community Alpine,
+  data `/usr/share/espeak-ng-data` 19,2 MB, giọng `vi`, `vi-vn-x-central`,
+  `vi-vn-x-south`); nhận dạng `whisper-cli` (whisper.cpp 1.7.6 static zig,
+  `/usr/bin/whisper-cli`, sha256 `b7ece91a…`) với
+  `/opt/model/ggml-base-q5_1.bin` (bền trên `mmcblk0p87`). Chi tiết:
+  `docs/nova-ai.md` § Giọng nói.
+
 ## 4. Lệnh nhanh
 
 | Lệnh | Việc |
@@ -131,6 +170,8 @@ mixer (`tinymix`).
 | `tinymix` | Liệt kê/đặt mixer control CAF |
 | `tinyplay file.wav -D 0 -d 0` | Phát WAV qua card 0 (ADSP) |
 | `speaker-test -D hw:0,0 -t sine -f 440 -l 1` | Sine ra card nội bộ |
+| `nova-audio-route voice` | Mixer loa TAS2563 + mic WCD937x (voice/speaker/mic/status) |
+| `aplay -q -D hw:0,0 file.wav` | Phát thẳng PCM (bỏ softvol mặc định) |
 | `bt-audio list/tone/play` | A2DP qua BlueALSA |
 | `bluealsa-aplay --list-pcms` | PCM Bluetooth đang mở |
 
@@ -169,3 +210,25 @@ ADSP firmware (`adsp.*`) được copy từ dump stock như mô tả ở `wifi.m
   `--autoplay-policy=no-user-gesture-required`. Toàn bộ app dùng chung
   thanh âm lượng hệ thống (`nv_volume_*` + `/usr/bin/volume-set`, đã gồm
   gain thoại/VoIP) kể cả khi đang gọi.
+
+## 8. Điều khiển riêng chuông/báo thức (`.vqe` `org.novalinux.alert`) (2026-12-18)
+
+- `/etc/asound.conf` có thêm 2 PCM softvol riêng `ring` (`RingMaster`) và
+  `alarm` (`AlarmMaster`) trên cùng dmix; Media vẫn dùng `SoftMaster`.
+  `audio-route`/`volume-set` giữ PA tai nghe cố định 16 để 3 luồng độc lập.
+- Thư viện `org.novalinux.alert` (`nova-alert.h/.c`): phát tone dựng sẵn
+  (chime/notify/alarm/urgent) hoặc WAV/MP3 qua `aplay`/`mpg123 -a ring|alarm`,
+  lặp/dừng, tôn trọng DND (chuông) và bỏ qua mute/DND (báo thức), điều chỉnh
+  volume riêng không đổi luồng đang chọn ở Control Center, giữ marker active
+  để phím cứng/HUD điều khiển đúng luồng. Chi tiết: [`audio-alert.md`](audio-alert.md).
+
+## 9. Âm lượng riêng cho Nhạc/Video (`.vqe` `org.novalinux.media-volume`) (2026-12-18)
+
+- PCM `mediaplay` (`plug -> dmixa`, bỏ qua `SoftMaster`) dành cho trình phát
+  native; `org.novalinux.media-volume` đọc mức Media trung tâm và scale PCM
+  S16 trong tiến trình phát với ramp ngắn (không click), giữ marker Media để
+  phím cứng/HUD/Control Center điều khiển đúng luồng.
+- Rust Music dùng hook `nova_media::set_audio_processor` + mpg123 remote
+  `VOLUME`; Rust Video scale từng chunk resample trước khi gửi `aplay -D
+  mediaplay`; C `nova-music` bơm WAV qua `aplay -D mediaplay` (scale thư viện)
+  và dùng mpg123 remote cho MP3. Chi tiết: [`media-volume.md`](media-volume.md).

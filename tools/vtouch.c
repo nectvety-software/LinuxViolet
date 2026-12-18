@@ -4,6 +4,9 @@
  * /tmp/vtouch, one per line:
  *
  *   swipe X0 Y0 X1 Y1 MS     move from (X0,Y0) to (X1,Y1) over MS ms
+ *   swipehold X0 Y0 X1 Y1 MS HOLD
+ *                           swipe over MS ms, then rest HOLD ms before lifting
+ *                           (Recent Apps: bottom swipe up + hold >= 350 ms)
  *   tap X Y                 press and release at (X,Y)
  *
  * Coordinates are logical panel pixels, the same space nova-ui reports.
@@ -106,8 +109,9 @@ int main(void)
 		if (!f)
 			continue;
 		char cmd[16] = "";
-		int a = 0, b = 0, c = 0, d = 0, ms = 0;
-		int n = fscanf(f, "%15s %d %d %d %d %d", cmd, &a, &b, &c, &d, &ms);
+		int a = 0, b = 0, c = 0, d = 0, ms = 0, holdms = 0;
+		int n = fscanf(f, "%15s %d %d %d %d %d %d",
+			       cmd, &a, &b, &c, &d, &ms, &holdms);
 		fclose(f);
 		unlink("/tmp/vtouch");
 		if (!strcmp(cmd, "swipe") && n == 6) {
@@ -120,6 +124,19 @@ int main(void)
 			}
 			touch_up();
 			printf("swipe %d %d -> %d %d in %d ms\n", a, b, c, d, ms);
+		} else if (!strcmp(cmd, "swipehold") && n == 7) {
+			touch_down(a, b);
+			int steps = ms / 10 > 0 ? ms / 10 : 1;
+			for (int i = 1; i <= steps; i++) {
+				usleep((useconds_t)ms * 1000 / steps);
+				touch_move(a + (c - a) * i / steps,
+					   b + (d - b) * i / steps);
+			}
+			if (holdms > 0)
+				usleep((useconds_t)holdms * 1000);
+			touch_up();
+			printf("swipehold %d %d -> %d %d in %d+%d ms\n",
+			       a, b, c, d, ms, holdms);
 		} else if (!strcmp(cmd, "drag") && n == 6) {
 			/* hold in place first (long press), then move: ms is the move
 			 * time, the hold is fixed at 700 ms */

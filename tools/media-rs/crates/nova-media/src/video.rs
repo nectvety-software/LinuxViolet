@@ -184,6 +184,17 @@ impl Decoder {
                 }
                 vctx = (ff.avcodec_alloc_context3)(dec);
                 (ff.avcodec_parameters_to_context)(vctx, par);
+                // Keep decoder threads modest: FFmpeg otherwise auto-sizes
+                // to av_cpu_count() (8) and its workers contend with the
+                // UI/scaler threads on this 6-usable-core device. Three
+                // frame threads gave the best headless decode+convert
+                // throughput (2.0 ms vs 15.3 ms decode with one thread) while
+                // leaving cores for YUV conversion and the UI.
+                (*vctx).thread_count = std::env::var("NOVA_VIDEO_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(3)
+                    .clamp(1, 4);
                 // Display rotation (clockwise degrees to apply to the
                 // coded frames), from the stream displaymatrix or the
                 // legacy "rotate" metadata tag.
@@ -208,6 +219,7 @@ impl Decoder {
                 if !dec.is_null() {
                     actx = (ff.avcodec_alloc_context3)(dec);
                     (ff.avcodec_parameters_to_context)(actx, par);
+                    (*actx).thread_count = 1;
                     if (ff.avcodec_open2)(actx, dec, std::ptr::null_mut()) >= 0 {
                         sample_rate = (*actx).sample_rate;
                     } else {

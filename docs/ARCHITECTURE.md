@@ -85,7 +85,7 @@ Nguyên tắc API:
 | `rootfs-overlay/init` | `nova-init` + service manager | Giữ init shell làm fallback trong giai đoạn chuyển |
 | `tools/browser` | System app Browser | Giữ nguyên engine; thêm API mở URL/lưu file qua framework |
 | `tools/camera` | System app Camera (UVC) | Giữ; thêm quyền camera |
-| `tools/qeaf` | `libqeaf-runtime` + Application Loader | Giữ ABI v6; bọc lifecycle/quyền qua service |
+| `tools/qeaf` | `libqeaf-runtime` + Application Loader | Giữ ABI v2–v9 (v6 prefix bất biến, v9 socket `net.internet`); bọc lifecycle/quyền qua service |
 | `wifi-up.sh`, `wifi-join` | `nova-networkd` | Chuyển logic ra daemon, không đổi chuỗi bring-up |
 | `btattach`, BlueZ/BlueALSA | `nova-bluetoothd` | Giữ BlueZ làm backend giai đoạn đầu |
 | `flash-image` (recovery) | Nova Recovery/OTA | Giữ công cụ đã có xác minh SHA-256 |
@@ -128,8 +128,9 @@ hiện có (ví dụ `wifi-up.sh`) đủ ổn định, bọc nó trong service t
    khi chưa có cơ chế cập nhật/rollback; `/opt` đã tách dữ liệu người dùng.
 3. **CPU rendering là mặc định.** GPU chỉ được bật khi có driver userspace
    thật và phép đo hiệu năng; không chặn UI vào GPU.
-4. **QEAF ABI v6 bất biến.** Mọi mở rộng phải tương thích ngược hoặc có
-   compatibility layer; không sửa bảng API cũ.
+4. **QEAF ABI v2–v9 bất biến; ABI v6 prefix đóng băng.** Mọi mở rộng (v7
+   storage/tick, v8 shared OS services, v9 socket TCP/UDP `net.internet`)
+   phải tương thích ngược; không sửa bảng API cũ.
 5. **Service hoá từng bước.** Ưu tiên các daemon có ranh giới rõ (network,
    bluetooth, power) trước khi đụng vào UI.
 6. **An toàn flash giữ nguyên.** Chỉ `boot`/`recovery` khi có xác nhận; mọi

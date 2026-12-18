@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include "nova-status.h"
 
 int bright_x, bright_y, bright_w = 1, bright_h = 1;
 int vol_x, vol_y, vol_w = 1, vol_h = 1;
@@ -49,6 +50,8 @@ unsigned vq_tint(const char *name){
         { "assistant", 0xBF5AF2 }, { "wi", 0x30B0C7 }, { "recent", 0x5E5CE6 },
         { "keyboard", 0x8E8E93 }, { "game", 0x30D158 },
         { "home", 0x0A84FF }, { "bot", 0xBF5AF2 }, { "smart", 0xBF5AF2 },
+        { "iot", 0x30B0C7 }, { "usb", 0x30B0C7 }, { "bluetooth", 0x0A84FF },
+        { "esp", 0x30D158 },
     };
     char low[64];
     int i = 0;
@@ -221,8 +224,47 @@ static time_t power_armed_until;
 
 void vq_app_tap(vqe_node_t *n, void *u)
 {
-    (void)n;
     shell_vibrate(10);
+    /* Homo-OS-style launch card: start from the real icon rectangle, not
+     * the finger point. VQE cell nodes include 8dp hit padding around the
+     * plate (and a label row); dock cells are the icon square itself.
+     * Fallback (recents card, external callers) uses a 60dp icon centered
+     * at the tap point. */
+    int fallback = SW() * 60 / 390;
+    if(fallback < SDP(40)) fallback = SDP(40);
+    int x = shell_tap_x - fallback / 2;
+    int y = shell_tap_y - fallback / 2;
+    int w = fallback, h = fallback;
+    int pad = SDP(8);
+    if(n && n->w > 0 && n->h > 0) {
+        if(n->h - n->w > 4) {
+            /* Home/app-grid cell: 8dp hit padding on the left/top around
+             * the plate plus a label row below it. */
+            if(abs(n->w - (fallback + pad)) <= 4) {
+                w = h = n->w - pad;
+                x = n->x + pad;
+                y = n->y + pad;
+            }
+        } else if(abs(n->h - n->w) <= 4) {
+            if(abs(n->w - (fallback + pad)) <= 4) {
+                /* Padded square cell (app grid without label). */
+                w = h = n->w - pad;
+                x = n->x + pad;
+                y = n->y + pad;
+            } else if(abs(n->w - (fallback + pad / 2)) <= 4) {
+                /* Folder mini cell: 56dp plate with 4dp padding/side. */
+                w = h = n->w - pad;
+                x = n->x + pad / 2;
+                y = n->y + pad / 2;
+            } else if(abs(n->w - fallback) <= 4) {
+                /* Dock cell is exactly the 60dp icon square. */
+                w = h = n->w;
+                x = n->x;
+                y = n->y;
+            }
+        }
+    }
+    shell_anim_origin(x, y, w, h);
     pending_launch = (int)(intptr_t)u;
 }
 
@@ -246,6 +288,12 @@ static void dlg_uninstall(void *u)
 {
     (void)u;
     if(vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
+        if(shell_app_is_system(apps[vq_ctx_ai].id)) {
+            vq_dlg = 0;
+            shell_toast("Không thể gỡ ứng dụng hệ thống");
+            shell_dirty = 1;
+            return;
+        }
         char cmd[440];
         snprintf(cmd, sizeof(cmd), "rm -rf '/opt/apps/%s'", apps[vq_ctx_ai].id);
         int rc = system(cmd);
@@ -274,6 +322,11 @@ static void ctx_uninstall(void *u)
     (void)u;
     vq_ctx_open = 0;
     if(vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
+        if(shell_app_is_system(apps[vq_ctx_ai].id)) {
+            shell_toast("Không thể gỡ ứng dụng hệ thống");
+            shell_dirty = 1;
+            return;
+        }
         snprintf(vq_dlg_title, sizeof(vq_dlg_title), "Gỡ cài đặt?");
         snprintf(vq_dlg_msg, sizeof(vq_dlg_msg),
                  "%s sẽ bị xoá khỏi máy.", apps[vq_ctx_ai].name);
@@ -414,7 +467,17 @@ static void ctx_editpage(void *u)
 {
     (void)u;
     vq_ctx_open = 0;
-    shell_toast(vq_home_pages() > 1 ? "Đang sửa trang" : "Chỉ có một trang");
+    vq_home_edit_begin();
+    shell_toast("Kéo biểu tượng để sắp xếp · chạm Xong để thoát");
+    shell_dirty = 1;
+}
+
+static void ctx_edithome(void *u)
+{
+    (void)u;
+    vq_ctx_open = 0;
+    vq_ctx_fi = -1;
+    vq_home_edit_begin();
     shell_dirty = 1;
 }
 
@@ -422,7 +485,9 @@ static void ctx_wallpaper(void *u)
 {
     (void)u;
     vq_ctx_open = 0;
-    vq_wall_cycle();
+    pending_launch = app_find("wallpaper");
+    if(pending_launch < 0)
+        shell_toast("Chưa có ứng dụng Hình nền");
     shell_dirty = 1;
 }
 
@@ -715,15 +780,19 @@ void vq_shell_overlays(vqe_node_t *root)
         qeaf_context_item(&m,
                           vq_folder_locked(vq_ctx_fi) ? "Bỏ mật khẩu" : "Đặt mật khẩu",
                           QEAF_TONE_NEUTRAL, ctx_folder_pin, NULL);
+        qeaf_context_item(&m, "Sắp xếp màn hình", QEAF_TONE_NEUTRAL,
+                          ctx_edithome, NULL);
         qeaf_context_item(&m, "Giải tán thư mục", QEAF_TONE_NEGATIVE,
                           ctx_folder_dissolve, NULL);
     } else if(vq_ctx_open && vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
         struct sapp *a = &apps[vq_ctx_ai];
         qeaf_context_menu_t m = qeaf_context_menu(root, vq_ctx_x, vq_ctx_y);
-        if(strcmp(a->exec, "@builtin"))
+        if(strcmp(a->exec, "@builtin") && !shell_app_is_system(a->id))
             qeaf_context_item(&m, "Gỡ cài đặt", QEAF_TONE_NEGATIVE,
                               ctx_uninstall, NULL);
         qeaf_context_item(&m, "Thông tin", QEAF_TONE_NEUTRAL, ctx_info, NULL);
+        qeaf_context_item(&m, "Sắp xếp màn hình", QEAF_TONE_NEUTRAL,
+                          ctx_edithome, NULL);
     } else if(vq_dlg) {
         qeaf_dialog_t d = qeaf_dialog(root, vq_dlg_title, vq_dlg_msg);
         if(vq_dlg == 2) {
@@ -768,6 +837,11 @@ void vq_action(vqe_node_t *n, void *u)
     }
     if(action >= A_WIDGET_BASE && action < A_WIDGET_BASE + 24) {
         vq_widget_toggle(action - A_WIDGET_BASE);
+        return;
+    }
+    if(action >= A_FACEID_APP_BASE &&
+       action < A_FACEID_APP_BASE + MAX_APPS) {
+        vq_faceid_app_action(action - A_FACEID_APP_BASE);
         return;
     }
     if(action >= A_FOLDERW_BASE && action < A_FOLDERW_BASE + 16) {
@@ -821,7 +895,7 @@ void vq_action(vqe_node_t *n, void *u)
         break;
     case A_FOLDER_WIDGET:
         if(vq_folder_count() <= 0)
-            shell_toast("Nhấn giữ một biểu tượng rồi kéo lên biểu tượng khác để tạo thùng chứa");
+            shell_toast("Nhấn giữ một biểu tượng, kéo lên biểu tượng khác và giữ lâu để tạo thùng chứa");
         else
             vq_folder_tap(NULL, (void *)(intptr_t)0);
         shell_dirty = 1;
@@ -839,6 +913,12 @@ void vq_action(vqe_node_t *n, void *u)
         pending_launch = app_find("calendar");
         if(pending_launch < 0)
             shell_toast("Chưa có ứng dụng Lịch");
+        shell_dirty = 1;
+        break;
+    case A_WALLPAPER_EDIT:
+        pending_launch = app_find("wallpaper");
+        if(pending_launch < 0)
+            shell_toast("Chưa có ứng dụng Hình nền");
         shell_dirty = 1;
         break;
     case A_CLEAR_ALL: {
@@ -868,8 +948,7 @@ void vq_action(vqe_node_t *n, void *u)
             vq_oobe_wifi = 0;
             shell_screen = S_OOBE;
         } else if(vq_settings_sub)
-            vq_settings_sub = (vq_settings_sub == 4 || vq_settings_sub == 5)
-                              ? 1 : 0;
+            vq_settings_sub = vq_faceid_settings_parent(vq_settings_sub);
         else {
             int to = vq_settings_from;
             if(to == S_SETTINGS || to == S_LOCK) to = S_HOME;
@@ -897,6 +976,36 @@ void vq_action(vqe_node_t *n, void *u)
         shell_dirty = 1;
         break;
     }
+    case A_FACEID_OPEN:
+        vq_faceid_action_open();
+        break;
+    case A_FACEID_ENROLL:
+        vq_faceid_action_enroll();
+        break;
+    case A_FACEID_UNLOCK:
+        vq_faceid_action_toggle_unlock();
+        break;
+    case A_FACEID_AUTOFILL:
+        vq_faceid_action_toggle_autofill();
+        break;
+    case A_FACEID_ALT:
+        vq_faceid_action_alt();
+        break;
+    case A_FACEID_CHANGE_PIN:
+        vq_faceid_action_change_pin();
+        break;
+    case A_FACEID_APPS:
+        vq_faceid_action_apps();
+        break;
+    case A_FACEID_ACCESS:
+        vq_faceid_action_access();
+        break;
+    case A_FACEID_APP_GATE:
+        vq_faceid_action_toggle_app_gate();
+        break;
+    case A_FACEID_RELOCK:
+        vq_faceid_action_toggle_relock();
+        break;
     case A_HOME_SETTINGS:
         vq_settings_sub = 10;
         shell_screen = S_SETTINGS;
@@ -1051,7 +1160,12 @@ void vq_action(vqe_node_t *n, void *u)
         break;
     }
     case A_ASSIST:
-        shell_toast("Trợ lý chưa khả dụng");
+        /* Nova AI chatbox + agent; keep the old assistant as fallback. */
+        pending_launch = app_find("ai");
+        if(pending_launch < 0)
+            pending_launch = app_find("assistant");
+        if(pending_launch < 0)
+            shell_toast("Chưa có ứng dụng Nova AI");
         shell_dirty = 1;
         break;
     case A_INFO:
@@ -1090,6 +1204,23 @@ void vq_action(vqe_node_t *n, void *u)
         shell_toast("Âm lượng %d%%", shell_volume);
         shell_dirty = 1;
         break;
+    case A_VOL_MEDIA:
+    case A_VOL_RING:
+    case A_VOL_ALARM:
+    case A_VOL_CALL: {
+        int s = action == A_VOL_MEDIA ? NV_VOL_STREAM_MEDIA
+              : action == A_VOL_RING ? NV_VOL_STREAM_RING
+              : action == A_VOL_ALARM ? NV_VOL_STREAM_ALARM
+              : NV_VOL_STREAM_CALL;
+        nv_volume_select_stream(s);
+        /* While Control Center owns the foreground, hardware volume keys
+         * must follow the newly selected stream too. */
+        if(shell_screen == S_CONTROL) nv_volume_set_override(s);
+        shell_volume = nv_volume_stream_level(s);
+        shell_volume_sync(shell_volume);
+        shell_dirty = 1;
+        break;
+    }
     case A_BRIGHT: {
         int v = shell_bright + 2048;
         if(v > 4095) v = 40;
@@ -1120,39 +1251,9 @@ void vq_action(vqe_node_t *n, void *u)
 }
 
 /* ---------- status bar ---------- */
-static void battery_icon(vqe_node_t *root, int xr, int cy, int u,
-                         vqe_color_t ink, vqe_color_t dim,
-                         int cap, int charging)
-{
-    const shell_pal_t *P = pal();
-    int bw = 25 * u, bh = 14 * u, tip = 2 * u;
-    int x = xr - bw - tip, y = cy - bh / 2;
-    vqe_color_t col = charging ? P->accent :
-                      (cap >= 0 && cap <= 15 ? P->danger : ink);
-
-    vqe_node_t *out = vq_nd(root);
-    vq_box(out, x, y, bw, bh);
-    out->style.border = dim;
-    out->style.border_opa = 200;
-    out->style.border_w = 2 * u;
-    out->style.radius = bh / 2;
-
-    vq_fill(root, xr - tip, cy - 3 * u, tip, 6 * u, dim, 200, tip / 2);
-
-    if(cap < 0) return;
-    int pad = 4 * u;
-    int fillw = (bw - 2 * pad) * (cap > 100 ? 100 : cap) / 100;
-    if(cap > 0 && fillw < 2 * u) fillw = 2 * u;
-    if(fillw > 0)
-        vq_fill(root, x + pad, y + pad, fillw, bh - 2 * pad, col, 230,
-                (bh - 2 * pad) / 4);
-
-    if(charging) {
-        int bx = x + bw / 2, by = cy - 5 * u;
-        vq_fill(root, bx - u, by, 3 * u, 4 * u, C(0x0C1013), 255, 0);
-        vq_fill(root, bx - 2 * u, by + 4 * u, 3 * u, 4 * u, C(0x0C1013), 255, 0);
-    }
-}
+/* Battery glyph and semantic colours come from the shared nova-status.c
+ * (nv_batt_glyph_cp/nv_batt_color), the same helpers every app's status bar
+ * uses, so Home and apps cannot drift to a different battery icon. */
 
 /* Status-bar glyphs from the bundled Material Icons font
  * (/usr/share/fonts/MaterialIcons.ttf). Verified by rendering the
@@ -1212,19 +1313,25 @@ static int status_bar_common(vqe_node_t *root, int dark_ink, const char *left)
         snprintf(pc, sizeof(pc), "%d%%", si.cap > 100 ? 100 : si.cap);
     else
         snprintf(pc, sizeof(pc), "--");
-    vqe_color_t bcol = si.cap >= 0 && si.cap <= 15 ? P->danger :
-                       (si.cap >= 100 ? P->good : ink);
-    vqe_node_t *pct = vq_lab(root, pc, 16 * ps, bcol, VQE_TEXT_RIGHT);
-    vq_text_in(pct, xr - 25 * u - 7 * u - 90 * u, cy - 8 * ps, 90 * u,
-               16 * ps, VQE_TEXT_RIGHT);
+    uint32_t ink_rgb = ((uint32_t)ink.r << 16) | ((uint32_t)ink.g << 8) | ink.b;
+    int dark_ui = ((int)ink.r + (int)ink.g + (int)ink.b) > 382;
+    vqe_color_t tcol = C(nv_batt_color(si.cap, 0, ink_rgb, dark_ui));
+    vqe_color_t icol = C(nv_batt_color(si.cap, si.charging, ink_rgb, dark_ui));
+    int cell = sb_cell(u);
+    vqe_font_t *pf = shell_font(16 * ps);
+    int tw = pf ? vqe_font_width(pf, pc, 0) : 34 * u;
+    if(tw <= 0) tw = 34 * u;
+    int tr = xr - cell - 4 * u;
+    vqe_node_t *pct = vq_lab(root, pc, 16 * ps, tcol, VQE_TEXT_RIGHT);
+    vq_text_in(pct, tr - tw, cy - 8 * ps, tw, 16 * ps, VQE_TEXT_RIGHT);
 
-    battery_icon(root, xr, cy, u, ink, dim, si.cap, si.charging);
+    vq_icon(root, nv_batt_glyph_cp(si.cap, si.charging),
+            xr - cell, cy - cell / 2, cell, icol);
     {
-        int cell = sb_cell(u);
-        int gap = 6 * u;
-        int wifi_cx = xr - 25 * u - 7 * u - (si.cap >= 0 ? 34 * u : 22 * u)
-                      - cell / 2 - gap;
-        wifi_glyph2(root, wifi_cx, cy, u, si.wifi_bars, P->accent, dim);
+        int gap = 4 * u;
+        int wifi_cx = tr - tw - 8 * u - cell / 2;
+        wifi_glyph2(root, wifi_cx, cy, u, si.wifi_bars,
+                    C(nv_sb_accent(dark_ui)), dim);
         signal_glyph(root, wifi_cx - cell - gap, cy, u, si.bars, ink, dim);
     }
 

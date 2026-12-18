@@ -12,6 +12,9 @@ static const struct {
     { "camera",    0xE412 },   /* photo_camera */
     { "gallery",   0xE413 },   /* photo_library */
     { "music",     0xE405 },   /* music_note */
+    { "notifications", 0xE7F4 }, /* notifications */
+    { "alarm",     0xE855 },   /* alarm */
+    { "call",      0xE61D },   /* phone_in_talk */
     { "terminal",  0xEB8E },   /* terminal */
     { "settings",  0xE8B8 },   /* settings */
     { "clock",     0xE8B5 },   /* schedule */
@@ -37,6 +40,8 @@ static const struct {
     { "wifi",      0xE63E },   /* wifi */
     { "bolt",      0xEA0B },   /* bolt */
     { "bluetooth", 0xE1A7 },   /* bluetooth */
+    { "usb",       0xE1E0 },   /* usb */
+    { "sensors",   0xE51E },   /* sensors */
     { "flashlight",0xF00B },   /* flashlight_on */
     { "rotate",    0xE1C1 },   /* screen_rotation */
     { "theme",     0xE40A },   /* palette */
@@ -50,6 +55,7 @@ static const struct {
     { "book",      0xEA19 },   /* menu_book */
     { "download",  0xF090 },   /* download */
     { "security",  0xE32A },   /* security */
+    { "face",      0xE87C },   /* face */
     { "wallpaper", 0xE1BC },   /* wallpaper */
     { "keyboard",  0xE312 },   /* keyboard */
     { "home",      0xE88A },   /* home */
@@ -65,6 +71,10 @@ static const struct {
     { "vibration", 0xE62D },   /* vibration */
     { "info",      0xE88E },   /* info */
     { "clipboard", 0xE14F },   /* content_paste */
+    { "play",      0xE037 },   /* play_arrow */
+    { "pause",     0xE034 },   /* pause */
+    { "prev",      0xE045 },   /* skip_previous */
+    { "next",      0xE044 },   /* skip_next */
 };
 
 uint32_t shell_icon_cp(const char *name)
@@ -122,7 +132,10 @@ uint32_t shell_icon_cp_for_app(const char *name)
         { "wallpaper", "wallpaper" }, { "background", "wallpaper" },
         { "theme", "theme" }, { "night", "theme" }, { "light", "theme" },
         { "assistant", "assistant" }, { "smart", "assistant" }, { "bot", "assistant" },
+        { "ai", "assistant" },
         { "chip", "chip" }, { "cpu", "chip" }, { "performance", "chip" },
+        { "iot", "sensors" }, { "esp", "chip" }, { "usb", "usb" },
+        { "bluetooth", "bluetooth" }, { "bt", "bluetooth" },
         { "battery", "bolt" }, { "charge", "bolt" },
         { "torch", "flashlight" }, { "flashlight", "flashlight" },
         { "rotate", "rotate" }, { "rotation", "rotate" },

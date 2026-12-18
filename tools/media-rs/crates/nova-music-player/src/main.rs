@@ -14,9 +14,16 @@
 //! only — web audio in the browser uses JS/HTML5, not this binary.
 
 use nova_media::{read_meta, Meta, MusicPlayer, MusicState, Repeat};
+use nova_media::session::MediaSession;
 use std::fs::File;
 use std::io::Read;
 use std::time::Instant;
+
+extern "C" {
+    fn raise(sig: i32) -> i32;
+    fn sync();
+}
+const SIGSTOP: i32 = 19;
 
 fn dp(v: i32) -> i32 {
     browser_ui::dp(v)
@@ -26,6 +33,10 @@ fn w() -> i32 {
 }
 fn h() -> i32 {
     browser_ui::h()
+}
+
+fn media_audio_process(samples: &mut [i16], channels: usize) {
+    browser_ui::media_volume_process_s16(samples, channels);
 }
 
 // Text size helpers: browser-ui bumps sizes by one step on this 3x
@@ -373,6 +384,7 @@ struct App {
     shuffle_on: bool,
     repeat: Repeat,
     volume: i32,
+    vol_active: bool,
     meta: Meta,
     accent: u32,
     bg: Option<Vec<u8>>,
@@ -380,9 +392,130 @@ struct App {
     shown_index: i32,
     running: bool,
     dirty: bool,
+    session: Option<MediaSession>,
+    pub_key: String,
+    pub_at: Instant,
 }
 
 impl App {
+    /// Publish the current track/state to the system media-session daemon so
+    /// Control Center shows the now-playing card only while media is active.
+    fn publish_media(&mut self, force: bool) {
+        let playing_now = self.player.state() == MusicState::Playing;
+        if self.vol_active != playing_now {
+            self.vol_active = playing_now;
+            browser_ui::media_volume_set_active(playing_now);
+        }
+        let idx = self.player.index();
+        if idx < 0 {
+            if let Some(mut s) = self.session.take() {
+                s.state("stop", 0);
+                s.close();
+            }
+            self.pub_key.clear();
+            return;
+        }
+        let path = self.player.path(idx).unwrap_or_default();
+        let base = base_name(&path);
+        let mut fallback_artist = String::new();
+        let mut title = if !self.meta.title.is_empty() {
+            self.meta.title.clone()
+        } else {
+            base.to_string()
+        };
+        if self.meta.title.is_empty() {
+            if let Some(dot) = title.rfind('.') {
+                if dot > 0 {
+                    title.truncate(dot);
+                }
+            }
+            if let Some(p) = title.find(" - ") {
+                fallback_artist = title[..p].to_string();
+                title = title[p + 3..].to_string();
+            }
+        }
+        if title.trim().is_empty() {
+            title = "Unknown title".into();
+        }
+        let artist = if !self.meta.artist.is_empty() {
+            self.meta.artist.clone()
+        } else if !fallback_artist.trim().is_empty() {
+            fallback_artist
+        } else {
+            "Unknown artist".into()
+        };
+        let album = self.meta.album.clone();
+        let st = self.player.state();
+        let st_str = match st {
+            MusicState::Playing => "play",
+            MusicState::Paused => "pause",
+            MusicState::Stopped => "stop",
+        };
+        if st == MusicState::Stopped {
+            if let Some(mut s) = self.session.take() {
+                s.state("stop", 0);
+                s.close();
+            }
+            self.pub_key = format!("stop|{}", idx);
+            return;
+        }
+        let pos = self.player.position_ms();
+        let dur = self.player.duration_ms();
+        let key = format!("{}|{}|{}|{}|{}", idx, title, artist, album, st_str);
+        if force || self.pub_key != key || self.session.is_none() {
+            if self.session.is_none() {
+                self.session = MediaSession::open("nova-music-player");
+            }
+            if let Some(s) = self.session.as_mut() {
+                s.meta("title", &title);
+                s.meta("artist", &artist);
+                s.meta("album", &album);
+                s.dur_ms(dur);
+                s.state(st_str, pos);
+            }
+            self.pub_key = key;
+            self.pub_at = Instant::now();
+        } else if self.pub_at.elapsed() >= std::time::Duration::from_millis(1000) {
+            if let Some(s) = self.session.as_mut() {
+                s.state(st_str, pos);
+            }
+            self.pub_at = Instant::now();
+        }
+    }
+
+    fn media_command(&mut self, cmd: &str) {
+        let n = self.tracks.len();
+        match cmd {
+            "toggle" => match self.player.state() {
+                MusicState::Playing => self.player.pause(),
+                MusicState::Paused => self.player.resume(),
+                MusicState::Stopped => {
+                    let _ = self.play_at(self.order_pos);
+                }
+            },
+            "play" => {
+                if self.player.state() == MusicState::Paused {
+                    self.player.resume();
+                } else if self.player.state() == MusicState::Stopped {
+                    let _ = self.play_at(self.order_pos);
+                }
+            }
+            "pause" => {
+                if self.player.state() == MusicState::Playing {
+                    self.player.pause();
+                }
+            }
+            "next" if n > 1 => {
+                let _ = self.play_at((self.order_pos + 1) % n);
+            }
+            "prev" if n > 1 => {
+                let _ = self.play_at((self.order_pos + n - 1) % n);
+            }
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
     fn order_build(&mut self, shuffle: bool) {
         self.order = (0..self.tracks.len()).collect();
         if shuffle && self.tracks.len() > 1 {
@@ -779,8 +912,8 @@ impl App {
         if y >= l.vol_y - dp(24) && y <= l.vol_y + dp(24) && x >= l.vol_x && x <= l.vol_x + l.vol_w
         {
             let v = ((x - l.vol_x) * 100 / l.vol_w.max(1)).clamp(0, 100);
-            self.volume = v;
-            self.player.set_volume(v);
+            self.volume = browser_ui::media_volume_set_level(v);
+            self.player.set_volume(self.volume);
             self.dirty = true;
         }
     }
@@ -808,6 +941,45 @@ impl App {
     }
 }
 
+/// Suspend into the shell handoff (Control Center overlay, Home, Recents)
+/// without exiting: the process, playlist/selection, media session and the
+/// audio child all stay alive and resume in place when the shell comes back.
+fn suspend_handoff(app: &mut App, dest: &str) {
+    app.publish_media(true);
+    let _ = std::fs::write("/opt/state/after_app", format!("{dest}\n"));
+    unsafe {
+        sync();
+    }
+    if dest == "control" {
+        browser_ui::save_backdrop();
+    }
+    if app.vol_active {
+        app.vol_active = false;
+        browser_ui::media_volume_set_active(false);
+    }
+    browser_ui::release();
+    unsafe {
+        raise(SIGSTOP);
+    }
+    let mut ok = false;
+    for _ in 0..60 {
+        if browser_ui::init() {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !ok {
+        std::process::exit(1);
+    }
+    browser_ui::drain();
+    let idx = app.player.index();
+    if idx >= 0 {
+        app.load_track_ui(idx);
+    }
+    app.dirty = true;
+}
+
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     if arg.is_empty() {
@@ -816,6 +988,7 @@ fn main() {
     if !browser_ui::init() {
         std::process::exit(1);
     }
+    browser_ui::splash("Âm nhạc", "Đang chuẩn bị thư viện...", 15);
     // playlist: audio siblings of the tapped file, sorted by name
     let (dir, base) = match arg.rfind('/') {
         Some(0) => ("/".to_string(), arg[1..].to_string()),
@@ -844,10 +1017,12 @@ fn main() {
         .position(|p| base_name(p) == base)
         .unwrap_or(0);
 
+    nova_media::set_audio_processor(Some(media_audio_process));
+    let initial_volume = browser_ui::media_volume_level().clamp(0, 100);
     let mut player = MusicPlayer::new();
     player.set_playlist(tracks.clone());
     player.set_repeat(Repeat::All);
-    player.set_volume(100);
+    player.set_volume(initial_volume);
     let _ = player.play(start as i32);
 
     let mut app = App {
@@ -857,7 +1032,8 @@ fn main() {
         order_pos: start,
         shuffle_on: false,
         repeat: Repeat::All,
-        volume: 100,
+        volume: initial_volume,
+        vol_active: false,
         meta: Meta::default(),
         accent: color_hash(&arg),
         bg: None,
@@ -865,18 +1041,43 @@ fn main() {
         shown_index: -1,
         running: true,
         dirty: true,
+        session: None,
+        pub_key: String::new(),
+        pub_at: Instant::now(),
     };
     app.order_build(false);
     app.load_track_ui(start as i32);
+    app.publish_media(true);
 
     let mut last_draw = Instant::now();
     while app.running {
         let (mut x, mut y) = (0, 0);
         let ev = browser_ui::poll(&mut x, &mut y);
         app.player.poll();
+        if browser_ui::volume_tick() {
+            app.dirty = true;
+        }
+        let vnow = browser_ui::media_volume_level().clamp(0, 100);
+        if vnow != app.volume {
+            app.volume = vnow;
+            app.player.set_volume(vnow);
+            app.dirty = true;
+        }
         let idx = app.player.index();
         if idx != app.shown_index && idx >= 0 {
             app.load_track_ui(idx);
+        }
+        let cmds = app
+            .session
+            .as_mut()
+            .map(|s| s.poll_cmds())
+            .unwrap_or_default();
+        if app.session.as_ref().map(|s| s.is_dead()).unwrap_or(false) {
+            app.session = None;
+            app.pub_key.clear();
+        }
+        for cmd in cmds {
+            app.media_command(&cmd);
         }
         match ev {
             browser_ui::EV_TAP => {
@@ -884,7 +1085,17 @@ fn main() {
             }
             browser_ui::EV_GESTURE => {
                 let g = browser_ui::gesture();
-                if g == browser_ui::G_BACK || g == browser_ui::G_HOME {
+                if g == browser_ui::G_NOTIF {
+                    suspend_handoff(&mut app, "control");
+                } else if g == browser_ui::G_HOME {
+                    suspend_handoff(&mut app, "home");
+                } else if g == browser_ui::G_RECENTS || g == browser_ui::G_APP_SWITCH {
+                    suspend_handoff(&mut app, "recents");
+                } else if g == browser_ui::G_APP_PREV {
+                    suspend_handoff(&mut app, "prev");
+                } else if g == browser_ui::G_APP_NEXT {
+                    suspend_handoff(&mut app, "next");
+                } else if g == browser_ui::G_BACK {
                     app.running = false;
                 }
             }
@@ -895,9 +1106,17 @@ fn main() {
             }
             _ => {}
         }
+        app.publish_media(false);
         if ev == 0 {
             app.debug_cmd();
-            browser_ui::wait(50);
+            let wait_ms = if browser_ui::volume_holding() {
+                20
+            } else if browser_ui::volume_active() {
+                40
+            } else {
+                50
+            };
+            browser_ui::wait(wait_ms);
         }
         if std::path::Path::new("/opt/state/debug/want_frame").exists() {
             let _ = std::fs::remove_file("/opt/state/debug/want_frame");
@@ -908,6 +1127,13 @@ fn main() {
             app.draw();
             last_draw = Instant::now();
         }
+    }
+    if let Some(mut s) = app.session.take() {
+        s.state("stop", 0);
+        s.close();
+    }
+    if app.vol_active {
+        browser_ui::media_volume_set_active(false);
     }
     drop(app.player);
     browser_ui::release();

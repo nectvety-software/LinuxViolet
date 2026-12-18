@@ -125,19 +125,38 @@ huỷ.
 
 Tệp tải về có thể là gói ứng dụng QEAF. Cơ chế cài (giống cài APK):
 
-- Công cụ: `/usr/bin/qeaf-install <gói>` (rootfs-overlay). Nó giải nén gói
-  (busybox `unzip`), đọc `manifest.json` (`id`, `name`, `version`, `entry`),
-  kiểm tra id an toàn, chép payload vào `/opt/apps/<id>`, tạo `run.sh` +
-  `app.conf`, và in `INSTALL-OK <id>` khi xong. Trong lúc chạy nó in
-  `META version=… size=… type=…` và `STAGE verify|structure|extract|register|finalize`
-  để UI hiển thị tiến trình.
+- Công cụ: `/usr/bin/qeaf-install <gói>` (rootfs-overlay) + `/usr/bin/qeaf-verify`
+  (C static). Installer xác minh **trước khi giải nén**: ZIP an toàn, HMAC-SHA256
+  `SIGNATURE` bắt buộc, Ed25519 `PUBLISHER.SIG` nếu có, manifest/id/version/
+  entry/icon/ABI/quyền, arch `arm64` và module `.qen`; `.vqea` kiểm HMAC outer +
+  `package.size`/`sha256` và verify inner `.qeapp`; gói x86_64 bị từ chối
+  `ARCH_UNSUPPORTED`. Sau đó giải nén vào staging
+  `/opt/state/.qeaf-inst.<pid>` trên ext4 (không dùng `/tmp` tmpfs), ghi
+  `run.sh`/`app.conf`/metadata ẩn `.qeaf-install` (publisher fingerprint, version,
+  chữ ký, quyền, ABI, hash gói), chuyển sang `/opt/apps/<id>` bằng rename/move
+  (giữ `data/` cũ, rollback nếu lỗi) và in `INSTALL-OK <id>`. Cập nhật phải cùng
+  publisher fingerprint (`SIGNATURE_MISMATCH`) và không hạ version
+  (`VERSION_DOWNGRADE`, trừ `--allow-downgrade`). **Không có giới hạn kích thước
+  gói hay số entry ở installer/runtime OS**; `read_file` runtime cũng không còn
+  trần 32 MiB. Lỗi in `ERROR <CODE> <message>`; trong lúc chạy in `META`, `VERIFY`
+  metadata, `PERM`, `STAGE verify|structure|extract|register|finalize`. Files vẫn
+  lấy icon cho `.qeapp`/`.vqea` >32 MiB bằng cách stream `unzip -p`.
 - Điểm vào từ UI:
   - Ứng dụng Tệp: chạm tệp `.qeapp`/`.vqea` → màn hình cài đặt (`M_INSTALL`)
     hiển thị icon, tên gói, phiên bản, dung lượng, loại gói, thanh tiến trình,
-    checklist 5 bước và nút Huỷ/Cài đặt; tiến trình đọc trực tiếp từ pipe của
-    tiến trình `qeaf-install` (fork/exec, Huỷ gửi SIGTERM).
+    checklist 5 bước (xác minh chữ ký → kiểm gói/arch → giải nén → đăng ký →
+    hoàn tất), thông tin chữ ký/nhà phát triển/quyền; lỗi hiện **màn hình
+    "Không thể cài đặt"** kèm mã lỗi, thông báo, nút Đóng/Thử lại; thành công
+    hiện màn hình "Đã cài đặt" + nút Xong. Tiến trình đọc trực tiếp từ pipe
+    của `qeaf-install` (fork/exec, Huỷ gửi SIGTERM). Icon màn hình cài đặt
+    đọc trường `"icon"` trong `manifest.json` (với `.vqea`: đọc
+    `manifest.vqea.json` → payload `.qeapp` → `manifest.json`), giải mã
+    `assets/icon.rgba` 64×64 BGRA (hoặc PNG dự phòng) đúng kênh màu + alpha;
+    màn hình xác nhận/đang cài/đã cài/lỗi dùng icon thật thay cho chữ cái,
+    chữ tiêu đề/tên/metadata/checklist/nút lớn hơn (scale 5/4/3).
   - Trình duyệt: danh sách Tải xuống, chạm tệp `.qeapp`/`.vqea` → chạy
-    `qeaf-install` (Rust `Command`) và toast "Đã cài đặt ứng dụng".
+    `qeaf-install` nền (`QEAF_INSTALLER=browser`) với màn hình tiến trình/lỗi/
+    thành công riêng; lỗi không còn chỉ là toast.
 - App mới xuất hiện ở launcher sau khi shell quét lại `/opt/apps` (khi đóng
   app đang mở hoặc về Home).
 - Không truyền tên tệp vào shell mà không kiểm tra: từ chối tên có `'`,

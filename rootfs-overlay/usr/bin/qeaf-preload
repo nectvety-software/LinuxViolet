@@ -1,0 +1,109 @@
+#!/bin/sh
+# qeaf-preload: install the default (system) apps shipped in the image.
+#
+# init runs this on every boot after userdata is mounted at /opt and before
+# the Nova shell starts. Every *.qeapp in PRELOAD_DIR is installed into
+# /opt/apps/<id> through the normal signed installer (qeaf-install with
+# QEAF_INSTALLER=preload, which also writes system=1 in .qeaf-install) and a
+# marker is written to /opt/state/preload/<id>. The shell keys "system app"
+# off that marker, so a later update through the store keeps the app
+# non-removable.
+#
+# Rules per package:
+#   not installed               -> install
+#   same version + system=1     -> skip (marker refreshed)
+#   same version without system -> reinstall to refresh metadata (legacy/manual install)
+#   image version newer         -> update from the image
+#   installed version newer     -> keep the user's update (ensure system=1, no downgrade)
+#   folder exists without meta  -> reinstall so the app becomes managed
+# Failures are logged and never abort boot; packages are independent.
+set -u
+
+PRELOAD_DIR="${QEAF_PRELOAD_DIR:-/usr/share/qeaf/preload}"
+APPS_DIR="${QEAF_APPS_DIR:-/opt/apps}"
+STATE_DIR="${QEAF_PRELOAD_STATE:-/opt/state/preload}"
+INSTALLER="${QEAF_INSTALL_BIN:-/usr/bin/qeaf-install}"
+MOUNTS="${QEAF_MOUNTS_FILE:-/proc/mounts}"
+
+# /opt is the ext4 userdata partition; without it there is nowhere to install.
+grep -q ' /opt ' "$MOUNTS" 2>/dev/null || {
+    echo "qeaf-preload: /opt not mounted, skipping"
+    exit 0
+}
+[ -d "$PRELOAD_DIR" ] || exit 0
+mkdir -p "$APPS_DIR" "$STATE_DIR"
+
+# manifest.json is pretty-printed by the packager (one "key": "value" per line).
+mf_field() {
+    sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -1
+}
+
+# version_cmp A B -> -1 / 0 / 1 for numeric x.y.z versions
+version_cmp() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".");
+        for (i = 1; i <= 3; i++) {
+            xi = x[i] + 0; yi = y[i] + 0;
+            if (xi > yi) { print 1; exit }
+            if (xi < yi) { print -1; exit }
+        }
+        print 0
+    }'
+}
+
+seen=" "
+for pkg in "$PRELOAD_DIR"/*.qeapp; do
+    [ -f "$pkg" ] || continue
+    name=$(basename "$pkg")
+    id=$(unzip -p "$pkg" manifest.json 2>/dev/null | mf_field id)
+    ver=$(unzip -p "$pkg" manifest.json 2>/dev/null | mf_field version)
+    if [ -z "$id" ] || [ -z "$ver" ]; then
+        echo "qeaf-preload: $name: cannot read id/version from manifest.json"
+        continue
+    fi
+    seen="$seen$id "
+    meta="$APPS_DIR/$id/.qeaf-install"
+    marker="$STATE_DIR/$id"
+    if [ -f "$meta" ]; then
+        cur=$(sed -n 's/^version=//p' "$meta" | head -1)
+        if [ "$cur" = "$ver" ]; then
+            if grep -q '^system=1$' "$meta"; then
+                echo "qeaf-preload: $id $ver already installed"
+                printf '%s\n%s\n' "$ver" "$name" > "$marker"
+                continue
+            fi
+            # Installed before preload existed (or by a manual/portable
+            # installer): same version but no system metadata. Reinstall
+            # from the image through the signed installer so .qeaf-install
+            # carries installer=preload + system=1.
+            echo "qeaf-preload: $id $ver missing system metadata, refreshing from image"
+        elif [ -n "$cur" ] && [ "$(version_cmp "$cur" "$ver")" = "1" ]; then
+            echo "qeaf-preload: $id $cur kept (newer than image $ver)"
+            grep -q '^system=1$' "$meta" || printf 'system=1\n' >> "$meta"
+            printf '%s\n%s\n' "$cur" "$name" > "$marker"
+            continue
+        fi
+    fi
+
+    echo "qeaf-preload: installing $id $ver from $name"
+    out=$(QEAF_INSTALLER=preload "$INSTALLER" "$pkg" 2>&1)
+    rc=$?
+    if [ "$rc" = "0" ]; then
+        echo "qeaf-preload: $id $ver installed"
+        printf '%s\n%s\n' "$ver" "$name" > "$marker"
+    else
+        echo "qeaf-preload: $id $ver FAILED (rc=$rc)"
+        printf '%s\n' "$out" | sed 's/^/  /'
+    fi
+done
+
+# Drop stale markers for apps the image no longer ships.
+for m in "$STATE_DIR"/*; do
+    [ -f "$m" ] || continue
+    mid=$(basename "$m")
+    case "$seen" in
+        *" $mid "*) ;;
+        *) rm -f "$m"; echo "qeaf-preload: unmarked $mid (no longer preloaded)" ;;
+    esac
+done
+exit 0

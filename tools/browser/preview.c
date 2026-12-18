@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 
 #define PW 1080
 #define PH 2340

@@ -219,6 +219,12 @@ pub struct App {
     pub sel_drag: u8,
     sel_anchor_css: (i32, i32),
     pub last_gesture: i32,
+    /// Name of a QEAF package currently being installed (empty = none).
+    pub installing: String,
+    /// Last failed install (code, human message); shows a full error screen.
+    pub install_err: Option<(String, String)>,
+    pub install_name: String,
+    pub install_path: String,
     pinch_base: i32,
     video_zoom: f32,
     video_start_zoom: f32,
@@ -229,6 +235,10 @@ pub struct App {
     dl_check: Instant,
     fs_check: Instant,
     fs_due: bool,
+    media_check: Instant,
+    media_key: String,
+    media_session: Option<crate::media_session::MediaSession>,
+    vol_media_active: bool,
     pub events_tx: Sender<EngEvent>,
     pub events_rx: Receiver<EngEvent>,
 }
@@ -265,7 +275,7 @@ pub fn list_downloads(dir: &str) -> Vec<(String, u64)> {
 }
 
 pub fn toolbar_h() -> i32 {
-    browser_ui::dp(56)
+    browser_ui::dp(56) + browser_ui::safe_bottom()
 }
 /// Web content starts directly under the status bar; the browser bar lives at
 /// the bottom of the panel (Vivaldi-style bottom chrome).
@@ -345,6 +355,10 @@ impl App {
             sel_drag: 0,
             sel_anchor_css: (0, 0),
             last_gesture: 0,
+            installing: String::new(),
+            install_err: None,
+            install_name: String::new(),
+            install_path: String::new(),
             pinch_base: 0,
             video_zoom: 1.0,
             video_start_zoom: 1.0,
@@ -355,6 +369,10 @@ impl App {
             dl_check: Instant::now(),
             fs_check: Instant::now(),
             fs_due: false,
+            media_check: Instant::now(),
+            media_key: String::new(),
+            media_session: None,
+            vol_media_active: false,
             events_tx: tx,
             events_rx: rx,
         };
@@ -382,6 +400,169 @@ impl App {
         self.toast = msg.to_string();
         self.toast_until = Some(Instant::now() + Duration::from_millis(2600));
         self.dirty = true;
+    }
+
+    /// Stop publishing to the system media daemon; the Control Center card
+    /// disappears because the daemon drops the session on close.
+    pub fn close_media(&mut self) {
+        if let Some(mut s) = self.media_session.take() {
+            s.state("stop", 0);
+            s.close();
+        }
+        if self.vol_media_active {
+            self.vol_media_active = false;
+            browser_ui::volume_set_active(browser_ui::VOL_STREAM_MEDIA, false);
+        }
+        self.media_key.clear();
+    }
+
+    /// Publish HTML5 audio/video metadata and playback state for the active
+    /// page so the Control Center now-playing card can show it while playing.
+    pub fn poll_media(&mut self) {
+        if self.startup || self.is_home() || self.tabs.is_empty() {
+            self.close_media();
+            return;
+        }
+        if self.media_check.elapsed().as_millis() < 800 {
+            return;
+        }
+        self.poll_media_now(false);
+    }
+
+    /// Poll immediately (used right before handing the display to Control
+    /// Center so the snapshot reflects the current track/state).
+    pub fn sync_media(&mut self) {
+        if self.startup || self.is_home() || self.tabs.is_empty() {
+            self.close_media();
+            return;
+        }
+        self.poll_media_now(true);
+    }
+
+    fn poll_media_now(&mut self, force: bool) {
+        if !force && self.media_check.elapsed().as_millis() < 800 {
+            return;
+        }
+        self.media_check = Instant::now();
+        const JS: &str = r#"(function(){
+            try {
+                var els = Array.prototype.slice.call(document.querySelectorAll('video,audio'));
+                var pick = null, i;
+                for (i = 0; i < els.length; i++) {
+                    var e = els[i];
+                    if (!e.paused && !e.ended && e.readyState > 0) { pick = e; break; }
+                }
+                if (!pick) {
+                    for (i = 0; i < els.length; i++) {
+                        var e2 = els[i];
+                        if (!e2.ended && e2.readyState > 0 && e2.currentTime > 0) { pick = e2; break; }
+                    }
+                }
+                if (!pick) return JSON.stringify({active:false});
+                var ms = null;
+                try { if (navigator.mediaSession && navigator.mediaSession.metadata) ms = navigator.mediaSession.metadata; } catch (x) {}
+                var meta = document.querySelector('meta[property="og:title"],meta[name="title"]');
+                var title = (ms && ms.title) || (meta && meta.content) || pick.getAttribute('title') || pick.getAttribute('aria-label') || document.title || '';
+                var artist = (ms && ms.artist) || '';
+                var album = (ms && ms.album) || '';
+                if (!artist) {
+                    var a = document.querySelector('meta[name="author"],meta[property="og:site_name"]');
+                    if (a) artist = a.content || a.textContent || '';
+                }
+                if (!artist) {
+                    try { artist = (location.protocol === 'file:') ? 'Tệp cục bộ' : location.hostname.replace(/^www\./, ''); } catch (x) {}
+                }
+                var src = pick.currentSrc || pick.src || '';
+                if (!title) {
+                    try { title = decodeURIComponent(src.split('/').pop().split('?')[0]); } catch (x) { title = src; }
+                }
+                if (!title) title = (pick.tagName === 'VIDEO') ? 'Video' : 'Âm thanh';
+                var dur = isFinite(pick.duration) ? Math.floor(pick.duration * 1000) : 0;
+                var pos = Math.floor((pick.currentTime || 0) * 1000);
+                return JSON.stringify({active:true,title:title.slice(0,120),artist:artist.slice(0,80),album:album.slice(0,80),paused:!!pick.paused,pos:pos,dur:dur});
+            } catch (e) { return JSON.stringify({active:false}); }
+        })()"#;
+        let raw = match self.active_tab() {
+            Some(t) => t
+                .conn
+                .call_t(
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": JS, "returnByValue": true, "awaitPromise": true
+                    }),
+                    250,
+                )
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/result/value")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                }),
+            None => None,
+        };
+        // A timeout or navigation race keeps the current snapshot; only an
+        // actual "no media" answer clears it.
+        let Some(raw) = raw else { return; };
+        let Ok(info) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
+        if !info.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+            self.close_media();
+            return;
+        }
+        let title = info
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let artist = info
+            .get("artist")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let album = info
+            .get("album")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return;
+        }
+        let paused = info.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+        let state = if paused { "pause" } else { "play" };
+        let playing = state == "play";
+        if self.vol_media_active != playing {
+            self.vol_media_active = playing;
+            browser_ui::volume_set_active(browser_ui::VOL_STREAM_MEDIA, playing);
+        }
+        let pos = info.get("pos").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+        let dur = info.get("dur").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+        if let Some(s) = self.media_session.as_mut() {
+            let _ = s.poll_cmds();
+            if s.is_dead() {
+                self.media_session = None;
+                self.media_key.clear();
+            }
+        }
+        let key = format!("{}|{}|{}|{}", title, artist, album, state);
+        if self.media_session.is_none() {
+            self.media_session = crate::media_session::MediaSession::open("nova-browser");
+        }
+        if let Some(s) = self.media_session.as_mut() {
+            s.meta("title", &title);
+            if !artist.is_empty() {
+                s.meta("artist", &artist);
+            }
+            if !album.is_empty() {
+                s.meta("album", &album);
+            }
+            s.dur_ms(dur);
+            s.state(state, pos);
+        }
+        self.media_key = key;
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
@@ -1385,6 +1566,95 @@ impl App {
         });
     }
 
+    /// Start `/usr/bin/qeaf-install` off the UI thread. The installer verifies
+    /// the package signature/ABI and reports ERROR <CODE> <message> or
+    /// INSTALL-OK; the result arrives as EngEvent::InstallResult so the UI
+    /// shows a full success/error screen instead of blocking on a toast.
+    pub fn start_install(&mut self, path: &str, name: &str) {
+        if !self.installing.is_empty() {
+            return;
+        }
+        self.overlay = Overlay::None;
+        self.install_err = None;
+        self.installing = name.to_string();
+        self.install_name = name.to_string();
+        self.install_path = path.to_string();
+        self.dirty = true;
+        let tx = self.events_tx.clone();
+        let p = path.to_string();
+        let nm = name.to_string();
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("/usr/bin/qeaf-install")
+                .env("QEAF_INSTALLER", "browser")
+                .arg(&p)
+                .output();
+            let (ok, code, message, app_name) = match out {
+                Ok(o) => {
+                    let s = String::from_utf8_lossy(&o.stdout).to_string();
+                    let e = String::from_utf8_lossy(&o.stderr).to_string();
+                    if o.status.success() && s.contains("INSTALL-OK") {
+                        let mut appname = nm.clone();
+                        for line in s.lines() {
+                            if let Some(v) = line.strip_prefix("VERIFY name=") {
+                                if !v.is_empty() {
+                                    appname = v.to_string();
+                                }
+                            }
+                        }
+                        (true, String::new(), String::new(), appname)
+                    } else {
+                        let mut code = String::from("INSTALL_FAILED");
+                        let mut msg = String::new();
+                        for line in s.lines() {
+                            if let Some(rest) = line.strip_prefix("ERROR ") {
+                                match rest.split_once(' ') {
+                                    Some((c, m)) => {
+                                        code = c.to_string();
+                                        msg = m.to_string();
+                                    }
+                                    None => {
+                                        code = rest.to_string();
+                                        msg = "Cài đặt thất bại".to_string();
+                                    }
+                                }
+                            }
+                        }
+                        if msg.is_empty() {
+                            msg = if !e.trim().is_empty() {
+                                e.trim().to_string()
+                            } else {
+                                format!("Trình cài đặt kết thúc với lỗi ({:?})", o.status.code())
+                            };
+                        }
+                        (false, code, msg, nm.clone())
+                    }
+                }
+                Err(err) => (false, "INSTALL_FAILED".into(), err.to_string(), nm.clone()),
+            };
+            let _ = tx.send(EngEvent::InstallResult {
+                ok,
+                code,
+                message,
+                name: app_name,
+            });
+        });
+    }
+
+    pub fn dismiss_install_error(&mut self) {
+        self.install_err = None;
+        self.dirty = true;
+    }
+
+    pub fn retry_install(&mut self) {
+        let p = self.install_path.clone();
+        let n = self.install_name.clone();
+        self.install_err = None;
+        if !p.is_empty() {
+            self.start_install(&p, &n);
+        }
+        self.dirty = true;
+    }
+
     /// Two-finger pinch. The spread ratio is relative to the gesture start,
     /// so the start zoom is latched whenever a new gesture begins.
     pub fn pinch(&mut self) {
@@ -1984,6 +2254,23 @@ impl App {
             EngEvent::Info { msg, .. } => {
                 self.toast(&msg);
             }
+            EngEvent::InstallResult {
+                ok,
+                code,
+                message,
+                name,
+            } => {
+                self.installing.clear();
+                if ok {
+                    self.install_name = name.clone();
+                    self.install_err = None;
+                    self.install_path.clear();
+                    self.toast(&format!("Đã cài đặt {}", name));
+                } else {
+                    self.install_err = Some((code, message));
+                }
+                self.dirty = true;
+            }
             EngEvent::Download { name, ok } => {
                 if ok {
                     if !self.dl_known.contains(&name) {
@@ -2051,7 +2338,13 @@ impl App {
                     }
                     self.dirty = true;
                 } else if new_state.is_some() {
-                    self.dirty = true;
+                    // In-progress byte updates arrive very frequently. Do not
+                    // force a full-screen redraw for each CDP event: the main
+                    // loop's 100 ms spinner tick repaints the progress bar,
+                    // which keeps download UI responsive without burning CPU.
+                    if changed {
+                        self.dirty = true;
+                    }
                 }
             }
         }

@@ -36,3 +36,9 @@ tools/qeaf/test/abi8/
 tools/qeaf/test/abi8-state/
 tools/qeaf/test/abi7*.log
 tools/qeaf/test/abi8*.log
+tools/qeaf/test/abi9/
+tools/qeaf/test/abi9-deny/
+tools/qeaf/test/abi9*.log
+tools/qeaf/test/large/
+tools/qeaf/test/large.log
+tools/qeaf/qeaf-verify

@@ -405,21 +405,37 @@ Thuật ngữ chuẩn cho cụm mép dưới (WindowInsets / UIKit / Wayland):
 App thoát bằng swipe-up ghi `/opt/state/after_app` (`home`/`recents`) để
 launcher biết quay về đâu.
 
-Nhận diện nằm trong `nv_poll()` / `gesture_classify()` của
-`tools/ui-kit/nova-ui.c`. Điểm bắt đầu được chốt ở `SYN_REPORT` đầu tiên
-của lần chạm; **phân loại chỉ xảy ra khi nhả tay**, nên chạm và kéo thông
-thường không bị hiểu nhầm thành điều hướng. Ngưỡng tính theo pixel trên
-1080×2340:
+Nhận diện nằm trong NovaGesture Core
+(`tools/ui-kit/nova-gesture.c/.h`) và được `nv_poll_raw()` /
+`gesture_classify()` của `tools/ui-kit/nova-ui.c` dùng chung; QEAF runtime
+(`tools/qeaf/src/qeaf-run.c`) cũng link NovaGesture và chuyển vùng biên cho
+engine này. Điểm bắt đầu được chốt ở `SYN_REPORT` đầu tiên của lần chạm.
+NovaGesture phân loại theo vùng biên; nếu touch không nằm trong vùng biên,
+`nova-ui` mới dùng classifier giữa màn hình (page/scroll). Ngưỡng tính theo
+`unit = min(SW, SH) / 360` từ **kích thước logic hiện tại**, nên khi xoay
+màn hình các trục và vùng biên tự đổi chỗ (2340×1080 ↔ 1080×2340); đổi
+kích thước gọi `ng_set_screen()` và reset cử chỉ đang dở:
 
-| Cử chỉ | Điều kiện | Kết quả |
+| Cử chỉ | Điều kiện (dp × unit, clamp theo SW/SH) | Kết quả |
 |---|---|---|
-| Vuốt cạnh trái → phải | bắt đầu `x < 90`, `dx ≥ 220`, `|dx| > 2|dy|` | `BACK` |
-| Vuốt cạnh phải → trái | bắt đầu `x > W-90`, `dx ≤ -220`, `|dx| > 2|dy|` | `BACK` |
-| Vuốt dưới → lên | bắt đầu `y ≥ H-170`, `dy ≤ -260`, `|dy| > 2|dx|` | `HOME` |
-| Vuốt dưới → lên rồi **giữ ≥ 350 ms** | như trên; mốc thời gian ghi khi vượt 260 px lên, nhả tay sau mốc ≥ 350 ms | `RECENTS` |
-| Vuốt trên → xuống | bắt đầu `y < 150`, `dy ≥ 240`, `|dy| > 2|dx|` | `NOTIF` (mở Control Center) |
-| Vuốt ngang giữa màn hình | `|dx| ≥ 220`, `|dx| > 2|dy|`, không bắt đầu ở vùng mép | `PAGE_NEXT` (trái) / `PAGE_PREV` (phải) |
-| Vuốt dọc giữa màn hình | `|dy| ≥ 220`, `|dy| > 2|dx|`, bắt đầu trong vùng giữa | `SCROLL_UP` / `SCROLL_DOWN` |
+| Vuốt cạnh trái → phải | bắt đầu `x < edge_width` (30dp ≈ 90 px), `dx ≥ swipe_threshold` cạnh (73dp ≈ 219 px), `|dx| > 2|dy|` | `BACK` (luôn Back, giữ lâu vẫn Back) |
+| Vuốt cạnh phải → trái | bắt đầu `x > SW - edge_width`, `-dx ≥ 219 px`, `|dx| > 2|dy|` | `BACK` |
+| Vuốt dưới → lên | bắt đầu `y ≥ SH - bottom_height` (57dp ≈ 171 px), `dy ≤ -swipe_threshold` dưới (87dp ≈ 261 px), `|dy| > 2|dx|` | `HOME` |
+| Vuốt dưới → lên rồi **giữ yên ≥ 350 ms** | vượt ngưỡng dưới rồi ngón tay đứng yên ≥ `recent_hold_ms=350` (dung sai 3dp; di chuyển tiếp tục reset đồng hồ) | `RECENTS` (báo live bằng `ng_peek()` trước khi nhấc tay) |
+| Vuốt trên → xuống | bắt đầu `y < top_height` (50dp ≈ 150 px), `dy ≥ swipe_threshold` trên (80dp ≈ 240 px), `|dy| > 2|dx|` | `NOTIF` (mở Control Center overlay) |
+| Vuốt ngang giữa màn hình | không bắt đầu ở vùng cạnh, `|dx| ≥ swipe_threshold` cạnh, `|dx| > 2|dy|` | `PAGE_NEXT` (trái) / `PAGE_PREV` (phải) nếu app/carousel không tiêu thụ vùng capture |
+| Vuốt dọc giữa màn hình | bắt đầu ngoài top/bottom, `|dy| ≥ swipe_threshold` cạnh, `|dy| > 2|dx|` | `SCROLL_UP` / `SCROLL_DOWN` (nội dung/app xử lý) |
+
+Thứ tự ưu tiên: vùng biên NovaGesture (Back hai cạnh / Home-Recents dưới /
+Control Center trên) > vùng capture của app/shell (slider, danh sách, trang
+kéo) > classifier giữa màn hình. Ở QEAF, chạm bắt đầu trong vùng biên mà
+không thành cử chỉ được replay lại cho app/game; app/game tự quyết định
+page/scroll cho touch bắt đầu giữa màn hình. `nv_ui_init()` và
+`nv_set_rotation()` gọi `ng_set_screen(fb.w, fb.h)` sau khi DRM đổi
+rotation; `nv_touch_map()` ánh xạ raw panel → logical display cho 0/90/180/270.
+Các app giữ trạng thái (SIGSTOP + `after_app`) khi Home/Recents/Control;
+khi resume sau khi xoay, `nv_ui_init()` lấy kích thước mới và vùng biên được
+tính lại.
 
 `nv_poll()` trả về `3` khi có cử chỉ; launcher đọc loại bằng
 `nv_gesture_kind()` và xử lý ở `handle_gesture()`:
@@ -667,7 +683,8 @@ trợ vì cần CamX HAL Android. Chi tiết V4L2, AVI, giới hạn và test:
 - Màu dùng chung token `nova-ui.h` (mục 0): `NV_BG/PANEL/PANEL2/PANEL3/
   BORDER/DIVIDER/TEXT/DIM/FAINT/ACCENT/ACCENT2/ACCENT_SOFT/ON_ACCENT/
   DANGER/WARN/DONE/BLUE`, đổi theo theme lúc chạy.
-- Icon ứng dụng (20 app: phone/messages/camera/…/assistant) là **ảnh bóng
+- Icon ứng dụng (22 icon: 21 app phone/messages/camera/…/assistant + tile `iot`
+  cho nova-iot + tile `ai` cho Nova AI) là **ảnh bóng
   glossy 128×128 full-colour** vẽ trong **VPEPixel**
   (`D:/desktop-webapps/VPEPixel/tools/make_nova_app_icons.py`): nền trong
   suốt, gradient azure/cyan/mint + điểm nhấn ấm, specular trên-trái, bóng
@@ -854,7 +871,8 @@ thoát với mã 0 (mục Settings → **Nova launcher**).
   (`make_nova_icons.py`) vẫn là mask Fluent một màu, nét 2 px, bo góc hình
   học; `nova_icons.h` sinh bằng `python tools/launcher/gen_icons.py`, shell
   truyền tint (`P->ink`, `P->ink2`, ...) nên dùng được trên nền tối/sáng.
-  Icon ứng dụng 128×128 (`make_nova_app_icons.py`) là ảnh glossy full-colour
+  Icon ứng dụng 128×128 (`make_nova_app_icons.py`, 22 tile gồm cả `iot` của
+  nova-iot và `ai` của Nova AI) là ảnh glossy full-colour
   nền trong suốt, sinh header bằng `python tools/launcher/gen_color_icons.py`
   → `icons/nova_app_icons.h`; launcher blit thẳng (`app_color_blit`).
 - **Kênh debug** (chỉ bản không `NOVA_SHELL_HOST`): ghi `/opt/state/debug/cmd`
@@ -1035,9 +1053,20 @@ Assistant, Wi-Fi, Recent`
   trong Settings: `nv_ui_release()` + `execl("/usr/bin/nova-shell")`.
 - Control Center: tile **Wi-Fi** mở màn Wi-Fi thật (thay toast), thêm tile
   **Trợ lý** mở assistant; hàng Wi-Fi trong Settings cũng mở màn Wi-Fi.
+- **Nova AI (2026-12-18):** builtin mới `ai` tên **Nova AI**
+  (`/usr/bin/nova-ai`, tile màu `ai` trong `nova_app_icons.h`); tile
+  **Trợ lý** ở Control Center đổi nhãn **Nova AI** và `A_ASSIST` mở app `ai`
+  (dự phòng `assistant`); `shell_icons.c` thêm alias `ai` → glyph
+  `assistant`. Chi tiết `docs/nova-ai.md`.
 - Icon/tint bổ sung: assistant → `chip`/`0x7A5BD6`, Wi-Fi → `wifi`/
   `0x2A8FA8`, Recent → `recents`/`0x8158C8` (khoá `"wi"` khớp cả "Wi-Fi"
   và "wifi").
+- **Ứng dụng mặc định preload (2026-12-17):** app cài từ ảnh
+  (`/usr/share/qeaf/preload/*.qeapp`, marker `/opt/state/preload/<id>`) được
+  `shell_app_is_system()` (`tools/shell/shell_core.c`) nhận là app hệ thống:
+  menu long-press không có "Gỡ cài đặt", trang Thông tin ứng dụng ghi
+  "Nguồn cài đặt: Hệ thống" và ẩn nút "Gỡ cài đặt"; `qeaf-preload` cài lại
+  nếu app bị xoá. App đầu tiên: **VQEAF Store** (`org.vqeaf.store`).
 
 
 
@@ -1313,6 +1342,97 @@ Assistant, Wi-Fi, Recent`
   theo mức (đổi mức áp dụng ngay cho shell, app nova-ui áp dụng từ lần
   khởi động sau).
 
+### 15.16 Control Center overlay thật & thẻ media động (2026-12-17)
+
+- **Không đóng app khi mở Control Center.** Cử chỉ vuốt xuống từ đỉnh
+  (`NV_GESTURE_NOTIF`) ở mọi app giờ:
+  1. app gọi `nv_save_backdrop()` (`tools/ui-kit/nova-ui.c`; FFI
+     `browser_ui::save_backdrop`) ghi khung hình logic đang hiển thị
+     (kích thước + pixel ARGB) vào `/run/nova_cc_backdrop`;
+  2. ghi `/opt/state/after_app` = `control`, `sync()`, `nv_ui_release()`
+     rồi `raise(SIGSTOP)` — tiến trình, state và media session vẫn sống;
+  3. shell `shell_launch()` thấy `control`: bỏ `shell_anim_close()`, lưu
+     app index vào `shell_cc_handoff_app`; main loop `nova-shell-vq.c`
+     gọi `vq_cc_backdrop_load()`, `shell_rebuild()` ở reveal 0,
+     `redraw()`, `apply_capture()`, rồi `cc_settle(vq_cc_height())` để
+     sheet trượt xuống trên nền khung hình app. Backdrop được làm tối
+     (fill đen 140) và panel đục hơn (`bg_opa=242`, strip status trên
+     đục 242) khi có ảnh app để chữ Control Center không bị lem chữ app.
+  4. Kéo lên/Back để đóng: `cc_anim_step()` đặt `shell_launch_no_anim=1`
+     và `pending_launch = app` (nếu job còn stopped) thay vì trả về
+     `cc_prev_screen`; `shell_launch()` bỏ cả `shell_anim_open()` và
+     `shell_anim_close()`, nhả DRM, gửi `SIGCONT` cho đúng tiến trình app
+     cũ. App tự re-init DRM rồi vẽ tiếp (Files/Music/Gallery/Camera/
+     Calendar/Weather/Browser C/Rust, trình phát Rust, QEAF).
+- **Files → trình phát media:** `play_external()` chờ con bằng
+  `waitpid(..., WUNTRACED)`. Khi player top-swipe và tự SIGSTOP, Files
+  ghi `control` rồi cũng SIGSTOP; lúc Control Center đóng, Files được
+  đánh thức và gửi `SIGCONT` lại cho chính player đó (không giết/khởi
+  động lại), nên quay lại đúng màn hình video/nhạc đang dở.
+- **QEAF runtime:** `handle_events()` theo dõi touch bắt đầu trong dải
+  status (trước đây bị nuốt) và nhận diện kéo xuống ≥240 px; đặt
+  `g_control_handoff`, main loop lưu backdrop, ghi `control`, đóng input
+  fds + nhả DRM + SIGSTOP; khi resume thì `nv_ui_init()`, khôi phục
+  rotation landscape nếu cần, mở lại input và vẽ lại. App QEAF không bị
+  destroy/restart.
+- **Thẻ media động trong Control Center (`screens_system.c`):**
+  - Bỏ hoàn toàn card tĩnh "Không có nội dung đang phát".
+  - `cc_media_load()` đọc `/opt/state/media` (snapshot chuẩn do daemon
+    `nova-media` ghi) và chỉ coi là active khi có `APP`, `ID`, `TITLE`
+    và `STATE=play|pause` (loại file cũ/không có APP). Khi không active
+    thì không dựng card, bố cục dồn lên; khi active hiện tiêu đề,
+    "Nghệ sĩ · Album", dòng "Đang phát"/"Tạm dừng", icon `music`/`video`
+    và icon trạng thái.
+  - `vq_cc_media_poll()` so sánh snapshot mỗi vòng lặp khi Control
+    Center đang mở (không lúc kéo/anim) và rebuild để card tự hiện/ẩn/cập
+    nhật metadata; đóng phiên (app dừng/thoát/kill) → daemon ghi
+    `STATE=none` → card biến mất ngay cả khi đang mở.
+  - Producer: `tools/music/main.c` đọc ID3v2 (TIT2/TPE1/TALB) + fallback
+    tên tệp, mở session `nova-music` qua `nova-media` (fallback ghi
+    `/opt/state/media` có APP/ID nếu daemon vắng) và poll lệnh
+    toggle/play/pause/next/prev; Rust `nova-music-player`/`nova-video`
+    dùng module mới `nova_media::session::MediaSession`; Browser Rust
+    (`app.rs::poll_media`) eval JS tìm `<video>/<audio>` đang phát, lấy
+    `navigator.mediaSession.metadata`/`og:title`/hostname và công bố
+    session `nova-browser`.
+- **Đã test trên máy thật (2026-12-17, build `05eb011e…`):** card ẩn khi
+  chưa phát; phát nhạc trong Music → vuốt xuống: app T (không thoát),
+  sheet trượt trên frame Music, card hiện metadata; đóng sheet bằng vuốt
+  lên: Music tiếp tục phát, cùng PID, `STATE=play`; kill phiên khi CC
+  đang mở: card tự ẩn. Vuốt xuống/đóng trả lại app đúng PID đã test với
+  Files, Gallery, CodeEditor QEAF, Browser Rust và video mở từ Files
+  (trả lại chính player). Tap theme tile/kéo slider hoạt động sau khi mở
+  CC từ app.
+- **Nền phủ màu đục theo môi trường & tối ưu vuốt (2026-12-17):**
+  - `vq_cc_backdrop_load()` không dùng trực tiếp ảnh app bán trong suốt
+    nữa: chia ô 24 px lấy màu trung bình, làm mờ mạnh rồi pha với dải
+    màu theme (`#2A2234→#161226` theme Tối; `#F3EEFB→#DED6EC` theme
+    Sáng) tỉ lệ 22%/18%, phóng bilinear thành buffer **opaque 0xFF**
+    cùng kích thước màn hình. `vq_build_control()` vẽ lớp này làm nền
+    duy nhất (bỏ scrim/top strip thủ công), status bar dùng ink sáng ở
+    theme Tối và ink tối ở theme Sáng (`vq_status_bar(root, ...)`); đổi
+    theme lúc đang mở tự nạp lại nền. Nhờ vậy kể cả lúc kéo dở sheet chỉ
+    thấy nền màu mờ đồng bộ, không lem chữ app.
+  - Cache hiệu năng trong `nova-shell-vq.c`: `cc_frame` lưu khung Control
+    Center mở full dựng một lần offscreen (`cc_cache_build` tắt flush,
+    `vqe_display_set_flush(disp,NULL)`), `shadow` lưu khung đang ghép.
+    `cc_present_reveal()` chỉ copy **các hàng chênh** giữa chiều cao cũ
+    và mới (từ `cc_frame` hoặc nền `vq_cc_base_pixels`) rồi `present()`;
+    khi mở full dùng thẳng `cc_frame`. `cc_set()` (kéo dở/đóng), mọi
+    frame `cc_anim_step()` và `cc_build_and_show()` đều đi đường nhanh;
+    VQE chỉ rebuild một lần khi mở/đổi nội dung (`cc_cache_capture()`
+    sau `redraw()`). Kéo slider dùng `vq_cc_slider_fast_update()` trong
+    `screens_system.c`: khôi phục dải card sạch (nền pha panel + card
+    trắng 20) và vẽ track/fill/knob bằng SDF anti-alias trực tiếp vào
+    `cc_frame`, không gọi VQE redraw.
+  - Đo trên máy: `redraw()` Control Center đầy đủ ~66,7 ms/frame
+    (`debug perf`), nên trước đây ~15 fps; đường cache chỉ còn copy vài
+    hàng thay đổi + present (bị giới hạn bởi vblank, mục tiêu 60 fps)
+    và slider cập nhật <1 ms phần vẽ. Kiểm chứng build `4d6a0717…`: kéo
+    dở sheet thấy nền mờ không chữ, kéo slider cập nhật đúng và không
+    lệch màu, đóng trả lại Files cùng PID; theme Tối/Sáng đều đúng màu
+    nền/status ink.
+
 ### 15.14 Sửa Control Center: overlay, cử chỉ fullscreen, phần cứng (2026-12-16)
 
 - Control Center được đặt trong viewport clip dưới status bar
@@ -1363,12 +1483,533 @@ Assistant, Wi-Fi, Recent`
   ghi/đọc kho chung qua `vui_clip_*`/`browser_ui::clip_*`; field password/
   number không mở clipboard. Browser C có menu nhấn giữ copy link/text/ảnh/URL
   và dán URL.
-- **QEAF ABI v8**: `qeaf-run` vẽ bàn phím OS overlay cục bộ (`qeaf_host.c`)
+- **QEAF ABI v8/v9**: `qeaf-run` vẽ bàn phím OS overlay cục bộ (`qeaf_host.c`)
   dùng chung `nova-kb` + clipboard, phục vụ `qeaf_ime_request/poll/cancel`,
-  `qeaf_clip_*`, `qeaf_font_scale_percent`; CodeEditor ABI v8 bỏ bàn phím tự
+  `qeaf_clip_*`, `qeaf_font_scale_percent`; ABI v9 bổ sung socket IPv4 TCP/UDP
+  do host mở (`net.internet`, bảng `qeaf_app_api_v9`). CodeEditor ABI v8 bỏ bàn phím tự
   vẽ, dùng toolbar soạn thảo riêng + OS keyboard + clipboard + font scale,
   nhấn giữ có highlight/2 handle/menu `CUT COPY PASTE ALL`.
+- **Tệp / cài đặt `.qeapp` (Android-style)**: `qeaf-install` gọi
+  `/usr/bin/qeaf-verify` trước khi giải nén (ZIP an toàn, HMAC-SHA256 +
+  Ed25519 `PUBLISHER.SIG`, manifest/id/version/icon/arch/ABI/module); gói sai
+  kiến trúc (vd. x86_64) bị từ chối `ARCH_UNSUPPORTED` thay vì cài xong mới
+  lỗi; cập nhật phải cùng publisher fingerprint và không hạ version. Không
+  giới hạn kích thước gói/số entry, staging `/opt/state` (ext4) rồi rename
+  sang `/opt/apps/<id>`, giữ `data/`, lưu metadata ẩn `.qeaf-install`; Files
+  hiện màn hình xác minh/cài đặt, **màn hình lỗi** (mã lỗi + thông báo + nút
+  Đóng/Thử lại) và màn hình thành công; Browser cài bất đồng bộ với màn hình
+  tiến trình/lỗi riêng. Files vẫn lấy icon cho gói `.qeapp`/`.vqea` lớn
+  >32 MiB; thông tin NovaFiles hiển thị QEAF ABI v9.
 - **Cỡ chữ hệ thống** (`/opt/state/font_scale`, 85–150%): `nv_text/nv_textw`
   và `shell_font` nhân cỡ; QEAF app nhân theo `qeaf_font_scale_percent()`
   (CodeEditor tự scale cả grid code và gutter; host preview không có bàn phím
   hệ thống thì IME request trả -1 và app degrade, không vẽ phím giả).
+
+### 15.17 Chuẩn hóa cử chỉ đa hướng, xoay màn hình & giữ trạng thái app/game (2026-12-17)
+
+**Chẩn đoán các khoảng trống đã sửa**
+
+1. NovaGesture đo thời gian giữ từ lúc vượt ngưỡng nên vuốt chậm liên tục
+   vẫn thành Recent Apps; nay đo từ lần di chuyển cuối (slop 3dp) và
+   `ng_peek()` báo live 350 ms. Cạnh giữ lâu trước đây thành App Switch;
+   theo luật hai cạnh luôn Back.
+2. `nova-ui.c` và `qeaf-run.c` dùng hằng pixel cứng (170/90/150/240/260/220)
+   không theo kích thước xoay. Nay mọi vùng lấy từ `ng_edge_width()`,
+   `ng_top_height()`, `ng_bottom_height()`, `ng_commit_distance()`,
+   `ng_hold_ms()`; `nv_ui_init()`/`nv_set_rotation()` gọi `ng_set_screen()`
+   và reset state khi đổi SW/SH.
+3. QEAF đọc evdev riêng, không link NovaGesture, không có Recent Apps, Home
+   làm thoát app (`g_exit=1`), chỉ chặn dải status và chuyển cảm ứng cạnh
+   cho game. Nay QEAF link `nova-gesture.c`, scale trục theo `EVIOCGABS`,
+   map `nv_touch_map`, xử lý top/bottom/side theo luật, suspend giữ nguyên
+   handle khi Control/Home/Recents, replay chạm vùng biên không thành cử chỉ.
+4. Các app C (Files/Gallery/Camera/Calendar/Weather/Music) và trình phát
+   Rust thoát/terminal khi Home/Recents nên không giữ trạng thái; nay
+   suspend `home`/`recents`/`control` và resume cùng PID. Files truyền đích
+   `after_app` của trình phát con và `SIGCONT` đúng tiến trình con.
+5. Shell VQE: (a) `vq_build_control()` không reload backdrop khi xoay →
+   đã kiểm tra kích thước ảnh; (b) Control Center edge Back đứng sau kiểm
+   tra slider và chỉ xử lý DRAG → chuyển lên ưu tiên trước, xử lý cả DROP
+   origin→release; (c) Home top-swipe bị mất nếu DRAG bị gộp/còn ít mẫu →
+   quyết định mở theo vị trí nhấc tay thực tế + fallback DROP; (d) danh
+   sách Apps/Settings có fallback cuộn khi chỉ có DROP.
+
+**Kịch bản test (đã chạy trên máy thật; phạm vi ghi chú bên dưới)**
+
+Phạm vi đã chạy thực tế: Files đầy đủ ở portrait và landscape (Back hai
+cạnh, Home, Recents giữ 350 ms + resume đúng PID, top-swipe CC, Back cạnh
+đóng CC ở landscape, resume Files); QEAF CodeEditor ở portrait (top-swipe
+CC + đóng CC resume cùng PID, Home, Recents, Back key); Home top-swipe mở
+CC ở landscape; đổi trang ngang ở Recents portrait; cuộn dọc trong Files
+portrait. Các luật xoay/2340×1080 còn lại được phủ bởi 35 check
+`test_gesture.c` và phép đo cảm ứng thật trên shell/Files landscape.
+
+| # | Thao tác | Kỳ vọng |
+|---|---|---|
+| 1 | Trong Files mở từ Home: vuốt cạnh trái → phải | Back đóng Files về Home; không nhầm Home/Recents |
+| 2 | Mở lại Files: vuốt cạnh phải → trái | Back; giữ lâu trên cạnh vẫn Back |
+| 3 | Vuốt đáy lên nhanh | Home; app dừng (`T`) vẫn sống; mở lại đúng PID/trạng thái |
+| 4 | Vuốt đáy lên rồi giữ yên ≥350 ms (kể cả vuốt chậm liên tục rồi nhấc) | Recents; app `T`; chọn thẻ resume đúng PID; vuốt chậm không giữ → Home |
+| 5 | Top-swipe xuống khi Files (portrait + landscape) hoặc QEAF CodeEditor (portrait) đang mở | Control Center overlay hiện, app/game `T` không bị đóng; backdrop đục |
+| 6 | Trong Control Center: vuốt cạnh trái/phải (portrait + landscape), hoặc vuốt lên | Đóng sheet, resume app/game cùng PID; slider vẫn kéo được |
+| 7 | Ở Home/Recents vuốt ngang giữa (không ở vùng cạnh) | Đổi trang Home/Recents; không kích hoạt Back |
+| 8 | Trong Files/QEAF vuốt dọc giữa | Cuộn nội dung/app xử lý; không về Home/log Recents |
+| 9 | Xoay qua Control Center/`shell_rotate` rồi test lại 1–8 | Vùng biên đổi trục đúng SW/SH mới; `rot` cập nhật; app resume kích thước mới |
+| 10 | Chạm/ngắn trong vùng cạnh ở QEAF | Không thành Back/Home; replay xuống app/game (kiểm bằng unit + logic QEAF; Back QEAF trên máy không làm thoát app) |
+
+### 15.19 Ứng dụng Tệp: long-press copy/paste tệp & thư mục qua clipboard (2026-12-17)
+
+- **Nhấn giữ trên nền trống** trong danh sách `TAB_FILES`/`TAB_DL` (kể cả
+  thư mục rỗng như `/opt/wallpaper`) mở menu nền gồm `Dán <tên trong
+  clipboard>` (khi clipboard hệ thống có entry FILE/IMAGE), `Thư mục mới`,
+  `Hiện/Ẩn tệp ẩn`. Nhấn giữ trên một hàng vẫn mở menu đầy đủ của mục đó
+  (trong đó `Dán` cũng dán trực tiếp vào thư mục đang mở).
+- **Dán trực tiếp**: `CTX_PASTE` gọi `paste_clipboard_to(cwd)` thay vì mở
+  màn hình chọn thư mục đích; `Move` vẫn dùng picker. Clipboard dùng chung
+  `nova-clipboard` nên copy ở `/opt/storage/...`, `/opt/state`, ... rồi sang
+  `/opt/wallpaper` hoặc bất kỳ thư mục nào Files duyệt đều hoạt động; ảnh,
+  tệp thường và thư mục đều hỗ trợ.
+- **An toàn dữ liệu**: `copy_path()` xử lý symlink, giữ mode file/thư mục,
+  kiểm tra lỗi ghi; `path_inside()` chặn dán thư mục vào chính nó/con của nó;
+  `unique_dest_path()` tự đổi tên `tên (1).ext` khi trùng tên (không ghi đè).
+- **Kiểm thử:** cross-compile aarch64; trên máy thật clipboard chứa ảnh từ
+  `/opt/storage/Wallpaper`, file `/opt/wallpaper/27d09c6abc3438dc32e152d19d9a3dc4.jpg`
+  xuất hiện và `sha256sum` khớp nguồn; menu ngữ cảnh hiển thị `Dán ...` từ
+  clipboard. Build/flash: boot `ade5c8ed...`, recovery `9270b809...`,
+  `nova-files` `bd2de5e9...`.
+
+**Bản build cuối đã flash (`VERIFIED`)**: boot `ade5c8ed58d01ba2b52f11762d77d05a2b0d9b5564f646d1e2bde5ee18592816`,
+recovery `9270b809a7c510f26d424675d8fa82a60258902d4aa04db8c9a63c69b2149aef`,
+`/usr/bin/nova-shell` `9d9d433488d786c223ff99ee738da2bf94878b33a6370ebbc3bbea59a32fd206`,
+`/usr/bin/qeaf-run` `990dab1e30257e2953ee0dfe74cde70492ed881abbd3d30f0b779eb2f9439e81`,
+`/usr/bin/nova-files` `bd2de5e96f73e1ecde3313c29c2b80f543a7dc6421332a085a3461158b95909f`.
+Thiết bị sau test đã khôi phục sạch: `rotation=0`, `screentimeout=60`,
+`brightness=3679`, `font_scale=100`, `theme=dark`, `deepsleep=0`, không còn
+tiến trình test/backdrop/media tạm.
+
+### 15.18 Hoạt ảnh mở app/game theo mô hình Homo-OS (2026-12-17)
+
+Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
+(`app_transition_step`, `app_transition_path`) và
+`homo\platform\linux\fb_transition.c`:
+
+- **Mở:** thẻ trắng bo góc mọc từ đúng rect icon được chạm (node VQE
+  `vq_app_tap()` → `shell_anim_origin()`), phủ toàn màn hình trong
+  **320 ms**, ease-out cubic `1024 - (1024-t)^3/1024^2`. Bán kính góc giữ
+  `icon*22%` đến khi còn ~15% tiến độ (eased) rồi vuông dần về 0 khi chạm
+  mép màn hình, giống `edge_distance * APP_CORNER_RADIUS / 160`.
+- **Đóng:** thẻ thu từ toàn màn hình về đúng icon trong **250 ms**, bán kính
+  góc tăng sớm (đảo chiều), frame cuối trả ảnh nền Home (không vẽ thêm icon
+  trắng), tương tự nhánh `reveal_target` của Homo-OS. Nền Home được chụp
+  một lần lúc mở (`tsnap`).
+- **Vẽ góc bo:** `fill_card()` trong `tools/shell-vq/nova-shell-vq.c` dùng
+  coverage ngang + blend trắng với nền XRGB (anti-alias), không còn bậc
+  thang như bản cũ. Kích thước icon lấy từ node: Home/Apps pad 8dp + nhãn,
+  thư mục 56dp pad 4dp/side, dock 60dp; fallback icon 60dp quanh điểm chạm
+  cho Recents/widget.
+- **Kiểm tra:** build cross + hot-swap shell trên máy thật; tap icon Files
+  mở app với animation (process lên bình thường), kill app chạy animation
+  đóng về Home, không crash. Các luồng Control Center/Home/Recents/gesture
+  giữ nguyên.
+
+
+### 15.20 Ứng dụng Hình nền & hình nền động (2026-12-17)
+
+- Built-in `wallpaper` ("Wallpaper") trong `BUILTINS[]` mở
+  `/usr/bin/nova-wallpaper`; icon dùng glyph `wallpaper` (0xE1BC) qua
+  `shell_icons.c` khi chưa có tile màu.
+- `nova-wallpaper` quét `/opt/storage` (tối đa 3 cấp), `/opt/Pictures`,
+  `/opt/Movies`, `/opt/wallpaper`, `/opt/wallpapers`, `/opt/state/DCIM`,
+  `/opt/Download`, `/opt/Downloads`; hiển thị thumbnail ảnh, chi tiết với
+  preview cover-crop và 4 lựa chọn: Hình nền, Hình nền động, Hình nền màn
+  hình chờ, Hình nền động màn hình chờ. Cài ảnh tĩnh ghi đè tệp tĩnh và xoá
+  gói động cùng slot; ảnh động dùng Ken Burns 540×1170/8 fps/48 khung; video
+  dùng `/usr/bin/nova-livewall` (`pack` hoặc `still 1080×2340`) rồi
+  `rename()` nguyên tử. Chi tiết định dạng NVLP và kiến trúc xem
+  [`wallpaper.md`](wallpaper.md).
+- Shell: `shell_wallpaper()` có 2 slot (0 Home, 1 Lock), ưu tiên gói động
+  `/opt/state/[lock_]wallpaper_live.pack` (mmap RGB565 → ARGB double buffer)
+  rồi ảnh tĩnh `/opt/state/[lock_]wallpaper.jpg`; lock fallback về home.
+  `stb_image` bỏ giới hạn JPEG-only để nhận PNG/BMP/GIF. Cache fit/cover/
+  home-bg/dim đều theo `shell_wallpaper_generation()`; vòng lặp chính tick
+  `shell_livewall_tick()` ở Home/Lock, `nv_wait` 40 ms khi có animation.
+  `shell_launch()` gọi `shell_wallpaper_reload()` sau khi app trả quyền về.
+- Đã test máy thật: UI list/detail/busy/done với ảnh và video, cả 4 chế độ
+  cài đặt, frame Home/Lock động thay đổi theo thời gian, frame tĩnh giống
+  nhau, Back gesture và Home suspend/resume giữ nguyên trạng thái/PID; xem
+  bằng chứng trong `CHANGELOG/2026-12-17.md`.
+
+
+### 15.21 Kéo thả biểu tượng Home Screen, Jiggle Mode, edge scroll & lưu layout (2026-12-18)
+
+- **Mô hình layout:** `tools/shell-vq/screens_home.c` lưu vị trí tường minh
+  `(page,row,col)` cho từng app chưa vào thư mục và tile thư mục trong
+  `/opt/state/home_layout` (dòng `page row col <app-id | @folder:name>`), fallback
+  tuần tự cho item mới; vẫn ghi `/opt/state/home_order` theo thứ tự trang để
+  tương thích. `home_bg_image()` ghép plate theo layout và cache theo
+  `home_layout_gen`; `home_grid()`/`vq_home_pages()` lấy số trang từ model.
+- **Jiggle/Edit mode:** nhấn giữ icon rồi kéo bật `home_edit_mode` (icon rung
+  ±`SDP(1)` nhịp 90 ms, nút **Xong** góc trên phải); chạm Xong/vùng trống hoặc
+  cử chỉ Back thoát; chạm icon bị nuốt khi đang sửa; rời Home tự thoát. Menu
+  ngữ cảnh có “Sửa trang” (menu trống) và “Sắp xếp màn hình” (menu icon/thư mục)
+  để vào edit mode. `home_locklayout` vẫn chặn kéo.
+- **Lift/Drag shadow:** icon kéo phóng to 118%, 3 lớp bóng đen mờ, vẽ trên cùng
+  (kẹp trong màn hình); ô đích có khung preview accent; khi gộp thư mục có chip
+  “Gộp vào thư mục”.
+- **Edge scroll:** vùng biên 28 dp (kẹp 16–40 dp), giữ 450 ms để chuyển trang
+  trái/phải; mép phải ở trang cuối tạo thêm trang trống (tối đa 16 trang); có
+  thanh chỉ báo accent ở mép. `vq_home_anim_tick()` chạy mỗi vòng main loop
+  (40 ms khi sửa/kéo) nên dwell hoạt động cả khi ngón tay đứng yên.
+- **Reflow/slot preview:** cùng trang dồn chuỗi icon giữa ô nguồn và ô đích
+  (chèn kiểu shift), ô đích trống đặt trực tiếp; khác trang đẩy icon ô đích về
+  ô nguồn cũ; thả ngoài lưới khôi phục snapshot. Thả hợp lệ ghi vị trí mới,
+  tính lại số trang, lưu layout và invalidate cache.
+- **Thư mục:** giữ 1000 ms trên icon app khác → tạo thư mục (`vq_folder_create`,
+  đã sửa kiểm tra trùng tên theo `FOLDER_DIR/<name>.list`); thả lên tile thư mục
+  → thêm app vào thư mục (`vq_folder_add`); `vq_home_layout_folder_renamed()`
+  cập nhật khóa `@folder:` khi đổi tên.
+- **Debug/test:** shell debug có `drag x y`, `drop x y`; đã test thật reorder,
+  jiggle, edge scroll trái/phải, tạo trang mới, cross-page occupied, gộp thư
+  mục, lưu layout qua restart và vtouch chạm thật — xem
+  `CHANGELOG/2026-12-18.md` mục 00:43.
+
+### 15.22 Tối ưu phát video local: FPS, chuyển YUV đa luồng, nhịp khung hình & vqeafengine-plyr (2026-12-18)
+
+- **Đo baseline** (video 1280×720 30 fps 40,9 s H.264+AAC, fit 1080×608):
+  chỉ **3,6 fps**, convert YUV→RGB **233 ms/frame** (float bilinear lặp lại
+  clamp/format + zero-fill mỗi frame), vẽ ~196 ms/frame, `draw()` chạy mỗi
+  vòng lặp kể cả không có frame mới, aplay underrun ~250 ms lặp lại; decode
+  FFmpeg auto 8 thread tranh CPU với UI/scaler trên máy 6 CPU khả dụng.
+- **`nova-media::convert`** (`tools/media-rs/crates/nova-media/src/convert.rs`):
+  fast path fixed-point LUT 256-entry cho YUV420P/YUVJ420P/NV12/NV21
+  (rotation 0), bilinear luma + chroma nearest khi fit/downscale (bilinear khi
+  zoom >1.25×), x-map luma/chroma theo view; output Vec dùng lại không zero-fill;
+  frame lớn chia hàng động 8 hàng cho 4 worker (`available_parallelism().saturating_sub(2)`).
+  Fallback float bilinear giữ cho packed/10-bit/rotation 90/180/270.
+- **`vui_blit`** (`tools/browser-rs/native/vui.c`): fast path copy thẳng
+  framebuffer khi `sw==w && sh==h` (RGB888→XRGB/RGB565), không qua phép chia
+  toạ độ nguồn từng pixel của `nv_blit_rgb`.
+- **Nhịp phát** (`crates/nova-video/src/main.rs`): kênh video bounded 6 slot
+  FIFO theo epoch (`poll_frame()` không xả bỏ frame tương lai); UI queue cục bộ
+  6 frame, chọn frame mới nhất đã đến hạn theo đồng hồ wallclock neo tại pts
+  frame đầu/cuối mỗi pause/resume/seek/đổi tốc độ, lead 15 ms, drop frame trễ;
+  `nv_wait` tới deadline frame kế tiếp (tối đa 16 ms). RGB cache + `video_dirty`
+  chỉ convert khi frame/zoom/pan đổi; chỉ `draw` khi có frame mới hoặc chrome/
+  timer đổi; khi chrome ẩn & rect video không đổi chỉ blit đè vùng video
+  (`need_clear` xoá màn hình khi chrome ẩn lần đầu hoặc rect đổi); black fill
+  dùng `memset` vector hoá trong `nova-ui.c`. Thanh tua cập nhật 100 ms khi
+  hiện, auto-hide 3 s.
+- **Decoder/audio** (`crates/nova-media/src/player.rs`, `video.rs`):
+  `thread_count=3` mặc định (`NOVA_VIDEO_THREADS=1..4` để debug, audio=1);
+  kênh audio speed sửa đúng: aplay giữ rate native, swresample
+  `out_rate = native×100/speed` (trước đây đổi cả aplay rate nên tốc độ audio
+  thực tế luôn 1×); decode thread giữ frame khi kênh đầy nhưng vẫn poll
+  seek/stop; pause dừng decode, seek khi pause decode tới frame đích và không
+  đẩy audio vào aplay đang dừng; seek lọc preroll trước target
+  (`discard_before = target − 25 ms`) cho cả video/audio; hết video giữ decoder
+  sống chờ replay/seek.
+- **Thư viện `vqeafengine-plyr-0.1.0.vqe`** (`D:\desktop-webapps\VQEAFEngine\dist\vqe`):
+  gói `org.vqeafengine.plyr` sha256 `6222f1c4…` là model/state machine
+  (port Plyrio) — media types, 12 controls bitmask, subtitles/quality,
+  transport, speed, controls visibility, event queue, `format_time`; **không**
+  decode/render video. Vendor nguyên văn `src/plyr.rs` (sha256 `345f4cb6…`)
+  vào `crates/nova-video/src/plyr.rs`, dùng `Player::new/initialize/ready/
+  play/pause/seek_to/set_duration/set_speed_milli/update_position/ended/fail/
+  set_controls_visible/next_event` đồng bộ với decoder; decode/render vẫn là
+  FFmpeg + nova-ui native.
+- **Đo sau tối ưu**: headless decode+convert toàn bộ 1227 frame
+  (`examples/pipeline_bench`): decoder 1/2/3/4 thread → decode
+  15,27/4,78/2,01/1,86 ms, convert 6,54/7,10/7,64/8,05 ms, combined
+  22,95/13,05/**10,84**/11,11 ms (43,6/76,6/**92,2**/90,0 fps tiềm năng) → chọn
+  mặc định 3 thread. UI thật: 5,06 s → **fps_1s=29.99, fps_avg=29.43,
+  presented=149, drops=0, conv_avg=8.79 ms, draw_avg=25.53 ms**, không còn
+  underrun aplay. Tương tác: pause `state=2` đứng vị trí; resume
+  `fps_1s=29.99`, drops=0; seek khi pause đổi pos 20776 ms rồi resume phát tiếp
+  29.99 fps; seek gần cuối → `state=0`, `pos_ms=40900`; replay → `state=1`,
+  `pos_ms≈800`; nút tốc độ → aplay log `Rate 44100 Hz` (rate native).
+  Còn hạn chế: preview tức thời khi seek lúc pause chưa xác nhận (phụ thuộc
+  GOP), tốc độ >1× kèm chrome hiện có thể bỏ frame, rotation 90/270 dùng
+  fallback float.
+
+### 15.23 Thư viện thành phần UI hệ điều hành `.vqe` (status bar, keyboard, clipboard, gesture, ui) (2026-12-18)
+
+- Tách các thành phần dùng chung khỏi từng binary: `tools/ui-kit/` là nguồn chuẩn,
+  `tools/vqe-os/vqe_os.py` đóng gói thành `.vqe` (`org.novalinux.clipboard`,
+  `gesture`, `ui`, `statusbar`, `keyboard` + bundle `org.novalinux.osui`) với
+  static archive arm64, header, source, docs, manifest/checksums VQE format 1.
+  `nova-status.h` tách riêng khỏi `nova-ui.h`; mỗi component có macro version.
+- `build/make_rootfs.sh` pack → resolve (`/root/build/vqe-osui`) → cài
+  `/usr/share/vqe/*.vqe` + `installed.json`; mọi app C, shell, `qeaf-run`,
+  browser/music/video Rust link từ cùng bộ archive đã resolve (browser-ui gộp
+  object các package vào `libvui.a` khi có `NOVA_VQE_UI_ROOT`; `qeaf-run` link
+  cùng archive khi build trong rootfs). Nhờ đó status bar/keyboard/clipboard
+  của app hệ thống và app cài ngoài `.qeapp` (qua runtime ABI v8 + host vẽ
+  status bar) luôn đồng bộ theo một phiên bản OS.
+- Đồng bộ VQEAFEngine: `libs/novalinux-osui/vqe/` giữ bản sao `.vqe` cùng hash;
+  `sdk/tools/vqe.py pack` đưa vào `dist/vqe/` + bundle chính (32 gói, 30
+  payload); simulator Windows sync `nova-ui.h`, `nova-status.h`, `nova-kb.c`,
+  `nova-clipboard.h`, `nova-gesture.h` và stub helper pin; 16/16 test package
+  qua. Chi tiết: [`os-libraries.md`](os-libraries.md).
+
+### 15.24 Cơ chế âm lượng trung tâm 4 luồng (Audio/Volume State) (2026-12-18)
+
+- Thêm component `tools/ui-kit/nova-volume.c/.h` (package `.vqe`
+  `org.novalinux.volume`, archive `libnova-volume.a`), quản lý một trạng thái
+  chung `/opt/state/volume_state` gồm 4 luồng `media`, `ring` (chuông/thông
+  báo), `alarm`, `call`; mỗi mức kẹp `0..100`, có `selected`, `muted`, `dnd`,
+  `mute_prev[]`/`dnd_prev_ring` và bộ đếm sự kiện `seq`. Ghi/đọc tuần tự bằng
+  `/opt/state/volume.lock` + rename nguyên tử; mirror các tệp legacy
+  `/opt/state/volume*`, `/opt/state/volume_muted`, `/opt/state/dnd` và import
+  thay đổi legacy mới hơn (tương thích binary cũ đang chạy).
+- **Routing**: `nv_vol_route_stream()` ưu tiên `call_active` → marker báo thức
+  → chuông → media → mặc định `Chuông/Thông báo`; marker hoạt động là
+  `/opt/state/volume_active_<stream>.<pid>` (tự dọn pid chết). HUD mở rộng và
+  Control Center ghi đè luồng đang chọn (`selected`); app gọi
+  `nv_volume_set_active(stream, on)`.
+- **Phím cứng/headset**: `nv_poll()` bắt `KEY_VOLUMEUP/DOWN` (114/115) trong
+  mọi app dùng `nova-ui`; `qeaf-run` cũng xử lý trực tiếp hai mã này cho
+  `.qeapp`/game. Nhấn từng nấc ±10, giữ lặp sau 400 ms mỗi 80 ms, áp mixer khi
+  nhả phím; `nv_volume_tick()` phát hiện `seq` đổi từ tiến trình khác.
+- **HUD**: dùng font icon Google Material Icons (`MaterialIcons.ttf`):
+  popup thu gọn là thanh trượt dọc nổi với badge tròn icon luồng (music_note/
+  notifications/alarm/phone_in_talk), track + thumb, phần trăm trực tiếp, icon
+  `tune` mở rộng và nút tròn `volume_off`; dialog mở rộng có header `graphic_eq`
+  + tên luồng/%, 4 thanh Nhạc/Chuông/Báo thức/Gọi với badge icon Material và
+  nút `volume_off` (Im lặng: tắt media+ring+call, giữ alarm, lưu/khôi phục
+  `prev`) + `do_not_disturb_on` (Không làm phiền: lưu/khôi phục ring); kéo
+  thanh ghi trạng thái ngay, áp mixer khi thả.
+- **Control Center**: slider dùng trạng thái trung tâm cho luồng `selected`;
+  thêm 4 chip chọn luồng (Nhạc/Chuông/Báo thức/Gọi, action
+  `A_VOL_MEDIA..A_VOL_CALL`). Khi CC mở, phím cứng điều khiển luồng đang chọn
+  (`nv_volume_set_override`); slider CC tự là indicator nên không bật HUD rời;
+  khi đóng CC, phím cứng trở lại routing tự động. `shell_core.c`/`shell-vq`
+  bỏ hẳn bộ đếm/tiến trình `shell_volume` riêng và async applier trùng lặp.
+- **Mixer/thiết bị ra**: `/usr/bin/volume-set <stream> <level>` áp
+  `SoftMaster` (PCM default dmix, loa/tai nghe có dây) + `HPHL/HPHR Volume`
+  (PA 0..24) cho media/ring/alarm, `Voice Rx Gain`/`Voip Rx Gain` cho call; gọi
+  không tham số vẫn restore media lúc boot/`audio-route`.
+- **Ứng dụng**: `browser-ui` bổ sung FFI `volume_stream_level`,
+  `volume_set_stream(_ex)`, `volume_set_active`, `volume_selected_stream`...
+  Music player dùng slider OS cho luồng Media (bỏ gain riêng trong player),
+  Video/Music/Browser publish marker khi phát, `qeaf-run` giữ marker Media và
+  vẽ HUD qua `nv_present`; mọi app gọi tick HUD để hold-repeat/auto-hide hoạt
+  động. Chi tiết & API: [`audio-volume.md`](audio-volume.md).
+
+### 15.25 Thư viện `.vqe` điều khiển riêng chuông/báo thức (`org.novalinux.alert`) (2026-12-18)
+
+- Thêm `tools/ui-kit/nova-alert.h/.c` (package `novalinux-alert-0.1.0.vqe`,
+  `org.novalinux.alert`, phụ thuộc `org.novalinux.volume`): phát tone dựng sẵn
+  (`chime`, `notify`, `alarm`, `urgent`, sinh WAV 44.1 kHz 16-bit stereo vào
+  `/tmp` rồi cache) hoặc file `.wav` (aplay) / `.mp3` (mpg123) qua PCM riêng
+  `ring` / `alarm`; API `nv_alert_play`, `nv_alert_play_tone`, `nv_alert_stop`,
+  `nv_alert_stop_all`, `nv_alert_tick`, `nv_alert_active_mask`,
+  `nv_alert_is_playing`, `nv_alert_set_volume/get_volume`, `nv_alert_set_sound/get_sound`.
+- `/etc/asound.conf` thêm PCM softvol `ring` (`RingMaster`) và `alarm`
+  (`AlarmMaster`) trên cùng `dmixa`; `volume-set` đổi `media/ring/alarm` sang
+  3 control riêng và giữ `HPHL/HPHR Volume` cố định 16; `nv_vol_apply_all()`
+  áp từng luồng độc lập (call chỉ khi `call_active`), thêm
+  `nv_vol_set_stream_volume()` giữ `selected` và tôn trọng mute/DND.
+- `org.novalinux.ui`/app C/QEAF link thêm `libnova-alert.a`; `org.novalinux.osui`
+  bundle còn 7 component; VQEAFEngine sync 8 gói, simulator thêm `nova-alert.h`,
+  test lên 34 gói/32 payload/32 resolve. Chi tiết: [`audio-alert.md`](audio-alert.md).
+
+### 15.26 Control Center: tab luồng âm lượng dùng Material Icons & sửa bố cục tính năng kéo thả đa trang (2026-12-18)
+
+- **Tab menu âm lượng** (Nhạc/Chuông/Báo thức/Gọi) trong Control Center dùng
+  cùng bộ glyph Google Material Icons với HUD thông báo âm lượng: `music`
+  (music_note `E405`), `notifications` (`E7F4`), `alarm` (`E855`), `call`
+  (phone_in_talk `E61D`) kèm nhãn. Portrait đặt 4 tab dưới thanh trượt âm
+  lượng; landscape đặt 4 tab gọn ở header (bên phải ngày, trước gear/nút
+  Xong) nên khi xoay màn hình không bị tràn hay cắt chữ; tab đang chọn tô
+  accent giống HUD/CC.
+- **Bố cục tính năng có thể sửa** (`screens_system.c`): 10 tính năng hiện có
+  (Wi-Fi, Bluetooth, Đèn pin, Giao diện, Xoay, Khóa, Trợ lý, Gần đây, Cài đặt,
+  Nguồn) chuyển thành lưới icon kiểu ứng dụng **4 cột × 3 hàng**, nhiều trang
+  (tối đa 8 trang; mặc định 1 trang, 2 ô cuối trống). Mỗi tile có plate bo
+  góc + icon Material + nhãn + dòng trạng thái (Đang bật/Tắt/Tối/Sáng/độ xoay°),
+  tile bật (Wi-Fi, Bluetooth, Đèn pin, Giao diện) tô accent; hit-test theo ô.
+- **Chỉnh sửa kiểu Home Screen**: nhấn giữ một tile để vào **Jiggle/Edit Mode**
+  (rung, tile rung nhẹ, pill **Xong** ở góc phải thay gear). Trong edit mode:
+  kéo tile để sắp xếp — cùng trang thì dồn/chèn ô như Home, khác trang thì
+  hoán đổi vị trí; kéo tile tới mép trái/phải màn hình giữ **450 ms** để lật
+  trang hoặc tạo trang mới ở mép phải; vuốt ngang trên lưới để chuyển trang
+  (cả khi không edit, nếu nhiều trang); có thể kéo tile ngay trong edit mode
+  không cần giữ lâu lần nữa. Chạm **Xong** hoặc vùng ngoài lưới để thoát edit;
+  rời Control Center tự thoát edit và hủy drag. Trong edit mode tap vào tile
+  hoặc thanh trượt không kích hoạt action.
+- **Lưu bố cục bền**: `/opt/state/cc_layout` dạng `page row col key` (cùng quy
+  ước Home), ghi nguyên tử `.tmp` + `fsync` + `rename`; lần khởi động sau đọc
+  lại, khóa lạc/ô trùng/khóa lạ ngoài phạm vi bị bỏ qua và tính năng thiếu được
+  tự xếp vào ô trống đầu tiên; thiếu/hỏng file dùng bố cục mặc định. Biến môi
+  trường `NOVA_CC_LAYOUT` cho phép đổi đường dẫn khi test.
+- **Input**: `org.novalinux.ui` thêm `nv_capture_long_press(int on)` — khi bật,
+  `nv_poll()` phát `NV_EV_LONG` cho ngón tay giữ yên trong vùng capture
+  (Control Center bật, các màn khác tắt), sau đó stream `NV_EV_DRAG` và trả
+  `NV_EV_DROP` khi nhả (kể cả nhả không di chuyển); `finish_touch()` phân biệt
+  long-press với tap thường. `nova-shell-vq.c` xử lý long-press tile, drag/drop,
+  chặn tap khi edit, gọi `vq_cc_anim_tick()` mỗi vòng 20 ms cho jiggle và edge
+  dwell; debug `state` ghi thêm `cc grid=x,y,w,h cell=cw,ch page=… pages=… edit=…`.
+- **Kiểm thử**: host preview `bash tools/shell/preview.sh` + `SHELL_SCREEN=control`
+  (`SHELL_CC_EDIT=1`, `NOVA_HOST_LAND=1`) render đúng portrait/landscape/edit;
+  smoke test host `SHELL_CC_TEST=1` kiểm tra long-press → kéo cùng trang →
+  giữ mép phải tạo trang 2 → drop và ghi file layout →
+  `CC_HOST_TEST_PASS fails=0`; VQEAFEngine `test_vqe_packages.py` **17/17**
+  qua; `build/make_rootfs.sh` rc=0. Máy đang có phiên ứng dụng nên shell mới
+  được hot-swap atomically; kiểm tra tương tác trực tiếp trên thiết bị sẽ có
+  sau khi khởi động lại shell/reboot hoặc flash ảnh mới.
+
+### 15.27 Ghim ứng dụng vào Dock / kéo thả icon xuống Dock (2026-12-18)
+
+- **Mô hình Dock:** 4 khe cố định (`dock_idx[4]`, `HOME_DOCK_SLOTS`), mỗi app
+  thuộc Dock được lưu theo `dock_index` thay vì `(page,row,col)`. App đang ở
+  Dock không còn nằm trùng trên lưới Home (`home_items_build()` bỏ qua app có
+  `home_dock_slot_of(i) >= 0`); kéo ra khỏi Dock app trở lại lưới theo ô thả.
+- **Kéo từ lưới vào Dock:** nhấn giữ icon trên lưới rồi kéo xuống vùng Dock
+  (từ `dock_top - 8 dp` tới đáy); lớp nổi của icon vẫn theo ngón tay. Khe đích
+  tính theo vị trí ngang (4 khe đều nhau):
+  - **Dock còn khe trống:** khe trống gần nhất được dịch về vị trí thả, các
+    icon nằm giữa dịch 1 khe để chừa chỗ; placeholder accent hiện ở khe đích.
+    Thả tay → app vào Dock, xoá khỏi lưới, lưu `/opt/state/home_dock` và cập
+    nhật `home_layout`.
+  - **Dock đầy 4/4:** thay thế/hoán đổi tại khe đích; icon bị thay được đưa
+    về đúng ô lưới cũ của app kéo (nếu icon đó đang nằm trong thư mục thì rút
+    khỏi thư mục trước), nên Dock luôn ≤ 4 icon và không mất icon nào.
+  - Thả ra ngoài vùng hợp lệ → khôi phục nguyên trạng bố cục cũ.
+- **Kéo trong Dock:** kéo icon Dock sang khe khác để sắp xếp lại (dồn khe,
+  placeholder hiện tại khe đích); thả về đúng khe cũ giữ nguyên. Thứ tự Dock
+  giữ nguyên khi vuốt sang trang 2, 3… vì Dock vẽ độc lập với `home_page`.
+- **Kéo từ Dock ra lưới:** kéo icon Dock tới ô lưới hợp lệ — nếu ô trống, app
+  vào lưới và khe Dock trống; nếu ô đã có app, hoán đổi (app lưới vào khe Dock,
+  app Dock vào ô lưới); ô thư mục hoặc ngoài lưới thì huỷ và icon về Dock.
+  Trong lúc kéo ra khỏi Dock, khe gốc hiện placeholder viền accent.
+- **Lưu bền:** `/opt/state/home_dock` gồm 4 dòng id app (dòng trống = khe
+  trống), ghi atomic `.tmp` + `fsync` + `rename` qua `shell_dock_save()`;
+  `shell_scan_apps()` đọc lại theo id sau khi sắp xếp app, thiếu/rỗng file thì
+  dùng mặc định browser/camera/files/settings. Thay đổi khe được ghi cùng lúc
+  với `home_layout` qua `home_layout_update_for_dock()` (xoá key app vào Dock,
+  thêm key app bị hoán đổi về ô cũ), không làm xáo trộn các app khác.
+- **Kiểm thử:** host smoke `SHELL_DOCK_TEST=1` kiểm tra: kéo app lưới vào Dock
+  đầy (swap + icon cũ về đúng ô lưới + file `home_dock`), đổi thứ tự Dock đầy,
+  kéo icon Dock vào ô lưới (swap), kéo ra ô trống (nếu có), thả vào Dock có
+  khe trống (reflow giữ đủ 3 icon cũ), và `shell_scan_apps()` load lại theo id
+  → **`HOME_DOCK_TEST_PASS fails=0`**. `bash tools/shell/preview.sh` render
+  Home với Dock loại khỏi lưới không lỗi; VQEAFEngine **18/18** test.
+
+### 15.28 Thư viện cuộn màn hình dùng chung (`org.novalinux.scrolling`) (2026-12-18)
+
+- **Thư viện:** `tools/ui-kit/nova-scroll.h` + `nova-scroll.c`, đóng gói
+  `novalinux-scrolling-0.1.0.vqe` (`lib/libnova-scroll.a`) trong bundle
+  `org.novalinux.osui`; C thuần, không phụ thuộc DRM/UI/`libm`. Tài liệu chi
+  tiết + bảng lỗi: `docs/scrolling.md`.
+- **Input & Gesture:** touch slop + khóa trục (`AUTO`/`VERTICAL`/`HORIZONTAL`,
+  trục sai bị `REJECTED`); cộng dồn delta tương đối từng sự kiện, clamp
+  `[min_offset,max_offset]`; `touch_down()` hủy fling/bounce tức thì, giữ
+  nguyên offset (không snapback); guard mép hệ thống + `nv_scroll_claim()`
+  (viewport/guard) và nested scroll `nv_scroll_set_parent()` chuyển phần dư
+  con → cha; `nv_scroll_anchor_save()` + `nv_scroll_reflow()` giữ item mốc khi
+  nội dung đổi kích thước hoặc xoay màn hình.
+- **Vật lý:** mẫu vận tốc 8 điểm gần nhất (cửa sổ ≤120 ms, bỏ qua nếu dừng
+  >80 ms), fling giảm tốc hàm mũ tích phân chính xác
+  `dx = v0*tau*(1-exp(-dt/tau))` với phần lẻ Q8 (60 Hz và 120 Hz lệch <2 px);
+  chạm biên clamp cứng (`bounce=0`) hoặc lò xo overscroll tới hạn
+  (`bounce=1`, cao su + giới hạn `max_overscroll`); `tick(dt_ms)` clamp
+  `max_frame_dt_ms` khi khung treo; `nv_scroll_work_allowed()` báo lúc nào
+  được phép làm việc nặng ngoài UI thread.
+- **Nhịp khung hình & hiển thị:** `nv_scroll_pacer_*` theo `refresh_hz`
+  (60 Hz ≈16,6 ms / 120 Hz ≈8,3 ms, cadence cố định bắt kịp khung lỡ);
+  `nv_scroll_visible_range_uniform/var()` + `nv_scroll_recycled_slot()` cho
+  culling viewport và tái sử dụng view.
+- **Tích hợp shell:** `org.novalinux.ui` thêm `NV_EV_DOWN` +
+  `nv_capture_down_event(on)` phát ngay tại `SYN_REPORT` đầu tiên trong vùng
+  capture (mặc định tắt); `nova-shell-vq.c` dùng `nv_scroll_t` cho list
+  Apps/Settings (`touch_slop = SDP(8)`, `bounce=0` vì VQE `scroll_y` clamp,
+  60 Hz): DOWN hủy fling ngay + chặn tap oan, DRAG cập nhật delta, DROP nhả và
+  tick fling; đổi màn hình reset state; fallback swipe vẫn qua
+  `nv_scroll_scroll_by()`.
+- **Đóng gói / build:** thêm package vào `vqe_os.py` (9 component + bundle),
+  link `libnova-scroll.a` trong `make_rootfs.sh`, `tools/qeaf/build.sh`,
+  `tools/browser-rs/crates/browser-ui/build.rs`; mirror VQEAFEngine +
+  `nova-scroll.h` simulator được sync; `test_vqe_packages.py` **19/19** OK
+  (39 gói dist, bundle chính 37 payload).
+- **Kiểm thử:** host unit test `SCROLL_TEST_PASS` (slop/khóa trục/clamp,
+  touch-down giữa fling, guard/nested, fling 60 vs 120 Hz, clamp dt,
+  overscroll/bounce, reflow/xoay, culling/recycle, pacer, work_allowed);
+  `aarch64-linux-gnu-gcc-12 -static` build test thành công; host preview shell
+  `bash tools/shell/preview.sh` rc=0. Xem mục build trong
+  `CHANGELOG/2026-12-18.md` để biết hash ảnh chưa flash.
+
+### 15.29 Widget Hình nền & đồng bộ ứng dụng Wallpaper (2026-12-18)
+
+- **Widget Hình nền:** thêm mục *Hình nền* vào màn *Tiện ích* (bật/tắt
+  `/opt/state/home_w_wallpaper`, mặc định tắt); thẻ ở đầu trang chính hiển thị
+  preview cover-crop của hình nền home đang dùng (cập nhật cả khung hình nền
+  động), nhãn loại (`Ảnh tĩnh`/`Ảnh động`/`Video động`/`Video tĩnh`/`Mặc định`)
+  và tên tệp nguồn đọc từ `/opt/state/wallpaper_home.info`; chạm mở
+  `/usr/bin/nova-wallpaper` (`A_WALLPAPER_EDIT`).
+- **Đồng bộ Wallpaper:** menu nhấn giữ trang chính *Sửa hình nền* chuyển sang mở
+  ứng dụng Wallpaper (bỏ `vq_wall_cycle()` cũ không cập nhật metadata/xóa gói
+  động). `vq_wallpaper_poll()` kiểm tra inode/mtime/size các tệp hình nền
+  home/lock tối đa mỗi 500 ms khi ở Home/Lock, gọi `shell_wallpaper_reload()`
+  + `home_bg_invalidate()`; kết hợp reload khi app trả quyền về shell và cache
+  preview theo generation/nguồn nên widget và app luôn đồng bộ.
+- **Kiểm thử:** host smoke `SHELL_SCREEN=home SHELL_WALL_TEST=1` →
+  `WALLPAPER_WIDGET_TEST_PASS fails=0`; preview `out/vqg-demo/shell-home-wallpaper.png`
+  (widget + preview ảnh, nhãn `Ảnh tĩnh`, tên tệp) và
+  `out/vqg-demo/shell-widgets.png` (mục *Hình nền* trong *Tiện ích*) đúng;
+  `preview.sh` rc=0.
+
+### 15.30 Home Indicator & safe area dùng chung (`org.novalinux.home-indicator`) (2026-12-18)
+
+- **Thư viện:** `tools/ui-kit/nova-home-indicator.h/.c`, package
+  `novalinux-home-indicator-0.1.0.vqe` (`lib/libnova-home-indicator.a`) trong
+  bundle `org.novalinux.osui`; tài liệu `docs/home-indicator.md`.
+- **Hình ảnh:** pill 134×5 dp bo tròn, cách đáy 8 dp, vẽ trong `nv_present()`
+  của `nova-ui` (trước volume HUD) nên mọi app dùng nova-ui và cả frame VQE
+  shell đều có mặc định; tự chọn màu sáng/tối theo độ sáng nền phía trên.
+  Bỏ bản vẽ trùng ở Browser C và pill thủ công trong Control Center.
+- **Safe area:** `nv_hi_default_safe_bottom()` = 24 dp (72 px @1080×2340),
+  `nv_hi_default_content_bottom()` = H − inset; Files nâng bottom nav lên trên
+  safe area, Camera chừa 24 dp, Wallpaper/Browser chừa gesture strip, QEAF
+  runtime thu letterbox canvas lên trên dải an toàn; Rust browser cộng
+  `safe_bottom()` vào chiều cao toolbar đáy.
+- **Input arbitration:** dải đáy 57 dp (touch slop 10 dp, commit 87 dp, hold
+  350 ms, vuốt ngang 36 dp) do `org.novalinux.home-indicator` xử lý qua
+  `NovaGesture`; vuốt lên nhanh → Home, giữ → Recents, vuốt ngang thanh →
+  `PREV_APP`/`NEXT_APP`; khi đã claim thì list bên trong không nhận scroll.
+- **Chuyển app nhanh:** các app (Files, Music, Camera, Wallpaper, Browser C,
+  Rust Browser/Music/Video, QEAF runtime) ghi `after_app` `prev`/`next` rồi
+  suspend; `shell_core.c` resume app kế cận trong `recent_ids`
+  (`shell_launch_no_anim`); trong Recent Apps vuốt ngang thanh đổi trang thẻ.
+- **Kiểm thử:** `HOME_INDICATOR_TEST_PASS`, `test_gesture` ALL TESTS PASSED
+  (thêm 2 ca vuốt ngang trái/phải thanh đáy), `preview.sh` rc=0 (Home/Recents/
+  Control có pill), `tools/files/preview.sh` rc=0; VQEAFEngine **20/20**.
+
+### 15.31 Đèn pin / đèn flash dùng chung (`org.novalinux.flashlight`) (2026-12-18)
+
+- **Thư viện:** `tools/ui-kit/nova-flashlight.h/.c`, package
+  `novalinux-flashlight-0.1.0.vqe` (`lib/libnova-flashlight.a`) trong bundle
+  `org.novalinux.osui`; tài liệu `docs/flashlight.md`.
+- **Port driver:** `drv-power/src/flashlight.rs` (PM6150L qpnp-flash-led-v2,
+  SPMI slave 5/0xd300) được chuyển sang LED class của kernel
+  `leds-qpnp-flash-v2`: offset kênh Flash0/1/2/Torch 0x40/0x50/0x60/0x70,
+  brightness 0..255 → 3-bit level (`(b*7+254)/255`), trần dòng
+  `min(max, thermal_ma)` tính `(max*level+3)/7`, nhiệt độ `pm6150l-tz`
+  derate `[1000,500,200]` mA tại `<=59/60..79/>=80 °C`, fault
+  OPEN/SHORT/DROOP, torch/flash loại trừ nhau, fallback `white`.
+- **Sửa lỗi đèn không sáng:** kernel chỉ stage dòng khi ghi
+  `led:torch_0/1/brightness`; thư viện bật thêm `led:switch_0/1=1` khi áp
+  brightness và tắt switch trước khi tắt. Trên máy thật, bật switch làm điện
+  áp pin tụt ~34 mV (LED tiêu thụ dòng), tắt thì hồi lại.
+- **Tích hợp shell:** `shell_torch()` gọi `nv_flash_torch_on/off()` và lưu
+  `/opt/state/torch`; `shell_init_state()` đồng bộ `torch_on()` với switch
+  thực; vòng lặp shell gọi `shell_torch_poll()` (throttle 2 s) để áp derate
+  nhiệt và đồng bộ khi tác nhân ngoài đổi switch. Control Center tile
+  "Đèn pin" và chip màn hình khóa dùng chung `torch_on()`/`shell_torch()`.
+- **`nova-hw torch`:** `tools/hw/nova-hw.c` gọi thẳng thư viện (mA CLI quy đổi
+  sang brightness), nên CLI và UI cùng đường điều khiển; `make_rootfs.sh`
+  link `nova-hw` với `libnova-flashlight.a`.
+- **Đóng gói / test:** `vqe_os.py pack` 12 gói (11 component + bundle),
+  `vqe.py verify` OK, resolve 11 package; `test_vqe_packages.py` **22/22** OK
+  (44 gói dist, bundle chính 42 payload); `test_flashlight.c` →
+  `FLASHLIGHT_TEST_PASS` (host + static aarch64 trên máy thật); host preview
+  shell rc=0; QEAF `tools/qeaf/build.sh` rc=0.

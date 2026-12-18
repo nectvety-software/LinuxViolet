@@ -2,6 +2,9 @@
 #ifndef NOVA_UI_H
 #define NOVA_UI_H
 
+#define NOVA_UI_COMPONENT_VERSION "0.1.0"
+
+#include <stddef.h>
 #include <stdint.h>
 
 /* QEAFIVELS Fluent Minimal design tokens.
@@ -80,6 +83,19 @@ void nv_ui_release(void);
 const struct nv_fb *nv_fb(void);
 void nv_present(void);
 
+/* Cheap first-frame launch splash: call immediately after nv_ui_init()
+ * before expensive loading/drawing. Fills the theme background, draws a
+ * rounded app badge (Material icon `icon_cp`, or a neutral N mark when 0),
+ * title, optional subtitle and a progress bar (percent 0..100), then
+ * presents. Reuses cached fonts so the first launch frame stays cheap. */
+void nv_splash_draw(const char *title, const char *subtitle,
+                    unsigned icon_cp, int percent);
+
+/* Save the currently displayed logical canvas to /run/nova_cc_backdrop so
+ * the shell can slide Control Center down over the live app frame while
+ * the app process keeps its state (suspended, not closed). */
+void nv_save_backdrop(void);
+
 /* Screen rotation. nv_ui_init() applies /opt/state/rotation; nv_set_rotation()
  * re-modesets to that angle and persists it for the next process. Apps keep
  * drawing in their normal coordinates: w/h become the logical canvas (so
@@ -125,26 +141,6 @@ void nv_font_scale_set(int pct);
 void nv_icon(int cx, int cy, int size, uint32_t rgb, unsigned cp);
 void nv_backlight(int level);
 
-/* ---------- shared system status bar ----------
- * One implementation for system and developer apps, so clock, signal,
- * Wi-Fi and battery look the same everywhere (24 dp tall). */
-struct nv_status_info {
-	int cap;        /* battery 0..100, -1 unknown */
-	int charging;
-	int wifi;       /* a wlan0..3 interface is up */
-	int wifi_bars;  /* 0..4 from RSSI, -1 = Wi-Fi off */
-	int bars;       /* cellular/default-route signal 0..4 */
-};
-
-int  nv_status_height(void);
-void nv_status_collect(struct nv_status_info *si);
-/* Battery percent for display. Corrects gross fuel-gauge errors (violet QG
- * keeps a stale SOC across quick reboots) using the relaxed OCV. */
-int  nv_batt_capacity(void);
-/* Paints the strip at the top of the logical canvas; caller owns the
- * background it is drawn over. */
-void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
-
 /* 1 = tap(x,y), 2 = key(code in x), 3 = gesture (see nv_gesture_kind).
  * Holding a finger still starts a drag: 4 = long press(x,y), then
  * 5 = drag move(x,y) while it moves, and 6 = drop(x,y) on release.
@@ -163,6 +159,10 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
 #define NV_EV_SCREENSHOT  7
 #define NV_EV_PINCH       8
 #define NV_EV_KEYUP       9
+/* Optional capture-region touch-down notification (nv_capture_down_event):
+ * fired once at the start of a touch inside the capture region so scroll
+ * surfaces can cancel fling inertia before the finger moves. */
+#define NV_EV_DOWN        10
 #define NV_LONG_MS    500  /* hold time before a drag starts */
 #define NV_DRAG_SLOP  60   /* px of movement that cancels the long press */
 int nv_poll(int *x, int *y);
@@ -171,12 +171,16 @@ int nv_poll(int *x, int *y);
  * itself feeds the volume keys here and swallows taps/drags on the HUD,
  * and nv_present() paints it last, so apps normally wire nothing; the
  * explicit calls remain for apps that want manual control. Levels live in
- * /opt/state/volume (media), volume_call (ring/call) and volume_alarm,
- * applied by /usr/bin/volume-set. Collapsed is the slim pill with a mute
- * button; tapping it expands the three-stream panel. */
-int  nv_volume_level(void);
+ * in the central nova-volume state (media, ring/notification, alarm,
+ * call), applied by /usr/bin/volume-set. Collapsed is the slim pill with
+ * a mute button; tapping it expands the four-stream panel. */
+#include "nova-volume.h"
+
+int  nv_volume_level(void);                 /* media stream level */
+int  nv_volume_ring_level(void);            /* ring/notification level */
 int  nv_volume_call_level(void);
 int  nv_volume_alarm_level(void);
+int  nv_volume_stream_level(int stream);
 int  nv_volume_muted(void);
 int  nv_volume_dnd(void);
 int  nv_volume_step(int delta);
@@ -190,6 +194,16 @@ int  nv_volume_drag(int x, int y);
 void nv_volume_drop(void);
 void nv_volume_expand(void);
 
+/* Shared-state entry points for Control Center and apps. */
+int  nv_volume_selected_stream(void);
+int  nv_volume_route_stream(void);
+int  nv_volume_set_stream(int stream, int level);       /* apply + HUD */
+int  nv_volume_set_stream_ex(int stream, int level, int flags);
+int  nv_volume_select_stream(int stream);               /* no HUD */
+void nv_volume_set_override(int stream);                /* -1 clears */
+void nv_volume_set_active(int stream, int active);      /* playback marker */
+int  nv_volume_stream_active(int stream);
+
 /* Pinch spread for the last NV_EV_PINCH: squared distance between the two
  * fingers now and when the contact began.  The app multiplies its start
  * zoom by sqrt(now / base); scaling is absolute so polling cannot lose
@@ -201,6 +215,8 @@ int nv_pinch_base_dist2(void);
  * for layout that must keep interactive controls out of the system strips
  * (same constants gesture_classify() uses). */
 int nv_gesture_strip_height(void);  /* bottom Home/Recents strip */
+/* Safe area for the Home Indicator bar (from org.novalinux.home-indicator);
+ * apps may also include "nova-home-indicator.h" directly. */
 int nv_back_strip_width(void);      /* left/right Back strip */
 int nv_status_strip_height(void);   /* top shade pull-down strip */
 
@@ -209,6 +225,15 @@ int nv_status_strip_height(void);   /* top shade pull-down strip */
  * release without movement is still reported as a tap. Used by sliders and
  * for finger-follow page scrolling. w <= 0 clears the region. */
 void nv_capture_region(int x, int y, int w, int h);
+
+/* Enable/disable NV_EV_DOWN for touches starting inside the capture region.
+ * Default 0 to preserve existing pollers; scroll screens turn it on. */
+void nv_capture_down_event(int on);
+
+/* When enabled, a finger held still inside the capture region still emits
+ * NV_EV_LONG after NV_LONG_MS (then streams NV_EV_DRAG on movement and
+ * NV_EV_DROP on release). Off by default so sliders/sheets stay silent. */
+void nv_capture_long_press(int on);
 
 /* Origin (down point) and release velocity of the current/last drag, in
  * display pixels and pixels per second (positive = right/down). The
@@ -231,7 +256,9 @@ enum {
 	NV_GESTURE_PAGE_PREV,  /* horizontal swipe right, mid screen */
 	NV_GESTURE_SCROLL_UP,  /* vertical swipe up, mid screen */
 	NV_GESTURE_SCROLL_DOWN, /* vertical swipe down, mid screen */
-	NV_GESTURE_APP_SWITCH  /* side edge swipe inward, held */
+	NV_GESTURE_APP_SWITCH, /* side edge swipe inward, held */
+	NV_GESTURE_APP_PREV,   /* swipe right along bottom bar: newer/prev app */
+	NV_GESTURE_APP_NEXT    /* swipe left along bottom bar: older/next app */
 };
 int nv_gesture_kind(void);
 /* Wait up to ms for an event (select on input fds before polling). */

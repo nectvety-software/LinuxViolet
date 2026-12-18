@@ -1,9 +1,10 @@
-/* QEAF native ABI v7 host implementation for NovaLinux.
+/* QEAF native ABI v7-v9 host implementation for NovaLinux.
  *
  * The app canvas is 720x1560 RGB565 (the QEAF engine profile "violet"); it is
  * scaled 1.5x onto the phone's 1080x2340 XRGB8888 framebuffer at present time.
  * v2-v6 modules receive the frozen v6 table; v7 modules receive the v7 table
- * with storage and now_ms.
+ * with storage and now_ms; v8 adds shared clipboard/IME/font scale; v9 adds
+ * host-brokered TCP/UDP sockets gated on net.internet.
  */
 #ifndef QEAF_HOST_H
 #define QEAF_HOST_H
@@ -36,12 +37,16 @@ int qeaf_host_canvas_h(void);
 const qeaf_app_api_v6 *qeaf_host_api_v6(void);
 const qeaf_app_api_v7 *qeaf_host_api_v7(void);
 const qeaf_app_api_v8 *qeaf_host_api_v8(void);
+const qeaf_app_api_v9 *qeaf_host_api_v9(void);
 
 /* Clears the canvas to the module's starting background. */
 void qeaf_host_clear(void);
 
 /* Returns the accumulated drawing-dirty flag and clears it. */
 int qeaf_host_take_dirty(void);
+/* Non-zero once the running app has painted into its canvas; lets the runtime
+ * keep the OS launch splash up until the app's first real frame exists. */
+int qeaf_host_has_frame(void);
 
 /* Scales the canvas onto the DRM framebuffer and page-flips it. */
 void qeaf_host_present(void);

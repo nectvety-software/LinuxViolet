@@ -86,6 +86,11 @@ if [ ! -e /sys/class/net/wlan0 ]; then
 	done
 fi
 step "wlan0 present after ${i}s"
+if [ -e /sys/class/net/wlan0 ]; then
+	echo ok > /run/boot-st.wifi 2>/dev/null
+else
+	echo warn > /run/boot-st.wifi 2>/dev/null
+fi
 ip link set wlan0 up
 echo "wlan0 up rc=$?"
 

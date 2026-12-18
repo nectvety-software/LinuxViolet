@@ -13,11 +13,29 @@ mkdir -p /run/lock
 /bin/busybox hostname violet-linux 2>/dev/null
 echo "nameserver 1.1.1.1" > /etc/resolv.conf
 
+# Boot screen: drawn early by /usr/bin/nova-boot (Ubuntu font logo, small
+# log, status tiles for mobile, Wi-Fi, driver/firmware).  /init writes the
+# log and state files while bringing up hardware, then /run/boot-ready
+# hands the display over to the VQE shell.
+: > /run/boot-log
+boot_log() { echo "$*" >> /run/boot-log; }
+boot_state() { echo "$2" > "/run/boot-st.$1"; }
+boot_state mobile loading
+boot_state wifi loading
+boot_state fw loading
+boot_log "Khởi động NovaLinux cho violet"
+boot_log "Gắn hệ thống tệp ảo"
+if [ -x /usr/bin/nova-boot ]; then
+    /usr/bin/nova-boot >>/tmp/bootui.log 2>&1 &
+    BOOTUI_PID=$!
+fi
+
 # USB gadget: RNDIS (network) + ACM (serial console) is the tether default.
 # The launcher can switch to MTP or charge-only later via usb-mode; the saved
 # mode is re-applied after /opt is mounted (see below).
 mount -t configfs none /sys/kernel/config 2>/dev/null
 G=/sys/kernel/config/usb_gadget/g1
+boot_log "Gắn USB gadget (RNDIS)"
 if [ ! -d "$G" ]; then
     mkdir -p "$G"
     cd "$G" || exit 1
@@ -53,6 +71,9 @@ if [ -n "$NETIF" ]; then
     ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
     sed "s/^interface .*/interface $NETIF/" /etc/udhcpd.conf > /run/udhcpd.conf
     /bin/busybox-extras udhcpd /run/udhcpd.conf 2>/dev/null &
+    boot_log "Mạng USB $NETIF · 192.168.42.1"
+else
+    boot_log "Không thấy mạng USB"
 fi
 
 # serial console on ACM (usb CDC-ACM -> COM port on Windows)
@@ -74,7 +95,8 @@ UPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^userdata \([0-9][0-9]*\) .*/\1/
 if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
     mkdir -p /opt
     if mount -t ext4 -o rw "/dev/mmcblk0p$UPN" /opt 2>/dev/null; then
-        mkdir -p /opt/apps
+        mkdir -p /opt/apps /opt/state
+        boot_log "Gắn userdata /opt"
         # the RTC reads 1970; restore the last known wall clock so TLS works
         # (skipped when the user turned off automatic date & time)
         if [ "$(cat /opt/state/time_auto 2>/dev/null || echo 1)" != "0" ]; then
@@ -82,6 +104,15 @@ if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
         fi
         # timezone for every process (POSIX TZ string; default GMT+7)
         export TZ="$(cat /opt/state/tz 2>/dev/null || echo ICT-7)"
+        # Default apps shipped in the image (VQEAF Store, ...): install into
+        # /opt/apps before the shell starts so they are on the home screen
+        # from the first boot and come back after a userdata wipe.
+        if [ -x /usr/bin/qeaf-preload ]; then
+            /usr/bin/qeaf-preload >>/opt/state/preload.log 2>&1
+        fi
+        boot_log "Nạp ứng dụng hệ thống"
+    else
+        boot_log "Không gắn được /opt"
     fi
 fi
 
@@ -116,6 +147,8 @@ mount_sd() {
 
 # modem + wlan firmware live in the FAT "modem" partition. The QRTR stack and
 # the WLFW BDF/cal handshake are started from wifi-up.sh below.
+boot_log "Nạp firmware modem"
+MODEM_FW_OK=0
 MPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^modem \([0-9][0-9]*\) .*/\1/p' | head -1)
 if [ -n "$MPN" ] && [ -b "/dev/mmcblk0p$MPN" ]; then
     mkdir -p /modem
@@ -129,14 +162,25 @@ if [ -n "$MPN" ] && [ -b "/dev/mmcblk0p$MPN" ]; then
             ln -sf "$f" /lib/firmware/qca/ 2>/dev/null
             ln -sf "$f" /lib/firmware/ 2>/dev/null
         done
+        MODEM_FW_OK=1
+        boot_state mobile ok
+        boot_log "Firmware modem sẵn sàng"
+    else
+        boot_state mobile warn
+        boot_log "Không gắn được firmware modem"
     fi
+else
+    boot_state mobile warn
+    boot_log "Không có phân vùng modem"
 fi
 
 # Wi-Fi: QRTR stack + modem PIL boot + WLFW BDF/cal + wpa_supplicant
+boot_log "Khởi động Wi-Fi (QRTR + WLFW)"
 ( sleep 2; /usr/bin/wifi-up.sh ) &
 
 # Bluetooth firmware lives on the dedicated 'bluetooth' partition (FAT16
 # with 8.3 names: CRBTFW21TLV, CRNV21BIN). hci_qca reads /lib/firmware/qca.
+boot_log "Nạp firmware Bluetooth"
 BPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^bluetooth \([0-9][0-9]*\) .*/\1/p' | head -1)
 if [ -n "$BPN" ] && [ -b "/dev/mmcblk0p$BPN" ]; then
     mkdir -p /btfw /lib/firmware/qca
@@ -205,6 +249,14 @@ fi
 if [ -e /sys/kernel/boot_adsp/boot ]; then
     echo 1 > /sys/kernel/boot_adsp/boot 2>/dev/null
 fi
+boot_log "Khởi động ADSP (âm thanh)"
+if [ "$MODEM_FW_OK" = "1" ]; then
+    boot_state fw ok
+    boot_log "Driver & firmware sẵn sàng"
+else
+    boot_state fw warn
+    boot_log "Thiếu firmware modem"
+fi
 # Mixer route for the WCD937x headphone path once the card appears; without
 # it the AFE port is rejected and every player is silent.
 if [ -x /usr/bin/audio-route ]; then
@@ -219,22 +271,31 @@ fi
     fi
 ) &
 
-# local AI assistant: the GGUF model lives on userdata (/opt/model, too big
-# for the 64 MiB boot image); the runtime ships in the ROM. The assistant app
-# talks to 127.0.0.1:8080 by default when this server is up.
-# Off by default: the idle server holds ~3 GB RSS and its threads keep
-# the clusters awake (~1A idle drain measured on-device). Enable by
-# creating /opt/state/ai_enabled (Settings toggle writes it) and the
-# server starts at boot; without the file it never launches.
+# local AI runtime for Nova AI: the GGUF model lives on userdata
+# (/opt/model, too big for the 64 MiB boot image); llama-server ships in
+# the ROM. nova-ai talks to 127.0.0.1:8080 (-np 1 -t 6: the model is
+# small and the phone gets warm with more threads). On by default so the
+# bundled model works out of the box; touch /opt/state/ai_disabled to
+# keep the server off at boot (it holds ~3 GB RSS and keeps the
+# clusters awake, ~1A idle drain measured on-device).
 AI_MODEL=$(ls /opt/model/*.gguf 2>/dev/null | head -1)
-if [ -x /usr/bin/llama-server ] && [ -n "$AI_MODEL" ] && [ -f /opt/state/ai_enabled ]; then
+if [ -x /usr/bin/llama-server ] && [ -n "$AI_MODEL" ] && [ ! -f /opt/state/ai_disabled ]; then
     mkdir -p /opt/state
     [ -f /opt/state/ai_endpoint ] || echo 127.0.0.1:8080 > /opt/state/ai_endpoint
     ( while true; do
         /usr/bin/llama-server -m "$AI_MODEL" --host 127.0.0.1 --port 8080 \
-            -c 4096 -t 8
+            -c 4096 -t 6 -np 1
         sleep 10
     done ) </dev/null >/tmp/llama-server.log 2>&1 &
+fi
+
+# nova-mcp: MCP server (JSON-RPC 2.0) exposing the Nova AI tool table
+# (battery, Wi-Fi, Bluetooth, USB, IoT, files, settings, shell) on
+# 127.0.0.1:7331 for the app and any local MCP client. --daemon
+# double-forks; an already-running instance makes it exit 0.
+if [ -x /usr/bin/nova-mcp ] && [ ! -f /opt/state/ai_disabled ]; then
+    mkdir -p /opt/state
+    /usr/bin/nova-mcp --listen 127.0.0.1:7331 --daemon </dev/null >/tmp/nova-mcp.log 2>&1
 fi
 
 # System media session daemon: tracks the active Now Playing session and
@@ -257,6 +318,13 @@ for c in /sys/devices/system/cpu/cpu[0-7]; do
 done
 [ -e /sys/class/backlight/panel0-backlight/brightness ] && \
     echo 3200 > /sys/class/backlight/panel0-backlight/brightness
+boot_log "Khởi động giao diện NovaLinux"
+cp /run/boot-log /opt/state/boot.log 2>/dev/null
+touch /run/boot-ready
+if [ -n "${BOOTUI_PID:-}" ]; then
+    ( sleep 3; kill -9 "$BOOTUI_PID" 2>/dev/null ) &
+    wait "$BOOTUI_PID" 2>/dev/null
+fi
 (
     while true; do
         /usr/bin/nova-shell >>/tmp/shell.log 2>&1

@@ -118,8 +118,11 @@ vấn đề còn lại thuần là **nối dây**, không phải nghiên cứu.
 
 ## Ràng buộc cứng
 
-- **ABI v6 đóng băng.** Không đổi layout `qeaf_app_api_v6`, không đổi header
-  64 byte `.qen`. `qeaf_native_abi.h` là hợp đồng.
+- **ABI v6 prefix đóng băng; ABI hiện hành v9.** Không đổi layout
+  `qeaf_app_api_v6`, không đổi header 64 byte `.qen`. Các module mới dùng
+  `abi_version: 9` (hoặc v8/v7 nếu chỉ cần dịch vụ tương ứng) và import đúng
+  bảng `qeaf_app_api_vN`; xem [qeaf.md](qeaf.md) cho v7/v8/v9 (v9 thêm
+  `net.internet`). `qeaf_native_abi.h` là hợp đồng.
 - **Không sửa `qen_loader.c`** nếu có thể. Loader chỉ map
   `code|rodata|data|bss`; nếu Rust sinh relocation/GOT mà loader không xử lý
   được, đó là việc của linker (`qenlink.py`) — không nới loader.
@@ -157,9 +160,13 @@ vấn đề còn lại thuần là **nối dây**, không phải nghiên cứu.
 - ⚠️ **DRM chỉ một master.** Launcher đang giữ màn hình → phải chạy
   `QEAF_HEADLESS=1` khi test qua SSH. Muốn thấy app thật trên màn hình thì
   chạy từ launcher (nó nhường display).
-- ⚠️ **Giới hạn gói**: ≤32 entry, tổng ≤512 KiB, đường dẫn entry <128 byte,
-  `assets/icon.rgba` đúng 16384 byte (64×64 BGRA). Vượt là `qecompile.py`
-  từ chối.
+- ⚠️ **Giới hạn gói**: OS (`qeaf-install`, `qen_loader`, `read_file`) **không
+  giới hạn kích thước gói hay số entry** (chỉ còn field `uint32` của QEN1 và
+  dung lượng `/opt`). SDK mặc định chỉ có trần cứng 4 GiB chống zip-bomb
+  (`VQEAF_QEAPP_MAX_BYTES`/`VQEAF_QEAPP_MAX_ENTRIES`, `0` = không trần; xem
+  `sdk/compiler/qen.py` vẫn có `MAX_MODULE_SIZE = 8 MiB` cho `.qen`).
+  `assets/icon.rgba` đúng 16384 byte (64×64 BGRA); output `print` ≤ 511 byte.
+  Đường dẫn `entry` phải nằm trong gói.
 - ⚠️ **`-mstrict-align` trên arm64**: loader map theo alignment thường, truy
   cập lệch alignment gây Data Abort DFSC=0x21. `qenrust.py` đã thêm
   `+strict-align`; đừng bỏ.

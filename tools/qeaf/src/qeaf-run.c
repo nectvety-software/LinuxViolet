@@ -1,4 +1,4 @@
-/* qeaf-run: QEAF native ABI v6/v7 runtime for NovaLinux (aarch64).
+/* qeaf-run: QEAF native ABI v2-v9 runtime for NovaLinux (aarch64).
  *
  *   qeaf-run <app-dir>            run an extracted app directory
  *   qeaf-run <file.qeapp|.vqea>   unpack (busybox unzip) and run
@@ -26,6 +26,9 @@
 #include <sys/ioctl.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
+#include "nova-gesture.h"
+#include "nova-home-indicator.h"
 #include "qeaf_host.h"
 #include "qen_loader.h"
 
@@ -33,6 +36,9 @@
 #define QEAF_DEFAULT_TICK_MS 16
 
 static volatile sig_atomic_t g_exit;
+/* Where the shell should go after we suspend: "control", "home" or
+ * "recents". Empty = no handoff pending. */
+static char g_handoff_dest[16];
 static int g_input_allowed = 1;
 
 static uint64_t monotonic_ms(void)
@@ -59,7 +65,9 @@ static char *read_whole_text(const char *path, size_t *len_out)
     if (f == NULL) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long n = ftell(f);
-    if (n <= 0 || n > (1 << 20)) { fclose(f); return NULL; }
+    /* Manifests/signatures are small text/JSON; this cap only prevents a
+     * malformed manifest from exhausting memory (not a package size limit). */
+    if (n <= 0 || n > (16 << 20)) { fclose(f); return NULL; }
     rewind(f);
     char *buf = malloc((size_t)n + 1);
     if (buf == NULL) { fclose(f); return NULL; }
@@ -131,6 +139,31 @@ static int manifest_landscape(const char *dir)
                     strcmp(orientation, "landscape") == 0;
     free(json);
     return landscape;
+}
+
+static void manifest_name(const char *dir, char *out, size_t out_len)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/manifest.json", dir);
+    size_t len = 0;
+    char *json = read_whole_text(path, &len);
+    if (json != NULL) {
+        if (json_string(json, "name", out, out_len) == 0 && out[0] != 0) {
+            free(json);
+            return;
+        }
+        free(json);
+    }
+    const char *base = strrchr(dir, '/');
+    base = base ? base + 1 : dir;
+    snprintf(out, out_len, "%s", base[0] ? base : "QEAF");
+}
+
+static void close_display(int display_up, int rotated, int previous_rotation)
+{
+    if (!display_up) return;
+    nv_ui_release();
+    if (rotated) nv_set_rotation(previous_rotation);
 }
 
 /* ---------- package extraction (busybox unzip/tar) ---------- */
@@ -707,15 +740,56 @@ static int extract_package(const char *path, char *dir, size_t dir_len)
 #define MAX_DEV 8
 static int g_fd[MAX_DEV];
 static int g_ndev;
+static int g_ax_min[MAX_DEV], g_ax_max[MAX_DEV];
+static int g_ay_min[MAX_DEV], g_ay_max[MAX_DEV];
 static int g_tx, g_ty;
 static int g_rx, g_ry;       /* raw panel position */
-static int g_tx0, g_ty0;     /* touch down position, for system gestures */
+static int g_tx0, g_ty0;     /* touch down position in logical display */
 static int g_touch_active;
-static int g_sent_down;
+static int g_touch_seen;     /* first SYN of the current contact recorded */
+static int g_sent_down;      /* down event actually delivered to the app */
 static int g_last_tx, g_last_ty; /* last canvas point delivered while held */
-static int g_swallow;        /* touch began in the shared status band */
+static int g_sys_touch;      /* touch started in a NovaGesture zone */
+static int g_sys_zone;       /* zone captured at touch-down */
+static int g_ime_touch;      /* swallowed because the shared keyboard took it */
+static int g_nav_fired;      /* live Recent Apps already triggered on hold */
 
 typedef void (*input_cb_fn)(void *handle, const qeaf_input_event_t *event);
+
+static void read_abs_range(int fd, int code, int *mn, int *mx)
+{
+    struct input_absinfo ai;
+    memset(&ai, 0, sizeof(ai));
+    if (ioctl(fd, EVIOCGABS(code), &ai) == 0 && ai.maximum > ai.minimum) {
+        *mn = ai.minimum;
+        *mx = ai.maximum;
+    } else {
+        *mn = 0;
+        *mx = 0;
+    }
+}
+
+static int axis_scale(int v, int mn, int mx, int out_sz)
+{
+    if (mx <= mn || out_sz <= 1) return v;
+    if (v < mn) v = mn;
+    if (v > mx) v = mx;
+    return (int)(((long long)(v - mn) * (out_sz - 1) +
+                  (mx - mn) / 2) / (mx - mn));
+}
+
+static void panel_dims_q(int *pw, int *ph)
+{
+    const struct nv_fb *fb = nv_fb();
+    int w = fb->pw > 0 ? fb->pw
+        : ((fb->rot == 90 || fb->rot == 270) ? fb->h : fb->w);
+    int h = fb->ph > 0 ? fb->ph
+        : ((fb->rot == 90 || fb->rot == 270) ? fb->w : fb->h);
+    if (w <= 0) w = 1080;
+    if (h <= 0) h = 2340;
+    *pw = w;
+    *ph = h;
+}
 
 static void input_open(void)
 {
@@ -728,6 +802,13 @@ static void input_open(void)
         char name[128] = "";
         ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
         fprintf(stderr, "qeaf-run: input %s (%s)\n", path, name);
+        int k = g_ndev;
+        read_abs_range(fd, ABS_MT_POSITION_X, &g_ax_min[k], &g_ax_max[k]);
+        if (g_ax_max[k] <= g_ax_min[k])
+            read_abs_range(fd, ABS_X, &g_ax_min[k], &g_ax_max[k]);
+        read_abs_range(fd, ABS_MT_POSITION_Y, &g_ay_min[k], &g_ay_max[k]);
+        if (g_ay_max[k] <= g_ay_min[k])
+            read_abs_range(fd, ABS_Y, &g_ay_min[k], &g_ay_max[k]);
         g_fd[g_ndev++] = fd;
     }
 }
@@ -738,13 +819,28 @@ static void input_close(void)
     g_ndev = 0;
 }
 
-/* same letterbox as qeaf_host_present(): below the reserved status band */
+static void input_reset_gesture_state(void)
+{
+    g_touch_active = 0;
+    g_touch_seen = 0;
+    g_sent_down = 0;
+    g_sys_touch = 0;
+    g_sys_zone = NG_ZONE_NONE;
+    g_ime_touch = 0;
+    g_nav_fired = 0;
+    g_last_tx = g_last_ty = 0;
+    ng_cancel();
+}
+
+/* same letterbox as qeaf_host_present(): below the reserved status band
+ * and above the Home Indicator safe-area band */
 static void view_rect(int *ox, int *oy, int *vw, int *vh)
 {
     const struct nv_fb *fb = nv_fb();
     int fw = fb->w > 0 ? fb->w : 1080, fh = fb->h > 0 ? fb->h : 2340;
     int top = nv_status_height();
-    int ah = fh - top;
+    int bottom = nv_hi_default_safe_bottom(fw, fh);
+    int ah = fh - top - bottom;
     if (ah < 1) {
         top = 0;
         ah = fh;
@@ -812,20 +908,63 @@ static void emit_event(struct input_ctx *ctx, uint32_t type, uint32_t code,
     ctx->dirty = 1;
 }
 
-static void handle_events(struct input_ctx *ctx, int fd)
+static void request_handoff(const char *dest)
+{
+    if (g_handoff_dest[0] == 0)
+        snprintf(g_handoff_dest, sizeof(g_handoff_dest), "%s", dest);
+}
+
+/* The touch began in a system zone but did not become a navigation gesture
+ * (a tap or short drag near an edge/bottom). Replay it to the app so buttons
+ * and joysticks near the edge remain usable; the reserved top status band is
+ * never replayed. */
+static void replay_touch_to_app(struct input_ctx *ctx)
+{
+    if (ctx->on_input == NULL || !g_input_allowed) return;
+    if (g_ime_touch || g_sys_zone == NG_ZONE_TOP) return;
+    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx0),
+               to_canvas_y(g_ty0), 1u);
+    if (g_tx != g_tx0 || g_ty != g_ty0)
+        emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
+                   to_canvas_y(g_ty), 1u);
+    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
+               to_canvas_y(g_ty), 0u);
+}
+
+/* Live Recent Apps: bottom swipe-up that crosses the commit distance and is
+ * then held stationary for recent_hold_ms (350 ms) fires before release. */
+static void live_gesture_peek(void)
+{
+    if (!g_touch_seen || !g_touch_active || !g_sys_touch ||
+        g_ime_touch || g_nav_fired)
+        return;
+    if (g_sys_zone != NG_ZONE_BOTTOM || ng_zone() != NG_ZONE_BOTTOM)
+        return;
+    if (ng_peek((long long)monotonic_ms()) == NG_RECENTS) {
+        g_nav_fired = 1;
+        request_handoff("recents");
+    }
+}
+
+static void handle_events(struct input_ctx *ctx, int idx, int fd)
 {
     struct input_event ev;
+    int pw, ph;
+    panel_dims_q(&pw, &ph);
+    long long now = (long long)monotonic_ms();
     while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type == EV_ABS) {
             if (ev.code == ABS_MT_TRACKING_ID) {
                 g_touch_active = ev.value != -1;
             } else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
-                g_rx = ev.value;
+                /* Scale raw panel range into physical pixels first, then
+                 * nv_touch_map() rotates into the live logical canvas. */
+                g_rx = axis_scale(ev.value, g_ax_min[idx], g_ax_max[idx], pw);
                 g_tx = g_rx;
                 g_ty = g_ry;
                 nv_touch_map(&g_tx, &g_ty);
             } else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
-                g_ry = ev.value;
+                g_ry = axis_scale(ev.value, g_ay_min[idx], g_ay_max[idx], ph);
                 g_tx = g_rx;
                 g_ty = g_ry;
                 nv_touch_map(&g_tx, &g_ty);
@@ -836,65 +975,103 @@ static void handle_events(struct input_ctx *ctx, int fd)
             } else if (ev.code == KEY_POWER && ev.value == 1) {
                 fprintf(stderr, "qeaf-run: power key, exiting\n");
                 g_exit = 1;
+            } else if (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN) {
+                /* Shared OS volume keys: drive the central state/HUD and
+                 * keep them away from the .qeapp/game input. */
+                nv_volume_key(ev.code, ev.value != 0 ? 1 : 0);
+                ctx->dirty = 1;
             } else {
                 emit_event(ctx, QEAF_INPUT_KEY, (uint32_t)ev.code, 0, 0,
                            ev.value ? 1u : 0u);
             }
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-            if (g_touch_active && !g_sent_down) {
-                g_tx0 = g_tx;
-                g_ty0 = g_ty;
-                /* The status band belongs to the system, not the app. */
-                if (g_ty < nv_status_height())
-                    g_swallow = 1;
-                /* The system keyboard overlay owns touches below its top. */
-                if (!g_swallow && qeaf_host_ime_touch(g_tx, g_ty)) {
-                    g_swallow = 1;
-                    ctx->dirty = 1;
+            now = (long long)monotonic_ms();
+            if (g_touch_active) {
+                if (!g_touch_seen) {
+                    g_touch_seen = 1;
+                    g_sys_touch = 0;
+                    g_sys_zone = NG_ZONE_NONE;
+                    g_ime_touch = 0;
+                    g_nav_fired = 0;
+                    g_sent_down = 0;
+                    g_tx0 = g_tx;
+                    g_ty0 = g_ty;
+                    /* The shared OS keyboard overlay owns touches inside it. */
+                    if (qeaf_host_ime_touch(g_tx, g_ty)) {
+                        g_ime_touch = 1;
+                        ctx->dirty = 1;
+                    } else {
+                        /* NovaGesture owns system zones: top -> Control
+                         * Center, bottom -> Home/Recents, sides -> Back.
+                         * Middle-screen touches stay with the app/game. */
+                        ng_begin(g_tx, g_ty, now, 1);
+                        g_sys_zone = ng_zone();
+                        if (g_sys_zone != NG_ZONE_NONE) {
+                            g_sys_touch = 1;
+                        } else {
+                            emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                                       to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
+                            g_sent_down = 1;
+                            g_last_tx = g_tx;
+                            g_last_ty = g_ty;
+                        }
+                    }
+                } else if (g_sys_touch) {
+                    if (!g_nav_fired)
+                        ng_move(g_tx, g_ty, now);
+                } else if (g_sent_down) {
+                    /* A finger that moves while held is a pointer move, not
+                     * a new press: joysticks and drags need this. */
+                    if (g_tx != g_last_tx || g_ty != g_last_ty) {
+                        emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                                   to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
+                        g_last_tx = g_tx;
+                        g_last_ty = g_ty;
+                    }
                 }
-                if (!g_swallow) {
-                    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
-                               to_canvas_y(g_ty), 1u);
-                    g_sent_down = 1;
-                    g_last_tx = g_tx;
-                    g_last_ty = g_ty;
+            } else if (g_touch_seen) {
+                if (g_sys_touch) {
+                    if (!g_nav_fired) {
+                        int act = ng_end(g_tx, g_ty, now);
+                        if (act == NG_NOTIF) {
+                            /* Keep the exact current frame as the opaque
+                             * Control Center backdrop; app/game stays alive. */
+                            fprintf(stderr, "qeaf-run: control handoff\n");
+                            request_handoff("control");
+                        } else if (act == NG_HOME) {
+                            fprintf(stderr, "qeaf-run: home handoff\n");
+                            request_handoff("home");
+                        } else if (act == NG_RECENTS) {
+                            fprintf(stderr, "qeaf-run: recents handoff\n");
+                            request_handoff("recents");
+                        } else if (act == NG_PREV_APP) {
+                            fprintf(stderr, "qeaf-run: prev app handoff\n");
+                            request_handoff("prev");
+                        } else if (act == NG_NEXT_APP) {
+                            fprintf(stderr, "qeaf-run: next app handoff\n");
+                            request_handoff("next");
+                        } else if (act == NG_BACK) {
+                            /* Back stays inside the app: it decides what to
+                             * do (close a dialog/screen, navigate back). */
+                            emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 1u);
+                            emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 0u);
+                            fprintf(stderr, "qeaf-run: back gesture\n");
+                        } else {
+                            replay_touch_to_app(ctx);
+                        }
+                    }
+                } else if (g_sent_down) {
+                    /* Report the release: a gesture must never leave the
+                     * app holding a finger that is already gone. */
+                    emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                               to_canvas_x(g_tx), to_canvas_y(g_ty), 0u);
                 }
-            } else if (g_touch_active && g_sent_down) {
-                /* A finger that moves while held is a pointer move, not a new
-                 * press: the joystick needs this to follow a drag. */
-                if (g_tx != g_last_tx || g_ty != g_last_ty) {
-                    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
-                               to_canvas_y(g_ty), 1u);
-                    g_last_tx = g_tx;
-                    g_last_ty = g_ty;
-                }
-            } else if (!g_touch_active && g_sent_down) {
-                /* Report the release first: a gesture must never leave the app
-                 * holding a finger that is already gone. */
-                emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
-                           to_canvas_y(g_ty), 0u);
+                g_touch_seen = 0;
+                g_sys_touch = 0;
+                g_sys_zone = NG_ZONE_NONE;
+                g_ime_touch = 0;
+                g_nav_fired = 0;
                 g_sent_down = 0;
-                /* system gestures: bottom swipe-up = home, edge swipe = back */
-                int dx = g_tx - g_tx0, dy = g_ty - g_ty0;
-                int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
-                const struct nv_fb *fb = nv_fb();
-                int sw = fb->w > 0 ? fb->w : 1080;
-                int sh = fb->h > 0 ? fb->h : 2340;
-                if (g_ty0 >= sh - 170 && dy <= -260 && ady > 2 * adx) {
-                    /* Home belongs to the launcher: tell the app, then leave. */
-                    emit_event(ctx, QEAF_INPUT_KEY, KEY_HOME, 0, 0, 1u);
-                    emit_event(ctx, QEAF_INPUT_KEY, KEY_HOME, 0, 0, 0u);
-                    fprintf(stderr, "qeaf-run: home gesture, exiting\n");
-                    g_exit = 1;
-                } else if ((g_tx0 < 90 && dx >= 220 && adx > 2 * ady) ||
-                           (g_tx0 > sw - 90 && dx <= -220 && adx > 2 * ady)) {
-                    /* Back stays inside the app: it decides what to do. */
-                    emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 1u);
-                    emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 0u);
-                    fprintf(stderr, "qeaf-run: back gesture\n");
-                }
-            } else if (!g_touch_active) {
-                g_swallow = 0;
             }
         }
     }
@@ -928,16 +1105,39 @@ static int run_app(const char *dir)
     uint32_t granted = qeaf_host_permissions(dir);
     g_input_allowed = (granted & QEAF_PERM_INPUT_RECEIVE) != 0u;
     int landscape = manifest_landscape(dir);
+    char app_name[128] = "";
+    manifest_name(dir, app_name, sizeof(app_name));
     qeaf_host_init(dir, granted);
     if (landscape) qeaf_host_set_canvas(QEAF_LANDSCAPE_W, QEAF_LANDSCAPE_H);
     fprintf(stderr, "qeaf-run: dir=%s perms=0x%x entry=%s canvas=%dx%d%s\n",
             dir, granted, entry, qeaf_host_canvas_w(), qeaf_host_canvas_h(),
             landscape ? " landscape" : "");
 
+    int headless = getenv("QEAF_HEADLESS") != NULL;
+    int previous_rotation = 0;
+    int rotated = 0;
+    int display_up = 0;
+    if (!headless) {
+        previous_rotation = nv_read_int("/opt/state/rotation", 0);
+        if (nv_ui_init() != 0) {
+            fprintf(stderr, "qeaf-run: no DRM/fbdev display (set QEAF_HEADLESS=1)\n");
+            return 4;
+        }
+        display_up = 1;
+        if (landscape) {
+            nv_set_rotation(90);
+            rotated = 1;
+        }
+        /* Cheap OS splash before module load/create/start so opening any
+         * QEAF app (including slow legacy modules) never shows white. */
+        nv_splash_draw(app_name, "Đang tải ứng dụng...", 0, 12);
+    }
+
     qen_module_t mod;
     char err[160];
     if (qen_load(entry, &mod, err, sizeof(err)) != 0) {
         fprintf(stderr, "qeaf-run: load failed: %s\n", err);
+        close_display(display_up, rotated, previous_rotation);
         return 3;
     }
     fprintf(stderr, "qeaf-run: abi=%u code=%zu exports=%d\n",
@@ -948,6 +1148,7 @@ static int run_app(const char *dir)
         fprintf(stderr, "qeaf-run: manifest abi=%d does not match module abi=%u\n",
                 manifest_abi, mod.abi_version);
         qen_unload(&mod);
+        close_display(display_up, rotated, previous_rotation);
         return 3;
     }
 
@@ -961,41 +1162,27 @@ static int run_app(const char *dir)
     if (create == NULL || start == NULL || destroy == NULL) {
         fprintf(stderr, "qeaf-run: module misses create/start/destroy\n");
         qen_unload(&mod);
+        close_display(display_up, rotated, previous_rotation);
         return 3;
     }
 
-    int headless = getenv("QEAF_HEADLESS") != NULL;
-    int previous_rotation = 0;
-    int rotated = 0;
-    if (!headless) {
-        previous_rotation = nv_read_int("/opt/state/rotation", 0);
-        if (nv_ui_init() != 0) {
-            fprintf(stderr, "qeaf-run: no DRM/fbdev display (set QEAF_HEADLESS=1)\n");
-            qen_unload(&mod);
-            return 4;
-        }
-        if (landscape) {
-            /* nv_ui_init() has the display open; reinitialise it rotated. */
-            nv_set_rotation(90);
-            rotated = 1;
-        }
-    }
+    if (!headless)
+        nv_splash_draw(app_name, "Đang khởi động...", 0, 42);
     /* Headless host preview has no system keyboard: qeaf_ime_request fails. */
     qeaf_host_ime_set_ui(!headless);
 
-    const void *api = mod.abi_version >= 8
-                          ? (const void *)qeaf_host_api_v8()
-                          : mod.abi_version >= 7
-                                ? (const void *)qeaf_host_api_v7()
-                                : (const void *)qeaf_host_api_v6();
+    const void *api = mod.abi_version >= 9
+                          ? (const void *)qeaf_host_api_v9()
+                          : mod.abi_version >= 8
+                                ? (const void *)qeaf_host_api_v8()
+                                : mod.abi_version >= 7
+                                      ? (const void *)qeaf_host_api_v7()
+                                      : (const void *)qeaf_host_api_v6();
     void *handle = create((const qeaf_app_api_v2 *)api);
     if (handle == NULL) {
         fprintf(stderr, "qeaf-run: create() returned NULL\n");
-        if (!headless) {
-            nv_ui_release();
-            if (rotated) nv_set_rotation(previous_rotation);
-        }
         qen_unload(&mod);
+        close_display(display_up, rotated, previous_rotation);
         return 5;
     }
     int started = start(handle);
@@ -1022,7 +1209,10 @@ static int run_app(const char *dir)
         fprintf(stderr, "qeaf-run: test ticks=%d dt=%d\n", count, tick_ms);
     }
 
-    qeaf_host_present();
+    if (!headless)
+        nv_volume_set_active(NV_VOL_STREAM_MEDIA, 1);
+    if (headless || qeaf_host_has_frame())
+        qeaf_host_present();
 
     const char *snap = getenv("QEAF_SNAPSHOT");
     if (snap != NULL && snap[0] != 0) {
@@ -1052,7 +1242,16 @@ static int run_app(const char *dir)
                 FD_SET(g_fd[i], &rf);
                 if (g_fd[i] > maxfd) maxfd = g_fd[i];
             }
-            struct timeval tv = { 0, (on_tick != NULL ? tick_ms : 250) * 1000 };
+            /* Bottom hold needs a short timeout so 350 ms fires promptly. */
+            int wait_ms = on_tick != NULL ? tick_ms : 250;
+            if (g_touch_seen && g_touch_active && g_sys_touch &&
+                !g_nav_fired && g_sys_zone == NG_ZONE_BOTTOM && wait_ms > 20)
+                wait_ms = 20;
+            if (nv_volume_holding() && wait_ms > 20)
+                wait_ms = 20;
+            else if (nv_volume_active() && wait_ms > 40)
+                wait_ms = 40;
+            struct timeval tv = { 0, wait_ms * 1000 };
             int rc;
             if (maxfd >= 0)
                 rc = select(maxfd + 1, &rf, NULL, NULL, &tv);
@@ -1066,7 +1265,57 @@ static int run_app(const char *dir)
             }
             if (rc > 0) {
                 for (int i = 0; i < g_ndev; i++)
-                    if (FD_ISSET(g_fd[i], &rf)) handle_events(&ctx, g_fd[i]);
+                    if (FD_ISSET(g_fd[i], &rf)) handle_events(&ctx, i, g_fd[i]);
+            }
+            live_gesture_peek();
+
+            if (g_handoff_dest[0] != 0) {
+                char dest[16];
+                snprintf(dest, sizeof(dest), "%s", g_handoff_dest);
+                g_handoff_dest[0] = 0;
+                /* System gesture handoff: freeze state, optionally snapshot
+                 * the exact frame for the Control Center overlay, release
+                 * DRM and SIGSTOP. The same process/handle resumes when the
+                 * shell closes Control Center, returns Home or reopens the
+                 * app from Recents; Home/Recents/Control never kill the app. */
+                if (strcmp(dest, "control") == 0)
+                    nv_save_backdrop();
+                FILE *af = fopen("/opt/state/after_app", "w");
+                if (af) {
+                    fprintf(af, "%s\n", dest);
+                    fclose(af);
+                }
+                sync();
+                nv_volume_set_active(NV_VOL_STREAM_MEDIA, 0);
+                input_close();
+                nv_ui_release();
+                raise(SIGSTOP);
+                int ok = 0;
+                for (int k = 0; k < 60; k++) {
+                    if (nv_ui_init() == 0) {
+                        ok = 1;
+                        break;
+                    }
+                    usleep(100 * 1000);
+                }
+                if (!ok) {
+                    g_exit = 1;
+                } else {
+                    if (landscape) {
+                        nv_set_rotation(90);
+                        rotated = 1;
+                    }
+                    /* ng_set_screen(fb.w, fb.h) ran inside nv_ui_init(), so
+                     * zone axes and thresholds now match the rotated screen. */
+                    input_reset_gesture_state();
+                    input_open();
+                    nv_volume_set_active(NV_VOL_STREAM_MEDIA, 1);
+                    last_tick = monotonic_ms();
+                    if (qeaf_host_has_frame())
+                        qeaf_host_present();
+                    else
+                        nv_splash_draw(app_name, "Đang khởi động...", 0, 42);
+                }
             }
 
             uint64_t now = monotonic_ms();
@@ -1080,11 +1329,14 @@ static int run_app(const char *dir)
             time_t wall = time(NULL);
             struct tm tm;
             localtime_r(&wall, &tm);
+            if (nv_volume_tick())
+                ctx.dirty = 1;
             int dirty = ctx.dirty || qeaf_host_take_dirty();
             if (dirty || tm.tm_min != last_min) {
                 ctx.dirty = 0;
                 last_min = tm.tm_min;
-                qeaf_host_present();
+                if (qeaf_host_has_frame())
+                    qeaf_host_present();
             }
         }
         input_close();
@@ -1095,6 +1347,7 @@ static int run_app(const char *dir)
     qeaf_host_ime_set_ui(0);
     qen_unload(&mod);
     if (!headless) {
+        nv_volume_set_active(NV_VOL_STREAM_MEDIA, 0);
         nv_ui_release();
         if (rotated) nv_set_rotation(previous_rotation);
     }

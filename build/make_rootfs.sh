@@ -62,16 +62,22 @@ AUDIO_MAIN=(alsa-lib-1.2.16.1-r0.apk alsa-ucm-conf-1.2.16.1-r1.apk
             alsa-utils-1.2.16-r0.apk bluez-libs-5.88-r0.apk
             dialog-1.3.20260721-r0.apk fftw-single-libs-3.3.11-r0.apk
             libblkid-2.42.4-r3.apk libbsd-0.12.2-r0.apk libeconf-0.8.8-r0.apk
-            libformw-6.6_p20261114-r0.apk libjpeg-turbo-3.1.3-r0.apk
+            libformw-6.6_p20261114-r0.apk libgcc-15.2.0-r9.apk
+            libjpeg-turbo-3.1.3-r0.apk
             libmd-1.3.0-r0.apk libmenuw-6.6_p20261114-r0.apk
             libmount-2.42.4-r3.apk libpanelw-6.6_p20261114-r0.apk
-            libsharpyuv-1.6.0-r0.apk libwebp-1.6.0-r0.apk
+            libsharpyuv-1.6.0-r0.apk libstdc++-15.2.0-r9.apk
+            libwebp-1.6.0-r0.apk
             mpg123-1.33.7-r0.apk mpg123-libs-1.33.7-r0.apk
             opus-1.6.1-r0.apk spandsp-0.0.6-r5.apk tiff-4.7.2-r0.apk
             zlib-1.4-r0.apk zstd-libs-1.6.0-r1.apk)
+# espeak-ng + pcaudiolib give Nova AI offline Vietnamese TTS (voice mode);
+# libgcc/libstdc++ above are its runtime dependencies.
 AUDIO_COMMUNITY=(bluez-alsa-5.0.0-r0.apk bluez-alsa-utils-5.0.0-r0.apk
+                 espeak-ng-1.52.0-r1.apk
                  fdk-aac-2.0.2-r4.apk libfreeaptx-0.2.2-r0.apk
-                 liblc3-1.0.4-r0.apk libldac-2.0.2.3-r1.apk sbc-2.1-r0.apk
+                 liblc3-1.0.4-r0.apk libldac-2.0.2.3-r1.apk
+                 pcaudiolib-1.3-r0.apk sbc-2.1-r0.apk
                  tinyalsa-2.0.0-r4.apk)
 for f in "${AUDIO_MAIN[@]}"; do
     [ -f "$AUD/main/$f" ] || curl -sfL -o "$AUD/main/$f" "$BASE/$f"
@@ -95,16 +101,47 @@ echo "== busybox applets =="
 )
 ls -la "$RF/usr/lib/libskarnet.so.2.16" "$RF/usr/lib/libutmps.so.0.1"
 
+# Keep only the English + Vietnamese eSpeak dictionaries and core voice data.
+# The full espeak-ng-data adds ~18 MB uncompressed and pushes the LZMA
+# initramfs above violet's bootloader ramdisk limit (boot falls back to
+# fastboot). Nova AI voice TTS uses -v vi; en_dict stays as fallback.
+if [ -d "$RF/usr/share/espeak-ng-data" ]; then
+    find "$RF/usr/share/espeak-ng-data" -maxdepth 1 -name '*_dict' \
+        ! -name en_dict ! -name vi_dict -delete
+    rm -rf "$RF/usr/share/espeak-ng-data/voices/mb" \
+           "$RF/usr/share/espeak-ng-data/mbrola_ph"
+fi
+
 cp -a "$OVL"/. "$RF"/
 sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" "$RF/etc/motd" "$RF/etc/nova-ui.conf" \
     "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join" \
     "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio" \
-    "$RF/usr/bin/usb-mode" \
+    "$RF/usr/bin/nova-audio-route" \
+    "$RF/usr/bin/usb-mode" "$RF/usr/bin/qeaf-preload" \
+    "$RF/usr/bin/qeaf-install" \
     "$RF/etc/wpa_supplicant.conf" 2>/dev/null || true
 chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/audio-route" "$RF/usr/bin/bt-audio" \
-    "$RF/usr/bin/usb-mode"
+    "$RF/usr/bin/nova-audio-route" "$RF/usr/bin/whisper-cli" \
+    "$RF/usr/bin/usb-mode" "$RF/usr/bin/qeaf-preload"
 chmod 0755 "$RF/usr/bin/nova-youtube"
-chmod 0755 "$RF/usr/bin/nova-video"
+chmod 0755 "$RF/usr/bin/nova-video" "$RF/usr/bin/nova-livewall"
+
+# OS UI component libraries in VQE format: statusbar, keyboard, clipboard,
+# gesture and UI core.  Every system app, shell, Rust front-end and the QEAF
+# runtime links the same resolved packages, and the .vqe packages themselves
+# are installed under /usr/share/vqe so external tools/developers can inspect
+# the exact component versions running on the device.
+VQEOS=/mnt/d/os-system/LinuxViolet/tools/vqe-os/vqe_os.py
+VQEOUT=/mnt/d/os-system/LinuxViolet/out/vqe
+VQE_ROOT=/root/build/vqe-osui
+echo "== packing OS UI .vqe component libraries =="
+python3 -I "$VQEOS" pack --out "$VQEOUT"
+rm -rf "$VQE_ROOT"
+python3 -I "$VQEOS" resolve "$VQEOUT/novalinux-osui-0.1.0.vqe" "$VQE_ROOT"
+python3 -I "$VQEOS" install-rootfs --src "$VQEOUT" --rootfs "$RF"
+export NOVA_VQE_UI_ROOT="$VQE_ROOT"
+VQE_UI_INC="$VQE_ROOT/include"
+VQE_UI_LIBS="-Wl,--start-group $VQE_ROOT/lib/libnova-keyboard.a $VQE_ROOT/lib/libnova-status.a $VQE_ROOT/lib/libnova-ui.a $VQE_ROOT/lib/libnova-gesture.a $VQE_ROOT/lib/libnova-home-indicator.a $VQE_ROOT/lib/libnova-clipboard.a $VQE_ROOT/lib/libnova-volume.a $VQE_ROOT/lib/libnova-alert.a $VQE_ROOT/lib/libnova-media-volume.a $VQE_ROOT/lib/libnova-scroll.a $VQE_ROOT/lib/libnova-flashlight.a -Wl,--end-group"
 
 # dbus-daemon drops to the messagebus user; BlueZ policy uses group bluetooth
 grep -q '^messagebus:' "$RF/etc/group" || echo 'messagebus:x:100:' >> "$RF/etc/group"
@@ -192,15 +229,18 @@ fi
 rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
 command -v clang >/dev/null || { echo "libclang missing (apt install libclang-dev) — needed by nova-media bindgen"; exit 1; }
 MEDIARS=/mnt/d/os-system/LinuxViolet/tools/media-rs
-( cd "$MEDIARS" && cargo build --release --target aarch64-unknown-linux-gnu -p nova-music-player )
+( cd "$MEDIARS" && NOVA_VQE_UI_ROOT="$VQE_ROOT" cargo build --release --target aarch64-unknown-linux-gnu -p nova-music-player )
 install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-gnu/release/nova-music-player" \
     "$RF/usr/bin/nova-music-player"
 ( cd "$MEDIARS" && \
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=/root/zigcc-aarch64.sh \
   RUSTFLAGS="-C target-feature=-crt-static -C link-self-contained=no" \
-  cargo build --release --target aarch64-unknown-linux-musl -p nova-video )
+  NOVA_VQE_UI_ROOT="$VQE_ROOT" \
+  cargo build --release --target aarch64-unknown-linux-musl -p nova-video -p nova-livewall )
 install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-musl/release/nova-video" \
     "$RF/usr/bin/nova-video-bin"
+install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-musl/release/nova-livewall" \
+    "$RF/usr/bin/nova-livewall-bin"
 
 # VQE shell: the only launcher UI (VQGraphies engine, no LVGL).
 mkdir -p "$RF/usr/share/fonts" "$RF/usr/share/doc/nova"
@@ -208,6 +248,8 @@ cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/Roboto-wd75.ttf \
     "$RF/usr/share/fonts/Roboto.ttf"
 cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-Regular.ttf \
     "$RF/usr/share/fonts/MaterialIcons.ttf"
+cp -a /mnt/d/os-system/LinuxViolet/tools/bootui/fonts/Ubuntu.ttf \
+    "$RF/usr/share/fonts/Ubuntu.ttf"
 # The bundled Montserrat is a Latin subset without Vietnamese precomposed
 # glyphs, which shows as tofu in the VQE shell labels. Keep the file name the
 # QEAF components expect but ship the Vietnamese-capable Roboto.
@@ -221,12 +263,21 @@ cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/OFL.txt \
 [ -f /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-LICENSE.txt ] && \
     cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-LICENSE.txt \
         "$RF/usr/share/doc/nova/font-MaterialIcons-LICENSE.txt"
+cp -a /mnt/d/os-system/LinuxViolet/tools/bootui/fonts/Ubuntu-LICENSE.txt \
+    "$RF/usr/share/doc/nova/font-Ubuntu-LICENSE.txt"
+# Boot screen drawn before the VQE shell: Ubuntu wordmark, small log and
+# mobile/Wi-Fi/firmware status tiles.
+aarch64-linux-gnu-gcc-12 -static -O2 -s \
+    -DNOVA_BOOT_FONT='"/usr/share/fonts/Ubuntu.ttf"' \
+    -DNOVA_BOOT_FALLBACK_FONT='"/usr/share/fonts/Roboto.ttf"' \
+    -o "$RF/usr/bin/nova-boot" \
+    /mnt/d/os-system/LinuxViolet/tools/bootui/nova-boot.c -lm
 VQGDIR=/mnt/d/os-system/LinuxViolet/tools/vqgraphies
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
     -I/mnt/d/os-system/LinuxViolet/tools/shell \
     -I/mnt/d/os-system/LinuxViolet/tools/shell-vq \
-    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit -I/mnt/d/os-system/LinuxViolet/tools/launcher/icons \
+    -I"$VQE_UI_INC" -I/mnt/d/os-system/LinuxViolet/tools/launcher/icons \
     -I/mnt/d/os-system/LinuxViolet/tools \
     -DNOVA_UI_NO_TTF \
     -DNOVA_FONT_FILE='"/usr/share/fonts/Roboto.ttf"' \
@@ -238,6 +289,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_chrome.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_wifi.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_oobe.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_faceid.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/folders.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_core.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_icons.c \
@@ -245,11 +297,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     "$VQGDIR/engine/vqe.c" "$VQGDIR/engine/vqe_draw.c" \
     "$VQGDIR/engine/vqe_font.c" "$VQGDIR/engine/vqe_display.c" \
     "$VQGDIR/engine/vqe_path.c" \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-clipboard.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
+    $VQE_UI_LIBS -lm
 
 # local AI runtime: aarch64 static llama-server built from
 # /root/llama-preui with -march=armv8.2-a+dotprod+fp16 (see BUILD_SYSTEM.md)
@@ -259,8 +307,9 @@ else
     echo "warning: llama-server not built, assistant runs without local AI"
 fi
 
-# QEAF native ABI v6/v7 runtime + .qeapp/.vqea installer
+# QEAF native ABI v2-v9 runtime + signed package verifier/installer
 bash /mnt/d/os-system/LinuxViolet/tools/qeaf/build.sh "$RF/usr/bin/qeaf-run"
+bash /mnt/d/os-system/LinuxViolet/tools/qeaf/build-verify.sh "$RF/usr/bin/qeaf-verify"
 install -m 0755 /mnt/d/os-system/LinuxViolet/rootfs-overlay/usr/bin/qeaf-install \
     "$RF/usr/bin/qeaf-install"
 
@@ -283,7 +332,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 # web browser app (Qeafbrowser engine port + nova-ui front-end + QuickJS)
 # Kept as the C fallback; the Rust browser below is installed as nova-browser.
 aarch64-linux-gnu-gcc-12 -static -Os -s \
-    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -I"$VQE_UI_INC" \
     -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
     -I/mnt/d/os-system/LinuxViolet/tools/browser/vendor \
     -o "$RF/usr/bin/nova-browser-c" \
@@ -294,16 +343,13 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/dtoa.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libregexp.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libunicode.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-clipboard.c -lm
+    $VQE_UI_LIBS -lm
 
 # Rust browser (tools/browser-rs) is the default nova-browser. It renders
 # through the Chromium chroot on /opt/chromeroot; nova-browser-c stays as a
 # dependency-free fallback.
 ( cd /mnt/d/os-system/LinuxViolet/tools/browser-rs && \
+  NOVA_VQE_UI_ROOT="$VQE_ROOT" \
   cargo build --release --target aarch64-unknown-linux-gnu )
 install -m 0755 \
     /mnt/d/os-system/LinuxViolet/tools/browser-rs/target/aarch64-unknown-linux-gnu/release/nova-browser \
@@ -311,30 +357,62 @@ install -m 0755 \
 
 # USB camera app (UVC): preview, JPEG photos, MJPEG/YUY2 AVI recording
 aarch64-linux-gnu-gcc-12 -static -Os -s \
-    -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+    -I"$VQE_UI_INC" \
     -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
     -I/mnt/d/os-system/LinuxViolet/tools/camera \
     -o "$RF/usr/bin/nova-camera" \
     /mnt/d/os-system/LinuxViolet/tools/camera/main.c \
     /mnt/d/os-system/LinuxViolet/tools/camera/cam.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
-    /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
+    $VQE_UI_LIBS -lm
 
 # Files / Gallery / Music / Calendar / Weather apps (UI kit front-ends, standalone binaries)
-for app in files gallery music calendar weather; do
+for app in files gallery music calendar weather wallpaper; do
+    extra=""
+    [ "$app" = music ] && extra="/mnt/d/os-system/LinuxViolet/tools/media/nova-media.c"
     aarch64-linux-gnu-gcc-12 -static -Os -s \
-        -I/mnt/d/os-system/LinuxViolet/tools/ui-kit \
+        -I"$VQE_UI_INC" \
         -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
         -I/mnt/d/os-system/LinuxViolet/tools/camera \
+        -I/mnt/d/os-system/LinuxViolet/tools/media \
         -o "$RF/usr/bin/nova-$app" \
-        "/mnt/d/os-system/LinuxViolet/tools/$app/main.c" \
-        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c \
-        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-gesture.c \
-        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-kb.c \
-        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-clipboard.c \
-        /mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-status.c -lm
+        "/mnt/d/os-system/LinuxViolet/tools/$app/main.c" $extra \
+        $VQE_UI_LIBS -lm
 done
+
+# IoT console app: ESP32 / ESP32-S3 / ESP32-C6 over Wi-Fi, Bluetooth and
+# USB Type-C (transports in tools/iot/iot_*.c, UI in tools/iot/main.c)
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I"$VQE_UI_INC" \
+    -I/mnt/d/os-system/LinuxViolet/tools/iot \
+    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
+    -o "$RF/usr/bin/nova-iot" \
+    /mnt/d/os-system/LinuxViolet/tools/iot/main.c \
+    /mnt/d/os-system/LinuxViolet/tools/iot/iot_core.c \
+    /mnt/d/os-system/LinuxViolet/tools/iot/iot_link.c \
+    /mnt/d/os-system/LinuxViolet/tools/iot/iot_ble.c \
+    /mnt/d/os-system/LinuxViolet/tools/iot/iot_wifi.c \
+    /mnt/d/os-system/LinuxViolet/tools/iot/iot_bt.c \
+    /mnt/d/os-system/LinuxViolet/tools/iot/iot_usb.c \
+    $VQE_UI_LIBS -lm
+
+# Nova AI: local chatbox + OS/device agent on the bundled GGUF model
+# (llama-server) and nova-mcp, the MCP server exposing the same tool
+# table on 127.0.0.1:7331. Sources in tools/nova-ai (docs/nova-ai.md).
+NAI=/mnt/d/os-system/LinuxViolet/tools/nova-ai
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I"$VQE_UI_INC" \
+    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
+    -I"$NAI" \
+    -o "$RF/usr/bin/nova-ai" \
+    "$NAI/main.c" "$NAI/ai_agent.c" "$NAI/ai_intent.c" \
+    "$NAI/ai_mcp.c" "$NAI/ai_tools.c" "$NAI/ai_json.c" \
+    "$NAI/ai_http.c" "$NAI/ai_parse.c" "$NAI/ai_voice.c" \
+    $VQE_UI_LIBS -lm -pthread
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I"$NAI" \
+    -o "$RF/usr/bin/nova-mcp" \
+    "$NAI/nova-mcp.c" "$NAI/ai_mcp.c" "$NAI/ai_tools.c" \
+    "$NAI/ai_json.c" "$NAI/ai_http.c"
 
 # Native Qualcomm camera control (CAM_REQ_MGR / cam-sensor / cam-csiphy)
 aarch64-linux-gnu-gcc-12 -static -Os -s \
@@ -344,8 +422,9 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 # Hardware control + diagnostics: torch, haptics, battery, cpufreq, kgsl,
 # thermal, storage, USB, suspend, sensors, radios.
 aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I"$VQE_UI_INC" \
     -o "$RF/usr/bin/nova-hw" \
-    /mnt/d/os-system/LinuxViolet/tools/hw/nova-hw.c
+    /mnt/d/os-system/LinuxViolet/tools/hw/nova-hw.c $VQE_UI_LIBS -lm
 
 # Wi-Fi userland: QRTR stack, WLFW BDF/cal client, wpa_supplicant + iw
 for b in qrtr-ns rmtfs tqftpserv pd-mapper wlfwprobe; do
@@ -367,12 +446,14 @@ chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join" \
     "$RF/usr/bin/time-sync" "$RF/usr/bin/weather-sync"
 
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
-for t in init usr/bin/nova-shell usr/bin/gptnames \
-         usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/nova-video-bin usr/bin/zip \
-         usr/bin/qeaf-run usr/bin/qeaf-install \
+for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
+         usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/nova-video-bin usr/bin/nova-livewall usr/bin/nova-livewall-bin usr/bin/zip \
+         usr/bin/qeaf-run usr/bin/qeaf-verify usr/bin/qeaf-install \
          usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
-         usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music \
-         usr/bin/nova-calendar usr/bin/nova-weather \
+         usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music usr/bin/nova-wallpaper \
+         usr/bin/nova-calendar usr/bin/nova-weather usr/bin/nova-iot \
+         usr/bin/nova-ai usr/bin/nova-mcp usr/bin/nova-audio-route \
+         usr/bin/whisper-cli usr/bin/espeak-ng \
          usr/bin/nova-hw \
          usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
@@ -381,11 +462,16 @@ for t in init usr/bin/nova-shell usr/bin/gptnames \
          usr/lib/libasound.so.2 usr/lib/alsa-lib/libasound_module_pcm_bluealsa.so \
          usr/bin/audio-probe usr/bin/bt-audio \
          usr/bin/wifi-up.sh usr/bin/wifi-join usr/bin/usb-mode \
+         usr/bin/qeaf-preload \
          usr/bin/wlfwprobe sbin/wpa_supplicant usr/sbin/iw; do
     [ -x "$RF/$t" ] || { echo "missing: $t"; exit 1; }
 done
-for f in usr/share/fonts/Roboto.ttf usr/share/fonts/Montserrat-Medium.ttf \
-         usr/share/wallpapers/nova.jpg; do
+for f in usr/share/fonts/Roboto.ttf usr/share/fonts/Ubuntu.ttf \
+         usr/share/fonts/Montserrat-Medium.ttf \
+         usr/share/wallpapers/nova.jpg \
+         usr/share/qeaf/preload/vqeaf-store.qeapp \
+         usr/share/vqe/novalinux-osui-0.1.0.vqe \
+         usr/share/vqe/installed.json; do
     [ -s "$RF/$f" ] || { echo "missing: $f"; exit 1; }
 done
 HASH=$(openssl passwd -6 novalinux)

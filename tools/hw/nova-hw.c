@@ -24,6 +24,8 @@
 #include <time.h>
 #include <linux/rtc.h>
 
+#include "nova-flashlight.h"
+
 #define STATE_DIR "/opt/state"
 
 /* ---------- small helpers ---------- */
@@ -102,37 +104,43 @@ static int glob_first(const char *pat, char *out, size_t len)
 
 static int cmd_torch(int argc, char **argv)
 {
-	const char *val = "900";
-	if (argc >= 1) {
-		if (!strcmp(argv[0], "on")) val = "900";
-		else if (!strcmp(argv[0], "off")) val = "0";
-		else {
-			long lv = strtol(argv[0], NULL, 10);
-			if (lv < 0) lv = 0;
-			if (lv > 900) lv = 900;
-			static char b[16];
-			snprintf(b, sizeof(b), "%ld", lv);
-			val = b;
+	const char *arg = argc >= 1 ? argv[0] : "on";
+	int on = 1, level = 900;
+	if (!strcmp(arg, "off")) {
+		on = 0;
+		level = 0;
+	} else if (strcmp(arg, "on")) {
+		char *end = NULL;
+		long lv = strtol(arg, &end, 10);
+		if (!end || *end || lv < 0 || lv > 900) {
+			fprintf(stderr, "usage: nova-hw torch on|off|<0..900>\n");
+			return 2;
 		}
+		level = (int)lv;
+		on = level > 0;
 	}
-	static const char *leds[] = {
-		"/sys/class/leds/led:torch_0/brightness",
-		"/sys/class/leds/led:torch_1/brightness",
-		NULL
-	};
-	int ok = 0;
-	for (int i = 0; leds[i]; i++)
-		if (write_str(leds[i], val) == 0) ok++;
-	if (!ok) {
-		/* some kernels expose only the generic white LED */
-		if (write_str("/sys/class/leds/white/brightness", val) == 0) ok++;
-	}
-	if (!ok) {
+	nv_flash_init();
+	if (!nv_flash_available()) {
 		fprintf(stderr, "nova-hw: no torch LED\n");
 		return 1;
 	}
-	state_write("torch", !strcmp(val, "0") ? "0" : "1");
-	printf("torch=%s\n", val);
+	int rc;
+	if (!on) {
+		rc = nv_flash_torch_off();
+	} else {
+		int brightness = (level * 255 + 450) / 900;
+		if (brightness < 1) brightness = 1;
+		if (brightness > 255) brightness = 255;
+		rc = nv_flash_torch_set(1, brightness);
+	}
+	if (rc != 0) {
+		int faults = nv_flash_take_faults();
+		fprintf(stderr, "nova-hw: torch %s failed (faults=%#x)\n",
+			on ? "on" : "off", faults);
+		return 1;
+	}
+	state_write("torch", on ? "1" : "0");
+	printf("torch=%d mA=%d\n", on ? level : 0, on ? nv_flash_current_ma() : 0);
 	return 0;
 }
 

@@ -1,9 +1,12 @@
-/* QEAF native ABI v7 host: canvas drawing, v6/v7 function tables and
- * app-private storage. */
+/* QEAF native ABI v2-v9 host: canvas drawing, frozen v6/v7/v8/v9 function
+ * tables, app-private storage, shared OS services and host-brokered sockets. */
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +20,8 @@
 #include "nova-clipboard.h"
 #include "nova-kb.h"
 #include "nova-ui.h"
+#include "nova-status.h"
+#include "nova-home-indicator.h"
 #include "qeaf_host.h"
 #include "font8x8.h"
 
@@ -27,6 +32,7 @@ static uint32_t g_granted;
 static char g_dir[512];
 static char g_data_dir[600];
 static int g_dirty;
+static int g_has_frame;
 static int g_ime_ui;
 static int g_ime_open;
 static int g_ime_done;
@@ -39,6 +45,8 @@ static int g_kb_page, g_kb_shift, g_kb_vi;
 static int g_kb_clip_open, g_kb_clip_offset;
 static struct kb_telex g_kb_tl;
 
+static void net_reset_all(void);
+
 /* ---------- raw canvas primitives (RGB565) ---------- */
 
 static void cfill(int x, int y, int w, int h, uint16_t color)
@@ -50,6 +58,7 @@ static void cfill(int x, int y, int w, int h, uint16_t color)
     if (y + h > g_canvas_h) h = g_canvas_h - y;
     if (w <= 0 || h <= 0) return;
     g_dirty = 1;
+    g_has_frame = 1;
     for (int j = 0; j < h; j++) {
         uint16_t *row = g_canvas + (size_t)(y + j) * g_canvas_w + x;
         for (int i = 0; i < w; i++) row[i] = color;
@@ -113,10 +122,10 @@ static char *read_whole(const char *path, size_t *len)
     if (f == NULL) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long n = ftell(f);
-    /* Media assets (a Doom WAD is ~4 MiB) need more than the old 1 MiB
-     * read_file ceiling. Keep a bounded cap so a malformed package cannot
-     * make the host allocate without limit. */
-    if (n < 0 || n > (32 << 20)) { fclose(f); return NULL; }
+    /* No artificial read_file ceiling: large packages (assets, WADs, media)
+     * may legitimately be much larger than the old 32 MiB cap. Only guard the
+     * allocation arithmetic; malloc failure still fails cleanly. */
+    if (n < 0 || (uint64_t)n > (uint64_t)(SIZE_MAX - 1u)) { fclose(f); return NULL; }
     rewind(f);
     char *buf = malloc((size_t)n + 1);
     if (buf == NULL) { fclose(f); return NULL; }
@@ -165,6 +174,7 @@ void qeaf_host_clear(void)
 {
     memset(g_canvas, 0, sizeof(g_canvas));
     g_dirty = 1;
+    g_has_frame = 0;
 }
 
 /* Builds the app-private write root. Installed apps keep data next to the
@@ -182,6 +192,7 @@ static void set_data_dir(const char *app_dir)
 
 void qeaf_host_init(const char *app_dir, uint32_t granted)
 {
+    net_reset_all();
     snprintf(g_dir, sizeof(g_dir), "%s", app_dir ? app_dir : ".");
     set_data_dir(g_dir);
     g_granted = granted;
@@ -196,6 +207,11 @@ int qeaf_host_take_dirty(void)
     int was = g_dirty;
     g_dirty = 0;
     return was;
+}
+
+int qeaf_host_has_frame(void)
+{
+    return g_has_frame;
 }
 
 void qeaf_host_set_canvas(int width, int height)
@@ -331,6 +347,7 @@ static int QEAF_APP_CALL api_blit_pixels(int x, int y, int w, int h, int stride,
     if (rgb565 == NULL || w <= 0 || h <= 0 || stride < w) return -1;
     if (!(g_granted & QEAF_PERM_UI_DISPLAY)) return -1;
     g_dirty = 1;
+    g_has_frame = 1;
     int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
@@ -783,6 +800,244 @@ static int QEAF_APP_CALL api_draw_elevation(int x, int y, int w, int h,
     return 0;
 }
 
+/* ---------- ABI v9: internet connectivity (host-brokered sockets) ---------- */
+
+/* A module has no libc and no syscall, so it cannot open a socket itself.
+ * The host owns up to QEAF_NET_MAX_SOCKETS non-blocking IPv4 sockets per app
+ * and checks net.internet on every call. Handles are 1-based slot indexes.
+ * A TCP connect has a 10 s budget; the error is sticky until net_close(). */
+#define QEAF_NET_SLOTS ((int)QEAF_NET_MAX_SOCKETS)
+#define QEAF_NET_CONNECT_TIMEOUT_MS 10000u
+
+typedef struct {
+    int used;
+    int fd;
+    int kind;
+    int state;          /* QEAF_NET_CONNECTING / QEAF_NET_OPEN / negative */
+    uint64_t opened_ms;
+} qeaf_net_slot_t;
+
+static qeaf_net_slot_t g_net[QEAF_NET_SLOTS];
+
+static uint64_t host_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void net_reset_all(void)
+{
+    for (int i = 0; i < QEAF_NET_SLOTS; i++) {
+        if (g_net[i].used && g_net[i].fd >= 0) close(g_net[i].fd);
+        memset(&g_net[i], 0, sizeof(g_net[i]));
+        g_net[i].fd = -1;
+    }
+}
+
+static int net_errno(int err)
+{
+    switch (err) {
+    case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK:
+#endif
+        return QEAF_NET_ERR_AGAIN;
+    case ECONNREFUSED: return QEAF_NET_ERR_REFUSED;
+    case ETIMEDOUT: return QEAF_NET_ERR_TIMEOUT;
+    case ENETUNREACH:
+    case EHOSTUNREACH:
+    case EHOSTDOWN:
+    case ENETDOWN:
+        return QEAF_NET_ERR_UNREACH;
+    case ECONNRESET:
+    case EPIPE:
+    case ENOTCONN:
+        return QEAF_NET_ERR_CLOSED;
+    default:
+        return QEAF_NET_ERR_GENERIC;
+    }
+}
+
+static int net_lookup(const char *host, struct in_addr *out)
+{
+    if (inet_pton(AF_INET, host, out) == 1) return 0;
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || res == NULL)
+        return -1;
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)res->ai_addr;
+    if (sin == NULL) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    *out = sin->sin_addr;
+    freeaddrinfo(res);
+    return 0;
+}
+
+static qeaf_net_slot_t *net_slot(int sock)
+{
+    if (sock < 1 || sock > QEAF_NET_SLOTS) return NULL;
+    qeaf_net_slot_t *s = &g_net[sock - 1];
+    return s->used ? s : NULL;
+}
+
+static int QEAF_APP_CALL api_net_resolve(const char *host, char *out,
+                                         size_t cap)
+{
+    if (!(g_granted & QEAF_PERM_NET_INTERNET)) return QEAF_NET_ERR_PERM;
+    if (host == NULL || host[0] == 0 || out == NULL || cap < 16 ||
+        strlen(host) > 255)
+        return QEAF_NET_ERR_ARG;
+    struct in_addr addr;
+    if (net_lookup(host, &addr) != 0) return QEAF_NET_ERR_RESOLVE;
+    socklen_t len = (socklen_t)(cap > 64 ? 64 : cap);
+    if (inet_ntop(AF_INET, &addr, out, len) == NULL)
+        return QEAF_NET_ERR_ARG;
+    return (int)strlen(out);
+}
+
+static int QEAF_APP_CALL api_net_open(int kind, const char *host,
+                                      uint16_t port)
+{
+    if (!(g_granted & QEAF_PERM_NET_INTERNET)) return QEAF_NET_ERR_PERM;
+    if ((kind != QEAF_NET_TCP && kind != QEAF_NET_UDP) || host == NULL ||
+        host[0] == 0 || strlen(host) > 255 || port == 0)
+        return QEAF_NET_ERR_ARG;
+    int slot = -1;
+    for (int i = 0; i < QEAF_NET_SLOTS; i++) {
+        if (!g_net[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return QEAF_NET_ERR_LIMIT;
+
+    struct in_addr addr;
+    if (net_lookup(host, &addr) != 0) return QEAF_NET_ERR_RESOLVE;
+
+    int fd = socket(AF_INET, kind == QEAF_NET_TCP ? SOCK_STREAM : SOCK_DGRAM, 0);
+    if (fd < 0) return QEAF_NET_ERR_GENERIC;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return QEAF_NET_ERR_GENERIC;
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr = addr;
+
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    int state = QEAF_NET_OPEN;
+    if (rc != 0) {
+        if (errno == EINPROGRESS) {
+            state = QEAF_NET_CONNECTING;
+        } else {
+            int err = net_errno(errno);
+            close(fd);
+            return err;
+        }
+    }
+    g_net[slot].used = 1;
+    g_net[slot].fd = fd;
+    g_net[slot].kind = kind;
+    g_net[slot].state = state;
+    g_net[slot].opened_ms = host_monotonic_ms();
+    return slot + 1;
+}
+
+static int QEAF_APP_CALL api_net_state(int sock)
+{
+    if (!(g_granted & QEAF_PERM_NET_INTERNET)) return QEAF_NET_ERR_PERM;
+    qeaf_net_slot_t *s = net_slot(sock);
+    if (s == NULL) return QEAF_NET_ERR_ARG;
+    if (s->state != QEAF_NET_CONNECTING) return s->state;
+    uint64_t now = host_monotonic_ms();
+    if (now - s->opened_ms > QEAF_NET_CONNECT_TIMEOUT_MS) {
+        close(s->fd);
+        s->fd = -1;
+        s->state = QEAF_NET_ERR_TIMEOUT;
+        return s->state;
+    }
+    struct pollfd pfd;
+    pfd.fd = s->fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, 0);
+    if (rc <= 0) return s->state;
+    if (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) {
+        int soerr = 0;
+        socklen_t len = sizeof(soerr);
+        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &soerr, &len) != 0)
+            soerr = errno;
+        if (soerr == 0) {
+            s->state = QEAF_NET_OPEN;
+        } else {
+            close(s->fd);
+            s->fd = -1;
+            s->state = net_errno(soerr);
+        }
+    }
+    return s->state;
+}
+
+static int QEAF_APP_CALL api_net_send(int sock, const void *data, size_t len)
+{
+    if (!(g_granted & QEAF_PERM_NET_INTERNET)) return QEAF_NET_ERR_PERM;
+    qeaf_net_slot_t *s = net_slot(sock);
+    if (s == NULL) return QEAF_NET_ERR_ARG;
+    if (s->state < 0) return s->state;
+    if (s->state != QEAF_NET_OPEN) return QEAF_NET_ERR_STATE;
+    if (len == 0) return 0;
+    if (data == NULL) return QEAF_NET_ERR_ARG;
+    if (len > QEAF_NET_MAX_IO) len = QEAF_NET_MAX_IO;
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+    ssize_t n = send(s->fd, data, len, MSG_NOSIGNAL);
+    if (n < 0) {
+        if (errno == EINTR) return QEAF_NET_ERR_AGAIN;
+        return net_errno(errno);
+    }
+    return (int)n;
+}
+
+static int QEAF_APP_CALL api_net_recv(int sock, void *buffer, size_t cap)
+{
+    if (!(g_granted & QEAF_PERM_NET_INTERNET)) return QEAF_NET_ERR_PERM;
+    qeaf_net_slot_t *s = net_slot(sock);
+    if (s == NULL) return QEAF_NET_ERR_ARG;
+    if (s->state < 0) return s->state;
+    if (s->state != QEAF_NET_OPEN) return QEAF_NET_ERR_STATE;
+    if (cap == 0) return 0;
+    if (buffer == NULL) return QEAF_NET_ERR_ARG;
+    if (cap > QEAF_NET_MAX_IO) cap = QEAF_NET_MAX_IO;
+    ssize_t n = recv(s->fd, buffer, cap, 0);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            return QEAF_NET_ERR_AGAIN;
+        return net_errno(errno);
+    }
+    return (int)n;
+}
+
+static int QEAF_APP_CALL api_net_close(int sock)
+{
+    qeaf_net_slot_t *s = net_slot(sock);
+    if (s == NULL) return QEAF_NET_ERR_ARG;
+    if (s->fd >= 0) close(s->fd);
+    memset(s, 0, sizeof(*s));
+    s->fd = -1;
+    return 0;
+}
+
 static const qeaf_app_api_v6 g_api_v6 = {
     sizeof(qeaf_app_api_v6),
     VQEAF_APP_API_V6_VERSION,
@@ -855,6 +1110,44 @@ static const qeaf_app_api_v8 g_api_v8 = {
     api_font_scale_percent,
 };
 
+static const qeaf_app_api_v9 g_api_v9 = {
+    sizeof(qeaf_app_api_v9),
+    VQEAF_APP_API_V9_VERSION,
+    api_log_utf8,
+    api_draw_text,
+    api_request_permission,
+    api_read_file,
+    api_free,
+    api_blit_pixels,
+    api_read_file_part,
+    api_draw_text_weighted,
+    api_layout_split_weighted,
+    api_measure_text,
+    api_draw_text_ex,
+    api_fill_rounded_rect,
+    api_draw_elevation,
+    api_write_file,
+    api_list_dir,
+    api_remove_file,
+    api_now_ms,
+    api_clip_set_text,
+    api_clip_set_uri,
+    api_clip_set_file,
+    api_clip_peek,
+    api_clip_count,
+    api_clip_clear,
+    api_ime_request,
+    api_ime_poll,
+    api_ime_cancel,
+    api_font_scale_percent,
+    api_net_resolve,
+    api_net_open,
+    api_net_state,
+    api_net_send,
+    api_net_recv,
+    api_net_close,
+};
+
 const qeaf_app_api_v6 *qeaf_host_api_v6(void)
 {
     return &g_api_v6;
@@ -870,6 +1163,11 @@ const qeaf_app_api_v8 *qeaf_host_api_v8(void)
     return &g_api_v8;
 }
 
+const qeaf_app_api_v9 *qeaf_host_api_v9(void)
+{
+    return &g_api_v9;
+}
+
 /* ---------- presentation ---------- */
 
 /* The 720x1560 canvas keeps its aspect ratio inside the area below the shared
@@ -878,7 +1176,8 @@ const qeaf_app_api_v8 *qeaf_host_api_v8(void)
 static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
 {
     int top = nv_status_height();
-    int ah = fh - top;
+    int bottom = nv_hi_default_safe_bottom(fw, fh);
+    int ah = fh - top - bottom;
     if (ah < 1) {
         top = 0;
         ah = fh;

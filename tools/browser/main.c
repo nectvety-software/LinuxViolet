@@ -19,6 +19,7 @@
 #include <time.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 #include "nova-kb.h"
 #include "nova-clipboard.h"
 #include "browser.h"
@@ -167,16 +168,6 @@ static void draw_status_bar(void)
 	struct nv_status_info si;
 	nv_status_collect(&si);
 	nv_status_bar(&si, NV_TEXT, NV_DIM);
-}
-
-/* gesture pill at the bottom edge */
-static void draw_home_indicator(void)
-{
-	int w = dp(108), h = dp(4);
-	int x = (W() - w) / 2, y = H() - dp(12) - h / 2;
-	disc(x + h / 2, y + h / 2, h / 2, NV_DIM);
-	disc(x + w - h / 2 - 1, y + h / 2, h / 2, NV_DIM);
-	nv_fill(x + h / 2, y, w - h, h, NV_DIM);
 }
 
 /* ---------------- document ---------------- */
@@ -2664,10 +2655,8 @@ static void draw(void)
 		draw_keyboard();
 	} else if (view != V_PAGE) {
 		draw_nav();
-		draw_home_indicator();
-	} else {
-		draw_home_indicator();
 	}
+	/* Home Indicator is drawn centrally by nova-ui's nv_present() overlay. */
 	if (menu_open)
 		draw_menu();
 	if (ctx_open)
@@ -3035,6 +3024,7 @@ static void shell_suspend(const char *dest)
 		fclose(f);
 	}
 	sync();
+	nv_save_backdrop();
 	nv_ui_release();
 	raise(SIGSTOP);
 	/* resumed by nova-shell: take the display back and repaint */
@@ -3060,6 +3050,18 @@ static void gesture(int kind)
 		return;
 	}
 	switch (kind) {
+	case NV_GESTURE_NOTIF:
+		if (getenv("NOVA_SHELL_JOB"))
+			shell_suspend("control");
+		else {
+			FILE *f = fopen("/opt/state/after_app", "w");
+			if (f) {
+				fprintf(f, "control\n");
+				fclose(f);
+			}
+			running = 0;
+		}
+		break;
 	case NV_GESTURE_HOME:
 		/* swipe up from the gesture pill: background the app */
 		if (getenv("NOVA_SHELL_JOB"))
@@ -3076,6 +3078,21 @@ static void gesture(int kind)
 		FILE *f = fopen("/opt/state/after_app", "w");
 		if (f) {
 			fprintf(f, "recents\n");
+			fclose(f);
+		}
+		running = 0;
+		break;
+	}
+	case NV_GESTURE_APP_PREV:
+	case NV_GESTURE_APP_NEXT: {
+		const char *dest = kind == NV_GESTURE_APP_NEXT ? "next" : "prev";
+		if (getenv("NOVA_SHELL_JOB")) {
+			shell_suspend(dest);
+			break;
+		}
+		FILE *f = fopen("/opt/state/after_app", "w");
+		if (f) {
+			fprintf(f, "%s\n", dest);
 			fclose(f);
 		}
 		running = 0;
@@ -3234,6 +3251,7 @@ int main(void)
 	int lvl = nv_read_int("/opt/state/brightness", 0);
 	if (lvl >= 256)
 		nv_backlight(lvl);
+	nv_splash_draw("Trình duyệt", "Đang khởi động...", 0, 15);
 	bmarks_load();
 	history_load();
 	cache_init();

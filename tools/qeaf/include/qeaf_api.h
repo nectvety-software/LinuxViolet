@@ -500,6 +500,144 @@ static inline const qeaf_app_api_v8 *qeaf_api_v8(const qeaf_app_api_v6 *api)
     return qeaf_api_supports_v8(api) ? (const qeaf_app_api_v8 *)api : NULL;
 }
 
+/* Framework API v9: internet connectivity. Strict superset of v8; v2-v8
+ * layouts and module imports remain frozen. New modules import
+ * qeaf_app_api_v9 and receive this table only when they declare ABI 9.
+ *
+ * A module is a freestanding single-threaded native image: no libc, no
+ * syscall, no thread, so it cannot open a socket itself. Every call below is
+ * a request to the host runtime, which owns the socket and enforces the
+ * `net.internet` permission on each call. Sockets are non-blocking: the app
+ * drives them from on_tick() and never stalls the canvas.
+ *
+ * Only plain TCP and UDP over IPv4 are part of this revision. TLS/HTTPS,
+ * listening sockets, raw packets, multicast and IPv6 are not.
+ */
+#define VQEAF_APP_API_V9_VERSION 9u
+
+/* Maximum sockets one app may hold open at once. */
+#define QEAF_NET_MAX_SOCKETS 8u
+/* Maximum payload accepted by a single send/recv call; the rest is chunked. */
+#define QEAF_NET_MAX_IO 1048576u
+
+typedef enum {
+    QEAF_NET_TCP = 1,
+    QEAF_NET_UDP = 2
+} qeaf_net_kind_t;
+
+/* Non-negative states returned by net_state(). */
+typedef enum {
+    QEAF_NET_CLOSED = 0,
+    QEAF_NET_CONNECTING = 1,
+    QEAF_NET_OPEN = 2
+} qeaf_net_state_t;
+
+/* Negative results shared by the v9 network calls. QEAF_NET_ERR_GENERIC (-1)
+ * is also what the C wrappers return on a host without a v9 table. */
+#define QEAF_NET_ERR_GENERIC (-1)
+#define QEAF_NET_ERR_PERM    (-2)
+#define QEAF_NET_ERR_ARG     (-3)
+#define QEAF_NET_ERR_LIMIT   (-4)
+#define QEAF_NET_ERR_RESOLVE (-5)
+#define QEAF_NET_ERR_TIMEOUT (-6)
+#define QEAF_NET_ERR_REFUSED (-7)
+#define QEAF_NET_ERR_UNREACH (-8)
+#define QEAF_NET_ERR_AGAIN   (-9)
+#define QEAF_NET_ERR_STATE   (-10)
+#define QEAF_NET_ERR_CLOSED  (-11)
+
+/* Resolves `host` (dotted IPv4 literal or DNS name) into a dotted IPv4
+ * string. Writes NUL-terminated text into `out` (`cap` >= 16) and returns
+ * its length, or a negative QEAF_NET_ERR_*. Requires net.internet. A literal
+ * returns without a DNS query; a hostname may block for the resolver. */
+typedef int (QEAF_APP_CALL *qeaf_net_resolve_fn)(const char *host, char *out,
+                                                  size_t cap);
+
+/* Opens a socket to host:port; `kind` is QEAF_NET_TCP or QEAF_NET_UDP.
+ * Returns a handle (1..QEAF_NET_MAX_SOCKETS) immediately; TCP starts a
+ * non-blocking connect and the app polls net_state() until QEAF_NET_OPEN or
+ * an error, while UDP connects the datagram socket right away. Requires
+ * net.internet. */
+typedef int (QEAF_APP_CALL *qeaf_net_open_fn)(int kind, const char *host,
+                                               uint16_t port);
+
+/* Returns QEAF_NET_OPEN/QEAF_NET_CONNECTING (>= 0) or a negative
+ * QEAF_NET_ERR_*. A TCP connect that does not finish within the host's
+ * connect timeout (10 s) reports QEAF_NET_ERR_TIMEOUT. The error is sticky
+ * until net_close(). */
+typedef int (QEAF_APP_CALL *qeaf_net_state_fn)(int sock);
+
+/* Sends up to `len` bytes (clamped to QEAF_NET_MAX_IO). Returns the number
+ * of bytes accepted (> 0), 0 for an empty request, QEAF_NET_ERR_AGAIN when
+ * the send buffer is full, or another negative error. The socket must be
+ * QEAF_NET_OPEN. */
+typedef int (QEAF_APP_CALL *qeaf_net_send_fn)(int sock, const void *data,
+                                               size_t len);
+
+/* Receives up to `cap` bytes (clamped to QEAF_NET_MAX_IO). Returns the number
+ * of bytes read (> 0), 0 when the peer closed the stream in an orderly way,
+ * QEAF_NET_ERR_AGAIN when no data is ready, QEAF_NET_ERR_CLOSED when the
+ * connection was reset, or another negative error. */
+typedef int (QEAF_APP_CALL *qeaf_net_recv_fn)(int sock, void *buffer,
+                                               size_t cap);
+
+/* Closes the socket and releases the handle slot. Returns 0, or a negative
+ * error for an unknown handle. Safe to call in any state. */
+typedef int (QEAF_APP_CALL *qeaf_net_close_fn)(int sock);
+
+typedef struct {
+    /* v2-v8 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+    /* v9 internet connectivity. */
+    qeaf_net_resolve_fn net_resolve;
+    qeaf_net_open_fn net_open;
+    qeaf_net_state_fn net_state;
+    qeaf_net_send_fn net_send;
+    qeaf_net_recv_fn net_recv;
+    qeaf_net_close_fn net_close;
+} qeaf_app_api_v9;
+
+static inline int qeaf_api_supports_v9(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v9) &&
+           head[1] >= VQEAF_APP_API_V9_VERSION;
+}
+
+static inline const qeaf_app_api_v9 *qeaf_api_v9(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v9(api) ? (const qeaf_app_api_v9 *)api : NULL;
+}
+
 /* Lifecycle exports. create returns an app handle (NULL on failure);
  * start/pause/resume/stop return 0 on success; destroy returns void. */
 typedef void *(QEAF_APP_CALL *qeapp_create_fn)(const qeaf_app_api_v2 *api);

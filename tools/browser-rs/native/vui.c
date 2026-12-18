@@ -7,8 +7,11 @@
 #include <string.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 #include "nova-kb.h"
 #include "nova-clipboard.h"
+#include "nova-media-volume.h"
+#include "nova-home-indicator.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -16,6 +19,10 @@
 int vui_init(void) { return nv_ui_init(); }
 void vui_release(void) { nv_ui_release(); }
 void vui_present(void) { nv_present(); }
+void vui_splash(const char *title, const char *subtitle, int percent)
+{
+	nv_splash_draw(title ? title : "", subtitle ? subtitle : "", 0, percent);
+}
 int vui_w(void) { return nv_fb()->w; }
 int vui_h(void) { return nv_fb()->h; }
 int vui_bpp(void) { return nv_fb()->bpp; }
@@ -44,8 +51,44 @@ void vui_text_center(int y, int s, uint32_t c, const char *t)
 }
 void vui_blit(int x, int y, int w, int h, const uint8_t *rgb, int sw, int sh)
 {
-	/* Clip to the destination rect: frames are streamed below panel
-	 * resolution and scaled up here. */
+	const struct nv_fb *fb = nv_fb();
+	if (!rgb || !fb || !fb->mem || w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
+		return;
+	/* Fast path: the caller already produced a destination-sized RGB888
+	 * buffer (video conversion path). Write pixels straight to the
+	 * framebuffer instead of going through nv_blit_rgb's per-pixel
+	 * source-coordinate scaling math. */
+	if (sw == w && sh == h && (fb->bpp == 32 || fb->bpp == 16)) {
+		int x0 = x < 0 ? 0 : x;
+		int y0 = y < 0 ? 0 : y;
+		int x1 = x + w > fb->w ? fb->w : x + w;
+		int y1 = y + h > fb->h ? fb->h : y + h;
+		if (fb->bpp == 32) {
+			for (int yy = y0; yy < y1; yy++) {
+				const uint8_t *sp = rgb + ((size_t)(yy - y) * w + (x0 - x)) * 3;
+				uint32_t *dp = (uint32_t *)(fb->mem + (size_t)yy * fb->stride) + x0;
+				int n = x1 - x0;
+				for (int i = 0; i < n; i++) {
+					uint32_t r = sp[0], g = sp[1], b = sp[2];
+					dp[i] = (r << 16) | (g << 8) | b;
+					sp += 3;
+				}
+			}
+		} else {
+			for (int yy = y0; yy < y1; yy++) {
+				const uint8_t *sp = rgb + ((size_t)(yy - y) * w + (x0 - x)) * 3;
+				uint16_t *dp = (uint16_t *)(fb->mem + (size_t)yy * fb->stride) + x0;
+				int n = x1 - x0;
+				for (int i = 0; i < n; i++) {
+					unsigned r = sp[0], g = sp[1], b = sp[2];
+					dp[i] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+					sp += 3;
+				}
+			}
+		}
+		return;
+	}
+	/* Streaming/scaled fallback: clip and let nv_blit_rgb scale. */
 	nv_blit_rgb(x, y, w, h, rgb, sw, sh, x, y, w, h);
 }
 
@@ -97,6 +140,10 @@ void vui_drag_velocity(int *x, int *y) { nv_drag_velocity(x, y); }
 int vui_back_strip(void) { return nv_back_strip_width(); }
 int vui_status_strip(void) { return nv_status_strip_height(); }
 int vui_gesture_strip(void) { return nv_gesture_strip_height(); }
+int vui_safe_bottom(void)
+{
+    return nv_hi_default_safe_bottom(nv_fb()->w, nv_fb()->h);
+}
 int vui_read_int(const char *p, int d) { return nv_read_int(p, d); }
 int vui_read_str(const char *p, char *b, int n) { return nv_read_str(p, b, n); }
 int vui_dark(void) { return nv_theme_is_dark(); }
@@ -105,6 +152,7 @@ int vui_pinch_base_dist2(void) { return nv_pinch_base_dist2(); }
 
 /* ---- suspend/resume helpers (nova-ui.c) ---- */
 void vui_drain(void) { nv_drain_input(); }
+void vui_save_backdrop(void) { nv_save_backdrop(); }
 
 /* ---- shared OS clipboard (nova-clipboard.c) ---- */
 int vui_clip_add_text(const char *t) { return nv_clip_add_text(t); }
@@ -138,6 +186,25 @@ int vui_volume_holding(void) { return nv_volume_holding(); }
 int vui_volume_active(void) { return nv_volume_active(); }
 void vui_volume_draw(void) { nv_volume_draw(); }
 void vui_volume_expand(void) { nv_volume_expand(); }
+int vui_volume_stream_level(int stream) { return nv_volume_stream_level(stream); }
+int vui_volume_selected_stream(void) { return nv_volume_selected_stream(); }
+int vui_volume_route_stream(void) { return nv_volume_route_stream(); }
+int vui_volume_set_stream(int stream, int level) { return nv_volume_set_stream(stream, level); }
+int vui_volume_set_stream_ex(int stream, int level, int flags) { return nv_volume_set_stream_ex(stream, level, flags); }
+int vui_volume_select_stream(int stream) { return nv_volume_select_stream(stream); }
+void vui_volume_set_active(int stream, int active) { nv_volume_set_active(stream, active); }
+int vui_volume_stream_active(int stream) { return nv_volume_stream_active(stream); }
+
+/* ---- media playback volume component (org.novalinux.media-volume) ---- */
+int vui_mvol_level(void) { return nv_mvol_level(); }
+int vui_mvol_set_level(int level) { return nv_mvol_set_level(level); }
+int vui_mvol_adjust(int delta) { return nv_mvol_adjust(delta); }
+void vui_mvol_set_active(int active) { nv_mvol_set_active(active); }
+int vui_mvol_is_active(void) { return nv_mvol_is_active(); }
+void vui_mvol_process_s16(int16_t *samples, int frames, int channels)
+{
+	nv_mvol_process_s16(samples, (size_t)(frames > 0 ? frames : 0), channels);
+}
 
 /* OS theme colours for menus that should match the system UI. */
 void vui_os_palette(uint32_t *out)

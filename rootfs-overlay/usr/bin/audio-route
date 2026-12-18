@@ -23,7 +23,9 @@ tinymix set "HPHL_COMP Switch" 1
 tinymix set "HPHR_COMP Switch" 1
 tinymix set "HPHL_RDAC Switch" 1
 tinymix set "HPHR_RDAC Switch" 1
+# Fixed headphone PA headroom; per-stream volume is done by SoftMaster,
+# RingMaster (pcm `ring`) and AlarmMaster (pcm `alarm`) independently.
 tinymix set "HPHL Volume" 16
 tinymix set "HPHR Volume" 16
-# restore the saved system volume on top of the route
+# restore saved media/ring/alarm levels and create alert softvol controls
 [ -x /usr/bin/volume-set ] && /usr/bin/volume-set >/dev/null 2>&1

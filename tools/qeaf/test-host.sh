@@ -7,8 +7,10 @@ TEMPLATE=/mnt/d/desktop-webapps/VQEAFEngine/template_qeapp_native
 cd "$HERE"
 
 gcc -O2 -Wall -Wextra -Iinclude -I../ui-kit -I../vqg/engine -o qeaf-run-host \
-    src/qeaf-run.c src/qeaf_host.c src/qen_loader.c ../ui-kit/nova-ui.c \
-    ../ui-kit/nova-status.c ../ui-kit/nova-clipboard.c ../ui-kit/nova-kb.c -lm
+    src/qeaf-run.c src/qeaf_host.c src/qen_loader.c ../ui-kit/nova-ui.c ../ui-kit/nova-volume.c \
+    ../ui-kit/nova-gesture.c ../ui-kit/nova-home-indicator.c \
+    ../ui-kit/nova-status.c ../ui-kit/nova-clipboard.c \
+    ../ui-kit/nova-kb.c -lm
 
 rm -rf test/app-host
 mkdir -p test/app-host/native/x86_64 test/app-host/assets
@@ -155,7 +157,16 @@ echo "== ABI v8 OS services"
 V8SRC=/mnt/d/desktop-webapps/VQEAFEngine/examples/abi8-os-services-qeapp-native
 rm -rf test/abi8 test/abi8-state
 mkdir -p test/abi8/native/x86_64
-cp "$V8SRC/manifest.json" test/abi8/manifest.json
+# The upstream sample manifest ships the arm64 entry/architecture; patch the
+# copy for this x86_64 host test while keeping abi_version 8 and permissions.
+python3 - <<'EOF'
+import json
+src = "/mnt/d/desktop-webapps/VQEAFEngine/examples/abi8-os-services-qeapp-native/manifest.json"
+m = json.load(open(src))
+m["entry"] = "native/x86_64/app.qen"
+m["architecture"] = ["x86_64"]
+open("test/abi8/manifest.json", "w").write(json.dumps(m, indent=2) + "\n")
+EOF
 python3 make-qen.py "$V8SRC/src" test/abi8/native/x86_64/app.qen --abi 8 --arch x86_64
 NOVA_STATE_DIR="$PWD/test/abi8-state" QEAF_HEADLESS=1 \
     ./qeaf-run-host test/abi8 >test/abi8.log 2>&1
@@ -171,4 +182,79 @@ grep -q "V8-CLIP-BADFILE -1" test/abi8.log
 grep -q "V8-IME-HEADLESS -1" test/abi8.log
 grep -q "V8-STOP 1" test/abi8.log
 echo "ABI8_OK"
+
+# ABI v9: host-brokered internet connectivity. A loopback echo server on
+# 127.0.0.1:47819 answers "ping" with "pong:ping"; a second listener on
+# 127.0.0.1:47818 accepts nothing so the socket-limit check can open eight
+# sockets; 127.0.0.1:47817 is closed and must report QEAF_NET_ERR_REFUSED.
+echo "== ABI v9 internet connectivity"
+V9SRC=/mnt/d/desktop-webapps/VQEAFEngine/examples/abi9-internet-qeapp-native
+rm -rf test/abi9 test/abi9-deny
+mkdir -p test/abi9/native/x86_64 test/abi9-deny/native/x86_64
+# The upstream sample manifest ships the arm64 entry/architecture; patch the
+# copy for this x86_64 host test while keeping abi_version 9 and permissions.
+python3 - <<'EOF'
+import json
+src = "/mnt/d/desktop-webapps/VQEAFEngine/examples/abi9-internet-qeapp-native/manifest.json"
+m = json.load(open(src))
+m["entry"] = "native/x86_64/app.qen"
+m["architecture"] = ["x86_64"]
+open("test/abi9/manifest.json", "w").write(json.dumps(m, indent=2) + "\n")
+EOF
+python3 make-qen.py "$V9SRC/src" test/abi9/native/x86_64/app.qen --abi 9 --arch x86_64
+python3 - <<'EOF' &
+import socket
+echo = socket.socket()
+echo.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+echo.bind(("127.0.0.1", 47819))
+echo.listen(1)
+hold = socket.socket()
+hold.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+hold.bind(("127.0.0.1", 47818))
+hold.listen(16)
+conn, _ = echo.accept()
+data = conn.recv(64)
+conn.sendall(b"pong:" + data)
+conn.close()
+echo.close()
+hold.close()
+EOF
+ECHO_PID=$!
+sleep 0.3
+QEAF_HEADLESS=1 ./qeaf-run-host test/abi9 >test/abi9.log 2>&1
+wait "$ECHO_PID" || true
+grep -q "V9-CREATE abi=9" test/abi9.log
+grep -q "V9-RESOLVE 9 127.0.0.1" test/abi9.log
+grep -q "V9-RESOLVE-LOCALHOST 9 127.0.0.1" test/abi9.log
+grep -q "V9-RESOLVE-EMPTY -3" test/abi9.log
+grep -q "V9-RESOLVE-SMALL -3" test/abi9.log
+grep -q "V9-OPEN-BADPORT -3" test/abi9.log
+grep -q "V9-OPEN-BADKIND -3" test/abi9.log
+grep -q "V9-BAD-STATE -3" test/abi9.log
+grep -q "V9-BAD-CLOSE -3" test/abi9.log
+grep -q "V9-CONNECT-REFUSED -7" test/abi9.log
+grep -q "V9-CLOSE-REFUSED 0" test/abi9.log
+grep -q "V9-SEND 4" test/abi9.log
+grep -q "V9-ECHO 9 pong:ping" test/abi9.log
+grep -q "V9-CLOSE 0" test/abi9.log
+grep -q "V9-LIMIT-OPENED 8" test/abi9.log
+grep -q "V9-LIMIT -4" test/abi9.log
+grep -q "V9-STOP 1" test/abi9.log
+echo "ABI9_OK"
+
+# Same v9 module without net.internet: every network call is denied (-2).
+cp test/abi9/manifest.json test/abi9-deny/manifest.json
+python3 - <<'EOF'
+import json
+path = "test/abi9-deny/manifest.json"
+m = json.load(open(path))
+m["permissions"] = ["ui.display"]
+open(path, "w").write(json.dumps(m, indent=2) + "\n")
+EOF
+cp test/abi9/native/x86_64/app.qen test/abi9-deny/native/x86_64/app.qen
+QEAF_HEADLESS=1 ./qeaf-run-host test/abi9-deny >test/abi9-deny.log 2>&1
+grep -q "V9-RESOLVE -2" test/abi9-deny.log
+grep -q "V9-OPEN -2" test/abi9-deny.log
+grep -q "V9-STOP 1" test/abi9-deny.log
+echo "ABI9_PERMISSION_OK"
 

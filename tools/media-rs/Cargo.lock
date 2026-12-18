@@ -117,6 +117,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-livewall"
+version = "0.1.0"
+dependencies = [
+ "nova-media",
+]
+
+[[package]]
 name = "nova-media"
 version = "0.1.0"
 dependencies = [

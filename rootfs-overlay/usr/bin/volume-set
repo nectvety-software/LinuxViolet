@@ -1,62 +1,107 @@
 #!/bin/sh
-# Apply the system volume to every output stage that exists.
-#   volume-set N          media level (SoftMaster + headphone PA), persisted
-#                         in /opt/state/volume; voice gains follow
-#                         /opt/state/volume_call when that file exists.
-#   volume-set call N     ring/call level -> /opt/state/volume_call and the
-#                         Voice/VoIP Rx gains (the path used while calling).
-#   volume-set alarm N    alarm level preset -> /opt/state/volume_alarm
-#                         (stored for the alarm player; no hardware path
-#                         of its own yet, so nothing is applied).
-# The value is persisted for the shell, launcher and browser, which all
-# call this helper through the one OS volume HUD in nova-ui.
-case $1 in
-call)
-	v=$2
-	[ -n "$v" ] || v=$(cat /opt/state/volume_call 2>/dev/null)
-	[ -n "$v" ] || v=50
+# Apply one stream of the central OS volume state to its own mixer control.
+#
+#   volume-set                  restore media + ring + alarm from saved state
+#   volume-set N                legacy numeric media level
+#   volume-set media N          Media -> SoftMaster (default PCM)
+#   volume-set ring N           Ring/Notification -> RingMaster (PCM `ring`)
+#   volume-set alarm N          Alarm -> AlarmMaster (PCM `alarm`)
+#   volume-set call N           Call -> Voice/VoIP gains + SoftMaster fallback
+#
+# Each stream has an independent ALSA softvol control over the shared dmix
+# slave (see /etc/asound.conf), so changing ring/alarm never changes media.
+# The WCD937x headphone PA is kept at a fixed headroom (16) instead of
+# following one stream; per-stream volume lives in the softvol masters.
+# The central state lives in /opt/state/volume_state (nova-volume.c); this
+# helper mirrors legacy files and lazily creates softvol controls via a
+# silent raw open when they do not exist yet.
+
+clamp() {
+	v=$1
+	case "$v" in ''|*[!0-9]*) v=${2:-50} ;; esac
 	[ "$v" -lt 0 ] 2>/dev/null && v=0
 	[ "$v" -gt 100 ] 2>/dev/null && v=100
-	echo "$v" > /opt/state/volume_call
-	vg=$((v * 13 / 100))
-	tinymix set "Voice Rx Gain" "$vg" "$vg" "$vg" >/dev/null 2>&1
-	tinymix set "Voip Rx Gain" "$vg" "$vg" >/dev/null 2>&1
+	printf '%s' "$v"
+}
+
+state_get() {
+	sed -n "s/^$1=//p" /opt/state/volume_state 2>/dev/null | head -1
+}
+
+set_pa() {
+	# Fixed headphone PA headroom shared by all streams (0..24 steps).
+	tinymix set "HPHL Volume" 16 >/dev/null 2>&1
+	tinymix set "HPHR Volume" 16 >/dev/null 2>&1
+}
+
+ensure_ctrl() {
+	ctl=$1
+	pcm=$2
+	tinymix get "$ctl" >/dev/null 2>&1 && return 0
+	# Opening a softvol PCM creates its control (default 99); send silent
+	# raw frames, then the caller sets the actual level right below.
+	head -c 1764 /dev/zero | \
+		aplay -q -D "$pcm" -t raw -f S16_LE -r 44100 -c 2 >/dev/null 2>&1 || true
+}
+
+# No arguments: restore all independent streams from the central state
+# (used by audio-route at boot and by manual re-apply).
+if [ $# -eq 0 ]; then
+	mv=$(state_get media); [ -n "$mv" ] || mv=$(cat /opt/state/volume 2>/dev/null)
+	rv=$(state_get ring); [ -n "$rv" ] || rv=$(cat /opt/state/volume_ring 2>/dev/null)
+	av=$(state_get alarm); [ -n "$av" ] || av=$(cat /opt/state/volume_alarm 2>/dev/null)
+	"$0" media "$(clamp "$mv" 50)" >/dev/null 2>&1
+	"$0" ring "$(clamp "$rv" 50)" >/dev/null 2>&1
+	"$0" alarm "$(clamp "$av" 50)" >/dev/null 2>&1
 	exit 0
+fi
+
+stream=media
+case "$1" in
+media|ring|alarm|call)
+	stream=$1
+	v=$(clamp "$2" 50)
 	;;
-alarm)
-	v=$2
-	[ -n "$v" ] || v=$(cat /opt/state/volume_alarm 2>/dev/null)
-	[ -n "$v" ] || v=50
-	[ "$v" -lt 0 ] 2>/dev/null && v=0
-	[ "$v" -gt 100 ] 2>/dev/null && v=100
-	echo "$v" > /opt/state/volume_alarm
-	exit 0
+*)
+	v=$(clamp "$1" 50)
 	;;
 esac
 
-v="$1"
-[ -n "$v" ] || v=$(cat /opt/state/volume 2>/dev/null)
-[ -n "$v" ] || v=50
-[ "$v" -lt 0 ] 2>/dev/null && v=0
-[ "$v" -gt 100 ] 2>/dev/null && v=100
-echo "$v" > /opt/state/volume
-
-# Software master on the default PCM (works for every playback path).
-# amixer cannot open the card mixer here, so drive the control via tinymix.
 sv=$v
 [ "$sv" -gt 99 ] && sv=99
-tinymix set "SoftMaster" "$sv" "$sv" >/dev/null 2>&1
 
-# WCD937x headphone PA (0..24 steps).
-pa=$((v * 24 / 100))
-tinymix set "HPHL Volume" "$pa" >/dev/null 2>&1
-tinymix set "HPHR Volume" "$pa" >/dev/null 2>&1
-
-# Voice call / VoIP gains follow the call stream when it has its own level.
-cv=$(cat /opt/state/volume_call 2>/dev/null)
-case $cv in ''|*[!0-9]*) cv=$v ;; esac
-vg=$((cv * 13 / 100))
-tinymix set "Voice Rx Gain" "$vg" "$vg" "$vg" >/dev/null 2>&1
-tinymix set "Voip Rx Gain" "$vg" "$vg" >/dev/null 2>&1
-
-exit 0
+case "$stream" in
+call)
+	echo "$v" > /opt/state/volume_call 2>/dev/null
+	vg=$((v * 13 / 100))
+	tinymix set "Voice Rx Gain" "$vg" "$vg" "$vg" >/dev/null 2>&1
+	tinymix set "Voip Rx Gain" "$vg" "$vg" "$vg" >/dev/null 2>&1
+	# This sound card rejects Voice/VoIP Rx Gain writes (range 0->-1); the
+	# call helper falls back to the shared SoftMaster while a call is live.
+	ensure_ctrl "SoftMaster" "default"
+	tinymix set "SoftMaster" "$sv" "$sv" >/dev/null 2>&1
+	set_pa
+	exit 0
+	;;
+ring)
+	echo "$v" > /opt/state/volume_ring 2>/dev/null
+	ensure_ctrl "RingMaster" "ring"
+	tinymix set "RingMaster" "$sv" "$sv" >/dev/null 2>&1
+	set_pa
+	exit 0
+	;;
+alarm)
+	echo "$v" > /opt/state/volume_alarm 2>/dev/null
+	ensure_ctrl "AlarmMaster" "alarm"
+	tinymix set "AlarmMaster" "$sv" "$sv" >/dev/null 2>&1
+	set_pa
+	exit 0
+	;;
+*)
+	echo "$v" > /opt/state/volume 2>/dev/null
+	ensure_ctrl "SoftMaster" "default"
+	tinymix set "SoftMaster" "$sv" "$sv" >/dev/null 2>&1
+	set_pa
+	exit 0
+	;;
+esac

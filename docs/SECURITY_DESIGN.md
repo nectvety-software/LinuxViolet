@@ -21,7 +21,7 @@ nào dưới mục "đích" được coi là đã hoạt động.
 - QEAF app chạy trong cùng tiến trình `qeaf-run`, cùng UID root, cùng
   filesystem. Không có namespace/seccomp/cgroup.
 - Runtime có bảng quyền logic (`ui.display`, `storage.read`,
-  `storage.write.app`, `input.receive`, `media.read`) và
+  `storage.write.app`, `input.receive`, `media.read`, `net.internet`) và
   `request_permission`; đây là **kiểm soát trong runtime**, không phải ranh
   giới kernel. App native khác (launcher/browser/camera) không bị giới hạn.
 - ABI v7 thêm ghi file **chỉ** dưới `<app-dir>/data/`; app không thể ghi đè
@@ -29,15 +29,22 @@ nào dưới mục "đích" được coi là đã hoạt động.
   backslash và vượt symlink bị từ chối; write tối đa 1 MiB, temp+rename.
   `qeaf-install` giữ `data/` khi cài lại. Đây vẫn là sandbox đường dẫn trong
   cùng UID root, không phải cách ly kernel.
-- `.vqea`/`.qeapp` được kiểm tra format, kích thước, SHA-256 payload và sự
-  tồn tại của `SIGNATURE`; **chữ ký không được xác thực trên máy** vì khoá
-  HMAC nằm ở SDK/PC (`vqea.py validate`). Vì vậy runtime đảm bảo *toàn vẹn*
-  nhưng chưa đảm bảo *nguồn gốc*.
+- `.vqea`/`.qeapp` khi cài được `qeaf-install` gọi `qeaf-verify` **trước khi
+  giải nén**: ZIP an toàn, HMAC-SHA256 `SIGNATURE` bắt buộc, Ed25519
+  `PUBLISHER.SIG` nếu có, manifest/arch/ABI/module/icon/quyền và payload
+  `.vqea`; sai thì trả `ERROR <CODE>` và không đổi app cũ. HMAC dùng khoá
+  phát triển công khai nên chỉ bảo đảm toàn vẹn/chống sửa tay; Ed25519 xác
+  thực danh tính nhà phát hành. Payload không bị mã hoá (mô hình APK).
+  `qeaf-run` chạy trực tiếp `.vqea` chỉ kiểm manifest + SHA-256 payload +
+  hex signature, không kiểm HMAC/Ed25519; đường cài đặt mới là ranh giới
+  xác thực.
 
 ### 1.3 Cài đặt và cập nhật
 
 - Store tải `index.txt` và gói qua HTTP từ PC (`192.168.42.2:8000`), kiểm
-  `sha256sum -c` rồi cài. Không TLS, không chữ ký gói, không rollback.
+  `sha256sum -c` rồi cài qua `qeaf-install` (gói `.qeapp`/`.vqea` được
+  `qeaf-verify` kiểm HMAC/Ed25519 trước khi giải nén). Index và kênh tải
+  chưa có TLS/chữ ký riêng, chưa có rollback.
 - Chưa có OTA. Cập nhật hệ thống = flash boot/recovery thủ công.
 - Recovery có `flash-image`/`flash-novalinux`: kiểm SHA-256 trước khi ghi,
   đọc lại và so hash sau khi ghi (`VERIFIED`). Chỉ dùng cho `boot`/`recovery`;
@@ -50,6 +57,19 @@ nào dưới mục "đích" được coi là đã hoạt động.
 - Không có firewall; `rndis0` và `wlan0` cùng reachable.
 - Boot image không được ký/verified boot ở mức OS (bootloader trạng thái
   không thuộc phạm vi tài liệu này).
+
+### 1.5 Face ID và mật mã màn hình khóa
+
+- Có màn hình Cài đặt → Bảo mật → **Face ID & Mật mã** (xem
+  `docs/face-id.md`) với mật mã 4 chữ số SHA-256 (`/opt/state/pin_sha256`),
+  công tắc mở khóa điện thoại / tự động điền mật khẩu, diện mạo thay thế,
+  đổi mật mã, danh sách ứng dụng yêu cầu Face ID và cài đặt truy cập; shell
+  khóa ứng dụng và tự mở khóa màn hình khóa theo cấu hình này.
+- **Lưu ý bảo mật:** chưa có pipeline camera/nhận diện khuôn mặt ổn định trên
+  máy nên provider Face ID hiện là provider cục bộ mô phỏng (token lưu trong
+  `/opt/state/faceid_template`, quét tự động xác thực, mật mã luôn là dự
+  phòng). Đây không phải sinh trắc học thật; cần thay provider khi có camera
+  nhận diện. PIN 4 số băm SHA-256 không muối, chưa giới hạn số lần thử.
 
 ## 2. Thiết kế đích
 

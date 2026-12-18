@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 
 #define PW 1080
 #define PH 2340
@@ -23,6 +24,11 @@ static struct nv_fb mock_fb = { .w = PW, .h = PH, .bpp = 32, .stride = PW * 4 };
 
 const struct nv_fb *nv_fb(void) { return &mock_fb; }
 void nv_present(void) {}
+void nv_splash_draw(const char *title, const char *subtitle,
+                    unsigned icon_cp, int percent)
+{
+	(void)title; (void)subtitle; (void)icon_cp; (void)percent;
+}
 
 void nv_fill(int x, int y, int w, int h, uint32_t rgb)
 {
@@ -138,6 +144,23 @@ int nv_gesture_kind(void) { return 0; }
 int nv_wait(int ms) { (void)ms; return 0; }
 int nv_ui_init(void) { return 0; }
 void nv_ui_release(void) {}
+void nv_drain_input(void) {}
+void nv_save_backdrop(void) {}
+void nv_icon(int cx, int cy, int size, uint32_t rgb, unsigned cp)
+{
+	(void)cx; (void)cy; (void)size; (void)rgb; (void)cp;
+}
+uint32_t nv_mix(uint32_t a, uint32_t b, int t)
+{
+	if (t <= 0) return a;
+	if (t >= 255) return b;
+	int ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+	int br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+	int r = ar + (br - ar) * t / 255;
+	int g = ag + (bg - ag) * t / 255;
+	int bl = ab + (bb - ab) * t / 255;
+	return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+}
 
 /* nova-status.c (linked into this preview) reads the theme tokens and the
  * battery/network sysfs. Mock them with plausible host values. */
@@ -214,6 +237,9 @@ int main(void)
 {
 	nv_theme_state = preview_theme_dark;
 	nv_ui_init();
+	/* Direct RGBA icon drawing (thumbnails/installer) targets fb->mem. */
+	mock_fb.mem = (uint8_t *)canvas;
+	mock_fb.stride = MAXD * 4;
 	ui_u = (PW < PH ? PW : PH) / 360;
 	if (ui_u < 1) ui_u = 1;
 	margin = dp(16);
@@ -256,6 +282,60 @@ int main(void)
 	show_hidden = 1;
 	draw_list();
 	dump("files_settings.ppm");
+
+	/* QEAF installer screens using the real package manifest icon metadata
+	 * (assets/icon.rgba, 64x64 BGRA) instead of a letter placeholder. */
+	snprintf(inst_name, sizeof(inst_name), "VQEAF Store");
+	snprintf(inst_path, sizeof(inst_path), "%s/rootfs-overlay/usr/share/qeaf/"
+		 "preload/vqeaf-store.qeapp", root);
+	snprintf(inst_ver, sizeof(inst_ver), "1.0.0");
+	snprintf(inst_type, sizeof(inst_type), "QEAPP");
+	inst_bytes = 1004143;
+	inst_state = INST_CONFIRM;
+	inst_busy = 0;
+	inst_progress = 0;
+	inst_step = 0;
+	snprintf(inst_id, sizeof(inst_id), "org.vqeaf.store");
+	inst_abi = 9;
+	snprintf(inst_sig_scheme, sizeof(inst_sig_scheme), "hmac-sha256");
+	inst_pub_signed = 1;
+	snprintf(inst_pub_name, sizeof(inst_pub_name), "Qeafivels Software");
+	inst_pub_trusted = 1;
+	inst_perms[0] = 0;
+	inst_icon_free();
+	draw_install();
+	dump("files_install.ppm");
+	inst_state = INST_OK;
+	inst_done = 1;
+	inst_step = 5;
+	inst_progress = 100;
+	draw_install();
+	dump("files_install_ok.ppm");
+	inst_state = INST_ERROR;
+	inst_busy = 0;
+	inst_step = 0;
+	inst_progress = 0;
+	snprintf(inst_err_code, sizeof(inst_err_code), "SIGNATURE_INVALID");
+	snprintf(inst_err_msg, sizeof(inst_err_msg),
+		 "Chữ ký số không hợp lệ hoặc gói đã bị thay đổi.");
+	draw_install();
+	dump("files_install_error.ppm");
+	/* .vqea wrapper: icon lives in the nested payload .qeapp manifest. */
+	snprintf(inst_name, sizeof(inst_name), "Hello QEAF (VQEA)");
+	snprintf(inst_path, sizeof(inst_path), "%s/tools/qeaf/test/hello.vqea",
+		 root);
+	snprintf(inst_ver, sizeof(inst_ver), "1.0.0");
+	snprintf(inst_type, sizeof(inst_type), "VQEA");
+	inst_bytes = 9783;
+	inst_state = INST_CONFIRM;
+	inst_busy = 0;
+	inst_progress = 0;
+	inst_step = 0;
+	inst_icon_free();
+	draw_install();
+	dump("files_install_vqea.ppm");
+	inst_icon_free();
+	mode = M_LIST;
 
 	/* Same screens in the light theme: the app takes every surface and ink
 	 * from nv_theme(), so this must be the only switch needed. */

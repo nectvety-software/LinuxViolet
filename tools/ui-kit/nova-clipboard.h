@@ -23,6 +23,8 @@
 #ifndef NOVA_CLIPBOARD_H
 #define NOVA_CLIPBOARD_H
 
+#define NOVA_CLIPBOARD_COMPONENT_VERSION "0.1.0"
+
 #include <stddef.h>
 
 enum {

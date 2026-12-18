@@ -2,6 +2,7 @@
  *   magic "QEAF-QEN1", version 1, abi, arch, flags, header 64,
  *   section_count, module_size, code/rodata/data/bss/entry/imports/exports
  *   sizes, FNV-1a payload hash, min_api, reserved.
+ * Supports native ABI v2-v9 (each version has its own frozen API table import).
  * The loader refuses anything it cannot map exactly: wrong magic/abi/arch,
  * bad sizes, table overflow, hash mismatch, or a missing capability import. */
 #include <errno.h>
@@ -15,7 +16,10 @@
 
 #define QEN_HEADER_SIZE 64u
 #define QEN_MAGIC "QEAF-QEN1"
-#define QEN_MAX_MODULE (8u * 1024u * 1024u)
+/* No module-size ceiling: the QEN1 header stores module_size as uint32, so a
+ * package/module can be as large as the 32-bit field and available memory
+ * allow. The old 8 MiB budget rejected legitimate large .qeapp modules; the
+ * loader only checks format consistency, hash and address-space overflow. */
 
 /* Only execute modules for the machine we are running on. */
 #if defined(__aarch64__)
@@ -58,6 +62,7 @@ static const char *import_for_abi(uint32_t abi)
     case 6: return "qeaf_app_api_v6";
     case 7: return "qeaf_app_api_v7";
     case 8: return "qeaf_app_api_v8";
+    case 9: return "qeaf_app_api_v9";
     default: return NULL;
     }
 }
@@ -69,7 +74,7 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
     if (f == NULL) { set_err(err, errlen, "cannot open module"); return -1; }
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); set_err(err, errlen, "seek failed"); return -1; }
     long fsize = ftell(f);
-    if (fsize < (long)QEN_HEADER_SIZE || fsize > (long)QEN_MAX_MODULE) {
+    if (fsize < (long)QEN_HEADER_SIZE || (uint64_t)fsize > (uint64_t)UINT32_MAX) {
         fclose(f);
         set_err(err, errlen, "module size out of range");
         return -1;
@@ -112,15 +117,9 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
     if (section_count > 16) { set_err(err, errlen, "too many sections"); goto bad; }
     if (module_size != (uint32_t)fsize) { set_err(err, errlen, "module_size mismatch"); goto bad; }
     if (min_api != abi) { set_err(err, errlen, "min_api must equal abi_version"); goto bad; }
-    if (code_size + rodata_size + data_size + imports_size + exports_size >
-        module_size - QEN_HEADER_SIZE) {
+    if ((uint64_t)code_size + rodata_size + data_size + imports_size + exports_size >
+        (uint64_t)module_size - QEN_HEADER_SIZE) {
         set_err(err, errlen, "section sizes exceed payload");
-        goto bad;
-    }
-    /* The loader maps code + rodata + data + bss in one go, so a hostile header
-     * could ask for gigabytes of address space before a single check runs. */
-    if ((uint64_t)code_size + rodata_size + data_size + bss_size > QEN_MAX_MODULE) {
-        set_err(err, errlen, "loadable sections exceed module budget");
         goto bad;
     }
     if (payload_hash != fnv1a32(blob + QEN_HEADER_SIZE, module_size - QEN_HEADER_SIZE)) {
@@ -144,7 +143,7 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
         size_t n = (size_t)(nul - (const uint8_t *)name);
         if (n == 0) { set_err(err, errlen, "empty import name"); goto bad; }
         if (strcmp(name, want_import) == 0) seen_import = 1;
-        for (uint32_t other = 2; other <= 7; other++) {
+        for (uint32_t other = 2; other <= 9; other++) {
             const char *oname = import_for_abi(other);
             if (other != abi && oname != NULL && n == strlen(oname) &&
                 memcmp(name, oname, n) == 0) {
@@ -175,11 +174,16 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
         i += (uint32_t)rec;
     }
 
-    size_t total = (size_t)code_size + rodata_size + data_size + bss_size;
-    if (total == 0) { set_err(err, errlen, "module has no loadable sections"); goto bad; }
+    uint64_t total64 = (uint64_t)code_size + rodata_size + data_size + bss_size;
+    if (total64 == 0) { set_err(err, errlen, "module has no loadable sections"); goto bad; }
     long pagesize = sysconf(_SC_PAGESIZE);
     if (pagesize <= 0) pagesize = 4096;
-    size_t map_len = (total + (size_t)pagesize - 1) & ~((size_t)pagesize - 1);
+    if (total64 > (uint64_t)SIZE_MAX - ((size_t)pagesize - 1u)) {
+        set_err(err, errlen, "module sections too large");
+        goto bad;
+    }
+    size_t total = (size_t)total64;
+    size_t map_len = (total + (size_t)pagesize - 1u) & ~((size_t)pagesize - 1u);
     /* .qen modules that contain data pointer tables are linked against this
      * fixed base; PIC-only modules work at any address but map here too. */
     void *want = (void *)(uintptr_t)0x40000000u;

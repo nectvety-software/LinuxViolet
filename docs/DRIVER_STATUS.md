@@ -30,7 +30,7 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 | IIO | — | PMIC VADC | PARTIAL | Chỉ có vadc; không accel/gyro/prox/light |
 | power_supply (battery/charger) | vendor defconfig | qpnp QG | PARTIAL | capacity/status/voltage/temp/health; QG coi SOC SDAM lúc tắt máy là đúng trong 360 s sau reboot và DT thiếu `qcom,ocv-timer-expiry-min`, nên reboot nhanh giữ SOC cũ (pin đầy vẫn báo 14%). UI dùng `nv_batt_capacity()` ước lượng OCV khi lệch ở hai đầu dải |
 | QPNP vibrator LDO | vendor defconfig | `/sys/class/leds/vibrator` | VERIFIED | `duration` + `activate`; nova-hw `vibrate` |
-| WLED torch/flash | vendor defconfig | `/sys/class/leds/led:torch_*`, `led:flash_*` | VERIFIED | nova-hw `torch`, Control Center |
+| WLED torch/flash | vendor defconfig | `/sys/class/leds/led:torch_*`, `led:flash_*`, `led:switch_*` | VERIFIED | `org.novalinux.flashlight` (port `drv-power::flashlight`), nova-hw `torch`, Control Center + màn hình khóa; bật `led:switch_0|1` để LED sáng thực, derate nhiệt 1000/500/200 mA |
 | cpufreq | vendor defconfig | `/sys/devices/system/cpu/*/cpufreq` | VERIFIED | nova-hw `cpu`, Settings chọn governor |
 | Thermal | vendor defconfig | nhiều thermal_zone | VERIFIED | Đọc được CPU/GPU/modem/wlan/display |
 | eMMC / ext4 | vendor defconfig | mmcblk0 | VERIFIED | `/opt` p87 ext4 rw |
@@ -88,7 +88,7 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 
 - `status` — báo cáo tổng hợp (display, input, pin, CPU, GPU, thermal,
   storage, USB, radio, camera, NFC).
-- `torch on|off|<0..900>`, `vibrate [ms]`.
+- `torch on|off|<0..900>` (gọi `org.novalinux.flashlight`: quy đổi brightness 3-bit, bật `led:switch_0/1`, derate nhiệt PM6150L), `vibrate [ms]`.
 - `battery`, `thermal`.
 - `cpu [governor G|max kHz|performance|balanced|powersave]`.
 - `gpu [governor G|max MHz|performance|auto]`.

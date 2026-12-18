@@ -1,0 +1,117 @@
+#!/bin/sh
+# nova-audio-route - voice audio routes for Nova AI on Redmi Note 7 Pro
+# (violet, SM6150).
+#
+# The routing knowledge comes from the bare-metal driver stack in
+# D:\os-system\REDMI-NOTE-7-PRO\drives (drv-audio) plus the vendor mixer
+# paths; that stack targets violet directly (no_std Rust) so it cannot be
+# linked into Linux, but its tables match the sm6150 card here:
+#   - drv-audio/src/wcd9375.rs  WCD937x playback paths (HEADPHONES/HANDSET)
+#                               and MBHC
+#   - drv-audio/src/tas2563.rs  TAS2563 smart amp (I2C4 0x4c, reset GPIO 22,
+#                               ASI1): kernel driver owns the init sequence;
+#                               we only select the MI2S slot + Config 0
+#   - drv-audio/src/lpass.rs    AFE port map: PRI_MI2S_RX -> TAS2563
+#   - mixer_paths_idp.xml       vendor "speaker" and "amic1" paths
+#
+# Control names match `tinymix -D 0 controls` on the sm6150 sound card.
+#
+#   nova-audio-route voice     speaker + mic (Nova AI voice pipeline)
+#   nova-audio-route speaker   TAS2563 loudspeaker on PRI_MI2S
+#   nova-audio-route mic       WCD937x AMIC1 capture (ADC0, 48 kHz mono)
+#   nova-audio-route status    print the voice-related controls
+#
+# Environment overrides:
+#   NOVA_MIC_ADC_GAIN (0..20, default 8)   ADC1 Volume (WCD937x ADC)
+#   NOVA_MIC_DEC_GAIN (0..124, default 84) TX_DEC0 Volume (DEC gain)
+#   NOVA_SPK_LEVEL    (0..22, default 0)   TAS2563 Amp Output Level
+
+CARD=/proc/asound/cards
+TM="tinymix -D 0"
+
+wait_card() {
+	i=0
+	while [ $i -lt 30 ]; do
+		grep -q sm6150 "$CARD" 2>/dev/null && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	echo "nova-audio-route: sm6150 sound card not found" >&2
+	return 1
+}
+
+setc() {
+	name=$1
+	shift
+	[ $# -gt 0 ] || return 0
+	$TM set "$name" "$@" >/dev/null 2>&1
+}
+
+route_speaker() {
+	# Base playback path (WCD937x RX DMA + HPH + RX macro) as applied at
+	# boot.  Only re-run audio-route when that base route is missing: each
+	# tinymix call costs ~0.16 s on violet and audio-route does ~40 of them.
+	if [ -x /usr/bin/audio-route ] &&
+	    ! $TM get "HPHL_RDAC Switch" 2>/dev/null | grep -q "On"; then
+		/usr/bin/audio-route >/dev/null 2>&1
+	fi
+	# TAS2563 loudspeaker: one slot on PRI_MI2S_RX, vendor "speaker" path
+	# sets PRIM_MI2S_RX Channels One and TAS2563 Configuration 0.
+	setc "PRI_MI2S_RX Audio Mixer MultiMedia1" 1 1
+	setc "PRIM_MI2S_RX Channels" One
+	setc "PRIM_MI2S_RX SampleRate" KHZ_48
+	setc "PRIM_MI2S_RX Format" S16_LE
+	setc "Configuration" 0
+	setc "Amp Output Level" "${NOVA_SPK_LEVEL:-0}"
+}
+
+route_mic() {
+	# WCD937x AMIC1 capture: MIC BIAS1 -> ADC1 -> DEC0 -> TX_CDC_DMA_TX_3
+	# -> MultiMedia1 (vendor "amic1" path).  Gains keep speech around
+	# -20 dBFS RMS at 16 kHz mono; loopback at ADC=15/DEC=110 clipped.
+	setc "TX DEC0 MUX" SWR_MIC
+	setc "TX SMIC MUX0" ADC0
+	setc "ADC1_MIXER Switch" 1
+	setc "TX_CDC_DMA_TX_3 Channels" One
+	setc "TX_AIF1_CAP Mixer DEC0" 1
+	setc "MultiMedia1 Mixer TX_CDC_DMA_TX_3" 1
+	setc "ADC1 Volume" "${NOVA_MIC_ADC_GAIN:-8}"
+	setc "TX_DEC0 Volume" "${NOVA_MIC_DEC_GAIN:-84}"
+}
+
+show() {
+	printf '%-42s %s\n' "$1" "$($TM get "$1" 2>/dev/null | tr '\n' ' ')"
+}
+
+mode=${1:-voice}
+case "$mode" in
+voice|all)
+	wait_card || exit 1
+	route_speaker
+	route_mic
+	;;
+speaker)
+	wait_card || exit 1
+	route_speaker
+	;;
+mic)
+	wait_card || exit 1
+	route_mic
+	;;
+status)
+	wait_card || exit 1
+	for c in "PRI_MI2S_RX Audio Mixer MultiMedia1" \
+		"PRIM_MI2S_RX Channels" "Configuration" "Amp Output Level" \
+		"TX DEC0 MUX" "TX SMIC MUX0" "ADC1_MIXER Switch" \
+		"TX_CDC_DMA_TX_3 Channels" "TX_AIF1_CAP Mixer DEC0" \
+		"MultiMedia1 Mixer TX_CDC_DMA_TX_3" "ADC1 Volume" \
+		"TX_DEC0 Volume"; do
+		show "$c"
+	done
+	;;
+*)
+	echo "usage: nova-audio-route [voice|speaker|mic|status]" >&2
+	exit 2
+	;;
+esac
+exit 0

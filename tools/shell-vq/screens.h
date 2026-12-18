@@ -13,11 +13,15 @@ enum {
     A_REC_MEM, A_DT_SETTINGS, A_DEV_SETTINGS, A_DT_AUTO, A_DT_TZ, A_DT_24H,
     A_DT_DUAL, A_DT_DAY, A_DT_HOUR, A_DT_MIN, A_CLEAR_ALL, A_BT_SCREEN,
     A_BT_SCAN, A_APPS_OPEN, A_ACC_HAPTIC, A_ACC_LONG, A_ACC_SCREEN, A_ACC_FONT,
+    A_VOL_MEDIA, A_VOL_RING, A_VOL_ALARM, A_VOL_CALL,
     /* Home widget taps. These must stay below A_DEV_BASE: the range checks
      * for dev/Bluetooth/timezone/widget-picker actions in vq_action() would
      * otherwise hijack them (they previously landed inside the timezone
      * range, so tapping a widget changed the timezone instead). */
-    A_WEATHER_REFRESH, A_CALENDAR_OPEN, A_FOLDER_WIDGET,
+    A_WEATHER_REFRESH, A_CALENDAR_OPEN, A_FOLDER_WIDGET, A_WALLPAPER_EDIT,
+    A_FACEID_OPEN, A_FACEID_ENROLL, A_FACEID_UNLOCK, A_FACEID_AUTOFILL,
+    A_FACEID_ALT, A_FACEID_CHANGE_PIN, A_FACEID_APPS, A_FACEID_ACCESS,
+    A_FACEID_APP_GATE, A_FACEID_RELOCK,
     A_FOLDERW_BASE,
     /* Strided bases: the range checks in vq_action() dispatch by range, so
      * each group needs as many slots as it has rows (dev options, BT
@@ -26,7 +30,8 @@ enum {
     A_DEV_BASE = A_FOLDERW_BASE + 16,
     A_BTDEV_BASE = A_DEV_BASE + 16,
     A_TZ_BASE = A_BTDEV_BASE + 16,
-    A_WIDGET_BASE = A_TZ_BASE + 32
+    A_WIDGET_BASE = A_TZ_BASE + 32,
+    A_FACEID_APP_BASE = A_WIDGET_BASE + 32
 };
 
 /* Settings sub-page: 0 = list root, 1 = Wi-Fi details */
@@ -51,6 +56,32 @@ int  vq_cc_height(void);
 void vq_cc_set_reveal(int reveal);
 int  vq_cc_touchable(int x, int y);
 void vq_cc_slider_set(int id, int pct);
+int  vq_cc_media_poll(void);
+int  vq_cc_backdrop_load(void);
+void vq_cc_backdrop_clear(void);
+int  vq_cc_generation(void);
+void vq_cc_geometry(int *top, int *h, int *panel_opa);
+const uint32_t *vq_cc_base_pixels(int *w, int *h);
+int  vq_cc_slider_fast_update(int id, int pct, uint32_t *frame, int fw, int fh);
+
+/* Control Center editable feature layout (long-press / jiggle / drag across pages) */
+int  vq_cc_edit_active(void);
+void vq_cc_edit_exit(void);
+int  vq_cc_edit_done_hit(int x, int y);
+int  vq_cc_long_press(int x, int y);
+int  vq_cc_press_active(void);
+void vq_cc_press_move(int x, int y);
+int  vq_cc_edit_drag_handle(int ox, int oy, int x, int y);
+int  vq_cc_swipe_drag(int ox, int oy, int x, int y);
+void vq_cc_swipe_end(void);
+int  vq_cc_touch_drop(int x, int y);
+int  vq_cc_page_count(void);
+int  vq_cc_page_current(void);
+void vq_cc_page_step(int dir);
+int  vq_cc_grid_hit(int x, int y);
+int  vq_cc_anim_tick(void);
+void vq_cc_debug_geom(int *x, int *y, int *w, int *h, int *cw, int *ch,
+                      int *page, int *pages, int *edit);
 
 int  vq_hw(int v);
 int  vq_hh(int v);
@@ -99,6 +130,53 @@ int  vq_lock_pin_set(void);
 int  vq_lock_pin_bad(void);
 int  vq_lock_pin_tap(int x, int y);
 void vq_pin_lock_layer(vqe_node_t *root);
+int  vq_lock_pin_len(void);
+int  vq_pin_check(const char *pin);
+void vq_pin_set_new(const char *pin);
+void vq_pin_clear(void);
+void vq_pinpad_draw(vqe_node_t *root);
+int  vq_pinpad_hit(int x, int y);
+void vq_pinpad_dots(vqe_node_t *root, int cx, int y, int filled, int bad);
+
+/* Shared Settings row/sub-screen builders (screens_system.c) */
+int  vq_set_head(vqe_node_t *card, int x, int w, int y, const char *text);
+int  vq_set_row(vqe_node_t *card, int x, int y, int w, int h,
+                const char *ic, unsigned plate, const char *label,
+                const char *sub, const char *value,
+                int sw, int sw_on, int chev, int action, int last);
+vqe_node_t *vq_sub_screen(vqe_node_t *root, const char *title);
+
+/* Face ID & Passcode (screens_faceid.c) */
+int  vq_faceid_enrolled(void);
+int  vq_faceid_alt_set(void);
+int  vq_faceid_lock_active(void);
+int  vq_faceid_gate_active(void);
+int  vq_faceid_pin_active(void);
+int  vq_faceid_animating(void);
+int  vq_faceid_tick(int64_t now_ms);
+int  vq_faceid_take_unlock(void);
+int  vq_faceid_gate_tap(int x, int y);
+void vq_faceid_gate_cancel(void);
+int  vq_faceid_launch_blocked(int app_index);
+void vq_faceid_gate_open(int app_index);
+void vq_build_faceid_gate(vqe_node_t *root);
+void vq_faceid_lock_layer(vqe_node_t *root);
+int  vq_faceid_pin_tap(int x, int y);
+int  vq_faceid_settings_parent(int sub);
+void vq_faceid_action_open(void);
+void vq_faceid_action_enroll(void);
+void vq_faceid_action_toggle_unlock(void);
+void vq_faceid_action_toggle_autofill(void);
+void vq_faceid_action_toggle_app_gate(void);
+void vq_faceid_action_toggle_relock(void);
+void vq_faceid_action_alt(void);
+void vq_faceid_action_change_pin(void);
+void vq_faceid_action_apps(void);
+void vq_faceid_action_access(void);
+void vq_faceid_app_action(int app_index);
+vqe_node_t *vq_build_faceid_settings(vqe_node_t *root);
+void vq_faceid_host_preview(const char *what);
+int  vq_faceid_host_test(void);
 #ifdef NOVA_SHELL_HOST
 void vq_wifi_host_setup(int sub);
 #endif
@@ -141,7 +219,7 @@ void vq_ctx_open_at(int ai, int x, int y);
 int  vq_folder_at(int x, int y);
 void vq_ctx_folder_open(int fi, int x, int y);
 void vq_ctx_empty_open(int x, int y);
-void vq_wall_cycle(void);
+int  vq_wallpaper_poll(void);
 extern int vq_ctx_open;
 
 /* extra settings sub-screens */
@@ -174,6 +252,19 @@ void home_drag_begin(int ai, int x, int y);
 void home_drag_move(int x, int y);
 void home_drag_end(int x, int y);
 void home_bg_invalidate(void);
+/* edit / jiggle mode, edge scrolling and persisted layout */
+void vq_home_edit_begin(void);
+void vq_home_edit_exit(void);
+int  vq_home_edit_active(void);
+int  vq_home_drag_active(void);
+int  vq_home_edit_done_hit(int x, int y);
+int  vq_home_anim_tick(void);
+void vq_home_layout_invalidate(void);
+void vq_home_layout_folder_renamed(const char *old_name, const char *new_name);
+#ifdef NOVA_SHELL_HOST
+int  vq_home_host_dock_test(void);
+int  vq_home_host_wallpaper_test(void);
+#endif
 
 /* folder containers on the home screen */
 int  vq_folder_count(void);

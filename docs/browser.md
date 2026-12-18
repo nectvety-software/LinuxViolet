@@ -89,6 +89,13 @@ bằng `nova-ui`.
   `settings` (`desktop=0/1`) và áp dụng ngay từ lần điều hướng đầu khi mở app.
 - Mượt mà: screencast JPEG 864×1680 quality 58 (UI phóng lên 1080×2100) thay
   vì stream full-res, giảm băng thông CDP và thời gian decode mỗi frame.
+- **Tối ưu download (2026-12-17)**: khi có download đang chạy, vòng lặp UI
+  không còn ép `dirty` + `wait(0)` mỗi vòng (trước đây render + present toàn
+  màn hình 1080×2340 liên tục, chiếm CPU/DRM và làm Chromium tải chậm); spinner
+  và thanh tiến trình chỉ vẽ lại tối đa ~10 fps (100 ms/lần), còn `dirty` từ
+  `DownloadProgress` chỉ bật khi trạng thái đổi (tiến trình byte đến được cập
+  nhật theo nhịp spinner). Vòng chờ khi overlay Downloads/mở app là 80 ms thay
+  vì 120/250 ms để tiến trình mượt.
 - Overlay: Tabs (lưới 6 thẻ), Bookmarks (sheet tối, search, mở/xoá), History
   (sheet tối, nhóm “Hôm nay”, mở/xoá/xoá lịch sử), Downloads (xem mục dưới),
   Settings (engine, theme, gợi ý, xoá lịch sử, cookie, cache, About, Dấu

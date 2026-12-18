@@ -120,15 +120,16 @@ int vq_folder_create(int ai, int aj)
     char name[48];
     int n = 1;
     folder_load();
+    char path[256];
     do {
         snprintf(name, sizeof(name), "Thùng chứa %d", n++);
-    } while(access(name, F_OK) == 0 && n < 100);
-    char path[256];
-    snprintf(path, sizeof(path), "%s/%s.list", FOLDER_DIR, name);
+        snprintf(path, sizeof(path), "%s/%s.list", FOLDER_DIR, name);
+    } while(access(path, F_OK) == 0 && n < 100);
     FILE *f = fopen(path, "w");
     if(!f) return -1;
     fprintf(f, "%s\n%s\n", apps[ai].id, apps[aj].id);
     fclose(f);
+    vq_home_layout_invalidate();
     shell_toast("Đã tạo %s", name);
     return 0;
 }
@@ -139,6 +140,7 @@ int vq_folder_add(int fi, int ai)
     if(folders[fi].n >= 16) return -1;
     snprintf(folders[fi].ids[folders[fi].n++], 32, "%s", apps[ai].id);
     folder_write(folders[fi].name);
+    vq_home_layout_invalidate();
     return 0;
 }
 
@@ -159,6 +161,7 @@ int vq_folder_remove_app(int fi, int ai)
         } else {
             folder_write(folders[fi].name);
         }
+        vq_home_layout_invalidate();
         return 0;
     }
     return -1;
@@ -172,6 +175,7 @@ int vq_folder_dissolve(int fi)
     unlink(p);
     snprintf(p, sizeof(p), "%s/%s.pin", FOLDER_DIR, folders[fi].name);
     unlink(p);
+    vq_home_layout_invalidate();
     return 0;
 }
 
@@ -269,6 +273,8 @@ int vq_folder_rename(int fi, const char *newname)
         return -1;
     if(!strcmp(s, folders[fi].name))
         return 0;
+    char oldn[48];
+    snprintf(oldn, sizeof(oldn), "%s", folders[fi].name);
     char a[256], b[256];
     snprintf(a, sizeof(a), "%s/%s.list", FOLDER_DIR, folders[fi].name);
     snprintf(b, sizeof(b), "%s/%s.list", FOLDER_DIR, s);
@@ -278,6 +284,7 @@ int vq_folder_rename(int fi, const char *newname)
     snprintf(b, sizeof(b), "%s/%s.pin", FOLDER_DIR, s);
     rename(a, b);
     snprintf(folders[fi].name, sizeof(folders[fi].name), "%s", s);
+    vq_home_layout_folder_renamed(oldn, s);
     return 0;
 }
 

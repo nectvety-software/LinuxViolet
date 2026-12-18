@@ -14,11 +14,15 @@
 #include <dirent.h>
 #include <time.h>
 #include <signal.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
+#include "nova-media.h"
+#include "nova-media-volume.h"
 
 #define MAX_SONGS 1024
 #define MUSIC_DIR "/opt/music"
@@ -63,6 +67,7 @@ static int nsong;
 static int scroll_px;
 
 static pid_t player_pid = -1;
+static int player_cmd_fd = -1;   /* mpg123 remote stdin (MP3 playback) */
 static int player_paused;
 static int player_was_stopped;
 static int64_t player_t0;
@@ -147,6 +152,121 @@ static int audio_present(void)
 	return ok;
 }
 
+/* ---------------- media session (Control Center now-playing card) ---------------- */
+
+static struct nv_media *media_sess;
+static char media_title[128], media_artist[96], media_album[96];
+static int media_fallback_owned;
+
+static void media_publish(void);
+static void media_poll_cmds(void);
+static void load_track_meta(int idx);
+static void player_toggle(void);
+static void player_step(int delta);
+static void draw(void);
+
+static int64_t current_elapsed(void);
+
+static void media_write_fallback(int active)
+{
+	if (!active) {
+		if (!media_fallback_owned)
+			return;
+		media_fallback_owned = 0;
+	}
+	mkdir("/opt/state", 0755);
+	FILE *f = fopen("/opt/state/media.tmp", "w");
+	if (!f)
+		return;
+	if (!active) {
+		fprintf(f, "STATE=none\n");
+	} else {
+		fprintf(f, "TITLE=%s\nARTIST=%s\nALBUM=%s\n",
+			media_title, media_artist, media_album);
+		fprintf(f, "POS=%lld\nDUR=0\nSTATE=%s\nAPP=nova-music\nID=0\nART=\n",
+			(long long)(current_elapsed() / 1000),
+			player_paused ? "pause" : "play");
+		media_fallback_owned = 1;
+	}
+	fclose(f);
+	rename("/opt/state/media.tmp", "/opt/state/media");
+}
+
+static void media_publish(void)
+{
+	if (cur >= 0 && cur < nsong && player_pid > 0) {
+		if (!media_sess)
+			media_sess = nv_media_open("nova-music");
+		if (media_sess) {
+			media_fallback_owned = 0;
+			nv_media_actions(media_sess,
+					 NV_MEDIA_ACT_PLAY | NV_MEDIA_ACT_PAUSE |
+					 NV_MEDIA_ACT_NEXT | NV_MEDIA_ACT_PREV);
+			nv_media_meta(media_sess, "title", media_title);
+			nv_media_meta(media_sess, "artist", media_artist);
+			nv_media_meta(media_sess, "album", media_album);
+			nv_media_num(media_sess, "dur", 0);
+			nv_media_state(media_sess, player_paused ? 0 : 1,
+				       (long)current_elapsed(), 0);
+		} else {
+			media_write_fallback(1);
+		}
+	} else {
+		if (media_sess) {
+			nv_media_state(media_sess, -1, 0, 0);
+			nv_media_close(media_sess);
+			media_sess = NULL;
+		}
+		media_write_fallback(0);
+	}
+}
+
+static void media_close_all(void)
+{
+	if (media_sess) {
+		nv_media_close(media_sess);
+		media_sess = NULL;
+	}
+	media_write_fallback(0);
+}
+
+static void media_poll_cmds(void)
+{
+	if (!media_sess)
+		return;
+	char cmd[64];
+	int r;
+	int acted = 0;
+	while ((r = nv_media_poll(media_sess, cmd, sizeof(cmd))) == 1) {
+		if (!strcmp(cmd, "toggle")) {
+			player_toggle();
+			acted = 1;
+		} else if (!strcmp(cmd, "play")) {
+			if (player_paused || player_pid <= 0) {
+				player_toggle();
+				acted = 1;
+			}
+		} else if (!strcmp(cmd, "pause")) {
+			if (!player_paused && player_pid > 0) {
+				player_toggle();
+				acted = 1;
+			}
+		} else if (!strcmp(cmd, "next")) {
+			player_step(1);
+			acted = 1;
+		} else if (!strcmp(cmd, "prev")) {
+			player_step(-1);
+			acted = 1;
+		}
+	}
+	if (r < 0) {
+		nv_media_close(media_sess);
+		media_sess = NULL;
+	}
+	if (acted)
+		draw();
+}
+
 /* ---------------- player ---------------- */
 
 static void player_start(int i);
@@ -184,15 +304,23 @@ static void player_reap(void)
 		return;
 	pid_t done = player_pid;
 	player_pid = -1;
+	if (player_cmd_fd >= 0) {
+		close(player_cmd_fd);
+		player_cmd_fd = -1;
+	}
+	nv_mvol_set_active(0);
 	int paused = player_paused;
 	player_paused = 0;
 	if (player_was_stopped) {
 		player_was_stopped = 0;
+		media_publish();
 		return;
 	}
 	(void)done;
-	if (paused)
+	if (paused) {
+		media_publish();
 		return;
+	}
 	if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
 		/* natural end: advance (or repeat-one) */
 		if ((nsong > 1 || repeat_on) && cur >= 0) {
@@ -200,26 +328,146 @@ static void player_reap(void)
 			if (nx >= 0) {
 				cur = nx;
 				player_start(cur);
+				return;
 			}
 		}
+		media_publish();
 		return;
 	}
 	if (now_ms() - player_t0 < 1500) {
 		audio_ok = 0;
 		toast("Không phát được: thiết bị âm thanh chưa sẵn sàng");
 	}
+	media_publish();
+}
+
+/* Play a 16-bit PCM WAV through `aplay -D mediaplay` while applying the
+ * live Media gain from org.novalinux.media-volume to each PCM chunk. Runs in
+ * the player child process (own process group for pause/stop). */
+static unsigned rd16(const unsigned char *p) { return p[0] | (p[1] << 8); }
+static unsigned rd32(const unsigned char *p)
+{
+	return (unsigned)p[0] | ((unsigned)p[1] << 8) |
+	       ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+static const char *media_pcm_dev(void)
+{
+	const char *d = getenv("NOVA_MEDIA_PCM");
+	return (d && d[0]) ? d : "mediaplay";
+}
+
+static int pump_wav(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f) return 1;
+	unsigned char hdr[12];
+	if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) ||
+	    memcmp(hdr + 8, "WAVE", 4)) {
+		fclose(f);
+		return 1;
+	}
+	int rate = 0, ch = 0, align = 0, fmt_ok = 0;
+	long data_off = -1, data_size = 0;
+	for (;;) {
+		unsigned char ck[8];
+		if (fread(ck, 1, 8, f) != 8) break;
+		unsigned len = rd32(ck + 4);
+		if (!memcmp(ck, "fmt ", 4)) {
+			unsigned char fb[64];
+			size_t take = len < sizeof(fb) ? len : sizeof(fb);
+			if (fread(fb, 1, take, f) != take) break;
+			if (take >= 16) {
+				unsigned form = rd16(fb), c = rd16(fb + 2);
+				unsigned sr = rd32(fb + 4), bl = rd16(fb + 12);
+				unsigned bits = rd16(fb + 14);
+				if (form == 0xfffe && take >= 26)
+					form = rd16(fb + 24);
+				if (form == 1 && (c == 1 || c == 2) &&
+				    sr >= 8000 && sr <= 192000 &&
+				    bits == 16 && bl >= 2) {
+					rate = (int)sr;
+					ch = (int)c;
+					align = (int)bl;
+					fmt_ok = 1;
+				}
+			}
+			if (len > take) fseek(f, (long)(len - take + (len & 1)), SEEK_CUR);
+		} else if (!memcmp(ck, "data", 4)) {
+			data_off = ftell(f);
+			data_size = (long)len;
+			break;
+		} else {
+			fseek(f, (long)(len + (len & 1)), SEEK_CUR);
+		}
+	}
+	if (!fmt_ok || data_off < 0 || data_size <= 0) {
+		fclose(f);
+		return 1;
+	}
+	fseek(f, data_off, SEEK_SET);
+	int pfd[2];
+	if (pipe(pfd) < 0) { fclose(f); return 1; }
+	pid_t ap = fork();
+	if (ap == 0) {
+		dup2(pfd[0], 0);
+		close(pfd[0]); close(pfd[1]);
+		int dn = open("/dev/null", O_WRONLY);
+		if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+		char rs[16], cs[8];
+		snprintf(rs, sizeof(rs), "%d", rate);
+		snprintf(cs, sizeof(cs), "%d", ch);
+		execlp("aplay", "aplay", "-q", "-D", media_pcm_dev(), "-t", "raw",
+		       "-f", "S16_LE", "-r", rs, "-c", cs, (char *)NULL);
+		_exit(127);
+	}
+	close(pfd[0]);
+	if (ap < 0) { close(pfd[1]); fclose(f); return 1; }
+	long remain = data_size;
+	size_t frames_max = 1024;
+	size_t bufsz = frames_max * (size_t)align;
+	unsigned char *buf = malloc(bufsz);
+	int ok = buf != NULL;
+	nv_mvol_reset();
+	while (ok && remain > 0) {
+		size_t want = (size_t)remain < bufsz ? (size_t)remain : bufsz;
+		size_t n = fread(buf, 1, want, f);
+		if (n < (size_t)align) break;
+		size_t frames = n / (size_t)align;
+		size_t use = frames * (size_t)align;
+		nv_mvol_process_s16((int16_t *)buf, frames, ch);
+		size_t off = 0;
+		while (off < use) {
+			ssize_t w = write(pfd[1], buf + off, use - off);
+			if (w <= 0) { ok = 0; break; }
+			off += (size_t)w;
+		}
+		remain -= (long)n;
+	}
+	free(buf);
+	close(pfd[1]);
+	fclose(f);
+	int st = 0;
+	while (waitpid(ap, &st, 0) < 0 && errno == EINTR) { }
+	return ok && WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
 }
 
 static void player_stop(void)
 {
+	if (player_cmd_fd >= 0) {
+		close(player_cmd_fd);
+		player_cmd_fd = -1;
+	}
 	if (player_pid > 0) {
 		player_was_stopped = 1;
+		kill(-player_pid, SIGKILL);
 		kill(player_pid, SIGKILL);
 		int st;
 		waitpid(player_pid, &st, 0);
 		player_pid = -1;
 		player_paused = 0;
 	}
+	nv_mvol_set_active(0);
 }
 
 void player_start(int i);
@@ -230,25 +478,49 @@ void player_start(int i)
 		return;
 	player_stop();
 	const struct song *s = &songs[i];
-	pid_t p = fork();
+	int is_wav = ends_ci(s->name, ".wav");
+	pid_t p;
+	int pfd[2] = { -1, -1 };
+	if (!is_wav) {
+		if (pipe(pfd) < 0) {
+			toast("Không tạo được pipe phát nhạc");
+			return;
+		}
+	}
+	p = fork();
 	if (p < 0) {
+		if (!is_wav) {
+			close(pfd[0]);
+			close(pfd[1]);
+		}
 		toast("Không tạo được tiến trình phát");
 		return;
 	}
 	if (p == 0) {
 		setsid();
+		if (is_wav) {
+			int dn = open("/dev/null", O_RDWR);
+			if (dn >= 0) {
+				dup2(dn, 0);
+				dup2(dn, 1);
+				dup2(dn, 2);
+				if (dn > 2)
+					close(dn);
+			}
+			_exit(pump_wav(s->path));
+		}
+		dup2(pfd[0], 0);
+		close(pfd[0]);
+		close(pfd[1]);
 		int dn = open("/dev/null", O_RDWR);
 		if (dn >= 0) {
-			dup2(dn, 0);
 			dup2(dn, 1);
 			dup2(dn, 2);
 			if (dn > 2)
 				close(dn);
 		}
-		if (ends_ci(s->name, ".wav"))
-			execlp("aplay", "aplay", "-q", s->path, (char *)NULL);
-		else
-			execlp("mpg123", "mpg123", "-q", s->path, (char *)NULL);
+		execlp("mpg123", "mpg123", "-R", "-q", "-o", "alsa", "-a",
+		       media_pcm_dev(), (char *)NULL);
 		_exit(127);
 	}
 	player_pid = p;
@@ -257,7 +529,20 @@ void player_start(int i)
 	player_t0 = now_ms();
 	played_ms = 0;
 	play_since = player_t0;
+	if (!is_wav) {
+		close(pfd[0]);
+		player_cmd_fd = pfd[1];
+		int mv = nv_mvol_level();
+		char cmd[640];
+		int n = snprintf(cmd, sizeof(cmd), "VOLUME %d\nLOAD %s\n",
+				 mv < 0 ? 0 : mv, s->path);
+		if (n > 0)
+			(void)!write(player_cmd_fd, cmd, (size_t)n);
+	}
 	cur = i;
+	nv_mvol_set_active(1);
+	load_track_meta(i);
+	media_publish();
 }
 
 static void player_toggle(void)
@@ -269,14 +554,17 @@ static void player_toggle(void)
 		return;
 	}
 	if (player_paused) {
-		kill(player_pid, SIGCONT);
+		if (kill(-player_pid, SIGCONT) != 0)
+			kill(player_pid, SIGCONT);
 		player_paused = 0;
 		play_since = now_ms();
 	} else {
 		played_ms += now_ms() - play_since;
-		kill(player_pid, SIGSTOP);
+		if (kill(-player_pid, SIGSTOP) != 0)
+			kill(player_pid, SIGSTOP);
 		player_paused = 1;
 	}
+	media_publish();
 }
 
 static void player_step(int delta)
@@ -377,6 +665,128 @@ static void split_song(const char *name, char *title, int tn, char *artist,
 		snprintf(title, tn, "%s", tmp);
 		snprintf(artist, an, "Chưa rõ nghệ sĩ");
 	}
+}
+
+static void id3_text_copy(const unsigned char *p, size_t n, int enc,
+			  char *out, size_t cap)
+{
+	size_t k = 0;
+	out[0] = 0;
+	if (enc == 1 || enc == 2) {
+		int le = enc == 1;
+		size_t i = 0;
+		if (n >= 2 && p[0] == 0xff && p[1] == 0xfe) { le = 1; i = 2; }
+		else if (n >= 2 && p[0] == 0xfe && p[1] == 0xff) { le = 0; i = 2; }
+		for (; i + 1 < n && k + 4 < cap; i += 2) {
+			unsigned cp = le ? (p[i] | (p[i + 1] << 8))
+					 : ((p[i] << 8) | p[i + 1]);
+			if (!cp) break;
+			if (cp < 0x80) out[k++] = (char)cp;
+			else if (cp < 0x800) {
+				out[k++] = (char)(0xc0 | (cp >> 6));
+				out[k++] = (char)(0x80 | (cp & 0x3f));
+			} else {
+				out[k++] = (char)(0xe0 | (cp >> 12));
+				out[k++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+				out[k++] = (char)(0x80 | (cp & 0x3f));
+			}
+		}
+	} else {
+		for (size_t i = 0; i < n && k + 1 < cap; i++) {
+			if (!p[i]) break;
+			out[k++] = (char)p[i];
+		}
+	}
+	out[k] = 0;
+	while (k > 0 && out[k - 1] == ' ')
+		out[--k] = 0;
+}
+
+/* Read TIT2/TPE1/TALB from the ID3v2 tag (first 512 KiB) so the Control
+ * Center card shows the file's real metadata, with filename fallbacks. */
+static void load_track_meta(int idx)
+{
+	media_title[0] = media_artist[0] = media_album[0] = 0;
+	if (idx < 0 || idx >= nsong)
+		return;
+	const struct song *s = &songs[idx];
+	split_song(s->name, media_title, sizeof(media_title),
+		   media_artist, sizeof(media_artist));
+	FILE *f = fopen(s->path, "rb");
+	if (!f)
+		return;
+	unsigned char h[10];
+	if (fread(h, 1, 10, f) != 10 || memcmp(h, "ID3", 3) ||
+	    h[3] == 0xff || h[4] == 0xff) {
+		fclose(f);
+		return;
+	}
+	size_t tag = ((size_t)(h[6] & 0x7f) << 21) |
+		     ((size_t)(h[7] & 0x7f) << 14) |
+		     ((size_t)(h[8] & 0x7f) << 7) | (size_t)(h[9] & 0x7f);
+	size_t cap = tag + 10;
+	if (!cap)
+		cap = 10;
+	if (cap > 512 * 1024)
+		cap = 512 * 1024;
+	unsigned char *buf = malloc(cap);
+	if (!buf) {
+		fclose(f);
+		return;
+	}
+	size_t n = fread(buf, 1, cap, f);
+	fclose(f);
+	if (n < 10) {
+		free(buf);
+		return;
+	}
+	int ver = h[3];
+	size_t off = 10;
+	int got_title = 0, got_artist = 0;
+	while (off + 10 <= n) {
+		const unsigned char *fh = buf + off;
+		if (!fh[0] || fh[0] == 0xff)
+			break;
+		char id[5] = { 0 };
+		memcpy(id, fh, 4);
+		size_t sz = ver == 4 ? ((size_t)(fh[4] & 0x7f) << 21) |
+					 ((size_t)(fh[5] & 0x7f) << 14) |
+					 ((size_t)(fh[6] & 0x7f) << 7) |
+					 (size_t)(fh[7] & 0x7f)
+				     : ((size_t)fh[4] << 24) |
+				       ((size_t)fh[5] << 16) |
+				       ((size_t)fh[6] << 8) | (size_t)fh[7];
+		if (!sz || off + 10 + sz > n)
+			break;
+		const unsigned char *p = buf + off + 10;
+		const unsigned char *end = p + sz;
+		if ((!strcmp(id, "TIT2") || !strcmp(id, "TT2")) && !got_title) {
+			char t[128] = "";
+			id3_text_copy(p + 1, (size_t)(end - p - 1), p[0],
+				      t, sizeof(t));
+			if (t[0]) {
+				snprintf(media_title, sizeof(media_title), "%s", t);
+				got_title = 1;
+			}
+		} else if ((!strcmp(id, "TPE1") || !strcmp(id, "TP1")) &&
+			   !got_artist) {
+			char a[96] = "";
+			id3_text_copy(p + 1, (size_t)(end - p - 1), p[0],
+				      a, sizeof(a));
+			if (a[0]) {
+				snprintf(media_artist, sizeof(media_artist), "%s", a);
+				got_artist = 1;
+			}
+		} else if (!strcmp(id, "TALB") || !strcmp(id, "TAL")) {
+			char al[96] = "";
+			id3_text_copy(p + 1, (size_t)(end - p - 1), p[0],
+				      al, sizeof(al));
+			if (al[0])
+				snprintf(media_album, sizeof(media_album), "%s", al);
+		}
+		off += 10 + sz;
+	}
+	free(buf);
 }
 
 static int64_t current_elapsed(void)
@@ -837,6 +1247,80 @@ static void tap(int x, int y)
 	}
 }
 
+/* Top-edge swipe: release the display and stop ourselves so the shell can
+ * open Control Center. The audio child keeps playing (it is a separate
+ * session/process), the media session stays open, and launching Music from
+ * the launcher resumes this process here. */
+static void shell_suspend_to_control(void)
+{
+	FILE *f = fopen("/opt/state/after_app", "w");
+	if (f) {
+		fputs("control\n", f);
+		fclose(f);
+	}
+	nv_save_backdrop();
+	sync();
+	nv_ui_release();
+	raise(SIGSTOP);
+	int ok = 0;
+	for (int i = 0; i < 60; i++) {
+		if (nv_ui_init() == 0) {
+			ok = 1;
+			break;
+		}
+		usleep(50 * 1000);
+	}
+	if (!ok)
+		_exit(1);
+	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
+	if (ui_u < 1)
+		ui_u = 1;
+	margin = dp(16);
+	sbh = nv_status_height();
+	if (sbh < dp(20))
+		sbh = dp(24);
+	nv_drain_input();
+	draw();
+}
+
+/* Same suspend path for Home and Recents: the UI process keeps its playlist/
+ * player selection and the media session/audio child keeps running while the
+ * shell shows Home or Recent Apps. */
+static void shell_suspend_app(const char *dest)
+{
+	if (!strcmp(dest, "control")) {
+		shell_suspend_to_control();
+		return;
+	}
+	FILE *f = fopen("/opt/state/after_app", "w");
+	if (f) {
+		fprintf(f, "%s\n", dest);
+		fclose(f);
+	}
+	sync();
+	nv_ui_release();
+	raise(SIGSTOP);
+	int ok = 0;
+	for (int i = 0; i < 60; i++) {
+		if (nv_ui_init() == 0) {
+			ok = 1;
+			break;
+		}
+		usleep(50 * 1000);
+	}
+	if (!ok)
+		_exit(1);
+	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
+	if (ui_u < 1)
+		ui_u = 1;
+	margin = dp(16);
+	sbh = nv_status_height();
+	if (sbh < dp(20))
+		sbh = dp(24);
+	nv_drain_input();
+	draw();
+}
+
 static void gesture(int kind)
 {
 	switch (kind) {
@@ -846,18 +1330,21 @@ static void gesture(int kind)
 		else
 			running = 0;
 		break;
+	case NV_GESTURE_NOTIF:
+		shell_suspend_app("control");
+		break;
 	case NV_GESTURE_HOME:
-		running = 0;
+		shell_suspend_app("home");
 		break;
-	case NV_GESTURE_RECENTS: {
-		FILE *f = fopen("/opt/state/after_app", "w");
-		if (f) {
-			fprintf(f, "recents\n");
-			fclose(f);
-		}
-		running = 0;
+	case NV_GESTURE_RECENTS:
+		shell_suspend_app("recents");
 		break;
-	}
+	case NV_GESTURE_APP_PREV:
+		shell_suspend_app("prev");
+		break;
+	case NV_GESTURE_APP_NEXT:
+		shell_suspend_app("next");
+		break;
 	case NV_GESTURE_PAGE_NEXT:
 		if (player_view)
 			player_step(1);
@@ -926,16 +1413,33 @@ int main(void)
 	sbh = nv_status_height();
 	if (sbh < dp(20))
 		sbh = dp(24);
+	nv_splash_draw("Âm nhạc", "Đang quét thư viện...", 0xE405, 15);
 
 	audio_ok = audio_present();
 	scan_all();
 	draw();
+	int last_mvol = -1;
 	while (running) {
 		int x = 0, y = 0;
 		debug_cmd();
 		int ev = nv_poll(&x, &y);
 		int was_pid = player_pid;
 		player_reap();
+		media_poll_cmds();
+		int mv = nv_mvol_level();
+		if (mv != last_mvol) {
+			last_mvol = mv;
+			if (player_cmd_fd >= 0) {
+				char cbuf[32];
+				int cn = snprintf(cbuf, sizeof(cbuf), "VOLUME %d\n", mv);
+				if (cn > 0)
+					(void)!write(player_cmd_fd, cbuf, (size_t)cn);
+			}
+			if (player_pid > 0 && !player_paused)
+				draw();
+		}
+		if (nv_volume_tick())
+			draw();
 		if (ev == NV_EV_TAP) {
 			tap(x, y);
 			draw();
@@ -946,7 +1450,7 @@ int main(void)
 		} else if (ev == NV_EV_KEY && x == 116) {
 			running = 0;
 		} else if (player_pid > 0) {
-			nv_wait(150);
+			nv_wait((nv_volume_holding() || nv_volume_active()) ? 30 : 150);
 			draw();
 		} else if (toast_until && now_ms() >= toast_until) {
 			toast_until = 0;
@@ -954,10 +1458,11 @@ int main(void)
 		} else if (was_pid != player_pid) {
 			draw();
 		} else {
-			nv_wait(60);
+			nv_wait((nv_volume_holding() || nv_volume_active()) ? 30 : 60);
 			debug_frame();
 		}
 	}
 	player_stop();
+	media_close_all();
 	return 0;
 }

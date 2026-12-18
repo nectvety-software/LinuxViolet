@@ -1,4 +1,5 @@
 mod app;
+mod media_session;
 mod views;
 
 use std::fs;
@@ -32,6 +33,8 @@ enum Cmd {
     Home,
     Recents,
     Control,
+    PrevApp,
+    NextApp,
 }
 
 fn wait_handoff() {
@@ -75,6 +78,8 @@ fn shell_suspend(dest: &str, st: &mut App) {
         sync();
     }
     st.sync_session();
+    st.sync_media();
+    ui::save_backdrop();
     ui::release();
     unsafe {
         raise(SIGSTOP);
@@ -108,6 +113,14 @@ fn shell_suspend(dest: &str, st: &mut App) {
 fn render(st: &App) {
     if st.startup {
         views::draw_splash(st);
+        return;
+    }
+    if st.install_err.is_some() {
+        views::draw_install_error(st);
+        return;
+    }
+    if !st.installing.is_empty() {
+        views::draw_install_progress(st);
         return;
     }
     // Fullscreen video: the page owns the panel. Chrome Android also
@@ -434,19 +447,9 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
             let name = st.downloads.get(i).unwrap().filename.clone();
             if let Some(path) = st.dl_path_of(i) {
                 if name.ends_with(".qeapp") || name.ends_with(".vqea") {
-                    let msg = match std::process::Command::new("/usr/bin/qeaf-install")
-                        .arg(&path)
-                        .output()
-                    {
-                        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-                        Err(e) => e.to_string(),
-                    };
-                    if msg.contains("INSTALL-OK") {
-                        st.toast("Đã cài đặt ứng dụng");
-                        st.overlay = Overlay::None;
-                    } else {
-                        st.toast(&format!("Cài đặt lỗi: {}", msg));
-                    }
+                    // Verify/extract off the UI thread; EngEvent::InstallResult
+                    // drives the progress or the full error screen.
+                    st.start_install(&path, &name);
                 } else {
                     st.toast(&path);
                 }
@@ -456,6 +459,8 @@ fn apply(st: &mut App, a: Action, btx: &Sender<BootOut>) -> Option<Cmd> {
         Action::DlCancel(i) => st.dl_cancel(i),
         Action::DlClear => st.dl_clear_finished(),
         Action::SetDlDir => st.dl_dir_cycle(),
+        Action::InstallClose => st.dismiss_install_error(),
+        Action::InstallRetry => st.retry_install(),
     }
     None
 }
@@ -464,6 +469,9 @@ fn tap(st: &mut App, x: i32, y: i32, btx: &Sender<BootOut>) -> Option<Cmd> {
     let a = views::hit(st, x, y);
     if a != Action::None {
         return apply(st, a, btx);
+    }
+    if st.install_err.is_some() || !st.installing.is_empty() {
+        return None;
     }
     // Fullscreen has no toolbar strip: taps anywhere on the panel go to
     // the page. Otherwise only taps inside the content rect do.
@@ -479,6 +487,15 @@ fn tap(st: &mut App, x: i32, y: i32, btx: &Sender<BootOut>) -> Option<Cmd> {
 
 fn gesture(st: &mut App, kind: i32) -> Option<Cmd> {
     st.last_gesture = kind;
+    if st.install_err.is_some() {
+        if kind == ui::G_BACK {
+            st.dismiss_install_error();
+        }
+        return None;
+    }
+    if !st.installing.is_empty() {
+        return None;
+    }
     // Page-scroll gestures must not scroll the page behind a fullscreen
     // video; system gestures (Home/Recents/Control) still suspend normally.
     if st.is_fullscreen()
@@ -526,6 +543,8 @@ fn gesture(st: &mut App, kind: i32) -> Option<Cmd> {
         ui::G_RECENTS => return Some(Cmd::Recents),
         ui::G_NOTIF => return Some(Cmd::Control),
         ui::G_APP_SWITCH => return Some(Cmd::Recents),
+        ui::G_APP_PREV => return Some(Cmd::PrevApp),
+        ui::G_APP_NEXT => return Some(Cmd::NextApp),
         ui::G_SCROLL_UP => {
             if !st.is_home() {
                 st.page_scroll_by(-ui::dp(90) * 3);
@@ -761,6 +780,7 @@ fn main() {
         eprintln!("nova-browser: cannot initialise nova-ui");
         std::process::exit(1);
     }
+    ui::splash("Trình duyệt", "Đang khởi động...", 10);
     let lvl = ui::read_int("/opt/state/brightness", 0);
     if lvl >= 256 {
         ui::backlight(lvl);
@@ -773,7 +793,7 @@ fn main() {
     let mut running = true;
     let mut touch_down = false;
     let mut wheel_last = 0i32;
-    let mut ticks: u32 = 0;
+    let mut spinner_tick = Instant::now();
 
     render(&st);
     ui::present();
@@ -911,13 +931,23 @@ fn main() {
         st.drain_events();
         st.poll_downloads();
         st.poll_fullscreen();
+        st.poll_media();
         if ui::volume_tick() {
             st.dirty = true;
         }
 
-        ticks = ticks.wrapping_add(1);
-        if st.startup || st.tabs.iter().any(|t| t.loading) || st.downloads.has_active() {
-            st.spinner = ticks;
+        // Spinners only need ~10 fps. Previously every busy loop forced a full
+        // 1080x2340 software redraw + page flip (rendered -> wait(0) -> dirty
+        // again), saturating the CPU/DRM pipe while Chromium was downloading
+        // and starving the network/renderer processes. Tick at 100 ms instead
+        // and let the event loop block between frames.
+        let animating = st.startup
+            || st.tabs.iter().any(|t| t.loading)
+            || st.downloads.has_active()
+            || !st.installing.is_empty();
+        if animating && spinner_tick.elapsed().as_millis() >= 100 {
+            st.spinner = st.spinner.wrapping_add(1);
+            spinner_tick = Instant::now();
             st.dirty = true;
         }
         if let Some(until) = st.toast_until {
@@ -956,7 +986,11 @@ fn main() {
         // sit queued until the next input event and scrolling looks choppy.
         // After rendering there is likely another frame queued, so poll again
         // immediately instead of sleeping.
-        let busy = st.startup || st.tabs.iter().any(|t| t.loading) || st.toast_until.is_some();
+        let busy = st.startup
+            || st.tabs.iter().any(|t| t.loading)
+            || st.downloads.has_active()
+            || !st.installing.is_empty()
+            || st.toast_until.is_some();
         let streaming = !st.is_home() && st.overlay == Overlay::None && st.kb == KbTarget::None;
         ui::wait(if ui::volume_holding() {
             20
@@ -965,12 +999,13 @@ fn main() {
         } else if streaming {
             16
         } else if busy {
-            120
+            80
         } else {
             250
         });
     }
 
+    st.close_media();
     st.sync_session();
     ui::release();
 }
@@ -1003,6 +1038,17 @@ fn run_cmd(c: Cmd, st: &mut App) -> bool {
                 st.dirty = true;
                 true
             } else {
+                false
+            }
+        }
+        Cmd::PrevApp | Cmd::NextApp => {
+            let dest = if matches!(c, Cmd::NextApp) { "next" } else { "prev" };
+            if std::env::var("NOVA_SHELL_JOB").is_ok() {
+                shell_suspend(dest, st);
+                st.dirty = true;
+                true
+            } else {
+                let _ = fs::write("/opt/state/after_app", format!("{dest}\n"));
                 false
             }
         }

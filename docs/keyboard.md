@@ -1,5 +1,7 @@
 # Bàn phím hệ thống — một bàn phím cho toàn OS
 
+> Thành phần này được đóng gói thành `.vqe` `org.novalinux.keyboard` (0.1.0); xem [`os-libraries.md`](os-libraries.md).
+
 NovaLinux chỉ có **một** bàn phím hệ thống. Mọi màn hình shell, launcher,
 trình duyệt và (qua runtime) ứng dụng QEAF đều dùng chung layout, hình học
 và bộ gõ; không màn hình/app nào tự vẽ bàn phím riêng.

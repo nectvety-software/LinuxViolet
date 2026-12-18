@@ -77,7 +77,8 @@ Acceptance:
 - Launcher không còn tự chạy `wifi-up.sh`/`btattach` trực tiếp.
 - Service restart không làm mất UI; log/health check có.
 - IPC có kiểm tra UID; app không thể gọi service không được phép.
-- Không phá QEAF ABI v6; test app productlist/rustv6.
+- Không phá QEAF ABI v2–v9 (v6 prefix bất biến); test app productlist/rustv6
+  và các probe v7/v8/v9.
 
 Blockers: chưa có rootfs cập nhật được → service mới vẫn nằm trong initramfs;
 cần build lại boot để thử.

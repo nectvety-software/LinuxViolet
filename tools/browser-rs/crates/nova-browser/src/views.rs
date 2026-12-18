@@ -66,6 +66,8 @@ pub enum Action {
     YtBack,
     YtHome,
     YtReload,
+    InstallClose,
+    InstallRetry,
 }
 
 fn pal(app: &App) -> ui::Palette {
@@ -1739,6 +1741,189 @@ pub fn draw_splash(app: &App) {
     ui::status(p.text, p.text2);
 }
 
+// ---------------- QEAF package install screens ----------------
+
+fn inst_btn_rects() -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    let x = ui::dp(20);
+    let w = ui::w() - 2 * ui::dp(20);
+    let y = ui::dp(110);
+    let h = ui::h() - y - ui::dp(30);
+    let bw = (w - ui::dp(44)) / 2;
+    let bh = ui::dp(46);
+    let by = y + h - bh - ui::dp(16);
+    (
+        (x + ui::dp(16), by, bw, bh),
+        (x + ui::dp(28) + bw, by, bw, bh),
+    )
+}
+
+fn draw_wrapped_center(
+    x: i32,
+    mut y: i32,
+    w: i32,
+    s: i32,
+    col: u32,
+    text: &str,
+    max_lines: i32,
+) -> i32 {
+    let lh = ui::text_h(s) + ui::dp(6);
+    let mut lines = 0;
+    for para in text.split('\n') {
+        let mut cur = String::new();
+        for ch in para.chars() {
+            let mut trial = cur.clone();
+            trial.push(ch);
+            if ui::textw(s, &trial) > w && !cur.is_empty() {
+                let tw = ui::textw(s, &cur);
+                ui::text(x + (w - tw) / 2, y, s, col, &cur);
+                y += lh;
+                lines += 1;
+                if lines >= max_lines {
+                    return y;
+                }
+                cur.clear();
+                if ch != ' ' {
+                    cur.push(ch);
+                }
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            let tw = ui::textw(s, &cur);
+            ui::text(x + (w - tw) / 2, y, s, col, &cur);
+            y += lh;
+            lines += 1;
+            if lines >= max_lines {
+                return y;
+            }
+        }
+    }
+    y
+}
+
+pub fn draw_install_progress(app: &App) {
+    let p = pal(app);
+    ui::fill(0, 0, ui::w(), ui::h(), p.bg);
+    draw_spinner(app, ui::w() / 2, ui::h() / 2 - ui::dp(80));
+    let title = "Đang cài đặt";
+    let tw = ui::textw(2, title);
+    ui::text(
+        (ui::w() - tw) / 2,
+        ui::h() / 2 - ui::dp(20),
+        2,
+        p.text,
+        title,
+    );
+    let name = if app.installing.is_empty() {
+        "ứng dụng"
+    } else {
+        &app.installing
+    };
+    draw_wrapped_center(
+        ui::dp(28),
+        ui::h() / 2 + ui::dp(16),
+        ui::w() - ui::dp(56),
+        1,
+        p.text2,
+        name,
+        3,
+    );
+    let note = "Đang xác minh chữ ký số, kiến trúc và cài đặt…";
+    let nw = ui::textw(1, note);
+    ui::text(
+        (ui::w() - nw) / 2,
+        ui::h() - ui::dp(110),
+        1,
+        p.text2,
+        note,
+    );
+    ui::status(p.text, p.text2);
+}
+
+pub fn draw_install_error(app: &App) {
+    let p = pal(app);
+    ui::fill(0, 0, ui::w(), ui::h(), p.bg);
+    ui::status(p.text, p.text2);
+    let title = "Không thể cài đặt";
+    let tw = ui::textw(2, title);
+    ui::text(
+        (ui::w() - tw) / 2,
+        ui::status_h() + ui::dp(34),
+        2,
+        p.text,
+        title,
+    );
+    let (code, msg) = app
+        .install_err
+        .as_ref()
+        .map(|(c, m)| (c.as_str(), m.as_str()))
+        .unwrap_or(("INSTALL_FAILED", "Cài đặt thất bại"));
+    let cx = ui::w() / 2;
+    let cy = ui::status_h() + ui::dp(170);
+    ui::disc(cx, cy, ui::dp(42), 0x522020);
+    let mark = "!";
+    let mw = ui::textw(3, mark);
+    ui::text(cx - mw / 2, cy - ui::text_h(3) / 2, 3, p.danger, mark);
+    let name = if app.install_name.is_empty() {
+        "Ứng dụng"
+    } else {
+        &app.install_name
+    };
+    let maxw = ui::w() - ui::dp(48);
+    let namew = ui::textw(1, name).min(maxw);
+    ui::text(
+        (ui::w() - namew) / 2,
+        cy + ui::dp(66),
+        1,
+        p.text,
+        &ui::truncate(1, name, maxw),
+    );
+    let code_label = format!("Mã lỗi: {}", code);
+    let cw = ui::textw(1, &code_label);
+    ui::text(
+        (ui::w() - cw) / 2,
+        cy + ui::dp(104),
+        1,
+        p.danger,
+        &code_label,
+    );
+    let y = draw_wrapped_center(
+        ui::dp(28),
+        cy + ui::dp(146),
+        ui::w() - ui::dp(56),
+        1,
+        p.text,
+        msg,
+        7,
+    );
+    draw_wrapped_center(
+        ui::dp(28),
+        y + ui::dp(18),
+        ui::w() - ui::dp(56),
+        1,
+        p.text2,
+        "Ứng dụng đã cài trước đó (nếu có) không bị thay đổi.",
+        3,
+    );
+    let (b1, b2) = inst_btn_rects();
+    let retry_fg = if p.dark { 0x202124 } else { 0xFFFFFF };
+    for (r, label, bg, fg) in [
+        (b1, "Đóng", p.surface2, p.text),
+        (b2, "Thử lại", p.danger, retry_fg),
+    ] {
+        ui::rrect(r.0, r.1, r.2, r.3, r.3 / 2, bg);
+        let lw = ui::textw(1, label);
+        ui::text(
+            r.0 + (r.2 - lw) / 2,
+            r.1 + (r.3 - ui::text_h(1)) / 2,
+            1,
+            fg,
+            label,
+        );
+    }
+}
+
 // ---------------- hit testing ----------------
 
 fn inside(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
@@ -1746,6 +1931,19 @@ fn inside(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
 }
 
 pub fn hit(app: &App, x: i32, y: i32) -> Action {
+    if app.install_err.is_some() {
+        let (b1, b2) = inst_btn_rects();
+        if inside(b1, x, y) {
+            return Action::InstallClose;
+        }
+        if inside(b2, x, y) {
+            return Action::InstallRetry;
+        }
+        return Action::None;
+    }
+    if !app.installing.is_empty() {
+        return Action::None;
+    }
     if app.startup {
         if !app.engine_err.is_empty() {
             let bx = (ui::w() - ui::dp(180)) / 2;

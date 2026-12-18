@@ -39,7 +39,7 @@ Bảng dưới chỉ dùng trạng thái có bằng chứng. Các mục ghi "the
 | Modem/SIM | PARTIAL | Modem PIL-boot cho Wi-Fi; UIM probe từng trả result=0 | Chưa có voice/SMS; layout card status chưa kết luận |
 | GNSS | MISSING | Không có daemon/tool | Cần GNSS engine + NMEA |
 | Vibration | VERIFIED | `/sys/class/leds/vibrator/{duration,activate}` (max 100 ms/đơn vị); nova-hw `vibrate`, shell rung khi chạm | Biên độ cố định; chưa có pattern phức tạp |
-| Flashlight | VERIFIED | `/sys/class/leds/led:torch_0|1/brightness` (0–900) và `led:flash_0|1` (0–1500); nova-hw `torch`, Control Center | Chưa đồng bộ nhiệt độ LED |
+| Flashlight | VERIFIED | `/sys/class/leds/led:torch_0|1/brightness` (0–900), `led:flash_0|1` (0–1500), `led:switch_0|1` (bật switch mới sáng thực); thư viện `org.novalinux.flashlight` (port `drv-power::flashlight`): 3-bit level, Torch/Flash loại trừ, derate nhiệt `pm6150l-tz` 1000/500/200 mA tại 60/80 °C; nova-hw `torch`, Control Center, màn hình khóa | Camera flash strobe chưa có UI; nhiệt độ lấy từ `pm6150l-tz` (fallback `pm6150-tz`) |
 | GNSS/cell定位 | MISSING | — | — |
 
 ## Cập nhật audit 2026-12-16

@@ -9,10 +9,12 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <signal.h>
 #include <time.h>
 #include <sys/stat.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 #include "cam.h"
 
 #define MAX_CAMS 8
@@ -371,21 +373,54 @@ static void tap(int x, int y)
 	}
 }
 
+static void suspend_app(const char *dest)
+{
+	if (!strcmp(dest, "control"))
+		nv_save_backdrop();
+	FILE *f = fopen("/opt/state/after_app", "w");
+	if (f) {
+		fprintf(f, "%s\n", dest);
+		fclose(f);
+	}
+	sync();
+	nv_ui_release();
+	raise(SIGSTOP);
+	for (int i = 0; i < 60; i++) {
+		if (nv_ui_init() == 0)
+			break;
+		usleep(100 * 1000);
+		if (i == 59)
+			_exit(1);
+	}
+	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
+	if (ui_u < 1)
+		ui_u = 1;
+	margin = dp(16);
+	sbh = nv_status_height();
+	if (sbh < dp(20))
+		sbh = dp(24);
+	nv_drain_input();
+	draw();
+}
+
 static void gesture(int kind)
 {
 	switch (kind) {
+	case NV_GESTURE_NOTIF:
+		suspend_app("control");
+		break;
 	case NV_GESTURE_HOME:
-		running = 0;
+		suspend_app("home");
 		break;
-	case NV_GESTURE_RECENTS: {
-		FILE *f = fopen("/opt/state/after_app", "w");
-		if (f) {
-			fprintf(f, "recents\n");
-			fclose(f);
-		}
-		running = 0;
+	case NV_GESTURE_RECENTS:
+		suspend_app("recents");
 		break;
-	}
+	case NV_GESTURE_APP_PREV:
+		suspend_app("prev");
+		break;
+	case NV_GESTURE_APP_NEXT:
+		suspend_app("next");
+		break;
 	case NV_GESTURE_BACK:
 		running = 0;
 		break;
@@ -489,6 +524,7 @@ int main(int argc, char **argv)
 		ui_u = 1;
 	margin = dp(16);
 	sbh = dp(24);
+	nv_splash_draw("Camera", "Đang tìm camera...", 0xE412, 20);
 	rescan();
 	draw();
 	while (running) {

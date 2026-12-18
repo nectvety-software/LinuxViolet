@@ -1,14 +1,19 @@
-//! YUV/packed → RGB888 conversion with bilinear sampling.
+//! YUV/packed → RGB888 conversion.
 //!
-//! The video UI renders through a view transform (fit + pinch zoom +
-//! pan + rotation). Instead of scaling a decoded bitmap (which
-//! pixelates), the converter samples the decoded planes directly:
-//! each destination pixel bilinearly interpolates luma and chroma from
-//! the source planes, so zoomed frames stay smooth. A direct row
-//! conversion fast path covers the common 1:1 case.
+//! Fast fixed-point path for the common 8-bit 4:2:0 formats
+//! (YUV420P/YUVJ420P/NV12/NV21) at rotation 0: identity views use
+//! nearest luma + shared chroma per 2×2 block; fit/zoom/pan views use
+//! precomputed fixed-point x maps and bilinear sampling. Large outputs
+//! are split across scoped worker threads, and the output Vec is
+//! reused without a per-frame zero-fill.
+//!
+//! Packed/10-bit/rotated formats keep the floating-point bilinear
+//! fallback.
 
 use crate::ff;
 use crate::video::VideoFrameData;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 /// Source rectangle (in frame pixels) mapped onto the destination.
 #[derive(Clone, Copy, Debug)]
@@ -29,29 +34,532 @@ fn clamp255(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+#[inline(always)]
+fn clamp8(v: i32) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
 #[inline]
 fn yuv_to_rgb(y: i32, u: i32, v: i32, bt709: bool, full: bool) -> (u8, u8, u8) {
-    // Fixed-point (8 fractional bits) BT.601/BT.709 limited range.
     let (yy, uu, vv) = if full {
         (y, u - 128, v - 128)
     } else {
-        // expand 16..235 / 16..240
         (((y - 16) * 255) / 219, ((u - 128) * 255) / 224, ((v - 128) * 255) / 224)
     };
     let (r, g, b) = if bt709 {
-        // Y'CbCr BT.709: Kr=0.2126 Kb=0.0722
         let r = yy + ((359 * vv) >> 8);
         let g = yy - ((88 * uu + 183 * vv) >> 8);
         let b = yy + ((454 * uu) >> 8);
         (r, g, b)
     } else {
-        // BT.601
         let r = yy + ((359 * vv) >> 8);
         let g = yy - ((88 * uu + 182 * vv) >> 8);
         let b = yy + ((454 * uu) >> 8);
         (r, g, b)
     };
     (clamp255(r), clamp255(g), clamp255(b))
+}
+
+struct Luts {
+    yl: [i32; 256],
+    rv: [i32; 256],
+    gu: [i32; 256],
+    gv: [i32; 256],
+    bu: [i32; 256],
+}
+
+fn build_luts(bt709: bool, full: bool) -> Luts {
+    let mut l = Luts {
+        yl: [0; 256],
+        rv: [0; 256],
+        gu: [0; 256],
+        gv: [0; 256],
+        bu: [0; 256],
+    };
+    let kv = if bt709 { 183 } else { 182 };
+    for i in 0..256 {
+        let ii = i as i32;
+        let y = if full {
+            ii
+        } else {
+            (((ii - 16) * 255) / 219).clamp(0, 255)
+        };
+        let u = if full {
+            ii - 128
+        } else {
+            ((ii - 128) * 255) / 224
+        };
+        let v = if full {
+            ii - 128
+        } else {
+            ((ii - 128) * 255) / 224
+        };
+        l.yl[i] = y;
+        l.rv[i] = (359 * v) >> 8;
+        l.gu[i] = (88 * u) >> 8;
+        l.gv[i] = (kv * v) >> 8;
+        l.bu[i] = (454 * u) >> 8;
+    }
+    l
+}
+
+struct XMap {
+    x0: Vec<u32>,
+    x1: Vec<u32>,
+    wx: Vec<i32>,
+}
+
+fn build_xmap(
+    src_start: f32,
+    src_len: f32,
+    dst_w: usize,
+    src_max: usize,
+    chroma_half: bool,
+) -> XMap {
+    let mut x0 = Vec::with_capacity(dst_w);
+    let mut x1 = Vec::with_capacity(dst_w);
+    let mut wx = Vec::with_capacity(dst_w);
+    let max_idx = (src_max.max(1) - 1) as f32;
+    let inv = src_len / dst_w as f32;
+    for dx in 0..dst_w {
+        let mut sx = src_start + (dx as f32 + 0.5) * inv;
+        if chroma_half {
+            sx *= 0.5;
+        }
+        let sx = sx.clamp(0.0, max_idx);
+        let i0 = sx.floor() as usize;
+        let i1 = (i0 + 1).min(src_max.saturating_sub(1));
+        let fx = sx - i0 as f32;
+        let w = ((fx * 256.0) + 0.5) as i32;
+        x0.push(i0 as u32);
+        x1.push(i1 as u32);
+        wx.push(w.clamp(0, 256));
+    }
+    XMap { x0, x1, wx }
+}
+
+/// Run `f` per row range, splitting large frames over several scoped
+/// workers. Rows are claimed dynamically in small chunks so big.LITTLE
+/// cores (2×A76 + 6×A55 on the device) stay balanced instead of one slow
+/// worker holding up a static partition.
+fn parallel_rows<F>(dst_w: usize, dst_h: usize, out: &mut [u8], f: &F)
+where
+    F: Fn(usize, usize, &mut [u8]) + Sync,
+{
+    let row_bytes = dst_w * 3;
+    let pixels = (dst_w as u64) * (dst_h as u64);
+    if pixels < 180_000 || dst_h < 16 {
+        for dy in 0..dst_h {
+            let start = dy * row_bytes;
+            f(dy, dy + 1, &mut out[start..start + row_bytes]);
+        }
+        return;
+    }
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    let threads = *THREADS.get_or_init(|| {
+        // Leave room for the decoder, audio thread and the UI thread:
+        // the device exposes 6 usable CPUs (available_parallelism),
+        // so 4 conversion workers keep all four stages concurrent.
+        std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(2))
+            .unwrap_or(4)
+            .clamp(2, 6)
+    });
+    let chunk_rows = if dst_h > 320 { 8 } else { 4 };
+    let next = AtomicUsize::new(0);
+    let base = out.as_mut_ptr() as usize;
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let next = &next;
+            scope.spawn(move || loop {
+                let y0 = next.fetch_add(chunk_rows, Ordering::Relaxed);
+                if y0 >= dst_h {
+                    break;
+                }
+                let y1 = (y0 + chunk_rows).min(dst_h);
+                // Safety: worker chunks are disjoint row ranges claimed
+                // atomically from the single output slice.
+                let chunk = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (base as *mut u8).add(y0 * row_bytes),
+                        (y1 - y0) * row_bytes,
+                    )
+                };
+                f(y0, y1, chunk);
+            });
+        }
+    });
+}
+
+fn fast_planar(
+    frame: &VideoFrameData,
+    view: &View,
+    dst_w: usize,
+    dst_h: usize,
+    out: &mut [u8],
+    luts: &Luts,
+) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let cw = if frame.plane_w[1] > 0 {
+        frame.plane_w[1] as usize
+    } else {
+        (w + 1) / 2
+    };
+    let ch = if frame.plane_h[1] > 0 {
+        frame.plane_h[1] as usize
+    } else {
+        (h + 1) / 2
+    };
+    let ls0 = frame.linesize[0] as usize;
+    let ls1 = frame.linesize[1] as usize;
+    let ls2 = frame.linesize[2] as usize;
+    let yp = &frame.planes[0];
+    let up = &frame.planes[1];
+    let vp = &frame.planes[2];
+    let identity = view.src_x.abs() < 0.01
+        && view.src_y.abs() < 0.01
+        && (view.src_w - w as f32).abs() < 0.01
+        && (view.src_h - h as f32).abs() < 0.01
+        && dst_w == w
+        && dst_h == h;
+
+    if identity {
+        let proc = |ys: usize, ye: usize, chunk: &mut [u8]| {
+            let row_bytes = w * 3;
+            let yp = yp.as_ptr();
+            let up = up.as_ptr();
+            let vp = vp.as_ptr();
+            for dy in ys..ye {
+                unsafe {
+                    let lrow = yp.add(dy * ls0);
+                    let urow = up.add((dy >> 1) * ls1);
+                    let vrow = vp.add((dy >> 1) * ls2);
+                    let orow = chunk.as_mut_ptr().add((dy - ys) * row_bytes);
+                    let mut x = 0usize;
+                    let mut o = 0usize;
+                    while x < w {
+                        let ci = x >> 1;
+                        if ci >= cw {
+                            break;
+                        }
+                        let u = *urow.add(ci) as usize;
+                        let v = *vrow.add(ci) as usize;
+                        let rv = *luts.rv.get_unchecked(v);
+                        let gu = *luts.gu.get_unchecked(u);
+                        let gv = *luts.gv.get_unchecked(v);
+                        let bu = *luts.bu.get_unchecked(u);
+                        let yv = *luts.yl.get_unchecked(*lrow.add(x) as usize);
+                        *orow.add(o) = clamp8(yv + rv);
+                        *orow.add(o + 1) = clamp8(yv - gu - gv);
+                        *orow.add(o + 2) = clamp8(yv + bu);
+                        if x + 1 < w {
+                            let yv2 =
+                                *luts.yl.get_unchecked(*lrow.add(x + 1) as usize);
+                            *orow.add(o + 3) = clamp8(yv2 + rv);
+                            *orow.add(o + 4) = clamp8(yv2 - gu - gv);
+                            *orow.add(o + 5) = clamp8(yv2 + bu);
+                        }
+                        x += 2;
+                        o += 6;
+                    }
+                }
+            }
+        };
+        parallel_rows(w, h, out, &proc);
+        return;
+    }
+
+    let xm = build_xmap(view.src_x, view.src_w, dst_w, w, false);
+    let cxm = build_xmap(view.src_x, view.src_w, dst_w, cw, true);
+    let proc = |ys: usize, ye: usize, chunk: &mut [u8]| {
+        let row_bytes = dst_w * 3;
+        let sy_step = view.src_h / dst_h as f32;
+        let csy_step = sy_step * 0.5;
+        let cy_base = view.src_y * 0.5;
+        let x0p = xm.x0.as_ptr();
+        let x1p = xm.x1.as_ptr();
+        let wxp = xm.wx.as_ptr();
+        let cx0p = cxm.x0.as_ptr();
+        let cx1p = cxm.x1.as_ptr();
+        let cwxp = cxm.wx.as_ptr();
+        let ylp = luts.yl.as_ptr();
+        let rvp = luts.rv.as_ptr();
+        let gup = luts.gu.as_ptr();
+        let gvp = luts.gv.as_ptr();
+        let bup = luts.bu.as_ptr();
+        let yp = yp.as_ptr();
+        let up = up.as_ptr();
+        let vp = vp.as_ptr();
+        // Chroma is already half-resolution: use nearest chroma while
+        // fitting/downscaling, bilinear only when pinch-zoomed in.
+        let chroma_linear = (w as f32 / view.src_w.max(0.001)) > 1.25
+            || (h as f32 / view.src_h.max(0.001)) > 1.25;
+        for dy in ys..ye {
+            let sy = (view.src_y + (dy as f32 + 0.5) * sy_step)
+                .clamp(0.0, (h - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            let wy1 = ((((sy - y0 as f32) * 256.0) + 0.5) as i32).clamp(0, 256);
+            let wy0 = 256 - wy1;
+
+            let csy = (cy_base + (dy as f32 + 0.5) * csy_step)
+                .clamp(0.0, (ch - 1) as f32);
+            let cy0 = csy.floor() as usize;
+            let cy1 = (cy0 + 1).min(ch - 1);
+            let cwy1 = ((((csy - cy0 as f32) * 256.0) + 0.5) as i32).clamp(0, 256);
+            let cwy0 = 256 - cwy1;
+
+            unsafe {
+                let lrow0 = yp.add(y0 * ls0);
+                let lrow1 = yp.add(y1 * ls0);
+                let urow0 = up.add(cy0 * ls1);
+                let urow1 = up.add(cy1 * ls1);
+                let vrow0 = vp.add(cy0 * ls2);
+                let vrow1 = vp.add(cy1 * ls2);
+                let orow = chunk.as_mut_ptr().add((dy - ys) * row_bytes);
+                let mut o = 0usize;
+                for dx in 0..dst_w {
+                    let ax = *x0p.add(dx) as usize;
+                    let bx = *x1p.add(dx) as usize;
+                    let wx1 = *wxp.add(dx);
+                    let wx0 = 256 - wx1;
+                    let top = (*lrow0.add(ax) as i32) * wx0
+                        + (*lrow0.add(bx) as i32) * wx1;
+                    let bot = (*lrow1.add(ax) as i32) * wx0
+                        + (*lrow1.add(bx) as i32) * wx1;
+                    let yv = ((top * wy0 + bot * wy1) >> 16).clamp(0, 255) as usize;
+
+                    let cax = *cx0p.add(dx) as usize;
+                    let cbx = *cx1p.add(dx) as usize;
+                    let cwx1 = *cwxp.add(dx);
+                    let (uv, vv) = if chroma_linear {
+                        let cwx0 = 256 - cwx1;
+                        let utop = (*urow0.add(cax) as i32) * cwx0
+                            + (*urow0.add(cbx) as i32) * cwx1;
+                        let ubot = (*urow1.add(cax) as i32) * cwx0
+                            + (*urow1.add(cbx) as i32) * cwx1;
+                        let vtop = (*vrow0.add(cax) as i32) * cwx0
+                            + (*vrow0.add(cbx) as i32) * cwx1;
+                        let vbot = (*vrow1.add(cax) as i32) * cwx0
+                            + (*vrow1.add(cbx) as i32) * cwx1;
+                        (
+                            ((utop * cwy0 + ubot * cwy1) >> 16).clamp(0, 255)
+                                as usize,
+                            ((vtop * cwy0 + vbot * cwy1) >> 16).clamp(0, 255)
+                                as usize,
+                        )
+                    } else {
+                        let ci = if cwx1 >= 128 { cbx } else { cax };
+                        let (ur, vr) = if cwy1 >= 128 {
+                            (urow1, vrow1)
+                        } else {
+                            (urow0, vrow0)
+                        };
+                        (
+                            *ur.add(ci) as usize,
+                            *vr.add(ci) as usize,
+                        )
+                    };
+
+                    let yy = *ylp.add(yv);
+                    *orow.add(o) = clamp8(yy + *rvp.add(vv));
+                    *orow.add(o + 1) =
+                        clamp8(yy - *gup.add(uv) - *gvp.add(vv));
+                    *orow.add(o + 2) = clamp8(yy + *bup.add(uv));
+                    o += 3;
+                }
+            }
+        }
+    };
+    parallel_rows(dst_w, dst_h, out, &proc);
+}
+
+fn fast_nv(
+    frame: &VideoFrameData,
+    view: &View,
+    dst_w: usize,
+    dst_h: usize,
+    out: &mut [u8],
+    luts: &Luts,
+    swap_uv: bool,
+) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let cw = (w + 1) / 2;
+    let ch = (h + 1) / 2;
+    let ls0 = frame.linesize[0] as usize;
+    let ls1 = frame.linesize[1] as usize;
+    let yp = &frame.planes[0];
+    let cp = &frame.planes[1];
+    let identity = view.src_x.abs() < 0.01
+        && view.src_y.abs() < 0.01
+        && (view.src_w - w as f32).abs() < 0.01
+        && (view.src_h - h as f32).abs() < 0.01
+        && dst_w == w
+        && dst_h == h;
+
+    if identity {
+        let proc = |ys: usize, ye: usize, chunk: &mut [u8]| {
+            let row_bytes = w * 3;
+            let yp = yp.as_ptr();
+            let cp = cp.as_ptr();
+            for dy in ys..ye {
+                unsafe {
+                    let lrow = yp.add(dy * ls0);
+                    let crow = cp.add((dy >> 1) * ls1);
+                    let orow = chunk.as_mut_ptr().add((dy - ys) * row_bytes);
+                    let mut x = 0usize;
+                    let mut o = 0usize;
+                    while x < w {
+                        let ci = x >> 1;
+                        if ci >= cw {
+                            break;
+                        }
+                        let a = *crow.add(ci * 2) as usize;
+                        let b = *crow.add(ci * 2 + 1) as usize;
+                        let (u, v) = if swap_uv { (b, a) } else { (a, b) };
+                        let rv = *luts.rv.get_unchecked(v);
+                        let gu = *luts.gu.get_unchecked(u);
+                        let gv = *luts.gv.get_unchecked(v);
+                        let bu = *luts.bu.get_unchecked(u);
+                        let yv = *luts.yl.get_unchecked(*lrow.add(x) as usize);
+                        *orow.add(o) = clamp8(yv + rv);
+                        *orow.add(o + 1) = clamp8(yv - gu - gv);
+                        *orow.add(o + 2) = clamp8(yv + bu);
+                        if x + 1 < w {
+                            let yv2 =
+                                *luts.yl.get_unchecked(*lrow.add(x + 1) as usize);
+                            *orow.add(o + 3) = clamp8(yv2 + rv);
+                            *orow.add(o + 4) = clamp8(yv2 - gu - gv);
+                            *orow.add(o + 5) = clamp8(yv2 + bu);
+                        }
+                        x += 2;
+                        o += 6;
+                    }
+                }
+            }
+        };
+        parallel_rows(w, h, out, &proc);
+        return;
+    }
+
+    let xm = build_xmap(view.src_x, view.src_w, dst_w, w, false);
+    let cxm = build_xmap(view.src_x, view.src_w, dst_w, cw, true);
+    let proc = |ys: usize, ye: usize, chunk: &mut [u8]| {
+        let row_bytes = dst_w * 3;
+        let sy_step = view.src_h / dst_h as f32;
+        let csy_step = sy_step * 0.5;
+        let cy_base = view.src_y * 0.5;
+        let x0p = xm.x0.as_ptr();
+        let x1p = xm.x1.as_ptr();
+        let wxp = xm.wx.as_ptr();
+        let cx0p = cxm.x0.as_ptr();
+        let cx1p = cxm.x1.as_ptr();
+        let cwxp = cxm.wx.as_ptr();
+        let ylp = luts.yl.as_ptr();
+        let rvp = luts.rv.as_ptr();
+        let gup = luts.gu.as_ptr();
+        let gvp = luts.gv.as_ptr();
+        let bup = luts.bu.as_ptr();
+        let yp = yp.as_ptr();
+        let cp = cp.as_ptr();
+        let chroma_linear = (w as f32 / view.src_w.max(0.001)) > 1.25
+            || (h as f32 / view.src_h.max(0.001)) > 1.25;
+        for dy in ys..ye {
+            let sy = (view.src_y + (dy as f32 + 0.5) * sy_step)
+                .clamp(0.0, (h - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            let wy1 = ((((sy - y0 as f32) * 256.0) + 0.5) as i32).clamp(0, 256);
+            let wy0 = 256 - wy1;
+
+            let csy = (cy_base + (dy as f32 + 0.5) * csy_step)
+                .clamp(0.0, (ch - 1) as f32);
+            let cy0 = csy.floor() as usize;
+            let cy1 = (cy0 + 1).min(ch - 1);
+            let cwy1 = ((((csy - cy0 as f32) * 256.0) + 0.5) as i32).clamp(0, 256);
+            let cwy0 = 256 - cwy1;
+
+            unsafe {
+                let lrow0 = yp.add(y0 * ls0);
+                let lrow1 = yp.add(y1 * ls0);
+                let crow0 = cp.add(cy0 * ls1);
+                let crow1 = cp.add(cy1 * ls1);
+                let orow = chunk.as_mut_ptr().add((dy - ys) * row_bytes);
+                let mut o = 0usize;
+                for dx in 0..dst_w {
+                    let ax = *x0p.add(dx) as usize;
+                    let bx = *x1p.add(dx) as usize;
+                    let wx1 = *wxp.add(dx);
+                    let wx0 = 256 - wx1;
+                    let top = (*lrow0.add(ax) as i32) * wx0
+                        + (*lrow0.add(bx) as i32) * wx1;
+                    let bot = (*lrow1.add(ax) as i32) * wx0
+                        + (*lrow1.add(bx) as i32) * wx1;
+                    let yv = ((top * wy0 + bot * wy1) >> 16).clamp(0, 255) as usize;
+
+                    let cax = *cx0p.add(dx) as usize;
+                    let cbx = *cx1p.add(dx) as usize;
+                    let cwx1 = *cwxp.add(dx);
+                    let (uv, vv) = if chroma_linear {
+                        let cwx0 = 256 - cwx1;
+                        let p00 = cax * 2;
+                        let p10 = cbx * 2;
+                        let (mut u00, mut v00) =
+                            (*crow0.add(p00) as i32, *crow0.add(p00 + 1) as i32);
+                        let (mut u10, mut v10) =
+                            (*crow0.add(p10) as i32, *crow0.add(p10 + 1) as i32);
+                        let (mut u01, mut v01) =
+                            (*crow1.add(p00) as i32, *crow1.add(p00 + 1) as i32);
+                        let (mut u11, mut v11) =
+                            (*crow1.add(p10) as i32, *crow1.add(p10 + 1) as i32);
+                        if swap_uv {
+                            std::mem::swap(&mut u00, &mut v00);
+                            std::mem::swap(&mut u10, &mut v10);
+                            std::mem::swap(&mut u01, &mut v01);
+                            std::mem::swap(&mut u11, &mut v11);
+                        }
+                        let utop = u00 * cwx0 + u10 * cwx1;
+                        let ubot = u01 * cwx0 + u11 * cwx1;
+                        let vtop = v00 * cwx0 + v10 * cwx1;
+                        let vbot = v01 * cwx0 + v11 * cwx1;
+                        (
+                            ((utop * cwy0 + ubot * cwy1) >> 16).clamp(0, 255)
+                                as usize,
+                            ((vtop * cwy0 + vbot * cwy1) >> 16).clamp(0, 255)
+                                as usize,
+                        )
+                    } else {
+                        let ci = if cwx1 >= 128 { cbx } else { cax };
+                        let row = if cwy1 >= 128 { crow1 } else { crow0 };
+                        let p = ci * 2;
+                        let a = *row.add(p) as usize;
+                        let b = *row.add(p + 1) as usize;
+                        if swap_uv {
+                            (b, a)
+                        } else {
+                            (a, b)
+                        }
+                    };
+
+                    let yy = *ylp.add(yv);
+                    *orow.add(o) = clamp8(yy + *rvp.add(vv));
+                    *orow.add(o + 1) =
+                        clamp8(yy - *gup.add(uv) - *gvp.add(vv));
+                    *orow.add(o + 2) = clamp8(yy + *bup.add(uv));
+                    o += 3;
+                }
+            }
+        }
+    };
+    parallel_rows(dst_w, dst_h, out, &proc);
 }
 
 struct Sampler<'a> {
@@ -67,7 +575,7 @@ impl<'a> Sampler<'a> {
         let x = x.clamp(0, f.width as i32 - 1);
         let y = y.clamp(0, f.height as i32 - 1);
         match self.fmt {
-            ff::PF_RGB24 | ff::PF_BGR24 => 0, // unused
+            ff::PF_RGB24 | ff::PF_BGR24 => 0,
             ff::PF_YUYV422 => {
                 let row = &f.planes[0];
                 let ls = f.linesize[0] as usize;
@@ -99,7 +607,6 @@ impl<'a> Sampler<'a> {
         }
     }
 
-    /// Chroma (u,v) at frame position (x,y) honoring subsampling.
     fn chroma(&self, x: i32, y: i32) -> (i32, i32) {
         let f = self.f;
         let (sw, sh) = subsample(self.fmt);
@@ -141,10 +648,7 @@ impl<'a> Sampler<'a> {
                 let ou = cy as usize * ls_u + cx as usize * step;
                 let ls_v = f.linesize[2] as usize;
                 let ov = cy as usize * ls_v + cx as usize * step;
-                (
-                    self.get(&f.planes[1], ou),
-                    self.get(&f.planes[2], ov),
-                )
+                (self.get(&f.planes[1], ou), self.get(&f.planes[2], ov))
             }
         }
     }
@@ -165,8 +669,6 @@ impl<'a> Sampler<'a> {
             self.luma(x0, y0 + 1),
             self.luma(x0 + 1, y0 + 1),
         );
-        // Chroma sample positions are in frame pixels; bilinear over the
-        // four neighboring frame pixels approximates chroma filtering well.
         let (u00, v00) = self.chroma(x0, y0);
         let (u10, v10) = self.chroma(x0 + 1, y0);
         let (u01, v01) = self.chroma(x0, y0 + 1);
@@ -185,8 +687,6 @@ pub fn subsample(fmt: i32) -> (i32, i32) {
 }
 
 /// Convert a frame through `view` into RGB888 (row-major, dst_w*dst_h*3).
-/// Destination pixel (dx, dy) samples the view source rect at
-/// proportional position, with rotation applied to the source rect.
 pub fn convert(
     frame: &VideoFrameData,
     view: &View,
@@ -194,27 +694,47 @@ pub fn convert(
     dst_h: i32,
     out: &mut Vec<u8>,
 ) {
-    out.clear();
-    out.resize((dst_w.max(0) * dst_h.max(0) * 3) as usize, 0);
     if dst_w <= 0 || dst_h <= 0 {
+        out.clear();
         return;
     }
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let need = dw * dh * 3;
+    if out.len() != need {
+        out.resize(need, 0);
+    }
+
+    let fmt = frame.format;
+    let rot = ((view.rotation % 360) + 360) % 360;
+    let fast = rot == 0
+        && (fmt == ff::PF_YUV420P
+            || fmt == ff::PF_YUVJ420P
+            || fmt == ff::PF_NV12
+            || fmt == ff::PF_NV21);
+    if fast && frame.width > 0 && frame.height > 0 {
+        let luts = build_luts(view.bt709, view.full_range);
+        match fmt {
+            ff::PF_NV12 => fast_nv(frame, view, dw, dh, out, &luts, false),
+            ff::PF_NV21 => fast_nv(frame, view, dw, dh, out, &luts, true),
+            _ => fast_planar(frame, view, dw, dh, out, &luts),
+        }
+        return;
+    }
+
+    // General fallback (packed, 10-bit, rotated). Every output pixel is
+    // written, so no zero-fill is required.
     let fw = frame.width as f32;
     let fh = frame.height as f32;
-    let fmt = frame.format;
     let ten_bit = fmt == ff::PF_YUV420P10LE || fmt == ff::PF_P010LE;
     let s = Sampler { f: frame, fmt, ten_bit };
-
-    // Fast path: identity view, no rotation, 1:1 size.
-    let identity = view.rotation == 0
+    let identity = rot == 0
         && view.src_x == 0.0
         && view.src_y == 0.0
         && (view.src_w - fw).abs() < 0.01
         && (view.src_h - fh).abs() < 0.01
         && dst_w as f32 == fw
         && dst_h as f32 == fh;
-
-    let rot = ((view.rotation % 360) + 360) % 360;
     for dy in 0..dst_h {
         for dx in 0..dst_w {
             let (sx, sy) = if identity {
@@ -222,11 +742,8 @@ pub fn convert(
             } else {
                 let u = (dx as f32 + 0.5) / dst_w as f32;
                 let v = (dy as f32 + 0.5) / dst_h as f32;
-                // View rect is in display (post-rotation) source coords.
-                let (sw2, sh2) = display_size(frame, rot);
                 let px = view.src_x + u * view.src_w;
                 let py = view.src_y + v * view.src_h;
-                let _ = (sw2, sh2);
                 unrotate(px, py, frame, rot)
             };
             let o = (dy as usize * dst_w as usize + dx as usize) * 3;
@@ -271,7 +788,6 @@ fn bilinear_gray(s: &Sampler, x: f32, y: f32) -> u8 {
 }
 
 fn sample_packed(s: &Sampler, x: f32, y: f32) -> (u8, u8, u8) {
-    // Nearest-pixel fetch for packed RGB (rare for video; keep simple).
     let f = s.f;
     let xi = (x.round() as i32).clamp(0, f.width as i32 - 1) as usize;
     let yi = (y.round() as i32).clamp(0, f.height as i32 - 1) as usize;
@@ -296,7 +812,6 @@ pub fn display_size(frame: &VideoFrameData, rotation: i32) -> (f32, f32) {
 }
 
 fn unrotate(px: f32, py: f32, frame: &VideoFrameData, rot: i32) -> (f32, f32) {
-    // Map display coords back to coded-frame coords.
     let w = frame.width as f32;
     let h = frame.height as f32;
     match rot {

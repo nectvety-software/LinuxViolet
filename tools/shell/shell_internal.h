@@ -67,6 +67,14 @@ extern int shell_deepsleep;  /* allow suspend after screen off */
 extern int shell_volume;     /* 0..100 */
 extern int pending_launch;
 extern int shell_quit;
+/* Set by shell_launch when an app's top-swipe handoff returned to the
+ * Control Center overlay: app index whose suspended process should be
+ * resumed when the sheet is dismissed (-1 when Control Center was opened
+ * from a shell screen). */
+extern int shell_cc_handoff_app;
+/* When set before shell_launch(), skip the launch/close card animations
+ * (resuming the app hidden under the Control Center overlay). */
+extern int shell_launch_no_anim;
 
 extern int bright_x, bright_y, bright_w, bright_h;
 extern int wifi_tile_x, wifi_tile_y, wifi_tile_w, wifi_tile_h;
@@ -81,6 +89,9 @@ int  SDP(int dp);
  * or the built-in /usr/share/wallpapers/nova.jpg. NULL when unavailable. */
 const uint32_t *shell_wallpaper(int *w, int *h);
 void shell_wallpaper_reload(void);
+unsigned shell_wallpaper_generation(void);
+int  shell_livewall_active(void);
+int  shell_livewall_tick(void);
 /* wallpaper pre-blended with a black scrim of the given 0..255 opacity */
 const uint32_t *shell_wallpaper_dim(int opa, int *w, int *h);
 vqe_color_t C(unsigned rgb);
@@ -103,27 +114,35 @@ void shell_clock_str(char *buf, int len);
 void shell_date_str(char *buf, int len);
 
 void shell_scan_apps(void);
+void shell_dock_save(void);
 void recent_push(const char *id);
 void recent_remove(const char *id);
 int  app_find(const char *id);
+int  shell_app_is_system(const char *id);
 void shell_launch(int app_index);
 
 /* multitasking jobs (shell_core.c) */
 int  shell_job_find(const char *id);
+int  shell_job_stopped_app(int app_index);
 void shell_job_close(const char *id);
 void shell_job_clear(void);
 void shell_job_cleanup(void);
 
-/* transition effects, implemented in nova-shell.c using the scanout buffer */
+/* transition effects, implemented in nova-shell.c / nova-shell-vq.c */
 extern int shell_tap_x, shell_tap_y;
 void shell_anim_open(int cx, int cy);
 void shell_anim_close(int cx, int cy);
+/* Optional exact icon rectangle for the launch/close transition. VQE app
+ * cells call this from vq_app_tap(); shell_anim_open() consumes it once and
+ * remembers it for the matching close animation. */
+void shell_anim_origin(int x, int y, int w, int h);
 
 void shell_set_brightness(int v);
 void shell_set_theme(int dark);
 void shell_rotate(void);
 int  shell_torch(int on);
 int  torch_on(void);
+int  shell_torch_poll(void);
 int  shell_wifi_set(int on);   /* 0 = changed, -1 = no wlan device */
 int  shell_wifi_on(void);      /* 1 up, 0 down, -1 no wlan device */
 int  shell_bt_on(void);

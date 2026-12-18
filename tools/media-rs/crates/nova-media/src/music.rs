@@ -21,6 +21,10 @@ const SIGCONT: i32 = 18;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
+fn media_pcm_device() -> String {
+    std::env::var("NOVA_MEDIA_PCM").unwrap_or_else(|_| "mediaplay".to_string())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum MusicState {
     Stopped,
@@ -131,9 +135,9 @@ impl Inner {
 
     fn start_mp3(&mut self, path: &str) -> Result<(), String> {
         self.stop_engine();
-        let scale = 32768 * self.volume.clamp(0, 100) / 100;
+        let pcm = media_pcm_device();
         let mut cmd = Command::new("mpg123");
-        cmd.args(["-R", "-q", "-f", &scale.to_string()])
+        cmd.args(["-R", "-q", "-o", "alsa", "-a", &pcm])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if let Ok(log) = std::fs::OpenOptions::new()
@@ -166,7 +170,10 @@ impl Inner {
         self.eof = false;
         self.pos_ms = 0;
         self.dur_ms = 0;
+        let v0 = self.volume.clamp(0, 100);
         if let Some(Engine::Mp3 { stdin, .. }) = &mut self.engine {
+            // mpg123 remote VOLUME changes the live scalefactor immediately.
+            let _ = stdin.write_all(format!("VOLUME {v0}\n").as_bytes());
             let _ = stdin.write_all(format!("LOAD {path}\n").as_bytes());
         }
         let _ = tx;
@@ -183,10 +190,11 @@ impl Inner {
         } else {
             0
         };
+        let pcm = media_pcm_device();
         let mut cmd = Command::new("aplay");
         cmd.args([
             "-D",
-            "default",
+            &pcm,
             "-t",
             "raw",
             "-f",
@@ -238,7 +246,7 @@ impl Inner {
         let path_owned = path.to_string();
         let vol_flag = self.vol_flag.clone();
         std::thread::spawn(move || {
-            wav_writer(path_owned, data_off, data_size, start_byte, vol_flag, stop, byte_rate, tx, stdin)
+            wav_writer(path_owned, data_off, data_size, start_byte, vol_flag, stop, byte_rate, channels, tx, stdin)
         });
         Ok(())
     }
@@ -308,6 +316,7 @@ fn wav_writer(
     volume: Arc<AtomicI32>,
     stop: Arc<AtomicBool>,
     byte_rate: i64,
+    channels: i32,
     tx: Sender<Event>,
     mut stdin: ChildStdin,
 ) {
@@ -332,21 +341,26 @@ fn wav_writer(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let vol = volume.load(Ordering::Relaxed).clamp(0, 100);
-        let ok = if vol != 100 {
-            let ns = n / 2;
-            for i in 0..ns {
-                samples[i] = i16::from_le_bytes([buf[2 * i], buf[2 * i + 1]]);
-                samples[i] = ((samples[i] as i32 * vol) / 100) as i16;
-            }
-            let mut bytes = [0u8; 8192];
-            for i in 0..ns {
-                bytes[2 * i..2 * i + 2].copy_from_slice(&samples[i].to_le_bytes());
-            }
-            write_all(&mut stdin, &bytes[..ns * 2])
+        let ns = n / 2;
+        for i in 0..ns {
+            samples[i] = i16::from_le_bytes([buf[2 * i], buf[2 * i + 1]]);
+        }
+        if crate::has_audio_processor() {
+            // Live software gain from org.novalinux.media-volume.
+            crate::process_audio(&mut samples[..ns], channels.max(1) as usize);
         } else {
-            write_all(&mut stdin, &buf[..n])
-        };
+            let vol = volume.load(Ordering::Relaxed).clamp(0, 100);
+            if vol != 100 {
+                for i in 0..ns {
+                    samples[i] = ((samples[i] as i32 * vol) / 100) as i16;
+                }
+            }
+        }
+        let mut bytes = [0u8; 8192];
+        for i in 0..ns {
+            bytes[2 * i..2 * i + 2].copy_from_slice(&samples[i].to_le_bytes());
+        }
+        let ok = write_all(&mut stdin, &bytes[..ns * 2]);
         if !ok {
             break;
         }
@@ -597,12 +611,15 @@ impl MusicPlayer {
     }
 
     pub fn set_volume(&self, percent: i32) {
-        // MP3 scale is fixed at spawn (takes effect next track, same as
-        // the C library); WAV applies on the next read chunk.
+        // MP3: mpg123 remote VOLUME command takes effect immediately.
+        // WAV: the writer reads vol_flag / the live media-volume hook.
         let v = percent.clamp(0, 100);
         let mut g = self.inner.lock().unwrap();
         g.volume = v;
         g.vol_flag.store(v, Ordering::Relaxed);
+        if let Some(Engine::Mp3 { stdin, .. }) = &mut g.engine {
+            let _ = stdin.write_all(format!("VOLUME {v}\n").as_bytes());
+        }
     }
 
     pub fn state(&self) -> MusicState {
