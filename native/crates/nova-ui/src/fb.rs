@@ -143,15 +143,22 @@ struct MapDumb {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct FbCmd {
+struct FbCmd2 {
     fb_id: u32,
     width: u32,
     height: u32,
-    pitch: u32,
-    bpp: u32,
-    depth: u32,
-    handle: u32,
+    pixel_format: u32,
+    flags: u32,
+    handles: [u32; 4],
+    pitches: [u32; 4],
+    offsets: [u32; 4],
+    modifier: [u64; 4],
 }
+
+/// DRM_FORMAT_XRGB8888 (fourcc 'X','R','2','4').
+const XRGB8888: u32 = 0x3432_5258;
+/// DRM_IOCTL_SET_MASTER = DRM_IO(0x1e): modeset ioctls need DRM master.
+const SET_MASTER: libc::Ioctl = 0x641e;
 
 /* ---------- ioctl encoding ---------- */
 
@@ -213,6 +220,12 @@ impl Fb {
             .write(true)
             .open("/dev/dri/card0")?;
         let fd = file.as_raw_fd();
+        // Become DRM master so SETCRTC/ADDFB are allowed (the legacy C UI does
+        // the same; failure is not fatal).
+        // SAFETY: SET_MASTER takes no argument.
+        unsafe {
+            libc::ioctl(fd, SET_MASTER);
+        }
 
         let mut res = CardRes::default();
         ioctl(fd, iowr::<CardRes>(0xA0), &mut res)?;
@@ -238,6 +251,11 @@ impl Fb {
             conn.encoders_ptr = enc_list.as_mut_ptr() as u64;
             ioctl(fd, iowr::<GetConnector>(0xA7), &mut conn)?;
             if conn.connection != 1 || modes.is_empty() {
+                continue;
+            }
+            // DRM_MODE_CONNECTOR_Virtual is always "connected" and would
+            // steal the modeset from the real panel.
+            if conn.connector_type == 17 {
                 continue;
             }
             let mode = modes
@@ -284,16 +302,15 @@ impl Fb {
             if map == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            let mut addfb = FbCmd {
+            let mut addfb = FbCmd2 {
                 width: dumb.width,
                 height: dumb.height,
-                pitch: dumb.pitch,
-                bpp: 32,
-                depth: 24,
-                handle: dumb.handle,
+                pixel_format: XRGB8888,
+                handles: [dumb.handle, 0, 0, 0],
+                pitches: [dumb.pitch, 0, 0, 0],
                 ..Default::default()
             };
-            ioctl(fd, iowr::<FbCmd>(0xAE), &mut addfb)?;
+            ioctl(fd, iowr::<FbCmd2>(0xB8), &mut addfb)?;
             let mut connector = cid;
             let mut crtc = Crtc {
                 set_connectors_ptr: &mut connector as *mut u32 as u64,
@@ -459,13 +476,13 @@ mod tests {
         assert_eq!(std::mem::size_of::<Crtc>(), 104);
         assert_eq!(std::mem::size_of::<CreateDumb>(), 32);
         assert_eq!(std::mem::size_of::<MapDumb>(), 16);
-        assert_eq!(std::mem::size_of::<FbCmd>(), 28);
+        assert_eq!(std::mem::size_of::<FbCmd2>(), 104);
         assert_eq!(iowr::<CardRes>(0xA0) as u64, 0xC04064A0);
         assert_eq!(iowr::<Crtc>(0xA1) as u64, 0xC06864A1);
         assert_eq!(iowr::<Crtc>(0xA2) as u64, 0xC06864A2);
         assert_eq!(iowr::<GetConnector>(0xA7) as u64, 0xC05064A7);
         assert_eq!(iowr::<GetEncoder>(0xA6) as u64, 0xC01464A6);
-        assert_eq!(iowr::<FbCmd>(0xAE) as u64, 0xC01C64AE);
+        assert_eq!(iowr::<FbCmd2>(0xB8) as u64, 0xC06864B8);
         assert_eq!(iowr::<u32>(0xAF) as u64, 0xC00464AF);
         assert_eq!(iowr::<CreateDumb>(0xB2) as u64, 0xC02064B2);
         assert_eq!(iowr::<MapDumb>(0xB3) as u64, 0xC01064B3);
