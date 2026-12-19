@@ -16,6 +16,18 @@ fn usage() -> &'static str {
      usage: nova-ui [--preview OUT.ppm] [--screen home|services|log]\n"
 }
 
+fn note(msg: &str) {
+    // Survives outside /run, so the ACM console can `cat` it after boot.
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/var/log/nova-ui.log")
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 fn power(action: libc::c_int) {
     // SAFETY: sync takes no arguments; reboot(2) is the shutdown path for a
     // root process with CAP_SYS_BOOT (PID 1's child).
@@ -81,15 +93,21 @@ fn main() {
     }
 
     let mut fb = match Fb::open() {
-        Ok(f) => f,
+        Ok(f) => {
+            let (w, h) = f.size();
+            note(&format!("display: DRM/fbdev ok {w}x{h}"));
+            f
+        }
         Err(e) => {
-            eprintln!("nova-ui: /dev/fb0: {e}");
+            note(&format!("display: open failed: {e}"));
+            eprintln!("nova-ui: display: {e}");
             std::process::exit(1);
         }
     };
     let mut touch = match Touch::open() {
         Ok(t) => Some(t),
         Err(e) => {
+            note(&format!("touch: open failed: {e}"));
             eprintln!("nova-ui: no touchscreen ({e}), static screen");
             None
         }
