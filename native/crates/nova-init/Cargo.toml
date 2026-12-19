@@ -1,0 +1,13 @@
+[package]
+name = "nova-init"
+description = "PID 1 supervisor for LinuxViolet (phase B scaffold)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+nova-config = { workspace = true }
+nova-logging = { workspace = true }
+nova-mount = { workspace = true }
+nova-process = { workspace = true }

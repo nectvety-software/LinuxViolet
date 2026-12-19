@@ -22,6 +22,8 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [keyboard.md](keyboard.md) | Một bàn phím hệ thống cho toàn OS: nguồn sự thật, quy ước, overlay bàn phím QEAF, picker clipboard Wi-Fi/thư mục, prompt không tự vẽ bàn phím |
 | [BUILD_SYSTEM.md](BUILD_SYSTEM.md) | Quy trình build, artifact/hash, khoảng trống và CLI `nova` đề xuất |
 | [ALPINE_INDEPENDENCE_AUDIT.md](ALPINE_INDEPENDENCE_AUDIT.md) | Kiểm toán phụ thuộc Alpine (build-time, runtime, BusyBox, musl, daemon), hợp đồng hành vi, đề xuất thay thế Rust và trạng thái từng hạng mục |
+| [NOVA_NATIVE_ARCHITECTURE.md](NOVA_NATIVE_ARCHITECTURE.md) | Kiến trúc Nova Native Userspace: ranh giới kernel/userspace, mô hình tiến trình, crate map, quy ước phụ thuộc, hai nhánh rootfs và lộ trình |
+| [NATIVE_BUILD_GUIDE.md](NATIVE_BUILD_GUIDE.md) | Build userspace Rust cho `aarch64-unknown-linux-musl` trên Ubuntu/WSL không cần Alpine SDK: yêu cầu, lệnh, artifact, manifest, kiểm tra và rollback |
 | [SECURITY_DESIGN.md](SECURITY_DESIGN.md) | Hiện trạng bảo mật và thiết kế đích (quyền, sandbox, chữ ký, OTA) |
 | [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | Lộ trình 7 milestone, điều kiện nghiệm thu và thứ tự công việc |
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |

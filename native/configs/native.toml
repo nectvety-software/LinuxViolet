@@ -1,0 +1,11 @@
+# Declarative native userspace configuration (phase B sample).
+# Parsed by native/crates/nova-config; services are described in services/.
+
+[logging]
+level = "info"
+# file = "/opt/state/native.log"
+
+[init]
+# Recovery command when a required service fails to start.
+recovery = "/usr/bin/nova-shell"
+pid1_shell = false

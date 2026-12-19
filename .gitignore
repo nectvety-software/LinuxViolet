@@ -20,6 +20,7 @@ tools/launcher/preview.log
 .hostbuild/
 tools/media-rs/target/
 tools/drives-rs/target/
+native/target/
 tmp/
 
 # root-level host preview screenshots

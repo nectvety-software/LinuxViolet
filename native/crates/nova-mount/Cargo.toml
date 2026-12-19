@@ -1,0 +1,7 @@
+[package]
+name = "nova-mount"
+description = "Mount table inspection and mount helpers for Nova Native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
