@@ -71,6 +71,37 @@ native/target/aarch64-unknown-linux-musl/release/nova-init --check
 `--check` chỉ đọc `/proc`, `/sys`, `/dev` và file cấu hình; không thay đổi hệ
 thống.
 
+## 4.1 Initramfs và boot image thử nghiệm (giai đoạn F)
+
+Sau khi có artifact Rust:
+
+```sh
+bash build/build_native_initramfs.sh   # -> out/native/initramfs-nova-native.cpio.lzma
+bash build/build_native_boot.sh        # -> out/boot-nova-native.img (có verify offline)
+```
+
+- Initramfs gồm 5 binary Rust static musl (`nova-init`, `nova-serviced`,
+  `nova-service-cli`, `nova-pkg`, `nova-recovery`), `/init` →
+  `nova-init`, `/etc/nova/init.toml`, các thư mục chuẩn và device node
+  `console/null/zero`. **Không** có minirootfs, `apk`, BusyBox hay file Alpine.
+- musl duy nhất là libc đi kèm Rust target `aarch64-unknown-linux-musl`
+  (self-contained); manifest initramfs ghi phiên bản rustc/cargo, git và
+  sha256 của `libc.a` + từng binary.
+- Boot image dùng cùng template/kernel/dtb đã build ở `/root/build`
+  (override `NATIVE_KERNEL`, `NATIVE_DTB`, `NATIVE_BOOT_TEMPLATE`), output
+  riêng `out/boot-nova-native.img`; script verify header v2, cmdline và so
+  ramdisk nhúng byte-for-byte với initramfs.
+- Nhánh legacy vẫn là mặc định: `build/make_rootfs.sh` + `build/build_boot.sh`
+  không bị sửa; chỉ chạy script `build_native_*` khi muốn thử nhánh mới.
+
+Artifact của lần chạy ghi nhận:
+
+```
+initramfs-nova-native.cpio.lzma  361.395 B  sha256 f9082b9e0cdd00ca42bb790352a2b81730af4ac77ecd5f1db22b0ab87aaf89fa
+boot-nova-native.img         19.931.136 B  sha256 3d1f447117a298136f36f8b3e3d070b68a11a4531c9dbb57aa8301b9a8b55ca4
+embedded ramdisk sha256     f9082b9e0cdd00ca42bb790352a2b81730af4ac77ecd5f1db22b0ab87aaf89fa
+```
+
 ## 5. Chạy trên thiết bị (khi có giai đoạn C)
 
 - Chưa có bước nào trong giai đoạn B chạm vào máy thật.
