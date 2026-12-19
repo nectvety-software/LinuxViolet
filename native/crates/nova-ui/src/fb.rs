@@ -249,7 +249,14 @@ impl Fb {
             let mut enc_list = vec![0u32; conn.count_encoders as usize];
             conn.modes_ptr = modes.as_mut_ptr() as u64;
             conn.encoders_ptr = enc_list.as_mut_ptr() as u64;
-            ioctl(fd, iowr::<GetConnector>(0xA7), &mut conn)?;
+            // The kernel copies count_props entries to props_ptr: no props
+            // buffer is requested here, so both must be zero (EFAULT otherwise).
+            conn.props_ptr = 0;
+            conn.prop_values_ptr = 0;
+            conn.count_props = 0;
+            if ioctl(fd, iowr::<GetConnector>(0xA7), &mut conn).is_err() {
+                continue;
+            }
             if conn.connection != 1 || modes.is_empty() {
                 continue;
             }
