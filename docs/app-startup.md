@@ -43,8 +43,9 @@ void nv_splash_draw(const char *title, const char *subtitle,
   màn hình. Trên host render thử mất **15,3 ms**; trên CPU điện thoại thật
   (static aarch64, `out/test_splash_a64`) mất **9,1 ms**, góc nền đúng
   `0x0f1317`.
-- Dùng chung API này cho app C, `qeaf-run`, và qua FFI `browser_ui::splash()`
-  cho app Rust (`tools/browser-rs/native/vui.c` + `browser-ui/src/lib.rs`).
+- Dùng chung API này cho app C, `qeaf-run`, và qua FFI `nova_ui::splash()`
+  cho app Rust (`tools/media-rs/native/vui.c` +
+  `crates/nova-ui-rs/src/lib.rs`).
 
 ## 3. Ứng dụng hệ thống
 
@@ -63,11 +64,8 @@ void nv_splash_draw(const char *title, const char *subtitle,
   - `Wallpaper` (`tools/wallpaper/main.c`): danh sách hiện tile màu + icon
     ngay, `thumb_load_one()` giải mã dần từng ảnh trong hàng đợi; cache có
     `failed` để bỏ qua ảnh hỏng.
-- **Rust:** `nova-browser` gọi `ui::splash("Trình duyệt", …)` ngay sau
-  `ui::init()` trước khi dựng `App`/kết nối Chromium (splash thương hiệu
-  `views::draw_splash` tiếp tục hiển thị khi Chromium boot);
-  `nova-music-player` và `nova-video` gọi `browser_ui::splash()` ngay sau khi
-  lấy display, trước khi quét playlist / `MusicPlayer::play` /
+- **Rust:** `nova-music-player` và `nova-video` gọi `nova_ui::splash()` ngay
+  sau khi lấy display, trước khi quét playlist / `MusicPlayer::play` /
   `VideoPlayer::open`.
 - **Camera:** splash hiện trước `rescan()` (mở V4L2 và start stream), nên
   người dùng thấy splash thay vì chờ trắng khi webcam USB chưa sẵn sàng.

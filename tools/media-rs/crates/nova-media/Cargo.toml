@@ -2,7 +2,7 @@
 name = "nova-media"
 version = "0.1.0"
 edition = "2021"
-description = "NovaLinux native media library: local audio (mpg123/aplay backends) and local video (FFmpeg libraries dlopened from the Chromium chroot). Web media in the browser uses JS/HTML5 and does not go through this library."
+description = "NovaLinux native media library: local audio (mpg123/aplay backends) and local video (FFmpeg libraries dlopened from /opt/ffmpeg/lib). Web media in the browser uses JS/HTML5 and does not go through this library."
 
 [dependencies]
 

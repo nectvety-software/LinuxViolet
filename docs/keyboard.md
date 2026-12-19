@@ -11,7 +11,8 @@ và bộ gõ; không màn hình/app nào tự vẽ bàn phím riêng.
 | Thành phần | Vị trí |
 |---|---|
 | Layout phím (`kb_rows`: trang 0 chữ, trang 1 số/ký tự), hình học (`kb_layout`, `kb_key_box`, `kb_hit`), Telex tiếng Việt (`kb_telex_*`) | `tools/ui-kit/nova-kb.{c,h}` |
-| Vẽ cho app dùng nova-ui (launcher, browser C, browser-rs qua `vui`) | `kb_draw()` / `kb_draw_toolbar()` |
+| Vẽ cho app dùng nova-ui (launcher, browser C, music/video player qua `vui`) | `kb_draw()` / `kb_draw_toolbar()` — chữ Roboto lớn hơn (số 5×, chữ 4×, ký hiệu phụ 2×), nút DEL/GO/SHIFT dùng font Material Icons qua `nv_icon` |
+| Nhập bằng giọng nói (mic trên thanh công cụ, tool index 6) | `tools/ui-kit/nova-kb-voice.h` (client header-only) + `tools/keyboard-voice/main.c` → `/usr/bin/nova-kb-voice` |
 | Vẽ cho shell VQE (Wi-Fi, thư mục đổi tên/PIN) | `vq_kb_draw_geo()` trong `tools/shell-vq/screens_chrome.c` — vẽ bằng node VQE theo đúng hình học `kb_key_box`; thư mục không gắn tap-node mà dùng handler toàn cục `kb_hit()` trong `nova-shell-vq.c`, Wi-Fi gắn tap-node theo (row, idx) |
 | Overlay bàn phím cho ứng dụng QEAF | `tools/qeaf/src/qeaf_host.c` (`qeaf_host_present` vẽ `kb_draw_toolbar`/`kb_draw` hoặc `kb_clip_draw`; `qeaf_host_ime_touch` xử lý chạm) + `qeaf-run.c` |
 | Xin nhập văn bản từ app QEAF (ABI v8) | `qeaf_ime_request/poll/cancel` trong `framework/application_api/qeaf_os_services.h` của VQEAFEngine |
@@ -31,6 +32,42 @@ lưu bình thường).
   **không** áp Telex.
 - Chiều cao một hàng phím 50 dp, bốn hàng, chạm vào vùng phím qua
   `kb_hit()` (chung hit-test với lúc vẽ nên phím không bao giờ lệch).
+- Cỡ chữ trên phím đã tăng cho dễ nhìn: trang chữ dùng Roboto 4× (64 px
+  trên 1080×2340) kèm số/ký hiệu phụ 2× (32 px); trang số dùng 5×
+  (80 px); nhãn `123`/`ABC`/`VI`/`EN` tự co theo bề rộng phím. Các nút
+  điều khiển dùng **font Material Icons**: DEL (`backspace` `U+E14A`), GO
+  (`check` `U+E5CA`), SHIFT (`arrow_upward` `U+E5D8`), emoji/gallery
+  (`U+E413`), globe (`language` `U+E894`) — không còn chữ `DEL`/`GO`/
+  `SHIFT` thô. Shell VQE dùng icon font qua `vq_icon`/`shell_icon_cp`.
+
+## Nhập bằng giọng nói (mic trên bàn phím)
+
+- Nút **mic** trên thanh công cụ (tool index 6 trong `nova-kb`, pill
+  **Giọng nói** cạnh **Clipboard** ở shell VQE) bật/tắt nhập liệu bằng
+  giọng nói cho ô đang nhập; không chặn UI.
+- Luồng: `nova-kb-voice` (static aarch64, `tools/keyboard-voice/main.c`) →
+  `/usr/bin/nova-audio-route mic` (WCD937x AMIC1 → ADC1 → DEC0 →
+  MultiMedia1, cùng driver stack `drv-audio` với Nova AI) →
+  `/usr/bin/arecord -D hw:0,0 -f S16_LE -r 16000 -c 1 -t wav` →
+  `/usr/bin/whisper-cli -m /opt/model/ggml-base-q5_1.bin -l vi -nt -np …`
+  → văn bản UTF-8. Mô hình lấy theo `NOVA_KB_VOICE_MODEL` /
+  `NOVA_AI_STT_MODEL` / `/opt/state/ai_stt_model` / base-q5_1 / tiny-q5_1.
+- Trạng thái nằm ở `/tmp/nova-kb-voice/` (`state`: `listening` →
+  `transcribing` → `done`/`error`, `msg`, `text`, `stop`, `cancel`); client
+  header `nova-kb-voice.h` có `kb_voice_toggle()`, `kb_voice_ui_state()`,
+  `kb_voice_poll()`, `kb_voice_cancel()`. App poll trong vòng lặp chính và
+  chèn `text` vào ô đang nhập; mic đổi sang icon `stop`/màu đỏ khi đang
+  nghe, `graphic_eq` khi nhận dạng.
+- Đã nối cho: IoT (console/add), Files (sửa văn bản + ô nhập), Browser C
+  (thanh địa chỉ), Nova AI (ô tin nhắn), QEAF runtime IME (`qeaf_host.c`
+  cho mọi app QEAF dùng `qeaf_ime_request`, chỉ TEXT), shell VQE (đổi tên
+  thư mục/Wi-Fi trường chữ; mật khẩu/PIN và ô số từ chối mic kèm toast).
+- Override cho test/host: `NOVA_KB_VOICE_DIR`, `NOVA_KB_VOICE_BIN`,
+  `NOVA_KB_VOICE_ARECORD`, `NOVA_KB_VOICE_WHISPER`,
+  `NOVA_KB_VOICE_ROUTE=none`, `NOVA_KB_VOICE_MODEL`,
+  `NOVA_KB_VOICE_PROMPT`.
+- Khi ghi âm quá ngắn/câm sẽ báo `Không nghe rõ, thử lại.`; thiếu
+  `arecord`/`whisper-cli`/mô hình hoặc lỗi mic báo rõ trong `msg`.
 - Các keypad dạng bàn phím số riêng cho PIN khoá máy/thư mục là keypad
   xác thực, không phải bàn phím nhập liệu; chúng dùng trang số của cùng
   một layout khi cần.
@@ -71,3 +108,8 @@ Canonical prompt nằm ở VQEAFEngine: `docs/KEYBOARD_PROMPT.md`. Tóm tắt:
   API ABI v8 `qeaf_ime_*` trong `qeaf_os_services.h`.
 - Bàn phím không có hàng gợi ý từ/emoji dùng được trên shell VQE: phím
   emoji/globe bị bỏ qua ở các màn nhập liệu của shell.
+- Nhập giọng nói chạy offline bằng `whisper-cli` nên cần mô hình trong
+  `/opt/model` (userdata, không nằm trong initramfs); máy chưa có mô hình
+  sẽ báo `Không nghe rõ, thử lại.`/lỗi, các phím khác vẫn hoạt động.
+- Shell VQE mật khẩu Wi-Fi/PIN không hiện toolbar nên không có mic; ô số
+  (IP) nhận văn bản giọng nói nhưng vẫn phải qua kiểm tra IPv4 khi lưu.

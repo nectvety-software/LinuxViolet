@@ -1,10 +1,11 @@
 # nova-browser-c — tài liệu cập nhật ứng dụng trình duyệt
 
 Tài liệu này gom các thay đổi gần đây của **trình duyệt dự phòng C**
-(`tools/browser/main.c`, binary `nova-browser-c`). Bản mặc định trên máy là
-trình duyệt Rust/Chromium (`tools/browser-rs`); xem [browser.md](browser.md)
-cho phần đó. Mọi thay đổi dưới đây chỉ đụng tới app C, không sửa engine,
-giao thức hay phân vùng máy.
+(`tools/browser/main.c`, binary `nova-browser-c`). Trình duyệt mặc định
+của OS là NovaBrowser (Firefox ESR/Gecko, xem
+[gecko-phase0-report.md](gecko-phase0-report.md)); trình duyệt Rust dùng
+Chromium trước đây đã được gỡ bỏ khỏi OS. Mọi thay đổi dưới đây chỉ đụng
+tới app C, không sửa engine, giao thức hay phân vùng máy.
 
 ## 1. Tổng quan thay đổi
 
@@ -46,7 +47,7 @@ geometry lúc vẽ, nên menu chỉ mở đúng đối tượng dưới ngón ta
 
 ### 2.3 Copy/paste
 
-- Clipboard là file text `/opt/state/clipboard`, dùng chung với bản Rust.
+- Clipboard là file text `/opt/state/clipboard`, dùng chung với toàn hệ thống.
 - **Copy URL**: overflow menu → `Copy URL`.
 - **Sao chép liên kết / Sao chép**: từ menu nhấn giữ tương ứng.
 - **Paste**: khi đang sửa thanh địa chỉ (bàn phím mở), nhấn giữ ngay trong
@@ -62,7 +63,7 @@ geometry lúc vẽ, nên menu chỉ mở đúng đối tượng dưới ngón ta
 - `wml.c` đọc thuộc tính `<meta name|property content>` và
   `<link rel|href|sizes|type>` bằng `tag_attr()` (riêng, không dùng
   `tag_scan()`); entity HTML được decode, thẻ head không sinh dòng text.
-- Chọn favicon kiểu Chrome bằng `meta_link()`: bỏ `mask-icon`, ưu tiên
+- Chọn favicon theo tiêu chí ưu tiên của trình duyệt bằng `meta_link()`: bỏ `mask-icon`, ưu tiên
   `rel=icon`/`shortcut icon`, cộng điểm cho PNG và `sizes=32x32/48x48`, trừ
   điểm SVG (renderer C không decode SVG). `apple-touch-icon` chỉ thắng khi
   không có icon thường nào tốt hơn. `fav_score` reset mỗi lần parse.
@@ -90,7 +91,7 @@ geometry lúc vẽ, nên menu chỉ mở đúng đối tượng dưới ngón ta
 | `tools/browser/gen_icons.py` | Sinh mask Material Icons từ font repo |
 | `tools/browser/icons_material.h` | 26 icon sinh tự động — **không sửa tay** |
 | `tools/browser/preview.c` | Harness host: mock nova-ui, render PPM mọi màn hình |
-| `docs/browser.md` | Tài liệu tổng về cả hai trình duyệt |
+| `docs/ui.md` | Tài liệu UI chung của OS |
 
 Icon lấy từ **Material Icons / Google Fonts** (`https://fonts.google.com/icons`),
 font `tools/ui-kit/fonts/MaterialIcons-Regular.ttf`, giấy phép Apache-2.0 tại

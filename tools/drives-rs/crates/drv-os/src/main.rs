@@ -1,0 +1,306 @@
+//! `nova-drives` - NovaLinux systems-programming bridge for violet drivers,
+//! firmware images and protocol codecs.
+
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+use nova_drives::{firmware, hal, json, models, protocols};
+
+fn usage() -> &'static str {
+    "nova-drives [--json] <command> [args]\n\
+\n\
+Commands:\n\
+  hal                                  read-only 27-feature driver census (drv-hal + Linux probe)\n\
+  fw manifest                          violet firmware inventory\n\
+  fw inspect <file>                    inspect ELF/MDT/BDF firmware image\n\
+  fw verify <file.mdt>                 verify split image segments .b00.. .bNN\n\
+  gnss <line> [...]                    parse NMEA GGA/RMC sentences\n\
+  sms decode <pdu-hex>                 decode SMS-DELIVER PDU\n\
+  sms encode <dest> <text...>          encode SMS-SUBMIT PDU to hex\n\
+  ir <nec|rc5|samsung> <addr> <cmd> [toggle]  encode consumer-IR pattern\n\
+  qmi <hex>                            decode QMI header/TLVs\n\
+  battery [mv ma [dt_ms [capacity_mah]]]  battery model or live sysfs\n\
+  charger <temp_c> [usb_type]          SMB5 JEITA/thermal policy\n\
+  rotation <gx> <gy> [auto=1]          orientation policy from gravity (mg)\n\
+  cpufreq <big|little> <khz> [temp_c]  OPP selection / thermal ceiling\n\
+  storage                              eMMC CID/CSD from sysfs\n\
+  restart-reason <magic>               decode IMEM boot reason magic\n\
+  serve                                line-oriented JSON request/response server\n\
+  version                              print API/CLI version\n\
+\n\
+Environment: NOVA_DRIVES_ROOT overrides the sysfs/proc root (tests/diagnostics).\n"
+}
+
+fn parse_u32(s: &str) -> Result<u32, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid number: {s}"))
+    } else {
+        s.parse::<u32>().map_err(|_| format!("invalid number: {s}"))
+    }
+}
+
+fn parse_i32(s: &str) -> Result<i32, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+            .map(|v| v as i32)
+            .map_err(|_| format!("invalid number: {s}"))
+    } else {
+        s.parse::<i32>().map_err(|_| format!("invalid number: {s}"))
+    }
+}
+
+fn manifest_text() -> String {
+    let mut out = String::from("name\tsource\tmount\trequired\tpurpose\n");
+    for e in firmware::manifest_entries() {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            e.name,
+            e.source,
+            e.mount,
+            if e.required { "required" } else { "optional" },
+            e.purpose
+        ));
+    }
+    out
+}
+
+fn manifest_json() -> String {
+    let mut out = String::from("{\"firmware\":[");
+    for (i, e) in firmware::manifest_entries().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"name\":{},\"source\":{},\"mount\":{},\"required\":{},\"purpose\":{}}}",
+            json::s(e.name),
+            json::s(e.source),
+            json::s(e.mount),
+            json::b(e.required),
+            json::s(e.purpose)
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Execute one command and return `(text, json)`.
+fn run(parts: &[String]) -> Result<(String, String), String> {
+    if parts.is_empty() {
+        return Err("missing command (try help)".into());
+    }
+    match parts[0].as_str() {
+        "help" | "--help" | "-h" => Ok((usage().to_string(), "{\"usage\":\"nova-drives\"}".into())),
+        "version" | "--version" => Ok((
+            format!("nova-drives {} (drv-os API v1)\n", env!("CARGO_PKG_VERSION")),
+            format!("{{\"version\":{},\"api_version\":1}}", json::s(env!("CARGO_PKG_VERSION"))),
+        )),
+        "hal" => {
+            let entries = hal::census();
+            Ok((hal::report_text(&entries), hal::report_json(&entries)))
+        }
+        "fw" => {
+            let sub = parts.get(1).map(String::as_str).ok_or("fw requires manifest|inspect|verify")?;
+            match sub {
+                "manifest" | "list" => Ok((manifest_text(), manifest_json())),
+                "inspect" => {
+                    let path = parts.get(2).ok_or("fw inspect requires a file path")?;
+                    let info = firmware::inspect_path(Path::new(path))?;
+                    Ok((firmware::info_text(&info), firmware::info_json(&info)))
+                }
+                "verify" => {
+                    let path = parts.get(2).ok_or("fw verify requires a .mdt path")?;
+                    let rep = firmware::verify_mdt_path(Path::new(path))?;
+                    let mut text = format!(
+                        "path={} ok={} segments={}\n",
+                        rep.path, rep.ok, rep.segments
+                    );
+                    for i in &rep.issues {
+                        text.push_str(&format!("issue={i}\n"));
+                    }
+                    let issues: Vec<String> = rep.issues.iter().map(|v| json::s(v)).collect();
+                    let j = format!(
+                        "{{\"path\":{},\"ok\":{},\"segments\":{},\"issues\":[{}]}}",
+                        json::s(&rep.path),
+                        json::b(rep.ok),
+                        rep.segments,
+                        issues.join(",")
+                    );
+                    Ok((text, j))
+                }
+                _ => Err(format!("unknown fw subcommand: {sub}")),
+            }
+        }
+        "gnss" => {
+            if parts.len() < 2 {
+                return Err("gnss requires one or more NMEA lines".into());
+            }
+            let lines: Vec<String> = parts[1..].to_vec();
+            let r = protocols::gnss_parse(&lines)?;
+            Ok((protocols::gnss_text(&r), protocols::gnss_json(&r)))
+        }
+        "sms" => {
+            let sub = parts.get(1).map(String::as_str).ok_or("sms requires decode|encode")?;
+            match sub {
+                "decode" => {
+                    let hex: String = parts[2..].join("");
+                    let r = protocols::sms_decode_hex(&hex)?;
+                    Ok((protocols::sms_text(&r), protocols::sms_json(&r)))
+                }
+                "encode" => {
+                    if parts.len() < 4 {
+                        return Err("sms encode requires <dest> <text>".into());
+                    }
+                    let dest = &parts[2];
+                    let text = parts[3..].join(" ");
+                    let hex = protocols::sms_encode_hex(dest, &text, 0)?;
+                    let text_out = format!("pdu_hex={hex}\n");
+                    let j = format!("{{\"pdu_hex\":{}}}", json::s(&hex));
+                    Ok((text_out, j))
+                }
+                _ => Err(format!("unknown sms subcommand: {sub}")),
+            }
+        }
+        "ir" => {
+            if parts.len() < 4 {
+                return Err("ir requires <nec|rc5|samsung> <addr> <cmd> [toggle]".into());
+            }
+            let proto = &parts[1];
+            let addr = parse_u32(&parts[2])? as u8;
+            let cmd = parse_u32(&parts[3])? as u8;
+            let toggle = parts.get(4).map(|s| s == "1" || s == "true").unwrap_or(false);
+            let r = protocols::ir_encode(proto, addr, cmd, toggle)?;
+            Ok((protocols::ir_text(&r), protocols::ir_json(&r)))
+        }
+        "qmi" => {
+            let hex = parts[1..].join("");
+            if hex.is_empty() {
+                return Err("qmi requires hex bytes".into());
+            }
+            let r = protocols::qmi_inspect_hex(&hex)?;
+            Ok((protocols::qmi_text(&r), protocols::qmi_json(&r)))
+        }
+        "battery" => {
+            let r = if parts.len() == 1 {
+                models::battery_from_sysfs()?
+            } else if parts.len() >= 3 {
+                let mv = parse_u32(&parts[1])?.min(u16::MAX as u32) as u16;
+                let ma = parse_i32(&parts[2])?;
+                let dt = parts.get(3).map(|s| parse_u32(s)).transpose()?.unwrap_or(1000);
+                let cap = parts.get(4).map(|s| parse_u32(s)).transpose()?.unwrap_or(4000);
+                models::battery_from_measurement(mv, ma, dt, cap)
+            } else {
+                return Err("battery expects either no args (sysfs) or <mv> <ma> [dt_ms] [capacity_mah]".into());
+            };
+            Ok((models::battery_text(&r), models::battery_json(&r)))
+        }
+        "charger" => {
+            let temp_c = parse_i32(parts.get(1).ok_or("charger requires <temp_c> [usb_type]")?)?;
+            let usb = parts.get(2).map(String::as_str).unwrap_or("dcp");
+            let r = models::charger_policy(temp_c, usb);
+            Ok((models::charger_text(&r), models::charger_json(&r)))
+        }
+        "rotation" => {
+            if parts.len() < 3 {
+                return Err("rotation requires <gx> <gy> [auto]".into());
+            }
+            let gx = parse_i32(&parts[1])?;
+            let gy = parse_i32(&parts[2])?;
+            let auto = parts.get(3).map(|s| s != "0" && s != "false").unwrap_or(true);
+            let r = models::rotation_decide(gx, gy, auto);
+            Ok((models::rotation_text(&r), models::rotation_json(&r)))
+        }
+        "cpufreq" => {
+            if parts.len() < 3 {
+                return Err("cpufreq requires <big|little> <khz> [temp_c]".into());
+            }
+            let big = match parts[1].as_str() {
+                "big" | "gold" => true,
+                "little" | "silver" | "small" => false,
+                other => return Err(format!("unknown cluster: {other}")),
+            };
+            let want = parse_u32(&parts[2])?;
+            let thermal = parts.get(3).map(|s| parse_i32(s)).transpose()?;
+            let r = models::cpufreq_pick(big, want, thermal);
+            Ok((models::cpufreq_text(&r), models::cpufreq_json(&r)))
+        }
+        "storage" => {
+            let r = models::storage_from_sysfs()?;
+            Ok((models::storage_text(&r), models::storage_json(&r)))
+        }
+        "restart-reason" => {
+            let magic = parse_u32(parts.get(1).ok_or("restart-reason requires <magic>")?)?;
+            let name = models::restart_reason(magic);
+            Ok((
+                format!("magic=0x{magic:08x} reason={name}\n"),
+                format!("{{\"magic\":{},\"reason\":{}}}", magic, json::s(name)),
+            ))
+        }
+        "serve" => Err("serve is handled by the top-level loop".into()),
+        other => Err(format!("unknown command: {other}")),
+    }
+}
+
+fn serve() -> i32 {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<String> = line.split_whitespace().map(String::from).collect();
+        if parts[0] == "quit" || parts[0] == "exit" {
+            let _ = writeln!(stdout, "{{\"ok\":true,\"bye\":true}}");
+            let _ = stdout.flush();
+            break;
+        }
+        let resp = match run(&parts) {
+            Ok((_text, js)) => format!("{{\"ok\":true,\"result\":{js}}}"),
+            Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json::s(&e)),
+        };
+        let _ = writeln!(stdout, "{resp}");
+        let _ = stdout.flush();
+    }
+    0
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut want_json = false;
+    args.retain(|a| {
+        if a == "--json" {
+            want_json = true;
+            false
+        } else {
+            true
+        }
+    });
+    if args.is_empty() {
+        print!("{}", usage());
+        return;
+    }
+    if args[0] == "serve" {
+        std::process::exit(serve());
+    }
+    match run(&args) {
+        Ok((text, js)) => {
+            if want_json {
+                println!("{js}");
+            } else {
+                print!("{text}");
+            }
+        }
+        Err(e) => {
+            if want_json {
+                println!("{{\"ok\":false,\"error\":{}}}", json::s(&e));
+            } else {
+                eprintln!("nova-drives: {e}");
+            }
+            std::process::exit(1);
+        }
+    }
+}

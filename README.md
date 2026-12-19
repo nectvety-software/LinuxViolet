@@ -19,13 +19,20 @@ chạy trên runtime QEAF (ABI v2–v9; hiện hành v9, thêm socket TCP/UDP `n
 - **UI kit** (`tools/ui-kit`): framebuffer DRM/KMS, evdev, nhận diện cử chỉ,
   kéo-thả, capture region cho slider.
 - **QEAF runtime** (`tools/qeaf`): chạy app `.qeapp` / `.vqea` / `.vqea-run`.
-- **Trình duyệt** (`tools/browser-rs`): `nova-browser` dùng Chromium 158
-  trong `/opt/chromeroot` qua CDP, UI Rust trên `nova-ui`; có app YouTube
-  riêng (`/usr/bin/nova-youtube`, tile hệ thống, bottom bar native).
-- **Trình duyệt C cũ** (`tools/browser`): engine WML/HTML port từ Qeafbrowser
-  v1.7 (không chạy JavaScript), tải trang bằng `wget`; giữ làm fallback.
+- **Driver/firmware** (`tools/drives-rs`): 19 crate Rust `no_std` vendor từ
+  `REDMI-NOTE-7-PRO/drives` + bridge `drv-os`; CLI `nova-drives` (HAL 27
+  feature, parser firmware ELF/MDT/BDF, codec NMEA/SMS/IR/QMI, model pin/
+  charger/xoay/cpufreq/storage), C ABI `libnova_drives.a` và
+  `qeaf_drives_api()` cho language runtime/dịch vụ phân tán; tài liệu
+  `docs/drives.md`.
+- **Trình duyệt NovaBrowser** (`/opt/apps/novabrowser`): Firefox ESR/Gecko
+  (mức fork L1) qua display bridge Xorg modesetting + uinput/XTest; xem
+  `docs/gecko-phase0-report.md`.
+- **Trình duyệt C dự phòng** (`tools/browser`): engine WML/HTML port từ Qeafbrowser
+  v1.7 + QuickJS (không Chromium), tải trang bằng `wget`; binary `nova-browser-c`.
 - **Media** (`tools/media`, `tools/media-rs`, `tools/music`, `tools/gallery`):
-  thư viện OS native phát MP3/WAV và video Chromium, player Rust `nova-music-player`,
+  thư viện OS native phát MP3/WAV và video qua FFmpeg 9 dlopen trong `/opt/ffmpeg/lib`,
+  player Rust `nova-music-player`,
   app `nova-music` (thư viện + now-playing), `nova-gallery` (kiểu Google Photos),
   daemon phiên `nova-media`.
 - **MTP responder** (`tools/mtp`): truyền file qua USB (FunctionFS).

@@ -5,6 +5,10 @@ LOG=/tmp/wifi-up.log
 exec >>$LOG 2>&1
 T0=$(date +%s 2>/dev/null || echo 0)
 step() { echo "[$(( $(date +%s 2>/dev/null || echo 0) - T0 ))s] $*"; }
+boot_note() {
+	echo "$*" >> /run/boot-log 2>/dev/null
+	echo "$*" >> /opt/state/boot.log 2>/dev/null
+}
 step "wifi-up start"
 
 # Single instance: a second run (from the Wi-Fi screen while the boot run
@@ -88,8 +92,10 @@ fi
 step "wlan0 present after ${i}s"
 if [ -e /sys/class/net/wlan0 ]; then
 	echo ok > /run/boot-st.wifi 2>/dev/null
+	boot_note "[ OK ] wifi READY drv-wireless::wcn3990-wifi"
 else
 	echo warn > /run/boot-st.wifi 2>/dev/null
+	boot_note "[FAIL] wifi FAILED drv-wireless::wcn3990-wifi"
 fi
 ip link set wlan0 up
 echo "wlan0 up rc=$?"

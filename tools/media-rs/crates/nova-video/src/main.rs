@@ -1,7 +1,7 @@
 //! nova-video — native local-video player UI (Rust).
 //!
 //! Decoding/threading lives in the `nova-media` library (FFmpeg
-//! libraries dlopened from the Chromium chroot); this binary owns the
+//! libraries dlopened from /opt/ffmpeg/lib); this binary owns the
 //! DRM panel: aspect-fit/pinch-zoom/pan transform, bilinear YUV→RGB
 //! conversion through `nova-media::convert` (zoom stays smooth, no
 //! bitmap pixelation), and touch controls in the reference style:
@@ -28,26 +28,26 @@ extern "C" {
 const SIGSTOP: i32 = 19;
 
 fn media_audio_process(samples: &mut [i16], channels: usize) {
-    browser_ui::media_volume_process_s16(samples, channels);
+    nova_ui::media_volume_process_s16(samples, channels);
 }
 
 fn dp(v: i32) -> i32 {
-    browser_ui::dp(v)
+    nova_ui::dp(v)
 }
 fn w() -> i32 {
-    browser_ui::w()
+    nova_ui::w()
 }
 fn h() -> i32 {
-    browser_ui::h()
+    nova_ui::h()
 }
 fn tx(x: i32, y: i32, s: i32, c: u32, t: &str) {
-    browser_ui::text(x, y, s - 1, c, t);
+    nova_ui::text(x, y, s - 1, c, t);
 }
 fn tw(s: i32, t: &str) -> i32 {
-    browser_ui::textw(s - 1, t)
+    nova_ui::textw(s - 1, t)
 }
 fn trunc(t: &str, s: i32, maxpx: i32) -> String {
-    browser_ui::truncate(s - 1, t, maxpx)
+    nova_ui::truncate(s - 1, t, maxpx)
 }
 
 const INK: u32 = 0xFFFFFF;
@@ -119,7 +119,7 @@ impl App {
         let playing_now = st == PlayState::Playing;
         if self.vol_active != playing_now {
             self.vol_active = playing_now;
-            browser_ui::media_volume_set_active(playing_now);
+            nova_ui::media_volume_set_active(playing_now);
         }
         let st_str = match st {
             PlayState::Playing => "play",
@@ -367,16 +367,16 @@ impl App {
                 self.video_dirty = false;
             }
             if clear {
-                browser_ui::fill(0, 0, w(), h(), 0x000000);
+                nova_ui::fill(0, 0, w(), h(), 0x000000);
             }
             if let Some((dx, dy, dw, dh)) = self.video_rect {
                 if dw > 0 && dh > 0 && !self.rgb.is_empty() {
-                    browser_ui::blit(dx, dy, dw, dh, &self.rgb, dw, dh);
+                    nova_ui::blit(dx, dy, dw, dh, &self.rgb, dw, dh);
                 }
             }
             self.frame = Some(f);
         } else if clear {
-            browser_ui::fill(0, 0, w(), h(), 0x000000);
+            nova_ui::fill(0, 0, w(), h(), 0x000000);
         }
         // While chrome is hidden and the video rect is unchanged, the next
         // frame only needs to blit over the same rectangle; black bars and
@@ -392,7 +392,7 @@ impl App {
             let t = trunc(&err, 3, w() - dp(48));
             tx((w() - tw(3, &t)) / 2, h() / 2 - dp(10), 3, 0xFF8A80, &t);
         }
-        browser_ui::present();
+        nova_ui::present();
         self.stat_draws += 1;
         self.stat_draw_ns += draw_t0.elapsed().as_nanos();
         self.dirty = false;
@@ -412,7 +412,7 @@ impl App {
             } else {
                 y0 + hh - ((i + 1) * hh) / steps
             };
-            browser_ui::fill(0, y, w(), (hh / steps) + 1, c);
+            nova_ui::fill(0, y, w(), (hh / steps) + 1, c);
         }
     }
 
@@ -432,18 +432,18 @@ impl App {
         };
         let pw = tw(3, &label) + dp(24);
         let px = w() - dp(12) - pw;
-        browser_ui::rrect(px, dp(11), pw, dp(28), dp(14), 0x5A5A5A);
+        nova_ui::rrect(px, dp(11), pw, dp(28), dp(14), 0x5A5A5A);
         tx(px + dp(12), dp(16), 3, INK, &label);
 
         // center big play (paused / ended)
         if paused {
             let cx = w() / 2;
             let cy = h() / 2;
-            browser_ui::disc(cx, cy, dp(38), 0xB3000000);
+            nova_ui::disc(cx, cy, dp(38), 0xB3000000);
             let s = dp(16);
-            browser_ui::line(cx - dp(8), cy - s, cx - dp(8), cy + s, dp(5), INK);
-            browser_ui::line(cx - dp(8), cy - s, cx + dp(18), cy, dp(5), INK);
-            browser_ui::line(cx - dp(8), cy + s, cx + dp(18), cy, dp(5), INK);
+            nova_ui::line(cx - dp(8), cy - s, cx - dp(8), cy + s, dp(5), INK);
+            nova_ui::line(cx - dp(8), cy - s, cx + dp(18), cy, dp(5), INK);
+            nova_ui::line(cx - dp(8), cy + s, cx + dp(18), cy, dp(5), INK);
         }
 
         // flash message
@@ -452,7 +452,7 @@ impl App {
                 let mw = tw(4, msg) + dp(32);
                 let fx = (w() - mw) / 2;
                 let fy = h() * 58 / 100;
-                browser_ui::rrect(fx, fy, mw, dp(34), dp(17), 0xB3000000);
+                nova_ui::rrect(fx, fy, mw, dp(34), dp(17), 0xB3000000);
                 tx(fx + dp(16), fy + dp(7), 4, INK, msg);
             }
         }
@@ -472,12 +472,12 @@ impl App {
         let pcx = dp(30);
         let pcy = by + bh - dp(33);
         if st == PlayState::Playing {
-            browser_ui::fill(pcx - dp(8), pcy - dp(11), dp(6), dp(22), INK);
-            browser_ui::fill(pcx + dp(3), pcy - dp(11), dp(6), dp(22), INK);
+            nova_ui::fill(pcx - dp(8), pcy - dp(11), dp(6), dp(22), INK);
+            nova_ui::fill(pcx + dp(3), pcy - dp(11), dp(6), dp(22), INK);
         } else {
-            browser_ui::line(pcx - dp(6), pcy - dp(12), pcx - dp(6), pcy + dp(12), dp(4), INK);
-            browser_ui::line(pcx - dp(6), pcy - dp(12), pcx + dp(12), pcy, dp(4), INK);
-            browser_ui::line(pcx - dp(6), pcy + dp(12), pcx + dp(12), pcy, dp(4), INK);
+            nova_ui::line(pcx - dp(6), pcy - dp(12), pcx - dp(6), pcy + dp(12), dp(4), INK);
+            nova_ui::line(pcx - dp(6), pcy - dp(12), pcx + dp(12), pcy, dp(4), INK);
+            nova_ui::line(pcx - dp(6), pcy + dp(12), pcx + dp(12), pcy, dp(4), INK);
         }
         let cur = fmt_us(pos);
         let durs = fmt_us(dur);
@@ -485,9 +485,9 @@ impl App {
         let seek_x = dp(104);
         let seek_w = w() - seek_x - tw(3, &durs) - dp(24);
         let sy = pcy - dp(2);
-        browser_ui::fill(seek_x, sy - dp(1), seek_w, dp(4), 0x595959);
-        browser_ui::fill(seek_x, sy - dp(1), (seek_w as f32 * frac) as i32, dp(4), RED);
-        browser_ui::disc(seek_x + (seek_w as f32 * frac) as i32, sy, dp(7), RED);
+        nova_ui::fill(seek_x, sy - dp(1), seek_w, dp(4), 0x595959);
+        nova_ui::fill(seek_x, sy - dp(1), (seek_w as f32 * frac) as i32, dp(4), RED);
+        nova_ui::disc(seek_x + (seek_w as f32 * frac) as i32, sy, dp(7), RED);
         tx(seek_x + seek_w + dp(12), pcy - dp(10), 3, SUB, &durs);
         let _ = ended;
     }
@@ -609,8 +609,8 @@ impl App {
     }
 
     fn pinch(&mut self) {
-        let d2 = browser_ui::pinch_dist2();
-        let base = browser_ui::pinch_base_dist2();
+        let d2 = nova_ui::pinch_dist2();
+        let base = nova_ui::pinch_base_dist2();
         if d2 <= 0 || base <= 0 {
             return;
         }
@@ -663,19 +663,19 @@ fn suspend_handoff(app: &mut App, dest: &str) {
         sync();
     }
     if dest == "control" {
-        browser_ui::save_backdrop();
+        nova_ui::save_backdrop();
     }
     if app.vol_active {
         app.vol_active = false;
-        browser_ui::media_volume_set_active(false);
+        nova_ui::media_volume_set_active(false);
     }
-    browser_ui::release();
+    nova_ui::release();
     unsafe {
         raise(SIGSTOP);
     }
     let mut ok = false;
     for _ in 0..60 {
-        if browser_ui::init() {
+        if nova_ui::init() {
             ok = true;
             break;
         }
@@ -684,7 +684,7 @@ fn suspend_handoff(app: &mut App, dest: &str) {
     if !ok {
         std::process::exit(1);
     }
-    browser_ui::drain();
+    nova_ui::drain();
     app.publish_media(true);
     app.reanchor();
     app.dirty = true;
@@ -695,20 +695,20 @@ fn main() {
     if arg.is_empty() {
         std::process::exit(2);
     }
-    if !browser_ui::init() {
+    if !nova_ui::init() {
         std::process::exit(1);
     }
-    browser_ui::splash("Trình phát video", "Đang mở video...", 20);
+    nova_ui::splash("Trình phát video", "Đang mở video...", 20);
     nova_media::set_audio_processor(Some(media_audio_process));
     let player = match VideoPlayer::open(&arg) {
         Ok(p) => p,
         Err(e) => {
-            browser_ui::fill(0, 0, w(), h(), 0);
+            nova_ui::fill(0, 0, w(), h(), 0);
             let t = trunc(&e, 3, w() - dp(48));
             tx((w() - tw(3, &t)) / 2, h() / 2 - dp(10), 3, 0xFF8A80, &t);
-            browser_ui::present();
-            browser_ui::wait(2500);
-            browser_ui::release();
+            nova_ui::present();
+            nova_ui::wait(2500);
+            nova_ui::release();
             std::process::exit(1);
         }
     };
@@ -772,8 +772,8 @@ fn main() {
     const QUEUE_MAX: usize = 6;
     while app.running {
         let (mut x, mut y) = (0, 0);
-        let ev = browser_ui::poll(&mut x, &mut y);
-        if browser_ui::volume_tick() {
+        let ev = nova_ui::poll(&mut x, &mut y);
+        if nova_ui::volume_tick() {
             app.dirty = true;
         }
         let cmds = app
@@ -789,33 +789,33 @@ fn main() {
             app.media_command(&cmd);
         }
         match ev {
-            browser_ui::EV_TAP => {
+            nova_ui::EV_TAP => {
                 app.drag_prev = None;
                 app.tap(x, y);
             }
-            browser_ui::EV_DRAG => {
+            nova_ui::EV_DRAG => {
                 app.drag(x, y);
             }
-            browser_ui::EV_PINCH => {
+            nova_ui::EV_PINCH => {
                 app.pinch();
             }
-            browser_ui::EV_GESTURE => {
-                let g = browser_ui::gesture();
-                if g == browser_ui::G_NOTIF {
+            nova_ui::EV_GESTURE => {
+                let g = nova_ui::gesture();
+                if g == nova_ui::G_NOTIF {
                     suspend_handoff(&mut app, "control");
-                } else if g == browser_ui::G_HOME {
+                } else if g == nova_ui::G_HOME {
                     suspend_handoff(&mut app, "home");
-                } else if g == browser_ui::G_RECENTS || g == browser_ui::G_APP_SWITCH {
+                } else if g == nova_ui::G_RECENTS || g == nova_ui::G_APP_SWITCH {
                     suspend_handoff(&mut app, "recents");
-                } else if g == browser_ui::G_APP_PREV {
+                } else if g == nova_ui::G_APP_PREV {
                     suspend_handoff(&mut app, "prev");
-                } else if g == browser_ui::G_APP_NEXT {
+                } else if g == nova_ui::G_APP_NEXT {
                     suspend_handoff(&mut app, "next");
-                } else if g == browser_ui::G_BACK {
+                } else if g == nova_ui::G_BACK {
                     app.running = false;
                 }
             }
-            browser_ui::EV_KEY => {
+            nova_ui::EV_KEY => {
                 if x == 116 {
                     app.running = false;
                 }
@@ -953,7 +953,7 @@ fn main() {
             if app.frame.is_some() || app.dirty {
                 app.draw();
             }
-            browser_ui::dump_ppm("/opt/state/debug/frame.ppm");
+            nova_ui::dump_ppm("/opt/state/debug/frame.ppm");
         }
         if std::path::Path::new("/opt/state/debug/video_stats_on").exists()
             && stats_last.elapsed() >= Duration::from_secs(1)
@@ -1006,7 +1006,7 @@ fn main() {
         if ev == 0 {
             app.debug_cmd();
             if app.running && wait_ms > 0 {
-                browser_ui::wait(wait_ms);
+                nova_ui::wait(wait_ms);
             }
         }
     }
@@ -1015,8 +1015,8 @@ fn main() {
         s.close();
     }
     if app.vol_active {
-        browser_ui::media_volume_set_active(false);
+        nova_ui::media_volume_set_active(false);
     }
     drop(app.player);
-    browser_ui::release();
+    nova_ui::release();
 }

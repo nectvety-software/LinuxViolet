@@ -12,8 +12,18 @@ BASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64
 mkdir -p "$DL" "$OUTDIR"
 
 cd "$DL"
-APK=$(curl -s "$BASE/" | grep -oE 'dropbear-[0-9][^"<]*\.apk' \
-    | grep -vE 'convert|dbclient|doc|nftrules' | sort -u | head -1)
+# Prefer the already-cached dropbear APK so an offline/DNS hiccup does not
+# fail the build. Never end a pipeline with `head -1`: under `pipefail` head
+# exits after the first match, upstream grep/sort get SIGPIPE and the build
+# fails spuriously; `sed -n '1p'` consumes the full stream.
+APK=$(ls dropbear-*.apk 2>/dev/null | grep -vE 'convert|dbclient|doc|nftrules' \
+    | sort -u | sed -n '1p' || true)
+if [ -z "$APK" ]; then
+    APK=$(curl -fsS --retry 3 "$BASE/" 2>/dev/null \
+        | grep -oE 'dropbear-[0-9][^"<]*\.apk' \
+        | grep -vE 'convert|dbclient|doc|nftrules' | sort -u \
+        | sed -n '1p' || true)
+fi
 [ -n "$APK" ] || { echo "dropbear apk not found"; exit 1; }
 PKGS=("$APK" zlib-1.4-r0.apk utmps-libs-0.1.3.4-r1.apk skalibs-libs-2.16.0.0-r0.apk busybox-extras-1.38.0-r9.apk)
 for f in "${PKGS[@]}"; do

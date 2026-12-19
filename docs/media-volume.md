@@ -29,7 +29,7 @@ Before this component:
 The new library moves music/video gain into the playback path itself. Native
 players open the ALSA PCM **`mediaplay`** (`plug -> dmixa`, bypassing the
 `SoftMaster` softvol) and scale every PCM chunk using the live Media level.
-`volume-set media N` still updates `SoftMaster` for Chromium/default-PCM apps,
+`volume-set media N` still updates `SoftMaster` for default-PCM apps,
 so all controllers and app types see the same central Media state.
 
 ## API (`nova-media-volume.h`)
@@ -63,7 +63,7 @@ void nv_mvol_apply_level_s16(int16_t *samples, size_t frames, int channels,
 
 - **Rust Music** (`nova-media` + `nova-music-player`): installs a hook via
   `nova_media::set_audio_processor()` that calls
-  `browser_ui::media_volume_process_s16()` (C bridge to this library).
+  `nova_ui::media_volume_process_s16()` (C bridge to this library).
   - MP3 uses `mpg123 -R -q -o alsa -a mediaplay`; `MusicPlayer::set_volume()`
     sends mpg123 remote `VOLUME <percent>` immediately, and the player loop
     feeds every central Media level change to it.
@@ -75,7 +75,7 @@ void nv_mvol_apply_level_s16(int16_t *samples, size_t frames, int channels,
 - **Rust Video** (`nova-media/src/player.rs` + `nova-video`): `aplay -D
   mediaplay` receives resampled stereo S16; each chunk goes through the
   process hook before the write. Media activity is set/released with
-  `browser_ui::media_volume_set_active()`. Hardware keys or HUD changes are
+  `nova_ui::media_volume_set_active()`. Hardware keys or HUD changes are
   heard on the next chunk (smooth ramp).
 - **C `nova-music`** (`tools/music/main.c`):
   - WAV: the player child parses RIFF/WAV (PCM 16-bit, 1–2 ch), spawns
@@ -98,8 +98,7 @@ pcm.mediaplay {
 }
 ```
 
-`default` remains `plug -> softvol (SoftMaster) -> dmixa` for Chromium and
-other default clients. `mediaplay` goes straight to `dmixa`, so the software
+`default` remains `plug -> softvol (SoftMaster) -> dmixa` for default clients. `mediaplay` goes straight to `dmixa`, so the software
 gain is linear and independent of SoftMaster's -51..0 dB curve. `mpg123` and
 `aplay` can both select `mediaplay` by name.
 
@@ -108,7 +107,7 @@ gain is linear and independent of SoftMaster's -51..0 dB curve. `mpg123` and
 - `vqe_os.py` packs `novalinux-media-volume-0.1.0.vqe`
   (`org.novalinux.media-volume`, dependency `org.novalinux.volume`) into
   `org.novalinux.osui`.
-- `make_rootfs.sh` links `libnova-media-volume.a`; `browser-ui/build.rs`
+- `make_rootfs.sh` links `libnova-media-volume.a`; `nova-ui-rs/build.rs`
   extracts it into `libvui.a`; `qeaf/build.sh` links it too; the package is
   installed in `/usr/share/vqe/` and mirrored into VQEAFEngine
   (`libs/novalinux-osui/vqe/` + simulator header `nova-media-volume.h`).

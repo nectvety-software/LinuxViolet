@@ -3,12 +3,22 @@
 # Runs in WSL (uses gcc); needs no DRM and no device.
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-B=/tmp/shell-host
+B=${SHELL_HOST_BUILD:-/tmp/shell-host}
 VQG=$ROOT/tools/vqgraphies
 rm -rf "$B"
 mkdir -p "$B" "$ROOT/out/vqg-demo"
+# Every selectable font family in one directory for the host preview
+# (Settings > Display > Customize resolves them through NOVA_FONT_DIR).
+FONTDIR=/tmp/shell-fonts
+rm -rf "$FONTDIR"
+mkdir -p "$FONTDIR"
+cp "$ROOT/tools/ui-kit/fonts/Roboto-wd75.ttf" "$FONTDIR/Roboto.ttf"
+cp "$ROOT/tools/ui-kit/fonts/MaterialIcons-Regular.ttf" "$FONTDIR/MaterialIcons.ttf"
+cp "$VQG/engine/fonts/Montserrat-Medium.ttf" "$FONTDIR/"
+cp "$ROOT/tools/bootui/fonts/Ubuntu.ttf" "$FONTDIR/"
+cp "$ROOT/tools/bootui/fonts/DejaVuSansMono.ttf" "$FONTDIR/"
 CC="gcc -std=gnu99 -O2 -Wall -Wextra -Wno-unused-parameter"
-INC="-I$VQG/include -I$VQG/engine -I$VQG -I$ROOT/tools/shell -I$ROOT/tools/shell-vq -I$ROOT/tools -I$ROOT/tools/ui-kit"
+INC="-I$VQG/include -I$VQG/engine -I$VQG -I$ROOT/tools/shell -I$ROOT/tools/shell-vq -I$ROOT/tools -I$ROOT/tools/ui-kit -I$ROOT/tools/qeaf/include"
 FONT="-DNOVA_FONT_FILE=\"$ROOT/tools/ui-kit/fonts/Roboto-wd75.ttf\""
 IFONT="-DNOVA_ICON_FONT_FILE=\"$ROOT/tools/ui-kit/fonts/MaterialIcons-Regular.ttf\""
 WALL="-DNOVA_WALLPAPER_FILE=\"$ROOT/tools/ui-kit/wallpapers/nova.jpg\""
@@ -18,7 +28,7 @@ done
 for s in vqe vqe_draw vqe_font vqe_display vqe_path; do
     $CC $INC -c "$VQG/engine/$s.c" -o "$B/$s.o"
 done
-for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe screens_faceid folders shell_core shell_icons; do
+for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe screens_faceid screens_phone keypad_ui feedback_vq folders shell_core shell_icons; do
     src="$ROOT/tools/shell-vq/$s.c"
     [ -f "$src" ] || src="$ROOT/tools/shell/$s.c"
     $CC $INC -DNOVA_SHELL_HOST $FONT $IFONT $WALL -c "$src" -o "$B/$s.o"
@@ -37,8 +47,8 @@ $CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
     -c "$ROOT/tools/ui-kit/nova-flashlight.c" -o "$B/nova-flashlight.o"
 $CC $INC -c "$ROOT/tools/shell/host_shim.c" -o "$B/host_shim.o"
 gcc -O2 "$B"/*.o -lm -o "$B/nova-shell"
-for sc in lock home apps control recents settings; do
-    NOVA_FONT_DIR="$VQG/engine/fonts" \
+for sc in lock home apps control recents settings phone phone-dial font shield shield-pin; do
+    NOVA_FONT_DIR="$FONTDIR" \
     NOVA_SHOT="$ROOT/out/vqg-demo/shell-$sc.ppm" SHELL_SCREEN=$sc \
         "$B/nova-shell"
     ls -la "$ROOT/out/vqg-demo/shell-$sc.ppm"

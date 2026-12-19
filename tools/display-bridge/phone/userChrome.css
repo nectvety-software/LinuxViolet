@@ -1,0 +1,68 @@
+/* Firefox phone chrome ẩn hoàn toàn — UI Firefox (tools/firefox-rs) vẽ toàn bộ
+ * giao diện Fenix (Trang chủ, thanh trên/dưới, menu, cài đặt, thẻ) bằng Rust
+ * trên cửa sổ X11 riêng và điều khiển nội dung Gecko qua Marionette.
+ * Nguồn: tools/display-bridge/phone/userChrome.css
+ *        -> /opt/state/novabrowser-gecko/profile/chrome/userChrome.css
+ * Bật bằng toolkit.legacyUserProfileCustomizations.stylesheets=true (user.js).
+ * Ẩn tab strip, thanh điều hướng, menu bar, titlebar để trang chiếm trọn
+ * cửa sổ Firefox (1080x1749 tại (0,228) hoặc 1080x1248 khi bàn phím OS hiện).
+ */
+
+#titlebar,
+#TabsToolbar,
+#toolbar-menubar,
+#PersonalToolbar,
+#nav-bar,
+#navigator-toolbox,
+#sidebar-box,
+#sidebar-main,
+#sidebar-launcher-splitter,
+#fullscr-toggler,
+#browser-bottombox,
+#statuspanel,
+#findbar,
+#tabbrowser-tabs,
+#TabsToolbar-customization-target,
+#tabbrowser-arrowscrollbox,
+#new-tab-button,
+#alltabs-button,
+#firefox-view-button,
+#vertical-spacer,
+#taskbar-tabs-audio {
+    display: none !important;
+}
+
+:root {
+    --tab-min-height: 0 !important;
+    --tabstrip-min-height: 0 !important;
+    --toolbarbutton-inner-padding: 0 !important;
+}
+
+#main-window,
+#browser,
+#appcontent,
+#tabbrowser-tabbox,
+#tabbrowser-tabpanels,
+#tabbrowser-tabpanels > .browserSidebarContainer,
+#tabbrowser-tabpanels > .browserSidebarContainer > .browserContainer,
+#tabbrowser-tabpanels > .browserSidebarContainer > .browserContainer > browser {
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
+}
+
+#browser,
+#tabbrowser-tabbox,
+#tabbrowser-tabpanels {
+    height: 100vh !important;
+    max-height: 100vh !important;
+    background: #ffffff !important;
+}
+
+#main-window {
+    background: #ffffff !important;
+}

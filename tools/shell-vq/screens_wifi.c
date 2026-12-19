@@ -682,6 +682,18 @@ static void wifi_clip_apply(const char *text)
     shell_dirty = 1;
 }
 
+int vq_wifi_voice_apply(const char *text)
+{
+    if(shell_screen != S_SETTINGS) return 0;
+    if(vq_settings_sub == 4) {
+        shell_toast("Không dùng giọng nói cho mật khẩu");
+        return 1;
+    }
+    if(vq_settings_sub != 6) return 0;
+    wifi_clip_apply(text);
+    return 1;
+}
+
 static void wifi_kb_tap(vqe_node_t *n, void *u)
 {
     (void)n;
@@ -694,6 +706,11 @@ static void wifi_kb_tap(vqe_node_t *n, void *u)
                 shell_toast("Không dán vào mật khẩu");
             else
                 vq_clip_picker_open(wifi_clip_apply);
+        } else if(idx == 6) {
+            if(vq_settings_sub == 4)
+                shell_toast("Không dùng giọng nói cho mật khẩu");
+            else
+                vq_kb_voice_toggle();
         }
         return;
     }

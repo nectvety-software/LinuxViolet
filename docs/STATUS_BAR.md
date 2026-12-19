@@ -33,7 +33,7 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
 |---|---|
 | Launcher | Gọi trực tiếp `nv_status_collect` + `nv_status_bar`. |
 | Browser C (`tools/browser`) | Gọi trực tiếp. |
-| Browser Rust (`tools/browser-rs`) | Qua `native/vui.c`. |
+| Music/Video player Rust (`tools/media-rs`) | Qua `native/vui.c`. |
 | App cài ngoài (`.qeapp` chạy bằng `qeaf-run`) | `qeaf_host_present()` giữ dải trên, letterbox canvas 720×1560 bên dưới rồi vẽ status bar của runtime. |
 | `nova-files`, `nova-gallery`, `nova-music`, `nova-camera` | Gọi trực tiếp trong top bar. |
 | VQE shell / shell-vq | Vẽ bằng VQE node nhưng gọi `nv_status_collect()` nên số liệu khớp. |
@@ -90,11 +90,11 @@ dưới dải đó.
     Wi-Fi đã kết nối dùng cùng accent shell. Phần trăm vẫn hiển thị cạnh icon;
     khoảng cách Wi-Fi/cột sóng tự canh theo bề rộng chuỗi phần trăm đo bằng
     font.
-- **Đồng bộ:** `tools/ui-kit/nova-status.c` (mọi app, Browser Rust/C, QEAF,
+- **Đồng bộ:** `tools/ui-kit/nova-status.c` (mọi app, Browser C, QEAF,
   launcher), `tools/shell-vq/screens_chrome.c` (status bar VQE shell) và
   `tools/shell/shell_core.c` (`batt_text()` / `batt_charging()`) dùng chung
-  quy tắc, glyph và màu. `tools/browser-rs/crates/browser-ui/build.rs` thêm
-  `rerun-if-changed` cho `nova-status.c` và `nova-ui.h` để binary Browser/video
+  quy tắc, glyph và màu. `tools/media-rs/crates/nova-ui-rs/build.rs` thêm
+  `rerun-if-changed` cho `nova-status.c` và `nova-ui.h` để binary music/video
   rebuild khi status bar đổi.
 - **Lưu ý triển khai:** binary app cũ trên máy (build trước đợt sửa Material
   Icons) vẫn vẽ icon pin viền tự tạo và dùng điều kiện `|I|<150 mA` nên hiển

@@ -1,0 +1,53 @@
+--- a/hw/xfree86/drivers/modesetting/drmmode_display.c
++++ b/hw/xfree86/drivers/modesetting/drmmode_display.c
+@@ -2797,6 +2797,14 @@
+     /* ignore blob prop */
+     if (prop->flags & DRM_MODE_PROP_BLOB)
+         return TRUE;
++    /* novabrowser phase0: only RANGE/ENUM props can be exposed as RandR
++     * properties. Non-standard MSM props (e.g. "topology_control" with
++     * DRM_MODE_PROP_BITMASK) are left with atoms == NULL and crashed
++     * drmmode_output_set_property on kernel 4.14. */
++    if (!(prop->flags & (DRM_MODE_PROP_RANGE | DRM_MODE_PROP_ENUM)))
++        return TRUE;
++    if ((prop->flags & DRM_MODE_PROP_ENUM) && prop->count_enums <= 0)
++        return TRUE;
+     /* ignore standard property */
+     if (!strcmp(prop->name, "EDID") || !strcmp(prop->name, "DPMS") ||
+         !strcmp(prop->name, "CRTC_ID"))
+@@ -2939,13 +2947,16 @@
+             for (j = 0; j < drmmode_prop->count_enums; j++)
+                 if (drmmode_prop->enums[j].value == p->value)
+                     break;
+-            /* there's always a matching value */
+-            err = RRChangeOutputProperty(output->randr_output, p->atoms[0],
+-                                         XA_ATOM, 32, PropModeReplace, 1,
+-                                         &p->atoms[j + 1], FALSE, TRUE);
+-            if (err != 0) {
+-                xf86DrvMsg(output->scrn->scrnIndex, X_ERROR,
+-                           "RRChangeOutputProperty error, %d\n", err);
++            /* novabrowser phase0: a connector property value does not have
++             * to match any enum entry; guard the atoms[j + 1] read. */
++            if (j < drmmode_prop->count_enums) {
++                err = RRChangeOutputProperty(output->randr_output, p->atoms[0],
++                                             XA_ATOM, 32, PropModeReplace, 1,
++                                             &p->atoms[j + 1], FALSE, TRUE);
++                if (err != 0) {
++                    xf86DrvMsg(output->scrn->scrnIndex, X_ERROR,
++                               "RRChangeOutputProperty error, %d\n", err);
++                }
+             }
+         }
+     }
+@@ -2962,6 +2973,11 @@
+     for (i = 0; i < drmmode_output->num_props; i++) {
+         drmmode_prop_ptr p = &drmmode_output->props[i];
+ 
++        /* novabrowser phase0: props without atoms exist while create_resources
++         * is still filling the array; skip them instead of dereferencing NULL. */
++        if (!p->atoms)
++            continue;
++
+         if (p->atoms[0] != property)
+             continue;
+ 

@@ -1,0 +1,48 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>phone-test</title>
+<style>
+  body{font-family:sans-serif;margin:0;padding:14px;background:#fff;color:#111}
+  h1{font-size:22px;margin:6px 0 12px}
+  input{font-size:20px;width:92%;padding:12px;border:2px solid #0a84ff;border-radius:10px;box-sizing:border-box}
+  button{font-size:20px;margin-top:12px;padding:12px 22px;border-radius:10px}
+  #big{font-size:24px;margin-top:20px;height:1400px;background:linear-gradient(#eef,#fdd);padding:14px;border-radius:12px}
+  #m{font-size:15px;word-break:break-all}
+</style></head>
+<body>
+<h1>NovaBrowser phone test</h1>
+<p id="m">…</p>
+<input id="in" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="tap here">
+<button id="b">Tap me</button>
+<div id="big">Swipe vùng này để cuộn</div>
+<script>
+var i = document.getElementById('in');
+function upd() {
+  var ua = navigator.userAgent;
+  var vv = window.visualViewport;
+  var info = 'iw=' + window.innerWidth + ' ih=' + window.innerHeight +
+    ' vv=' + (vv ? Math.round(vv.width) + 'x' + Math.round(vv.height) + '@' + vv.scale.toFixed(2) : '?') +
+    ' ow=' + window.outerWidth + 'x' + window.outerHeight +
+    ' sw=' + screen.width + 'x' + screen.height + '@' + screen.pxPerCSSpx +
+    ' cw=' + document.documentElement.clientWidth +
+    ' dpr=' + window.devicePixelRatio.toFixed(3) +
+    ' coarse=' + matchMedia('(pointer: coarse)').matches +
+    ' hover=' + matchMedia('(hover: hover)').matches +
+    ' touch=' + ('ontouchstart' in window) +
+    ' ua=' + (ua.indexOf('Mobile') >= 0 ? 'mobile' : (ua.indexOf('Android') >= 0 ? 'android' : 'desktop'));
+  document.getElementById('m').textContent = info + ' | ' + ua;
+  var t = 'PT ' + info + ' in=[' + i.value + '] scroll=' + Math.round(window.scrollY);
+  if (document.title !== t + ' — Mozilla Firefox') document.title = t;
+}
+i.addEventListener('input', upd);
+window.addEventListener('resize', upd);
+document.getElementById('b').addEventListener('click', function () {
+  document.title = 'PT clicked in=[' + i.value + ']';
+});
+document.getElementById('big').addEventListener('scroll', function () {});
+window.addEventListener('scroll', upd);
+setInterval(upd, 600);
+upd();
+</script>
+</body></html>

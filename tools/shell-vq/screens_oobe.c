@@ -1,5 +1,6 @@
 #include "shell_vq.h"
 #include "screens.h"
+#include "feedback_vq.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -52,13 +53,10 @@ static char lock_pin[5];
 static int lock_len;
 static time_t lock_bad_until;
 
-/* old launcher dp: 1 dp = short-side px / 360 */
+/* Shared density: short-side dp with the display-zoom setting applied. */
 static int ob_dp(int v)
 {
-    int side = SW() < SH() ? SW() : SH();
-    int u = side / 360;
-    if(u < 1) u = 1;
-    return v * u;
+    return SDP(v);
 }
 
 #define OB_M ob_dp(16)
@@ -101,6 +99,20 @@ static void ob_button(vqe_node_t *p, int x, int y, int w, int h,
     if(!t) return;
     int lh = vqe_font_line_height(t->font);
     vq_text_in(t, x, y + (h - lh) / 2, w, lh, VQE_TEXT_CENTER);
+}
+
+static uint32_t ob_rgb(vqe_color_t c)
+{
+    return ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.b;
+}
+
+/* Tap feedback for the wizard's card-like options and buttons, which are
+ * drawn directly instead of being clickable VQE nodes. */
+static void ob_feedback(int x, int y, int w, int h, int radius,
+                        vqe_color_t base, int tap_x, int tap_y)
+{
+    vq_feedback_region(x, y, w, h, radius, ob_rgb(base), tap_x, tap_y,
+                       vq_feedback_now_ms(), vq_shell_view_id());
 }
 
 static void ob_title(vqe_node_t *p, const char *t)
@@ -259,46 +271,29 @@ static void sha256_hex(const char *s, char out[65])
         sprintf(out + i * 8, "%08x", h[i]);
 }
 
-/* ---------- shared 4-digit PIN keypad ---------- */
+/* ---------- shared 4-digit PIN keypad (light Material template) ---------- */
 static void pinpad_geo(int *x0, int *y0, int *bw, int *bh, int *gx, int *gy)
 {
-    if(SW() > SH()) {
-        *bw = ob_dp(52);
-        *bh = ob_dp(44);
-        *gx = ob_dp(8);
-        *gy = ob_dp(6);
-        int kw = 3 * *bw + 2 * *gx;
-        int rx = SW() / 2 + ob_dp(24);
-        *x0 = rx + (SW() - OB_M - rx - kw) / 2;
-        int total = 4 * *bh + 3 * *gy;
-        *y0 = SH() - ob_dp(24) - ob_dp(12) - total;
-        return;
-    }
-    *bw = ob_dp(68);
-    *bh = ob_dp(60);
-    *gx = ob_dp(10);
-    *gy = ob_dp(8);
-    *x0 = (SW() - (3 * *bw + 2 * *gx)) / 2;
-    *y0 = SH() * 58 / 100;
+    vq_keypad_geo(x0, y0, bw, bh, gx, gy);
 }
 
 static void pinpad_draw(vqe_node_t *p)
 {
-    const shell_pal_t *P = pal();
-    static const char *k[12] = { "1", "2", "3", "4", "5", "6",
-                                 "7", "8", "9", "DEL", "0", "" };
+    static const char *keys[12] = { "1", "2", "3", "4", "5", "6",
+                                    "7", "8", "9", "", "0", "" };
+    static const char *subs[12] = { "", "ABC", "DEF", "GHI", "JKL", "MNO",
+                                    "PQRS", "TUV", "WXYZ", "", "+", "" };
     int x0, y0, bw, bh, gx, gy;
     pinpad_geo(&x0, &y0, &bw, &bh, &gx, &gy);
     for(int i = 0; i < 12; i++) {
-        if(!k[i][0]) continue;
+        if(i == 9) continue;           /* blank bottom-left slot */
         int cx = x0 + (i % 3) * (bw + gx);
         int cy = y0 + (i / 3) * (bh + gy);
-        ob_panel(p, cx, cy, bw, bh, P->card, P->line);
-        int ts = !strcmp(k[i], "DEL") ? 2 : 3;
-        vqe_node_t *t = vq_lab(p, k[i], ts * 16, P->ink, VQE_TEXT_CENTER);
-        if(!t) continue;
-        int lh = vqe_font_line_height(t->font);
-        vq_text_in(t, cx, cy + (bh - lh) / 2, bw, lh, VQE_TEXT_CENTER);
+        if(i == 11) {
+            vq_key_icon(p, cx, cy, bw, bh, shell_icon_cp("backspace"), 0);
+        } else {
+            vq_key_digit(p, cx, cy, bw, bh, keys[i], subs[i], i == 0);
+        }
     }
 }
 
@@ -311,8 +306,9 @@ static int pinpad_hit(int x, int y)
         int cx = x0 + (i % 3) * (bw + gx);
         int cy = y0 + (i / 3) * (bh + gy);
         if(x < cx || x >= cx + bw || y < cy || y >= cy + bh) continue;
-        if(i == 9) return -1;
-        if(i == 11) return -2;
+        if(i == 9) return -2;           /* bottom-left empty slot */
+        vq_keypad_feedback(x, y);
+        if(i == 11) return -1;          /* bottom-right backspace */
         return i == 10 ? 0 : i + 1;
     }
     return -3;
@@ -320,20 +316,20 @@ static int pinpad_hit(int x, int y)
 
 static void pin_dots(vqe_node_t *p, int cx, int y, int filled, int bad)
 {
-    const shell_pal_t *P = pal();
     int r = ob_dp(8);
     if(r < 4) r = 4;
     for(int i = 0; i < 4; i++) {
         int x = cx + (i - 2) * ob_dp(34) + ob_dp(17);
         if(i < filled) {
             vq_fill(p, x - r, y - r, 2 * r, 2 * r,
-                    bad ? P->danger : P->accent, 255, r);
+                    bad ? C(0xD9433E) : C(0x1C1C1C), 255, r);
         } else {
             vqe_node_t *n = vq_nd(p);
             vq_box(n, x - r, y - r, 2 * r, 2 * r);
             n->style.radius = (int16_t)r;
-            n->style.border = P->ink3;
-            n->style.border_opa = 180;
+            n->style.bg_opa = 0;
+            n->style.border = C(0xB3B3AE);
+            n->style.border_opa = 255;
             n->style.border_w = 3;
         }
     }
@@ -442,21 +438,20 @@ int vq_lock_pin_tap(int x, int y)
 
 void vq_pin_lock_layer(vqe_node_t *root)
 {
-    const shell_pal_t *P = pal();
     int bad = vq_lock_pin_bad();
     if(SW() > SH()) {
         int lw = SW() / 2;
-        ob_center(root, "Enter PIN", 3, P->ink2, SH() * 20 / 100);
+        ob_center(root, "Nhập mật mã", 4, C(0x171717), SH() * 24 / 100);
         if(bad)
-            ob_center(root, "Wrong PIN - try again", 2, P->danger,
-                      SH() * 20 / 100 + ob_dp(24));
-        pin_dots(root, lw / 2, SH() * 28 / 100, lock_len, bad);
+            ob_center(root, "Sai mật mã - thử lại", 2, C(0xD9433E),
+                      SH() * 24 / 100 + ob_dp(26));
+        pin_dots(root, lw / 2, SH() * 36 / 100, lock_len, bad);
     } else {
-        ob_center(root, "Enter PIN", 3, P->ink2, SH() * 47 / 100);
+        ob_center(root, "Nhập mật mã", 4, C(0x171717), SH() * 31 / 100);
         if(bad)
-            ob_center(root, "Wrong PIN - try again", 2, P->danger,
-                      SH() * 47 / 100 + ob_dp(24));
-        pin_dots(root, SW() / 2, SH() * 52 / 100, lock_len, bad);
+            ob_center(root, "Sai mật mã - thử lại", 2, C(0xD9433E),
+                      SH() * 31 / 100 + ob_dp(26));
+        pin_dots(root, SW() / 2, SH() * 40 / 100, lock_len, bad);
     }
     pinpad_draw(root);
 }
@@ -518,6 +513,20 @@ void vq_oobe_begin(void)
     shell_screen = S_OOBE;
     shell_dirty = 1;
 }
+
+#ifdef NOVA_SHELL_HOST
+void vq_oobe_host_pin(int stage)
+{
+    vq_oobe_begin();
+    ob_step = OB_PIN;
+    ob_stage = stage ? 1 : 0;
+    ob_len = 2;
+    ob_pin[0] = '1';
+    ob_pin[1] = '2';
+    ob_pin[2] = 0;
+    shell_dirty = 1;
+}
+#endif
 
 int vq_oobe_active(void)
 {
@@ -594,6 +603,23 @@ static void ob_net_strings(char *l1, int n1, char *l2, int n2, int *linked)
 vqe_node_t *vq_build_oobe(vqe_node_t *root)
 {
     const shell_pal_t *P = pal();
+
+    if(ob_step == OB_PIN) {
+        vq_light_bg(root);
+        vq_light_handle(root, SDP(14));
+        ob_text(root, "Skip", 3, C(0x2E9B4B), 0, SDP(28), SW() - OB_M,
+                VQE_TEXT_RIGHT);
+        ob_center(root, ob_stage == 0 ? "Choose a 4-digit PIN"
+                                      : "Confirm your PIN",
+                  5, C(0x171717), SDP(170));
+        ob_center(root, "Used to unlock the screen. Skip to continue without one.",
+                  2, C(0x6E6E6E), SDP(202));
+        pin_dots(root, SW() / 2, SDP(320), ob_len, 0);
+        pinpad_draw(root);
+        vq_toast(root);
+        return root;
+    }
+
     vq_fill(root, 0, 0, SW(), SH(), P->sheet, 255, 0);
 
     if(ob_step == OB_WELCOME) {
@@ -790,12 +816,14 @@ vqe_node_t *vq_build_oobe(vqe_node_t *root)
 
 void vq_oobe_tap(int x, int y)
 {
+    const shell_pal_t *P = pal();
     if(!ob_active) return;
 
     if(ob_step == OB_WELCOME) {
         int w = ob_dp(220), h = ob_dp(60), cx = (SW() - w) / 2,
             cy = SH() * 62 / 100;
         if(x >= cx && x < cx + w && y >= cy && y < cy + h) {
+            ob_feedback(cx, cy, w, h, ob_dp(14), P->accent, x, y);
             ob_step = OB_LANG;
             shell_dirty = 1;
         }
@@ -805,6 +833,8 @@ void vq_oobe_tap(int x, int y)
     if(ob_step == OB_PIN) {
         if(x >= SW() - OB_M - ob_dp(90) && y >= ob_dp(24) &&
            y < ob_dp(24) + ob_dp(56)) {
+            ob_feedback(SW() - OB_M - ob_dp(90), ob_dp(24), ob_dp(90),
+                        ob_dp(56), ob_dp(14), P->sheet, x, y);
             vq_pin_clear();
             ob_len = ob_stage = 0;
             ob_advance();
@@ -843,8 +873,10 @@ void vq_oobe_tap(int x, int y)
     if(ob_step == OB_DONE) {
         int w = ob_dp(300), h = ob_dp(60), cx = (SW() - w) / 2,
             cy = SH() - ob_dp(160);
-        if(x >= cx && x < cx + w && y >= cy && y < cy + h)
+        if(x >= cx && x < cx + w && y >= cy && y < cy + h) {
+            ob_feedback(cx, cy, w, h, ob_dp(14), P->accent, x, y);
             ob_finish();
+        }
         return;
     }
 
@@ -861,6 +893,11 @@ void vq_oobe_tap(int x, int y)
             int ry = y0 + r * (rh + gap);
             if(x < rx || x >= rx + colw || y < ry || y >= ry + rh)
                 continue;
+            int sel = ob_step == OB_LANG ? ob_lang :
+                      ob_step == OB_REGION ? ob_region :
+                      ob_step == OB_LAYOUT ? ob_layout : ob_tzi;
+            ob_feedback(rx, ry, colw, rh, ob_dp(14),
+                        i == sel ? P->card_hi : P->card, x, y);
             if(ob_step == OB_LANG) ob_lang = i;
             else if(ob_step == OB_REGION) ob_region = i;
             else if(ob_step == OB_LAYOUT) ob_layout = i;
@@ -873,6 +910,8 @@ void vq_oobe_tap(int x, int y)
         int cy = ob_dp(210), bw = ob_dp(190), bh = ob_dp(52);
         if(x >= (SW() - bw) / 2 && x < (SW() + bw) / 2 &&
            y >= cy + ob_dp(150) && y < cy + ob_dp(150) + bh) {
+            ob_feedback((SW() - bw) / 2, cy + ob_dp(150), bw, bh, ob_dp(14),
+                        P->card, x, y);
             vq_oobe_wifi = 1;
             vq_settings_sub = 1;
             shell_screen = S_SETTINGS;
@@ -885,6 +924,8 @@ void vq_oobe_tap(int x, int y)
         for(int i = 0; i < 4; i++) {
             int ry = y0 + i * (rh + gap);
             if(x >= OB_M && x < SW() - OB_M && y >= ry && y < ry + rh) {
+                ob_feedback(OB_M, ry, SW() - 2 * OB_M, rh, ob_dp(14),
+                            ob_priv_on[i] ? P->card_hi : P->card, x, y);
                 ob_priv_on[i] = !ob_priv_on[i];
                 shell_dirty = 1;
                 return;
@@ -896,10 +937,12 @@ void vq_oobe_tap(int x, int y)
     ob_btn_geo(&bx, &by, &bw, &bh);
     if(y >= by && y < by + bh) {
         if(x >= OB_M && x < OB_M + ob_dp(110)) {
+            ob_feedback(OB_M, by, ob_dp(110), bh, ob_dp(14), P->card, x, y);
             vq_oobe_back();
             return;
         }
         if(x >= bx && x < bx + bw) {
+            ob_feedback(bx, by, bw, bh, ob_dp(14), P->accent, x, y);
             ob_advance();
             return;
         }

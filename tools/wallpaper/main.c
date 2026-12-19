@@ -196,7 +196,7 @@ static void scan_dir(const char *dir, int depth)
 		if (lstat(path, &st) != 0)
 			continue;
 		if (S_ISDIR(st.st_mode)) {
-			if (depth < 3 && strcmp(de->d_name, "chromeroot") &&
+			if (depth < 3 &&
 			    strcmp(de->d_name, "apps") && strcmp(de->d_name, "state") &&
 			    strcmp(de->d_name, "lost+found"))
 				scan_dir(path, depth + 1);

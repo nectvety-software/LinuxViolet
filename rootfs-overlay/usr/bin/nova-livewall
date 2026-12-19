@@ -1,11 +1,12 @@
 #!/bin/sh
 # nova-livewall launcher: the real helper is a musl-dynamic Rust binary
-# (/usr/bin/nova-livewall-bin) that dlopens FFmpeg 9 from the Chromium
-# chroot, like nova-video. It converts a video into an NVLP live-wallpaper
-# pack or a still BMP frame for the shell wallpaper store.
-export LD_LIBRARY_PATH=/opt/chromeroot/usr/lib:/opt/chromeroot/lib:/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-if [ ! -e /opt/chromeroot/usr/lib/libavcodec.so.63 ]; then
-  echo "nova-livewall: FFmpeg libraries not found in /opt/chromeroot" >&2
+# (/usr/bin/nova-livewall-bin) that dlopens FFmpeg 9 from
+# /opt/ffmpeg/lib, like nova-video. It converts a video into an NVLP
+# live-wallpaper pack or a still BMP frame for the shell wallpaper store.
+export LD_LIBRARY_PATH=/opt/ffmpeg/lib:/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export NOVA_FFMPEG_LIBDIR=/opt/ffmpeg/lib
+if [ ! -e /opt/ffmpeg/lib/libavcodec.so.63 ]; then
+  echo "nova-livewall: FFmpeg libraries not found in /opt/ffmpeg/lib" >&2
   exit 1
 fi
 exec /usr/bin/nova-livewall-bin "$@"

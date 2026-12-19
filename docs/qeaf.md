@@ -309,7 +309,7 @@ Việt có dấu sẽ thành `?`.
 
 ### Thư viện SDK header-only (đồng bộ VQEAFEngine 0.1.0)
 
-`tools/qeaf/include/` mirror **34 header** của VQEAFEngine (`framework/application_api`, `framework/render`, `libs/qeafjson`), gồm các thư viện mới `qeaf_audiofy.h`, `qeaf_cellular.h`, `qeaf_visual_feedback.h`, `qeaf_haptic.h`, `qeaf_permissions.h`, `qeaf_volume.h`, `qeaf_fonts.h`, `qeaf_render.h`/`backend_soft.h`/`backend_gpu.h`, `qeaf_json.h` và các thư viện UI/media/game SDK. Đây là header-only C11 freestanding biên dịch thẳng vào `.qen`, **không thêm bảng ABI, entry runtime hay dịch vụ OS**; ABI OS vẫn là v2–v9 như trên. ABI v9 chưa có vibrator/audio sink/modem/telephony/GPU service nên haptic/audiofy/cellular chỉ là model + emitter/hook, visual-feedback vẽ qua bảng v6, backend GPU trả `QEAF_RENDER_UNSUPPORTED`; `qeaf_fonts.h` cho app tự render TTF còn `qeaf-run` vẫn dùng glyph 8×8 ASCII. Chi tiết từng thư viện, giới hạn và cách kiểm tra: [qeaf-libraries.md](qeaf-libraries.md).
+`tools/qeaf/include/` mirror **38 header** của VQEAFEngine (`framework/application_api`, `framework/render`, `libs/qeafjson`), gồm các thư viện mới `qeaf_audiofy.h`, `qeaf_cellular.h`, `qeaf_visual_feedback.h`, `qeaf_haptic.h`, `qeaf_permissions.h`, `qeaf_volume.h`, `qeaf_fonts.h`, `qeaf_render.h`/`backend_soft.h`/`backend_gpu.h`, `qeaf_json.h`, `qeaf_download_pill.h`, `qeaf_moments.h`, `qeaf_motion.h`, `qeaf_responsive.h` và các thư viện UI/media/game SDK. Đây là header-only C11 freestanding biên dịch thẳng vào `.qen`, **không thêm bảng ABI, entry runtime hay dịch vụ OS**; ABI OS nay là v2–v10 (v10 thêm system overlay do OS sở hữu, quyền `ui.overlay`). ABI v10 chưa có vibrator/audio sink/modem/telephony/GPU service nên haptic/audiofy/cellular chỉ là model + emitter/hook, visual-feedback vẽ qua bảng v6, backend GPU trả `QEAF_RENDER_UNSUPPORTED`; `qeaf_fonts.h` cho app tự render TTF còn `qeaf-run` vẫn dùng glyph 8×8 ASCII. Chi tiết từng thư viện, giới hạn và cách kiểm tra: [qeaf-libraries.md](qeaf-libraries.md).
 
 ## 4. Lifecycle và input
 
@@ -495,6 +495,14 @@ từ trước) thì cài lại từ ảnh để ghi `installer=preload` + `syste
 long-press và trang Thông tin ứng dụng, nguồn "Hệ thống"); xoá thư mục app thì
 lần boot sau được cài lại. Test: `tools/qeaf/test-preload.sh` (10 case). Chi
 tiết: `docs/novalinux.md` §4.1.
+
+Bản VQEAF Store 2026-12-19 (preload, sha256 `caa43904…`, thêm quyền
+`storage.read`) đọc địa chỉ dịch vụ từ `assets/store.conf` /
+`data/store.json`, kiểm tra `GET /health` (timeout 2,5 s), hiển thị địa chỉ +
+mã lỗi (`refused`, `timeout`, `bad-response`, `config`) + nút **Thử lại**.
+Dịch vụ Python vẫn chạy trên PC (`catalog_server.py --host 0.0.0.0`) và app
+trỏ tới IP LAN của PC; không có Python 3 trong ảnh Alpine. Chi tiết:
+`VQEAFEngine/examples/VQEAFStore/README.md`.
 
 ## 9. Công cụ build
 

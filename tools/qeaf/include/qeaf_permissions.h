@@ -2,11 +2,11 @@
  *
  * LinuxViolet grants a QEAPP only the permissions its manifest declares:
  * tools/qeaf's qeaf_host_permissions() turns the manifest array into a
- * bitmask and request_permission() answers from it. ABI v9 exposes six
+ * bitmask and request_permission() answers from it. ABI v10 exposes seven
  * capabilities:
  *
  *   ui.display  storage.read  storage.write.app  input.receive
- *   media.read  net.internet
+ *   media.read  net.internet  ui.overlay
  *
  * The catalog below also models the permission classes a richer OS surface
  * uses, matching the install-time / runtime (dangerous) / special split:
@@ -80,6 +80,8 @@ static const qeaf_perm_info_t qeaf_perm_catalog[] = {
       QEAF_PERM_GROUP_MEDIA, QEAF_PERM_CLASS_RUNTIME, 0, 0 },
     { "net.internet",      "Internet",           QEAF_PERM_NET_INTERNET,
       QEAF_PERM_GROUP_NETWORK, QEAF_PERM_CLASS_RUNTIME, 0, 0 },
+    { "ui.overlay",        "Lớp phủ hệ thống",  QEAF_PERM_UI_OVERLAY,
+      QEAF_PERM_GROUP_DISPLAY, QEAF_PERM_CLASS_INSTALL, 0, 0 },
 
     /* Modelled for a future OS surface; bit 0 means ABI v9 cannot grant it. */
     { "camera",            "Máy ảnh",            0u,

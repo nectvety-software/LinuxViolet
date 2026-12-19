@@ -1,0 +1,7 @@
+/* NovaBrowser phone content — ẩn scrollbar trang kiểu trình duyệt điện thoại.
+ * Nguồn: tools/display-bridge/phone/userContent.css
+ *        -> /opt/state/novabrowser-gecko/profile/chrome/userContent.css
+ */
+:root {
+    scrollbar-width: none !important;
+}

@@ -1,0 +1,16 @@
+[package]
+name = "firefox-ui"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "firefox_ui"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

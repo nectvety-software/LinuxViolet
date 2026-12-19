@@ -1,0 +1,28 @@
+[package]
+name = "drv-os"
+description = "NovaLinux user-space bridge for the violet Rust driver/firmware stack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "nova_drives"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "nova-drives"
+path = "src/main.rs"
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }
+drv-fw = { workspace = true, features = ["std"] }
+drv-cpufreq = { workspace = true }
+drv-power = { workspace = true }
+drv-storage = { workspace = true }
+drv-sensors = { workspace = true }
+drv-gnss = { workspace = true }
+drv-telephony = { workspace = true }
+drv-ir = { workspace = true }
+drv-hal = { workspace = true }

@@ -1,6 +1,8 @@
 #include "shell_vq.h"
 #include "screens.h"
 #include "nova-clipboard.h"
+#include "nova-kb-voice.h"
+#include "feedback_vq.h"
 
 #include <ctype.h>
 #include <fcntl.h>
@@ -41,7 +43,7 @@ unsigned vq_tint(const char *name){
     static const struct { const char *key; unsigned rgb; } M[] = {
         { "phone", 0x30D158 }, { "message", 0x0A84FF }, { "browser", 0x30B0C7 },
         { "chrome", 0xFF453A }, { "mail", 0x0A84FF }, { "music", 0xFF375F },
-        { "video", 0xFF453A }, { "youtube", 0xFF453A }, { "record", 0xFF453A }, { "camera", 0x8E8E93 },
+        { "video", 0xFF453A }, { "record", 0xFF453A }, { "camera", 0x8E8E93 },
         { "setting", 0x8E8E93 }, { "about", 0x8E8E93 }, { "photo", 0xFF9F0A },
         { "gallery", 0xFF9F0A }, { "weather", 0x0A84FF }, { "note", 0xFFD60A },
         { "radio", 0xFF9F0A }, { "map", 0x30D158 }, { "store", 0x0A84FF },
@@ -224,6 +226,7 @@ static time_t power_armed_until;
 
 void vq_app_tap(vqe_node_t *n, void *u)
 {
+    vq_feedback_cancel_all();
     shell_vibrate(10);
     /* Homo-OS-style launch card: start from the real icon rectangle, not
      * the finger point. VQE cell nodes include 8dp hit padding around the
@@ -1006,6 +1009,24 @@ void vq_action(vqe_node_t *n, void *u)
     case A_FACEID_RELOCK:
         vq_faceid_action_toggle_relock();
         break;
+    case A_FACEID_REMOVE:
+        vq_faceid_action_remove();
+        break;
+    case A_FACEID_REMOVE_PIN:
+        vq_faceid_action_remove_pin();
+        break;
+    case A_FACEID_SHIELD:
+        if(!vq_faceid_enrolled() || !vq_lock_pin_set()) {
+            shell_toast("Cần Face ID và mật mã trước");
+            break;
+        }
+        vq_shield_toggle();
+        shell_dirty = 1;
+        break;
+    case A_SHIELD_TIMEOUT:
+        vq_shield_timeout_cycle();
+        shell_dirty = 1;
+        break;
     case A_HOME_SETTINGS:
         vq_settings_sub = 10;
         shell_screen = S_SETTINGS;
@@ -1087,6 +1108,62 @@ void vq_action(vqe_node_t *n, void *u)
         break;
     case A_ACC_FONT:
         vq_font_cycle();
+        break;
+    case A_DISPLAY_CUSTOM:
+        vq_settings_sub = 17;
+        shell_screen = S_SETTINGS;
+        shell_dirty = 1;
+        break;
+    case A_DISPLAY_ZOOM: {        static const int ZP[] = { 100, 110, 120 };
+        static const char *ZN[] = { "Mặc định", "Chữ lớn", "Lớn" };
+        int cur = shell_display_scale_percent();
+        int lvl = 0, bd = 1000000;
+        for(int i = 0; i < 3; i++) {
+            int d = ZP[i] > cur ? ZP[i] - cur : cur - ZP[i];
+            if(d < bd) { bd = d; lvl = i; }
+        }
+        lvl = (lvl + 1) % 3;
+        shell_set_display_scale(ZP[lvl]);
+        shell_toast("Thu phóng: %s (%d%%)", ZN[lvl], ZP[lvl]);
+        shell_dirty = 1;
+        break;
+    }
+    case A_TRUE_TONE: {
+        int on = nv_true_tone_enabled();
+        if(!on && nv_ambient_lux() < 0) {
+            shell_toast("Không có cảm biến ánh sáng");
+            break;
+        }
+        nv_true_tone_set(!on);
+        shell_toast(on ? "Đã tắt True Tone" : "Đã bật True Tone");
+        shell_dirty = 1;
+        break;
+    }
+    case A_FONT_FAMILY: {
+        int n = nv_font_family_count();
+        int i = n > 0 ? (nv_font_family_index() + 1) % n : 0;
+        nv_font_family_set(i);
+        shell_toast("Phông chữ: %s", nv_font_family_label(i));
+        shell_dirty = 1;
+        break;
+    }
+    case A_FONT_WEIGHT: {
+        static const char *WN[] = { "Chuẩn", "Đậm vừa", "Đậm" };
+        int w = (nv_font_weight() + 1) % 3;
+        nv_font_weight_set(w);
+        shell_toast("Độ đậm: %s", WN[w]);
+        shell_dirty = 1;
+        break;
+    }
+    case A_FONT_ITALIC:
+        nv_font_italic_set(!nv_font_italic());
+        shell_dirty = 1;
+        break;
+    case A_FONT_RESET:
+        nv_font_reset();
+        shell_set_font_scale(100);
+        shell_toast("Đã đặt lại hiển thị");
+        shell_dirty = 1;
         break;
     case A_ACC_LONG: {
         int lp = nv_read_int("/opt/state/long_press_ms", 500);
@@ -1281,12 +1358,9 @@ static void signal_glyph(vqe_node_t *root, int cx, int cy, int u, int bars,
             sb_cell(u), bars > 0 ? col : dim);
 }
 
-static int status_bar_common(vqe_node_t *root, int dark_ink, const char *left)
+static int status_bar_ex(vqe_node_t *root, vqe_color_t ink, vqe_color_t dim,
+                         const char *left)
 {
-    const shell_pal_t *P = pal();
-    vqe_color_t ink = dark_ink ? P->ink : C(0xFFFFFF);
-    vqe_color_t dim = dark_ink ? P->ink2 : C(0xE6EFFB);
-
     int side = SW() < SH() ? SW() : SH();
     int u = side / 360;
     if(u < 1) u = 1;
@@ -1338,6 +1412,14 @@ static int status_bar_common(vqe_node_t *root, int dark_ink, const char *left)
     return h;
 }
 
+static int status_bar_common(vqe_node_t *root, int dark_ink, const char *left)
+{
+    const shell_pal_t *P = pal();
+    vqe_color_t ink = dark_ink ? P->ink : C(0xFFFFFF);
+    vqe_color_t dim = dark_ink ? P->ink2 : C(0xE6EFFB);
+    return status_bar_ex(root, ink, dim, left);
+}
+
 void vq_status_bar(vqe_node_t *root, int dark_ink)
 {
     status_bar_common(root, dark_ink, NULL);
@@ -1346,6 +1428,17 @@ void vq_status_bar(vqe_node_t *root, int dark_ink)
 void vq_status_bar_lock(vqe_node_t *root)
 {
     status_bar_common(root, 1, "NovaLinux");
+}
+
+/* Fixed dark ink for the forced-light keypad/Phone screens. */
+void vq_status_bar_light(vqe_node_t *root)
+{
+    status_bar_ex(root, C(0x171717), C(0x767676), NULL);
+}
+
+void vq_status_bar_lock_light(vqe_node_t *root)
+{
+    status_bar_ex(root, C(0x171717), C(0x767676), "NovaLinux");
 }
 
 void vq_toast(vqe_node_t *root)
@@ -1522,6 +1615,80 @@ int vq_clip_picker_tap(int x, int y)
  * launcher and the browser); only the painting is VQE nodes here. The
  * folder rename/PIN screens pass tap_fn = NULL and keep using the global
  * kb_hit() handler; the Wi-Fi sheet passes its tap handler instead. */
+static void vq_kb_tool_geo(const struct kb_geo *g, int *clip_x, int *mic_x,
+                           int *py, int *pw, int *ph)
+{
+    int kx0 = g->kbm;
+    int kw = 20 * g->half - g->gap;
+    if(kw > SW() - 2 * g->kbm) kw = SW() - 2 * g->kbm;
+    int gap = SDP(8);
+    int w = (kw - gap) / 2;
+    if(w < SDP(60)) w = SDP(60);
+    if(clip_x) *clip_x = kx0;
+    if(mic_x) *mic_x = kx0 + w + gap;
+    if(py) *py = g->tool_y + SDP(3);
+    if(pw) *pw = w;
+    if(ph) {
+        int h = g->tool_h - SDP(6);
+        if(h < SDP(20)) h = SDP(20);
+        *ph = h;
+    }
+}
+
+int vq_kb_tool_hit(const struct kb_geo *g, int x, int y)
+{
+    if(!g || g->tool_h <= 0) return -1;
+    int cx, mx, py, pw, ph;
+    vq_kb_tool_geo(g, &cx, &mx, &py, &pw, &ph);
+    if(y < py || y >= py + ph) return -1;
+    if(x >= cx && x < cx + pw) return 5;   /* clipboard */
+    if(x >= mx && x < mx + pw) return 6;   /* microphone / voice input */
+    return -1;
+}
+
+int vq_kb_voice_toggle(void)
+{
+    int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
+    if(vr < 0) {
+        shell_toast("Thiếu nova-kb-voice hoặc không mở được mic");
+    } else if(vr == 1) {
+        shell_toast("Đang nghe… chạm mic để dừng");
+    }
+    return vr;
+}
+
+/* Poll keyboard voice dictation; returns 1 when the shell should repaint. */
+int vq_kb_voice_poll(void)
+{
+    static int last_state = -1;
+    int changed = 0;
+    char msg[160];
+    int vs = kb_voice_ui_state(msg, sizeof(msg));
+    if(vs != last_state) {
+        last_state = vs;
+        changed = 1;
+        if(vs == KB_VOICE_LISTENING)
+            shell_toast("Đang nghe…");
+        else if(vs == KB_VOICE_TRANSCRIBING)
+            shell_toast("Đang nhận dạng…");
+    }
+    char text[512], err[160];
+    int vr = kb_voice_poll(text, sizeof(text), err, sizeof(err));
+    if(vr == 1) {
+        if(shell_screen == S_FOLDER && vq_folder_rename_active())
+            vq_folder_clip_apply(text);
+        else if(shell_screen == S_SETTINGS)
+            (void)vq_wifi_voice_apply(text);
+        else
+            shell_toast("Không có ô nhập giọng nói");
+        changed = 1;
+    } else if(vr < 0) {
+        shell_toast("%s", err[0] ? err : "Không nhận dạng được giọng nói.");
+        changed = 1;
+    }
+    return changed;
+}
+
 void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
                     int shift, void (*tap_fn)(vqe_node_t *, void *))
 {
@@ -1529,28 +1696,46 @@ void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
     vq_fill(root, 0, g->y, SW(), g->h,
             shell_theme_dark ? C(0x111318) : C(0xE9ECF0), 255, 0);
     if(g->tool_h > 0) {
-        int kx0 = g->kbm;
-        int kw = 20 * g->half - g->gap;
-        if(kw > SW() - 2 * g->kbm) kw = SW() - 2 * g->kbm;
-        int pill_w = SDP(150);
-        if(pill_w > kw) pill_w = kw;
-        int px = kx0 + (kw - pill_w) / 2;
-        int py = g->tool_y + SDP(3);
-        int ph = g->tool_h - SDP(6);
-        if(ph < SDP(20)) ph = SDP(20);
-        vq_fill(root, px, py, pill_w, ph,
+        int px, mx, py, pw, ph;
+        vq_kb_tool_geo(g, &px, &mx, &py, &pw, &ph);
+        /* Clipboard pill (tool 5). */
+        vq_fill(root, px, py, pw, ph,
                 shell_theme_dark ? C(0x23272F) : C(0xFFFFFF), 255, ph / 2);
         vq_icon(root, shell_icon_cp("clipboard"), px + SDP(10),
                 py + (ph - SDP(18)) / 2, SDP(18), P->ink);
         vqe_node_t *l = vq_lab(root, "Clipboard", SDP(12), P->ink,
                                VQE_TEXT_LEFT);
-        vq_text_in(l, px + SDP(34), py, pill_w - SDP(42), ph,
-                   VQE_TEXT_LEFT);
+        vq_text_in(l, px + SDP(34), py, pw - SDP(42), ph, VQE_TEXT_LEFT);
         if(tap_fn) {
             vqe_node_t *hit = vq_nd(root);
-            vq_box(hit, px, py, pill_w, ph);
+            vq_box(hit, px, py, pw, ph);
             hit->style.radius = ph / 2;
             vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 5));
+        }
+        /* Voice dictation pill (tool 6): icon + live state. */
+        char vmsg[160];
+        int vs = kb_voice_ui_state(vmsg, sizeof(vmsg));
+        int vactive = vs == KB_VOICE_LISTENING || vs == KB_VOICE_TRANSCRIBING;
+        vqe_color_t vbg = !vactive
+                              ? (shell_theme_dark ? C(0x23272F) : C(0xFFFFFF))
+                              : (vs == KB_VOICE_LISTENING ? P->danger
+                                                          : P->accent);
+        vqe_color_t vfg = vactive ? P->on_accent : P->ink;
+        vq_fill(root, mx, py, pw, ph, vbg, 255, ph / 2);
+        uint32_t mic_cp = vs == KB_VOICE_LISTENING ? shell_icon_cp("stop")
+                                                   : shell_icon_cp("mic");
+        vq_icon(root, mic_cp, mx + SDP(10), py + (ph - SDP(18)) / 2,
+                SDP(18), vfg);
+        const char *vl = !vactive ? "Giọng nói" :
+                         vs == KB_VOICE_LISTENING ? "Đang nghe…" :
+                                                    "Đang nhận dạng…";
+        vqe_node_t *vl_lab = vq_lab(root, vl, SDP(12), vfg, VQE_TEXT_LEFT);
+        vq_text_in(vl_lab, mx + SDP(34), py, pw - SDP(42), ph, VQE_TEXT_LEFT);
+        if(tap_fn) {
+            vqe_node_t *hit = vq_nd(root);
+            vq_box(hit, mx, py, pw, ph);
+            hit->style.radius = ph / 2;
+            vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 6));
         }
     }
     for(int r = 0; r < 4; r++) {
@@ -1567,38 +1752,41 @@ void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
                                   : (shell_theme_dark ? C(0x2B2F36)
                                                       : C(0xD8DCE2));
             vq_fill(root, x, y, w, h, bg, 255, SDP(8));
+            int isz = SDP(22);
             if(k->code == K_BACK) {
                 vq_icon(root, shell_icon_cp("backspace"),
-                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2, SDP(18),
-                        P->ink);
+                        x + (w - isz) / 2, y + (h - isz) / 2, isz, P->ink);
             } else if(k->code == K_SHIFT) {
                 vq_icon(root, shell_icon_cp("shift"),
-                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2, SDP(18),
+                        x + (w - isz) / 2, y + (h - isz) / 2, isz,
                         shift ? P->on_accent : P->ink);
             } else if(k->code == K_ENTER) {
                 vq_icon(root, shell_icon_cp("check"),
-                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2, SDP(18),
+                        x + (w - isz) / 2, y + (h - isz) / 2, isz,
                         P->on_accent);
             } else if(k->code == K_SPACE) {
-                vq_fill(root, x + w / 2 - SDP(24), y + h / 2 - SDP(2),
-                        SDP(48), SDP(4), P->ink3, 255, SDP(2));
+                vq_fill(root, x + w / 2 - SDP(30), y + h / 2 - SDP(3),
+                        SDP(60), SDP(6), P->ink3, 255, SDP(3));
             } else if(k->code == K_EMOJI && !strcmp(k->label, "gallery")) {
                 vq_icon(root, shell_icon_cp("gallery"),
-                        x + (w - SDP(18)) / 2, y + (h - SDP(18)) / 2, SDP(18),
-                        P->ink);
+                        x + (w - isz) / 2, y + (h - isz) / 2, isz, P->ink);
             } else if((k->code == K_CHAR || k->code == K_PAGE ||
                        k->code == K_LANG) && k->label[0] >= 32) {
                 char t[16];
                 snprintf(t, sizeof(t), "%s", k->label);
                 if(shift && k->code == K_CHAR && t[0] >= 'a' && t[0] <= 'z')
                     t[0] = (char)(t[0] - 32);
-                vqe_node_t *l = vq_lab(root, t, SDP(16), P->ink,
+                int has_sup = k->shift && k->shift[0];
+                int fs = has_sup ? 19 : (k->code == K_CHAR ? 21 : 18);
+                if(k->code == K_PAGE && strlen(t) >= 3) fs = 17;
+                vqe_node_t *l = vq_lab(root, t, SDP(fs), P->ink,
                                        VQE_TEXT_CENTER);
-                vq_text_in(l, x, y + SDP(3), w, h - SDP(6), VQE_TEXT_CENTER);
-                if(k->shift && k->shift[0]) {
-                    vqe_node_t *s = vq_lab(root, k->shift, SDP(9), P->ink3,
+                vq_text_in(l, x, y + (has_sup ? SDP(8) : SDP(2)), w,
+                           h - (has_sup ? SDP(12) : SDP(4)), VQE_TEXT_CENTER);
+                if(has_sup) {
+                    vqe_node_t *s = vq_lab(root, k->shift, SDP(12), P->ink3,
                                            VQE_TEXT_CENTER);
-                    vq_text_in(s, x, y + SDP(1), w, SDP(12),
+                    vq_text_in(s, x, y + SDP(1), w, SDP(16),
                                VQE_TEXT_CENTER);
                 }
             }

@@ -23,7 +23,7 @@ mỗi thành phần thành `.vqe` (`manifest.vqe.json`, `checksums.sha256`,
 | `novalinux-media-volume-0.1.0.vqe` | `org.novalinux.media-volume` | volume | `nova-media-volume.h/.c`: volume riêng cho Nhạc/Video — central Media level, marker active, software gain PCM S16 có ramp qua PCM `mediaplay` (mpg123 `VOLUME`, C/Rust player hook) |
 | `novalinux-ui-0.1.0.vqe` | `org.novalinux.ui` | gesture, volume, home-indicator | `nova-ui.h/.c`: DRM/KMS + evdev, theme, fill/rrect, text Roboto + Material Icons, volume HUD, xoay, prefill nền theme + `nv_splash_draw()` cho frame khởi động rẻ |
 | `novalinux-statusbar-0.1.0.vqe` | `org.novalinux.statusbar` | ui | `nova-status.h/.c`: clock/Wi-Fi/sóng/pin, `nv_batt_capacity()` (OCV bù IR), `nv_batt_glyph_cp()`, `nv_batt_color()`, `nv_sb_accent()`, `nv_status_bar()` |
-| `novalinux-keyboard-0.1.0.vqe` | `org.novalinux.keyboard` | ui, clipboard | `nova-kb.h/.c`: layout bàn phím, Telex tiếng Việt, thanh công cụ, panel lịch sử clipboard |
+| `novalinux-keyboard-0.1.0.vqe` | `org.novalinux.keyboard` | ui, clipboard | `nova-kb.h/.c`: layout bàn phím, Telex tiếng Việt, thanh công cụ (chữ lớn + icon font DEL/GO/SHIFT + trạng thái mic), panel lịch sử clipboard; `nova-kb-voice.h`: client nhập bằng giọng nói (helper `/usr/bin/nova-kb-voice`) |
 | `novalinux-scrolling-0.1.0.vqe` | `org.novalinux.scrolling` | — | `nova-scroll.h/.c`: touch slop/khóa trục, cộng dồn delta + clamp, hủy fling khi chạm, guard/nested scroll, reflow giữ anchor, fling hàm mũ + overscroll đàn hồi, VSync pacer 60/120 Hz, `work_allowed`, culling/tái sử dụng view |
 | `novalinux-flashlight-0.1.0.vqe` | `org.novalinux.flashlight` | — | `nova-flashlight.h/.c`: port `drv-power::flashlight` (PM6150L) qua LED class; 3-bit level, Torch/Flash loại trừ lẫn nhau, bật `led:switch_0|1`, derate nhiệt `pm6150l-tz` 1000/500/200 mA tại 60/80 °C, fault OPEN/SHORT/DROOP, fallback `white`; dùng chung shell/CC/khóa/`nova-hw torch` |
 | `novalinux-osui-0.1.0.vqe` | `org.novalinux.osui` | 11 gói trên | bundle chứa cả 11 gói thành viên (tiện resolve một lần) |
@@ -68,8 +68,8 @@ python3 -I /mnt/d/desktop-webapps/VQEAFEngine/sdk/tools/vqe.py resolve \
   bộ archive trên; vì status bar, bàn phím overlay và clipboard của app QEAF
   (`qeaf_host.c`) đều đi qua `qeaf-run`, **mọi `.qeapp` cài ngoài tự động
   nhận bản UI mới nhất của OS khi runtime được cập nhật**.
-- **Rust browser / music player / video player** (`tools/browser-rs`,
-  `tools/media-rs/crates/browser-ui/build.rs`): khi `NOVA_VQE_UI_ROOT` được
+- **Rust music player / video player** (`tools/media-rs`,
+  `tools/media-rs/crates/nova-ui-rs/build.rs`): khi `NOVA_VQE_UI_ROOT` được
   set, `vui.c` được biên dịch với `include/` của package và toàn bộ object
   trong 11 archive OS được gộp vào `libvui.a`; không còn copy UI-kit C vào từng
   binary Rust. Không có biến này (build host/standalone) thì fallback biên

@@ -1,0 +1,15 @@
+[package]
+name = "drv-usb"
+description = "USB peripheral stack: QUSB2 PHY and DWC3 device controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }

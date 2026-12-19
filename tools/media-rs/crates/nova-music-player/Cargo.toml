@@ -6,4 +6,4 @@ description = "NovaLinux native local-audio player UI (Rust) on the nova-media l
 
 [dependencies]
 nova-media = { path = "../nova-media" }
-browser-ui = { path = "../../../browser-rs/crates/browser-ui" }
+nova-ui-rs = { path = "../nova-ui-rs" }

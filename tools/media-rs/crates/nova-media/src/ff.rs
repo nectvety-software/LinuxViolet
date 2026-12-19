@@ -1,12 +1,12 @@
 //! Raw FFmpeg (libavformat/libavcodec/libswresample) access via dlopen.
 //!
 //! The OS ships no ffmpeg binary (the Alpine ffmpeg closure is ~50 MB,
-//! too large for the 64 MB boot image). The Chromium chroot already
-//! carries musl FFmpeg 9 loads (libavcodec/libavformat 63) for the web
-//! player's HTML5 media stack; this module dlopens the same libraries
-//! to play *local* files natively. Struct layouts come from bindgen
-//! over the vendored FFmpeg 9 headers (see build.rs), function
-//! pointers are resolved with dlsym and stored in `Ffmpeg`.
+//! too large for the 64 MB boot image). The persistent FFmpeg runtime
+//! closure lives in /opt/ffmpeg/lib (musl FFmpeg 9, libavcodec/
+//! libavformat 63); this module dlopens those libraries to play *local*
+//! files natively. Struct layouts come from bindgen over the vendored
+//! FFmpeg 9 headers (see build.rs), function pointers are resolved with
+//! dlsym and stored in `Ffmpeg`.
 
 #![allow(non_camel_case_types, dead_code)]
 
@@ -180,7 +180,7 @@ fn lib_dirs() -> Vec<String> {
             v.push(d);
         }
     }
-    v.push("/opt/chromeroot/usr/lib".into());
+    v.push("/opt/ffmpeg/lib".into());
     v.push("/usr/lib".into());
     v.push("/lib".into());
     v

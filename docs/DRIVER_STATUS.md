@@ -61,7 +61,7 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
   `OFFLINING` và không có card.
 - Route tai nghe WCD937x (`/usr/bin/audio-route`, chuỗi mixer của
   `mixer_paths_idp.xml`): `speaker-test -D hw:0,0` rc=0, PCM `state: RUNNING`;
-  Chromium cũng mở được PCM này.
+  các app media/trình duyệt cũng mở được PCM này.
 - Còn thiếu: ACDB calibration (`cal_block is NULL`) và route loa ngoài
   (DT IDP khai báo WSA, violet dùng TAS2563 trên MI2S). Xem `docs/audio.md` §3.
 - Chưa được phép tuyên bố loa/mic hoạt động.
@@ -165,3 +165,53 @@ Báo cáo đầy đủ: `HARDWARE_AUDIT.md`.
    fragment; nếu vendor defconfig đã bật thì ghi chú rõ.
 4. Sau khi đổi driver: build kernel, build rootfs/boot, test trên máy, lưu
    boot image tốt trước đó.
+
+## 4. Cầu nối userspace `tools/drives-rs` (2026-12-19)
+
+- Vendor toàn bộ 19 crate `no_std` từ `D:\os-system\REDMI-NOTE-7-PRO\drives`
+  vào `tools/drives-rs/crates/` (giữ nguyên nguồn + test), thêm crate `drv-os`
+  cầu nối user-space. Linux kernel 4.14 tiếp tục sở hữu thanh ghi/IRQ/DMA;
+  không có MMIO/SPMI ghi trực tiếp từ user-space.
+- **HAL 27 feature:** `nova-drives hal` (hoặc `qeaf_drives_api()` C ABI) đối
+  chiếu `drv-hal::violet_registry()` với `/dev`, `/sys`, `/proc` để báo
+  `READY`/`DEGRADED`/`FAILED`/`DEFERRED` kèm driver + evidence; chỉ đọc.
+- **Firmware:** parser ELF32/64, MDT split (`adsp.mdt` + `.b00..bNN`),
+  WCN3990 `bdwlan.bin`, manifest 11 firmware violet; lệnh `nova-drives fw
+  manifest|inspect|verify`; không nhúng blob.
+- **Protocol/model:** NMEA 0183 (`drv-gnss`), SMS PDU GSM7/UCS2/UDH
+  (`drv-telephony`), IR NEC/RC5/Samsung (`drv-ir`), QMI TLV (`drv-core`),
+  battery OCV+coulomb (`drv-power`), JEITA/thermal SMB5, rotation policy
+  (`drv-sensors`), cpufreq OPP/thermal (`drv-cpufreq`), đọc CID/CSD eMMC
+  (`drv-storage`) từ sysfs.
+- **Tích hợp:** `libnova_drives.a` + `include/nova_drives.h` cho C/C++/language
+  runtime, `qeaf_drives_api()` tương thích `tools/qeaf/include/qeaf_drives_api.h`,
+  CLI `nova-drives` (cài `/usr/bin/nova-drives` trong rootfs), `--json` và
+  `serve` NDJSON cho dịch vụ phân tán; tài liệu `docs/drives.md`.
+- **Kiểm thử:** 294 test workspace (280 upstream + 14 `drv-os`) pass;
+  `tools/drives-rs/test-host.sh` → `FFI_SMOKE_PASS`, `DRIVES_OS_HOST_OK`;
+  `bash build.sh` tạo binary aarch64 static musl 515.272 B + `libnova_drives.a` 25.613.692 B (rust-lld).
+
+- **Sửa lỗi firmware/storage (2026-12-19):** `drv-fw::Elf::program_header_metadata`
+  + `Mdt` xử lý split `.mdt` có `p_offset` ngoài file; verify thật
+  `adsp.mdt`/`modem.mdt` → `ok:true, segments:28`; `Cid::from_words` giải mã
+  MDT CID theo JEDEC/kernel (`10/2018` thay vì `5/1997`). Workspace test:
+  **296 pass** (`test-host.sh` → `DRIVES_OS_HOST_OK`).
+- **Flash + test thiết bị (2026-12-19 09:04 UTC+7):** boot 49.082.368 B sha
+  `0733aa43…` + recovery 24.584.192 B sha `3c20cef9…` flash qua recovery
+  `VERIFIED`, boot `violet-linux`; `/usr/bin/nova-drives` sha `6dbaf48a…`;
+  `fw verify adsp.mdt/modem.mdt` ok 28 segment; GNSS/SMS/IR/QMI/charger/
+  rotation/cpufreq/restart-reason/serve và Face ID selftest pass; HAL 27 feature
+  phản ánh đúng trạng thái kernel (wifi/sensors/gps/fingerprint/fm-radio thiếu
+  node, camera `no_camera_driver`, pin gauge kẹt 2%).
+
+- **Audit & cập nhật driver/firmware (2026-12-19 11:17 UTC+7):** HAL 27 feature
+  → 12 READY / 11 DEGRADED / 3 FAILED (sensors, gps, fm-radio) / 1 DEFERRED
+  (infrared). Sửa probe wifi (`dev/wlan` bound → DEGRADED, sau đó wlan0 READY)
+  và fingerprint (FPC1020 TEE driver bound → DEGRADED, chưa có TEE/HAL
+  userspace). `/init` symlink toàn bộ firmware `/modem/image` vào
+  `/lib/firmware` (chỉ file thiếu) và bật CDSP (`8300000.qcom,turing`: dmesg
+  `Brought out of reset`, `cdsp.mdt` 9 segment verify OK); boot check báo đủ
+  11 mục manifest, 5 mục vendor-only (`a612_zap/rgmu`, `a630_sqe`,
+  `ipa_fws`, `CAMERA_ICP`) báo missing. Build/flash: boot `fadad6cb…`,
+  recovery `40f1f97a…`, `nova-drives` 515.672 B sha `49987b94…`, flash
+  `VERIFIED`, boot `violet-linux`, wifi lên READY sau ~86 s.

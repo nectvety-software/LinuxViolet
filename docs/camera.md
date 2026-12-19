@@ -120,6 +120,23 @@ mode IMX586 khi stream qua CSID. Lần chạy đầu nên qua serial/khoá màn
 hình để theo dõi `dmesg`; lỗi camera có thể treo kernel và cần khởi
 động lại máy.
 
+## Real Face ID provider (`--faceid`)
+
+`nova-camera` có chế độ headless `--faceid` (wrapper `/usr/bin/nova-faceid`)
+được shell dùng khi driver camera sẵn sàng:
+
+```sh
+nova-faceid status                     # READY backend=uvc device=/dev/video0 | READY backend=internal | UNAVAILABLE
+nova-faceid enroll --out template.bin  # 3 khung, face detect + liveness -> NOVAFACE template
+nova-faceid verify --template template.bin [--alt alt.bin]
+nova-faceid selftest                   # FACEID_SELFTEST_PASS (không cần camera)
+```
+
+Backend UVC dùng `cam.c` (V4L2 MJPEG/YUYV); backend nội bộ dùng lệnh ghi ảnh
+trong `/opt/state/faceid_capture_cmd` (env `NOVA_FACEID_CAPTURE_CMD`) nhận
+`NOVA_FACEID_FRAME` khi camera trước đã có driver capture. Pipeline/template
+nằm ở `tools/faceid/`; chi tiết state/UI/giới hạn xem `docs/face-id.md`.
+
 ## Phần cứng và kernel
 
 - Kernel cần `CONFIG_MEDIA_USB_SUPPORT=y` và `CONFIG_USB_VIDEO_CLASS=y`

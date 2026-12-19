@@ -9,7 +9,7 @@ serial COM. Công cụ nào không có thì ghi UNKNOWN, không cài trong lúc 
 ```sh
 uname -a
 cat /proc/cmdline
-sha256sum /usr/bin/nova-files /usr/bin/nova-shell /usr/bin/nova-browser
+sha256sum /usr/bin/nova-files /usr/bin/nova-shell /usr/bin/nova-browser-c
 ```
 
 Lưu boot image SHA-256 đang chạy + `out/boot-novalinux.prev.img` trước mọi lần flash.

@@ -1,11 +1,10 @@
 # Thư viện media trên LinuxViolet
 
-Hai thư viện C dùng chung cho app native:
+Thư viện C dùng chung cho app native:
 
 | Header | Implementation | Backend |
 |---|---|---|
 | `tools/media/nova-music-player.h` | `nova-music-player.c` | mpg123 remote (MP3), aplay PCM (WAV) |
-| `tools/media/nova-video-player.h` | `nova-video-player.c` | Chromium trong `/opt/chromeroot` |
 
 App UI đang dùng:
 
@@ -17,10 +16,9 @@ App UI đang dùng:
   mini player, shuffle/repeat, elapsed time; backend `mpg123`/`aplay` như
   trước. Chưa đọc cover ID3 (dùng màu hash + bìa note).
 - **`/usr/bin/nova-video`** — Rust native (`tools/media-rs/crates/nova-video`,
-  `nova-media` + FFmpeg 9 dlopen trong `/opt/chromeroot`, wrapper musl-dynamic
+  `nova-media` + FFmpeg 9 dlopen trong `/opt/ffmpeg/lib`, wrapper musl-dynamic
   `/usr/bin/nova-video` → `/usr/bin/nova-video-bin`), dùng thư viện mô hình
   điều khiển `vqeafengine-plyr-0.1.0.vqe` (vendor `plyr.rs`); xem mục Video.
-  `tools/media/nova-video-player.c` (Chromium/HTML5) chỉ còn là backend legacy.
 - **`/usr/bin/nova-gallery`** — C (`tools/gallery/main.c`), giao diện Google
   Photos-style cho ảnh/screenshot (không phải media player).
 
@@ -53,7 +51,8 @@ Test host không cần card: `sh tools/media/test-music-player.sh` (fake
 
 - **Ứng dụng phát video cục bộ `/usr/bin/nova-video`** là binary Rust native
   (`tools/media-rs/crates/nova-video`, `nova-media`), wrapper shell
-  `/usr/bin/nova-video` đặt `LD_LIBRARY_PATH=/opt/chromeroot/usr/lib` rồi exec
+  `/usr/bin/nova-video` đặt `LD_LIBRARY_PATH=/opt/ffmpeg/lib` (và
+  `NOVA_FFMPEG_LIBDIR`) rồi exec
   `/usr/bin/nova-video-bin` (musl-dynamic), dlopen FFmpeg 9:
   `libavformat.so.63`, `libavcodec.so.63`, `libavutil.so.61`,
   `libswresample.so.7` (không có `libswscale`; chuyển màu tự làm trong
@@ -81,7 +80,7 @@ Test host không cần card: `sh tools/media/test-music-player.sh` (fake
     không zero-fill; frame lớn chia hàng động (chunk 8 hàng) cho 4 worker
     (`available_parallelism().saturating_sub(2)`).
   - Fallback float bilinear cho packed RGB/YUYV/UYVY/10-bit/rotation
-    90/180/270. `vui_blit` (`tools/browser-rs/native/vui.c`) có fast path
+    90/180/270. `vui_blit` (`tools/media-rs/native/vui.c`) có fast path
     copy thẳng framebuffer khi `sw==w && sh==h` (RGB888→XRGB8888/RGB565).
 - **Thư viện `vqeafengine-plyr-0.1.0.vqe`**:
   - Gói VQE `org.vqeafengine.plyr` (sha256
@@ -135,15 +134,14 @@ sh tools/media/test-video-player.sh     # backend HTML5 legacy
 Benchmark chuyển màu/giải mã trên thiết bị (build musl qua zig cc):
 `cargo build --release --target aarch64-unknown-linux-musl -p nova-media
 --example convert_bench` và `--example pipeline_bench`, rồi chạy
-`LD_LIBRARY_PATH=/opt/chromeroot/usr/lib /tmp/pipeline_bench <video>`.
+`LD_LIBRARY_PATH=/opt/ffmpeg/lib /tmp/pipeline_bench <video>`.
 
 ## Giới hạn
 
 - MP3/WAV only; FLAC/OGG/M4A chưa có backend.
 - MP3 volume không đổi được giữa track.
 - WAV pause dùng SIGSTOP nên có thể underrun nhỏ khi resume.
-- Video cục bộ là binary Rust native (không dùng Chromium/CDP); backend HTML5
-  cũ trong `tools/media/nova-video-player.c` vẫn giữ cho tương thích API.
+- Video cục bộ là binary Rust native; FFmpeg 9 dlopen từ `/opt/ffmpeg/lib`.
   Fast path YUV hiện tối ưu rotation 0; video quay dọc có rotation 90/270 dùng
   fallback float chậm hơn. Chưa có hardware decode/VAAPI; software decode 1080p
   phụ thuộc CPU (720p đã đạt 30 fps mượt).

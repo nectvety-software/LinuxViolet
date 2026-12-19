@@ -752,6 +752,7 @@ static int g_last_tx, g_last_ty; /* last canvas point delivered while held */
 static int g_sys_touch;      /* touch started in a NovaGesture zone */
 static int g_sys_zone;       /* zone captured at touch-down */
 static int g_ime_touch;      /* swallowed because the shared keyboard took it */
+static int g_overlay_touch;  /* swallowed by the OS overlay pill (v10) */
 static int g_nav_fired;      /* live Recent Apps already triggered on hold */
 
 typedef void (*input_cb_fn)(void *handle, const qeaf_input_event_t *event);
@@ -992,6 +993,7 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                     g_sys_touch = 0;
                     g_sys_zone = NG_ZONE_NONE;
                     g_ime_touch = 0;
+                    g_overlay_touch = 0;
                     g_nav_fired = 0;
                     g_sent_down = 0;
                     g_tx0 = g_tx;
@@ -999,6 +1001,11 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                     /* The shared OS keyboard overlay owns touches inside it. */
                     if (qeaf_host_ime_touch(g_tx, g_ty)) {
                         g_ime_touch = 1;
+                        ctx->dirty = 1;
+                    } else if (qeaf_host_overlay_touch(to_canvas_x(g_tx),
+                                                      to_canvas_y(g_ty), 1)) {
+                        /* The OS overlay pill is above the app canvas. */
+                        g_overlay_touch = 1;
                         ctx->dirty = 1;
                     } else {
                         /* NovaGesture owns system zones: top -> Control
@@ -1019,6 +1026,9 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                 } else if (g_sys_touch) {
                     if (!g_nav_fired)
                         ng_move(g_tx, g_ty, now);
+                } else if (g_overlay_touch) {
+                    qeaf_host_overlay_touch(to_canvas_x(g_tx),
+                                            to_canvas_y(g_ty), 2);
                 } else if (g_sent_down) {
                     /* A finger that moves while held is a pointer move, not
                      * a new press: joysticks and drags need this. */
@@ -1030,7 +1040,11 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                     }
                 }
             } else if (g_touch_seen) {
-                if (g_sys_touch) {
+                if (g_overlay_touch) {
+                    qeaf_host_overlay_touch(to_canvas_x(g_tx),
+                                            to_canvas_y(g_ty), 0);
+                    ctx->dirty = 1;
+                } else if (g_sys_touch) {
                     if (!g_nav_fired) {
                         int act = ng_end(g_tx, g_ty, now);
                         if (act == NG_NOTIF) {
@@ -1070,6 +1084,7 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                 g_sys_touch = 0;
                 g_sys_zone = NG_ZONE_NONE;
                 g_ime_touch = 0;
+                g_overlay_touch = 0;
                 g_nav_fired = 0;
                 g_sent_down = 0;
             }
@@ -1171,7 +1186,9 @@ static int run_app(const char *dir)
     /* Headless host preview has no system keyboard: qeaf_ime_request fails. */
     qeaf_host_ime_set_ui(!headless);
 
-    const void *api = mod.abi_version >= 9
+    const void *api = mod.abi_version >= 10
+                          ? (const void *)qeaf_host_api_v10()
+                          : mod.abi_version >= 9
                           ? (const void *)qeaf_host_api_v9()
                           : mod.abi_version >= 8
                                 ? (const void *)qeaf_host_api_v8()
@@ -1204,6 +1221,11 @@ static int run_app(const char *dir)
             for (int i = 0; i < count; i++) {
                 (void)on_tick(handle, base + (uint64_t)(i + 1) * (uint64_t)tick_ms,
                               (uint32_t)tick_ms);
+                /* Let real host-brokered socket I/O make progress while the
+                 * synthetic clock advances; otherwise a 2.5 s network timeout
+                 * can elapse in a few milliseconds of wall time before a
+                 * local test server has answered. Does not affect snapshots. */
+                if ((i & 63) == 63) usleep(1000);
             }
         }
         fprintf(stderr, "qeaf-run: test ticks=%d dt=%d\n", count, tick_ms);
@@ -1331,6 +1353,8 @@ static int run_app(const char *dir)
             localtime_r(&wall, &tm);
             if (nv_volume_tick())
                 ctx.dirty = 1;
+            if (qeaf_host_ime_tick())
+                ctx.dirty = 1;
             int dirty = ctx.dirty || qeaf_host_take_dirty();
             if (dirty || tm.tm_min != last_min) {
                 ctx.dirty = 0;
@@ -1344,6 +1368,7 @@ static int run_app(const char *dir)
 
     if (stop != NULL) stop(handle);
     destroy(handle);
+    qeaf_host_overlay_reset();
     qeaf_host_ime_set_ui(0);
     qen_unload(&mod);
     if (!headless) {

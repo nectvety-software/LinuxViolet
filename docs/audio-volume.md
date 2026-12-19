@@ -61,7 +61,7 @@ helper changes them. All updates are clamped to `0..100` and serialized with
   slider itself is the indicator); opening Control Center sets the key
   override to the selected stream, leaving clears it.
 - **Apps**: `nv_volume_set_stream_ex(stream, level, flags)` /
-  `nv_volume_set_active(stream, 1|0)` (also bridged through `browser-ui` as
+  `nv_volume_set_active(stream, 1|0)` (also bridged through `nova-ui-rs` as
   `volume_set_stream`/`volume_set_active`) update the same state and markers.
   Music/Video/Browser publish Media activity; QEAF runner holds Media while a
   game/app is foreground.
@@ -69,7 +69,7 @@ helper changes them. All updates are clamped to `0..100` and serialized with
 ## Mixer / outputs
 
 Each stream has its own mixer path over the shared `dmixa` dmix slave
-(`/etc/asound.conf`): Media/Chromium -> `SoftMaster` on the default PCM;
+(`/etc/asound.conf`): Media/ứng dụng dùng PCM mặc định -> `SoftMaster`;
 native Music/Video -> PCM `mediaplay` (plug -> dmixa, bypassing SoftMaster)
 with live software gain from `org.novalinux.media-volume`; Ring/Notification
 -> `RingMaster` on PCM `ring`; Alarm -> `AlarmMaster` on PCM `alarm`. The

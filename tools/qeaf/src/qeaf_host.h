@@ -4,7 +4,8 @@
  * scaled 1.5x onto the phone's 1080x2340 XRGB8888 framebuffer at present time.
  * v2-v6 modules receive the frozen v6 table; v7 modules receive the v7 table
  * with storage and now_ms; v8 adds shared clipboard/IME/font scale; v9 adds
- * host-brokered TCP/UDP sockets gated on net.internet.
+ * host-brokered TCP/UDP sockets gated on net.internet; v10 adds the OS-owned
+ * system overlay gated on ui.overlay.
  */
 #ifndef QEAF_HOST_H
 #define QEAF_HOST_H
@@ -38,6 +39,13 @@ const qeaf_app_api_v6 *qeaf_host_api_v6(void);
 const qeaf_app_api_v7 *qeaf_host_api_v7(void);
 const qeaf_app_api_v8 *qeaf_host_api_v8(void);
 const qeaf_app_api_v9 *qeaf_host_api_v9(void);
+const qeaf_app_api_v10 *qeaf_host_api_v10(void);
+
+/* System overlay (ABI v10). The host owns the pill queue and pixels; the
+ * runtime routes touches through qeaf_host_overlay_touch() first and calls
+ * qeaf_host_overlay_reset() when the app stops/dies so nothing outlives it. */
+int  qeaf_host_overlay_touch(int x, int y, int phase); /* 1 down, 2 move, 0 up */
+void qeaf_host_overlay_reset(void);
 
 /* Clears the canvas to the module's starting background. */
 void qeaf_host_clear(void);
@@ -60,5 +68,6 @@ int qeaf_host_snapshot(const char *path);
 void qeaf_host_ime_set_ui(int enabled);
 int  qeaf_host_ime_active(void);
 int  qeaf_host_ime_touch(int x, int y);
+int  qeaf_host_ime_tick(void);
 
 #endif

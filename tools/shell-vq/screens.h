@@ -21,7 +21,11 @@ enum {
     A_WEATHER_REFRESH, A_CALENDAR_OPEN, A_FOLDER_WIDGET, A_WALLPAPER_EDIT,
     A_FACEID_OPEN, A_FACEID_ENROLL, A_FACEID_UNLOCK, A_FACEID_AUTOFILL,
     A_FACEID_ALT, A_FACEID_CHANGE_PIN, A_FACEID_APPS, A_FACEID_ACCESS,
-    A_FACEID_APP_GATE, A_FACEID_RELOCK,
+    A_FACEID_APP_GATE, A_FACEID_RELOCK, A_FACEID_REMOVE, A_FACEID_REMOVE_PIN,
+    A_FACEID_SHIELD, A_SHIELD_TIMEOUT,
+    /* Display customization (Settings > Hiển thị > Tùy chỉnh). */
+    A_DISPLAY_CUSTOM, A_DISPLAY_ZOOM, A_TRUE_TONE, A_FONT_FAMILY,
+    A_FONT_WEIGHT, A_FONT_ITALIC, A_FONT_RESET,
     A_FOLDERW_BASE,
     /* Strided bases: the range checks in vq_action() dispatch by range, so
      * each group needs as many slots as it has rows (dev options, BT
@@ -85,6 +89,7 @@ void vq_cc_debug_geom(int *x, int *y, int *w, int *h, int *cw, int *ch,
 
 int  vq_hw(int v);
 int  vq_hh(int v);
+int  vq_conn_notif_poll(void);
 int  vq_home_pages(void);
 int  vq_bt_up(void);
 unsigned vq_tint(const char *name);
@@ -149,6 +154,8 @@ vqe_node_t *vq_sub_screen(vqe_node_t *root, const char *title);
 /* Face ID & Passcode (screens_faceid.c) */
 int  vq_faceid_enrolled(void);
 int  vq_faceid_alt_set(void);
+int  vq_faceid_real_enrolled(void);
+int  vq_faceid_lock_tap(int x, int y);
 int  vq_faceid_lock_active(void);
 int  vq_faceid_gate_active(void);
 int  vq_faceid_pin_active(void);
@@ -171,20 +178,59 @@ void vq_faceid_action_toggle_app_gate(void);
 void vq_faceid_action_toggle_relock(void);
 void vq_faceid_action_alt(void);
 void vq_faceid_action_change_pin(void);
+void vq_faceid_action_remove(void);
+void vq_faceid_action_remove_pin(void);
 void vq_faceid_action_apps(void);
 void vq_faceid_action_access(void);
 void vq_faceid_app_action(int app_index);
 vqe_node_t *vq_build_faceid_settings(vqe_node_t *root);
 void vq_faceid_host_preview(const char *what);
 int  vq_faceid_host_test(void);
+
+/* Security shield: idle privacy overlay that re-checks Face ID/PIN before
+ * revealing the unchanged screen underneath. */
+int  vq_shield_enabled(void);
+int  vq_shield_timeout_s(void);
+int  vq_shield_armed(void);
+int  vq_shield_active(void);
+void vq_shield_raise(void);
+void vq_shield_drop(void);
+int  vq_shield_should_raise(int64_t idle_ms);
+int  vq_shield_tap(int x, int y);
+void vq_shield_toggle(void);
+void vq_shield_timeout_cycle(void);
+void vq_build_shield(vqe_node_t *root);
 #ifdef NOVA_SHELL_HOST
 void vq_wifi_host_setup(int sub);
+void vq_oobe_host_pin(int stage);
 #endif
 
 void vq_status_bar(vqe_node_t *root, int dark_ink);
 void vq_status_bar_lock(vqe_node_t *root);
+void vq_status_bar_light(vqe_node_t *root);
+void vq_status_bar_lock_light(vqe_node_t *root);
+
+/* Shared light Material keypad / Phone app UI (keypad_ui.c, screens_phone.c) */
+void vq_light_bg(vqe_node_t *root);
+void vq_light_handle(vqe_node_t *root, int y);
+void vq_light_sheet(vqe_node_t *root, int top);
+void vq_key_digit(vqe_node_t *root, int x, int y, int w, int h,
+                  const char *digit, const char *letters, int voicemail);
+void vq_key_icon(vqe_node_t *root, int x, int y, int w, int h,
+                 uint32_t icon_cp, int green);
+void vq_key_dialpad(vqe_node_t *root, int x, int y, int w, int h);
+void vq_keypad_geo(int *x0, int *y0, int *bw, int *bh, int *gx, int *gy);
+void vq_keypad_feedback(int x, int y);
+void vq_phone_open(void);
+vqe_node_t *vq_build_phone(vqe_node_t *root);
+void vq_phone_tap(int x, int y);
+#ifdef NOVA_SHELL_HOST
+void vq_phone_host_number(const char *num);
+int  vq_phone_host_test(void);
+#endif
 void vq_toast(vqe_node_t *root);
 void vq_action(vqe_node_t *n, void *u);
+int  vq_shell_view_id(void);
 void vq_app_tap(vqe_node_t *n, void *u);
 void vq_close_recent(vqe_node_t *n, void *u);
 void vq_close_job(vqe_node_t *n, void *u);
@@ -195,6 +241,10 @@ void vq_close_job(vqe_node_t *n, void *u);
  * comes from kb_rows(). tap_fn, when given, gets (row << 4) | idx per key. */
 void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
                     int shift, void (*tap_fn)(vqe_node_t *, void *));
+int  vq_kb_tool_hit(const struct kb_geo *g, int x, int y);
+int  vq_kb_voice_toggle(void);
+int  vq_kb_voice_poll(void);
+int  vq_wifi_voice_apply(const char *text);
 
 /* Clipboard history picker shown over the keyboard; apply() receives the
  * chosen entry as insertable text (TEXT/URI payload or first file path). */

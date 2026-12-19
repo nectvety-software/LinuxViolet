@@ -16,6 +16,7 @@
 #include "nova-ui.h"
 #include "nova-status.h"
 #include "cam.h"
+#include "faceid.h"
 
 #define MAX_CAMS 8
 #define SAVE_DIR "/opt/state/DCIM"
@@ -517,6 +518,8 @@ int main(int argc, char **argv)
 		scan_report();
 		return 0;
 	}
+	if (argc > 1 && !strcmp(argv[1], "--faceid"))
+		return faceid_cli_main(argc - 1, argv + 1);
 	if (nv_ui_init() < 0)
 		return 1;
 	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;

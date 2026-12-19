@@ -189,7 +189,7 @@ Enter → trả `OK <chuỗi>\n`; huỷ/Back → `CANCEL\n`. Launcher dùng tr�
 | `PHOTO` | Xem ảnh toàn màn hình: decode kích thước gốc, fit vào vùng nội dung (viền đen), tên tệp trên app bar | Vuốt ngang chuyển ảnh trước/sau; **chụm hai ngón để phóng to (1×–6×, thu nhỏ về 1×)**, khi zoom app bar hiện hệ số; icon back ở titlebar hoặc cử chỉ Back quay lại `GALLERY` |
 | `PROMPT` | Action sheet dùng chung: gói QEAF (tên tệp, loại gói, **Install / Run / Cancel**), menu app (**App info / Dock / Uninstall / Shortcuts / Cancel**) với submenu **Shortcuts** (**Open app / Clear recent / Back**) và xác nhận gỡ cài đặt | Install chạy `qeaf-install` ở nền rồi quét lại app; Run chuyển màn hình cho `qeaf-run` (hoặc chạy trực tiếp `.vqea-run`); Dock ghim/bỏ ghim app khỏi dock; Clear recent xoá app khỏi danh sách recent; Uninstall xoá `/opt/apps/<id>` sau khi xác nhận |
 | `APPINFO` | Thông tin app: icon, tên, App ID, Execute, Icon key, đường dẫn cài đặt | Mũi tên Back trên title bar |
-| `BROWSER` | Trình duyệt tích hợp (fallback): thanh địa chỉ (sửa bằng bàn phím ảo), trang `about:nova` (trạng thái Wi-Fi/USB), nội dung render HTML thành text kèm màu CSS cơ bản; nút Go/Home. Shortcut **Browser** ưu tiên chạy app `nova-browser` (`tools/browser/`) khi có trong rootfs | Chạm thanh địa chỉ để gõ URL, Go để tải (`wget`), vuốt dọc để cuộn trang, Back về Home |
+| `BROWSER` | Trình duyệt tích hợp (fallback): thanh địa chỉ (sửa bằng bàn phím ảo), trang `about:nova` (trạng thái Wi-Fi/USB), nội dung render HTML thành text kèm màu CSS cơ bản; nút Go/Home. Shortcut **Browser** chạy app `nova-browser-c` (`tools/browser/`, không Chromium) khi có trong rootfs | Chạm thanh địa chỉ để gõ URL, Go để tải (`wget`), vuốt dọc để cuộn trang, Back về Home |
 | `BUSY` | App bar tiêu đề tác vụ, spinner, log nền (tải index / cài app) | Không nhận cử chỉ (trừ Back) |
 | `CONFIRM` | Modal Reboot / Power off / Cancel trên nền Home | Chạm lựa chọn |
 | `RESULT` | Kết quả DONE/FAILED + thông điệp (cắt theo bề rộng) + nút OK | Chạm OK để về Home và quét lại app |
@@ -475,7 +475,7 @@ Kênh điều khiển từ PC qua chính cáp USB (SSH trên RNDIS), dùng bởi
 - Launcher đọc lệnh từ `/opt/state/debug/cmd` (mỗi lần một dòng) và ghi khung
   hình đang hiển thị ra `/opt/state/debug/frame.ppm` khi thấy
   `/opt/state/debug/want_frame`.
-- `nova-browser` cũng đọc cùng kênh này khi đang mở: `tap`, `url <url>`,
+- `nova-browser-c` cũng đọc cùng kênh này khi đang mở: `tap`, `url <url>`,
   `swipe up|down|left|right|back`, `reload`, `key 116`; khung hình ghi ra
   `frame.ppm` kèm trạng thái view/list_off/scroll trong `state.txt`.
 - Lệnh: `tap X Y`, `swipe up|down|left|right|home|recents|back|notif`,
@@ -564,14 +564,14 @@ Lưu ý:
 - Log `drm: conn=... crtc=... mode=1080x2340...` + `flip: ok` là dấu hiệu
   display hoạt động.
 
-## 8. Ứng dụng trình duyệt (nova-browser)
+## 8. Ứng dụng trình duyệt dự phòng (nova-browser-c)
 
 `tools/browser/` port engine WML/HTML của Qeafbrowser v1.7 (`wml.c`, giữ
 nguyên logic parse/wrap) lên nền Linux native: front-end dùng nova-ui
 (1080×2340, cảm ứng), tải trang bằng busybox `wget` (HTTP/HTTPS theo CA store
 của hệ), lịch sử trang giữ trong RAM. App được build cùng rootfs và cài tại
-`/usr/bin/nova-browser`; shortcut Browser của launcher chạy app này, trình
-duyệt tích hợp chỉ còn là fallback.
+`/usr/bin/nova-browser-c`; shortcut Browser của shell chạy app này. Trình
+duyệt mặc định của OS là NovaBrowser (Gecko) trong `/opt/apps/novabrowser`.
 
 - **Lưới bố cục**: cùng hệ với app Files (mục 1). Mọi band của trang chủ
   suy ra từ band phía trên trong `home_geo()`, không có offset chỉnh tay:
@@ -683,8 +683,8 @@ trợ vì cần CamX HAL Android. Chi tiết V4L2, AVI, giới hạn và test:
 - Màu dùng chung token `nova-ui.h` (mục 0): `NV_BG/PANEL/PANEL2/PANEL3/
   BORDER/DIVIDER/TEXT/DIM/FAINT/ACCENT/ACCENT2/ACCENT_SOFT/ON_ACCENT/
   DANGER/WARN/DONE/BLUE`, đổi theo theme lúc chạy.
-- Icon ứng dụng (22 icon: 21 app phone/messages/camera/…/assistant + tile `iot`
-  cho nova-iot + tile `ai` cho Nova AI) là **ảnh bóng
+- Icon ứng dụng (23 tile: phone/messages/camera/…/assistant, `iot` cho
+  nova-iot, `ai` cho Nova AI và `wallpaper` cho ứng dụng Hình nền) là **ảnh bóng
   glossy 128×128 full-colour** vẽ trong **VPEPixel**
   (`D:/desktop-webapps/VPEPixel/tools/make_nova_app_icons.py`): nền trong
   suốt, gradient azure/cyan/mint + điểm nhấn ấm, specular trên-trái, bóng
@@ -754,10 +754,13 @@ Các bước (`enum OB_*`, 11 màn + màn kết):
 | Privacy | 4 toggle: diagnostic data, location, ads/personalization, device linking | `/opt/state/{diag,location,persona,devlink}` |
 | Done | "Start using NovaLinux" | `/opt/state/oobe_done` |
 
-Khi đã đặt PIN, màn khoá (`draw_lock()`) vẽ `draw_pinpad()` (dùng chung với
-OOBE, hit-test qua `pinpad_hit()`); nhập đủ 4 số thì so SHA-256, sai hiện
-"Wrong PIN - try again" 2 s và giữ màn khoá. Chưa đặt PIN thì giữ hành vi cũ
-(tap để mở). Bedtime mode vẫn tap-to-wake như trước.
+Khi đã đặt PIN, màn khoá dùng **trang sáng Material** (đồng hồ/ngày ở trên,
+tiêu đề “Nhập mật mã”, 4 chấm PIN, bàn phím pill trắng bo tròn) dùng chung
+`vq_pinpad_draw()` / `vq_pinpad_hit()` với OOBE, màn tạo/đổi/xác nhận mật mã
+Face ID và app gate (fallback PIN). Nhập đủ 4 số thì so SHA-256, sai hiện
+“Sai mật mã - thử lại” 2 s và giữ màn khoá; backspace ở pill góc dưới phải,
+ô dưới trái để trống. Chưa đặt PIN thì giữ hành vi cũ (tap để mở). Bedtime
+mode vẫn tap-to-wake như trước.
 
 ## 13. Bàn phím ảo: gõ tiếng Việt (Telex)
 
@@ -871,8 +874,8 @@ thoát với mã 0 (mục Settings → **Nova launcher**).
   (`make_nova_icons.py`) vẫn là mask Fluent một màu, nét 2 px, bo góc hình
   học; `nova_icons.h` sinh bằng `python tools/launcher/gen_icons.py`, shell
   truyền tint (`P->ink`, `P->ink2`, ...) nên dùng được trên nền tối/sáng.
-  Icon ứng dụng 128×128 (`make_nova_app_icons.py`, 22 tile gồm cả `iot` của
-  nova-iot và `ai` của Nova AI) là ảnh glossy full-colour
+  Icon ứng dụng 128×128 (`make_nova_app_icons.py`, 23 tile gồm cả `iot`,
+  `ai` và `wallpaper`) là ảnh glossy full-colour
   nền trong suốt, sinh header bằng `python tools/launcher/gen_color_icons.py`
   → `icons/nova_app_icons.h`; launcher blit thẳng (`app_color_blit`).
 - **Kênh debug** (chỉ bản không `NOVA_SHELL_HOST`): ghi `/opt/state/debug/cmd`
@@ -1046,9 +1049,10 @@ Assistant, Wi-Fi, Recent`
   thẳng `SCR_FILES / SCR_GALLERY / SCR_MUSIC / SCR_ASSIST / SCR_WIFI /
   SCR_RECENTS / SCR_QUICK` (chỉ khi `/opt/state/oobe_done` đã có).
 - Camera/Browser chạy binary riêng (`/usr/bin/nova-camera`,
-  `/usr/bin/nova-browser`) rồi quay lại shell như app thường.
-- Settings mở màn cài đặt của shell; Recent mở recents; Phone/Messages
-  báo toast "không khả dụng" (chưa có telephony/IM).
+  `/usr/bin/nova-browser-c`) rồi quay lại shell như app thường.
+- Settings mở màn cài đặt của shell; Recent mở recents; Messages báo toast
+  "không khả dụng" (chưa có IM); Phone mở ứng dụng Điện thoại VQE
+  (`S_PHONE`/`screens_phone.c`, bàn phím theo mẫu Material light).
 - Để quay lại UI mới sau khi bàn giao, launcher có thêm dòng **Nova shell**
   trong Settings: `nv_ui_release()` + `execl("/usr/bin/nova-shell")`.
 - Control Center: tile **Wi-Fi** mở màn Wi-Fi thật (thay toast), thêm tile
@@ -1278,22 +1282,21 @@ Assistant, Wi-Fi, Recent`
 
 - Tách hai đường phát media rõ ràng: **tệp lưu trên máy** dùng thư
   viện Rust native của OS (`tools/media-rs`, crate `nova-media`), còn
-  **media trên web** trong trình duyệt dùng JS/HTML5 của Chromium như
-  trước (trang web tự chứa `<video>`/WebAudio, trình duyệt không đi
-  qua thư viện này).
+  **media trên web** trong trình duyệt (NovaBrowser/Gecko) dùng JS/HTML5 của
+  trình duyệt như trước (trang web tự chứa `<video>`/WebAudio, trình duyệt
+  không đi qua thư viện này).
 - Nhạc (`nova-music-player`, Rust, tĩnh gnu): backend mpg123 remote
   (-R) cho MP3 và aplay PCM cho WAV, cùng ngữ nghĩa với thư viện C cũ
   (playlist theo thư mục, seek, repeat, position/duration thật từ
   mpg123). UI thẻ modal giữ nguyên mẫu tham khảo: nền ảnh bìa ID3 APIC
-  (giải mã stb qua browser-ui, kể cả PNG) hoặc đen trơn + glyph nốt
+  (giải mã stb qua nova-ui-rs, kể cả PNG) hoặc đen trơn + glyph nốt
   nhạc, tiêu đề • nghệ sĩ • album, sóng tiến trình, shuffle/prev/
   play/next/yêu thích. Danh sách yêu thích vẫn ở
   `/opt/state/music_favorites`.
 - Video (`nova-video`, Rust, musl-dynamic): rootfs không đủ chỗ cho
   ffmpeg Alpine (closure ~50MB so với boot 64MB còn trống ~19MB) nên
   binary liên kết động musl và dlopen libavformat/libavcodec 63 +
-  libswresample của FFmpeg 9 từ chromeroot
-  (`/opt/chromeroot/usr/lib`, nằm trên userdata) qua
+  libswresample của FFmpeg 9 từ `/opt/ffmpeg/lib` qua
   `/usr/bin/nova-video` (script wrapper đặt LD_LIBRARY_PATH rồi exec
   `/usr/bin/nova-video-bin`). Layout struct FFmpeg lấy từ header 9.0
   đóng gói trong repo (`third_party/ffmpeg`) qua bindgen, khớp soname
@@ -1347,7 +1350,7 @@ Assistant, Wi-Fi, Recent`
 - **Không đóng app khi mở Control Center.** Cử chỉ vuốt xuống từ đỉnh
   (`NV_GESTURE_NOTIF`) ở mọi app giờ:
   1. app gọi `nv_save_backdrop()` (`tools/ui-kit/nova-ui.c`; FFI
-     `browser_ui::save_backdrop`) ghi khung hình logic đang hiển thị
+     `nova_ui::save_backdrop`) ghi khung hình logic đang hiển thị
      (kích thước + pixel ARGB) vào `/run/nova_cc_backdrop`;
   2. ghi `/opt/state/after_app` = `control`, `sync()`, `nv_ui_release()`
      rồi `raise(SIGSTOP)` — tiến trình, state và media session vẫn sống;
@@ -1478,11 +1481,8 @@ Assistant, Wi-Fi, Recent`
   toolbar bàn phím VQE (`vq_kb_draw_geo`) vẽ pill Clipboard, `x` đóng và mũi
   tên phân trang; tap picker được xử lý trước tap nền trong
   `nova-shell-vq.c`.
-- **Browser Rust**: giữ lâu trên văn bản/ô nhập/link/ảnh → JS chọn từ hoặc cả
-  ô nhập, app vẽ highlight + 2 handle kéo được + menu `Dán`; Copy/Cut/Paste
-  ghi/đọc kho chung qua `vui_clip_*`/`browser_ui::clip_*`; field password/
-  number không mở clipboard. Browser C có menu nhấn giữ copy link/text/ảnh/URL
-  và dán URL.
+- **Browser C**: giữ lâu trên văn bản/link/ảnh/URL → menu nhấn giữ với
+  Copy/Cut/Paste ghi/đọc kho chung qua `vui_clip_*`; dán URL vào thanh địa chỉ.
 - **QEAF ABI v8/v9**: `qeaf-run` vẽ bàn phím OS overlay cục bộ (`qeaf_host.c`)
   dùng chung `nova-kb` + clipboard, phục vụ `qeaf_ime_request/poll/cancel`,
   `qeaf_clip_*`, `qeaf_font_scale_percent`; ABI v9 bổ sung socket IPv4 TCP/UDP
@@ -1616,8 +1616,8 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
 ### 15.20 Ứng dụng Hình nền & hình nền động (2026-12-17)
 
 - Built-in `wallpaper` ("Wallpaper") trong `BUILTINS[]` mở
-  `/usr/bin/nova-wallpaper`; icon dùng glyph `wallpaper` (0xE1BC) qua
-  `shell_icons.c` khi chưa có tile màu.
+  `/usr/bin/nova-wallpaper`; icon dùng tile màu `wallpaper` (VPEPixel,
+  `nova_app_icons.h`), glyph `wallpaper` (0xE1BC) chỉ còn là fallback.
 - `nova-wallpaper` quét `/opt/storage` (tối đa 3 cấp), `/opt/Pictures`,
   `/opt/Movies`, `/opt/wallpaper`, `/opt/wallpapers`, `/opt/state/DCIM`,
   `/opt/Download`, `/opt/Downloads`; hiển thị thumbnail ảnh, chi tiết với
@@ -1686,7 +1686,7 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
   zoom >1.25×), x-map luma/chroma theo view; output Vec dùng lại không zero-fill;
   frame lớn chia hàng động 8 hàng cho 4 worker (`available_parallelism().saturating_sub(2)`).
   Fallback float bilinear giữ cho packed/10-bit/rotation 90/180/270.
-- **`vui_blit`** (`tools/browser-rs/native/vui.c`): fast path copy thẳng
+- **`vui_blit`** (`tools/media-rs/native/vui.c`): fast path copy thẳng
   framebuffer khi `sw==w && sh==h` (RGB888→XRGB/RGB565), không qua phép chia
   toạ độ nguồn từng pixel của `nv_blit_rgb`.
 - **Nhịp phát** (`crates/nova-video/src/main.rs`): kênh video bounded 6 slot
@@ -1740,7 +1740,7 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
   `nova-status.h` tách riêng khỏi `nova-ui.h`; mỗi component có macro version.
 - `build/make_rootfs.sh` pack → resolve (`/root/build/vqe-osui`) → cài
   `/usr/share/vqe/*.vqe` + `installed.json`; mọi app C, shell, `qeaf-run`,
-  browser/music/video Rust link từ cùng bộ archive đã resolve (browser-ui gộp
+  music/video Rust link từ cùng bộ archive đã resolve (nova-ui-rs gộp
   object các package vào `libvui.a` khi có `NOVA_VQE_UI_ROOT`; `qeaf-run` link
   cùng archive khi build trong rootfs). Nhờ đó status bar/keyboard/clipboard
   của app hệ thống và app cài ngoài `.qeapp` (qua runtime ABI v8 + host vẽ
@@ -1788,10 +1788,10 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
   `SoftMaster` (PCM default dmix, loa/tai nghe có dây) + `HPHL/HPHR Volume`
   (PA 0..24) cho media/ring/alarm, `Voice Rx Gain`/`Voip Rx Gain` cho call; gọi
   không tham số vẫn restore media lúc boot/`audio-route`.
-- **Ứng dụng**: `browser-ui` bổ sung FFI `volume_stream_level`,
+- **Ứng dụng**: `nova-ui-rs` bổ sung FFI `volume_stream_level`,
   `volume_set_stream(_ex)`, `volume_set_active`, `volume_selected_stream`...
   Music player dùng slider OS cho luồng Media (bỏ gain riêng trong player),
-  Video/Music/Browser publish marker khi phát, `qeaf-run` giữ marker Media và
+  Video/Music publish marker khi phát, `qeaf-run` giữ marker Media và
   vẽ HUD qua `nv_present`; mọi app gọi tick HUD để hold-repeat/auto-hide hoạt
   động. Chi tiết & API: [`audio-volume.md`](audio-volume.md).
 
@@ -1928,7 +1928,7 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
   `nv_scroll_scroll_by()`.
 - **Đóng gói / build:** thêm package vào `vqe_os.py` (9 component + bundle),
   link `libnova-scroll.a` trong `make_rootfs.sh`, `tools/qeaf/build.sh`,
-  `tools/browser-rs/crates/browser-ui/build.rs`; mirror VQEAFEngine +
+  `tools/media-rs/crates/nova-ui-rs/build.rs`; mirror VQEAFEngine +
   `nova-scroll.h` simulator được sync; `test_vqe_packages.py` **19/19** OK
   (39 gói dist, bundle chính 37 payload).
 - **Kiểm thử:** host unit test `SCROLL_TEST_PASS` (slop/khóa trục/clamp,
@@ -2013,3 +2013,128 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
   (44 gói dist, bundle chính 42 payload); `test_flashlight.c` →
   `FLASHLIGHT_TEST_PASS` (host + static aarch64 trên máy thật); host preview
   shell rc=0; QEAF `tools/qeaf/build.sh` rc=0.
+
+### 15.32 Icon Wallpaper mới và gỡ ứng dụng YouTube (2026-12-19)
+
+- **Icon Wallpaper:** vẽ bằng VPEPixel (`tools/make_nova_app_icons.py` →
+  `icon_wallpaper()`): tile squircle lavender pastel, khung ảnh trắng glossy,
+  trời xanh, mặt trời vàng và hai dãy núi mint/indigo. Sinh
+  `wallpaper_128.vpe` + `wallpaper.png`; `tools/launcher/gen_color_icons.py`
+  xuất `tools/launcher/icons/nova_app_icons.h` (23 tile, thêm `ac_wallpaper`).
+  Shell dùng `builtin_tile_icon()` nên tile hiện ở Home/Apps/Dock/Recents mà
+  không cần sửa code vẽ; glyph `wallpaper` giữ làm fallback.
+- **Gỡ YouTube:** xoá `rootfs-overlay/usr/bin/nova-youtube`; bỏ tile `youtube`
+  khỏi `BUILTINS[]`, mapping launch và `job_aware()` trong `shell_core.c`,
+  tint trong `screens_chrome.c`, mapping trong `shell_icons.c`, danh sách app
+  AI (`ai_tools.c`) và `chmod` trong `make_rootfs.sh`; xoá `docs/youtube.md`,
+  mục 4.1 trong `docs/browser.md` và cập nhật README. Trình duyệt vẫn mở
+  youtube.com như một trang web bình thường (quick access giữ nguyên).
+- **Kiểm thử:** `tools/shell/preview.sh` rc=0; ảnh `wallpaper.png` và preview
+  Home/Apps hiển thị tile Wallpaper mới; `gen_color_icons.py` báo 23 icons;
+  grep không còn tham chiếu app YouTube trong shell/rootfs/docs.
+
+### 15.8 Bàn phím PIN & ứng dụng Điện thoại theo mẫu Material light (2026-12-19)
+
+- **`tools/shell-vq/keypad_ui.c`:** bộ dựng dùng chung cho màn PIN và Phone:
+  nền trắng ấm gradient nhẹ (`vq_light_bg`/`vq_light_sheet`), pill trắng bo
+  tròn có viền mảnh + shadow, số lớn đen + chữ nhỏ xám (1 voicemail, 2 ABC …
+  9 WXYZ, `* ,`, `0 +`, `# ;`), pill gọi xanh lá, pill icon bàn phím chấm,
+  pill backspace.
+- **Màn nhập mật khẩu:** `vq_build_lock` khi có PIN/Face ID vẽ nền sáng, đồng
+  hồ/ngày màu tối, tiêu đề + 4 chấm PIN (chấm đen khi đã nhập, viền xám khi
+  trống, đỏ khi sai) và bàn phím mới; Face ID lock dùng layout sáng (tile
+  face xanh, thanh tiến trình xanh, chữ tối). OOBE bước PIN, màn tạo/đổi/verify
+  PIN trong Settings → Face ID & Mật mã và app-gate fallback cũng dùng chung
+  keypad/nền sáng; hit-test `vq_pinpad_hit` giữ nguyên mã trả về (0–9, -1
+  backspace góc dưới phải, -2 ô trống dưới trái).
+- **Ứng dụng Điện thoại hệ thống (`S_PHONE`, `screens_phone.c`):** mở từ tile
+  Phone qua `vq_phone_open()` (weak hook trong `shell_core.c`), layout theo ảnh
+  mẫu: thanh kéo trên, vùng hiển thị số, lưới 3×4 pill số + chữ, hàng hành
+  động (dialpad dots / pill gọi xanh / backspace), pill điều hướng Calls ↔
+  Contacts; nhập số/`*`/`#`, xoá, chuyển tab Contacts (placeholder “Chưa có
+  liên hệ nào”); bấm gọi hiện toast “Chưa hỗ trợ gọi điện” (chưa có QMI
+  telephony). Vuốt Home/Back trở về Home như màn shell khác.
+- **Preview/test host:** `bash tools/shell/preview.sh` rc=0 sinh
+  `shell-phone.png`, `shell-phone-dial.png`, `shell-lock-pin.png`,
+  `shell-faceid-pin.png`, `shell-faceid-gate-pin.png`, `shell-oobe-pin.png`;
+  `SHELL_PHONE_TEST=1` → `PHONE_HOST_TEST_PASS fails=0` (thử nhập 1-5-0, xoá,
+  đổi tab Calls/Contacts, bấm gọi); `SHELL_FACEID_TEST=1` →
+  `FACEID_HOST_TEST_PASS fails=0`.
+
+### 15.9 Thông báo kết nối di động khi khởi động (2026-12-19)
+
+- Khi vào launcher/Home sau khởi động, shell hiện **thẻ thông báo “Kết nối
+  di động”** ở đầu màn hình (dưới status bar) với 3 dòng trạng thái thật:
+  - **Di động / SIM:** đọc `/dev/subsys_modem` + `/tmp/qrtr-ns.log`
+    (`server svc=11` = UIM): `Modem + UIM OK · chưa có QMI` /
+    `Modem PIL OK · chưa có QMI` (chấm vàng), hoặc `Chưa nạp modem` (đỏ).
+  - **Wi-Fi:** `/sys/class/net/wlan0/operstate` + `wpa_cli status`:
+    `Đang khởi động (WLFW/BDF)` → `Đang kết nối...` → `Đã kết nối: <SSID>`
+    (chấm xanh) / `Không có thiết bị Wi-Fi` (đỏ).
+  - **Bluetooth:** `/sys/class/bluetooth/hci0` + `address` + `shell_bt_on()`:
+    `hci0 chưa bind bộ điều khiển` (vàng) / `Đã bật · <MAC>` (xanh) /
+    `Đang tắt` (xám) / `Không có bộ điều khiển` (đỏ).
+- Thẻ cập nhật trực tiếp mỗi ~1 s khi đang ở Home (`vq_conn_notif_poll()`
+  trong vòng lặp shell); nút `×` góc phải đóng thông báo cho phiên shell hiện
+  tại (hiện lại sau khi khởi động lại). Các vùng chạm trên thẻ được swallow
+  để không vô tình mở icon Home phía sau.
+- Preview host: `out/vqg-demo/shell-home.png`; kiểm tra trên thiết bị:
+  ảnh chụp màn hình Home sau boot hiển thị thẻ với trạng thái thật, Wi-Fi
+  chuyển sang kết nối sau khi WLFW/DHCP xong.
+
+### 15.33 Tùy chỉnh phông chữ, cỡ chữ, độ đậm & chữ nghiêng (2026-12-19)
+
+- **Vị trí:** Cài đặt → Hiển thị → **Tùy chỉnh hiển thị** (`A_DISPLAY_CUSTOM`
+  → `vq_settings_sub = 17`, `vq_build_display_custom()` trong
+  `screens_system.c`). Trang gồm card **Thu phóng màn hình**, card xem trước
+  “Aa” + chuỗi mẫu vẽ bằng chính lựa chọn hiện tại, và các dòng: **Phông chữ**
+  (Roboto → Montserrat → Ubuntu → DejaVu Mono), **Cỡ chữ** (5 mức 85–150%,
+  chung với Trợ năng), **Độ đậm** (Chuẩn/Đậm vừa/Đậm), **Chữ nghiêng**
+  (switch) và **Đặt lại mặc định**.
+- **Thu phóng màn hình:** 3 mức **Mặc định 100%** / **Chữ lớn 110%** /
+  **Lớn 120%**, lưu ở `/opt/state/display_scale` (kẹp 85–130). `SDP()` nhân
+  thêm mức này nên toàn bộ bố cục và điều khiển của shell (Home, Settings,
+  Control Center, màn khoá, OOBE, Phone, hộp thoại…) to lên cùng một tỉ lệ;
+  mức mặc định hiển thị nhiều nội dung hơn, mức lớn cho chữ và nút lớn hơn.
+  Đây là zoom giao diện shell, độc lập với cỡ chữ nên có thể cộng dồn.
+- **Trạng thái:** `/opt/state/font_family` (0–3), `/opt/state/font_weight`
+  (0–2), `/opt/state/font_italic` (0/1) cạnh `/opt/state/font_scale` cũ.
+  App nova-ui đọc cùng file; giá trị cache trong tiến trình nên app đang mở
+  nhận sau khi mở lại (shell áp dụng ngay sau `shell_rebuild()`).
+- **Renderer:** `vqe_font_open_style(path, px, weight, italic)` trong
+  `tools/vqgraphies/engine/vqe_font.c` và đường TTF của `nova-ui.c`.
+  Độ đậm là mực cộng thêm 1–2 px ngang mỗi glyph; nghiêng là shear ~22%
+  chiều cao; advance được nới tương ứng nên chữ không chồng nhau và
+  `nv_textw()`/`vqe_font_width()` khớp với phần vẽ.
+- **Phông đóng gói:** `Roboto.ttf`, `Montserrat-Medium.ttf` (bản thật, có
+  glyph tiếng Việt), `Ubuntu.ttf`, `DejaVuSansMono.ttf` trong
+  `/usr/share/fonts` (make_rootfs.sh); host preview gom vào
+  `/tmp/shell-fonts` và truyền qua `NOVA_FONT_DIR`.
+- **Preview host:** `SHELL_SCREEN=font` → `out/vqg-demo/shell-font.png`;
+  biến thể `NOVA_FONT_FAMILY`, `NOVA_FONT_WEIGHT`, `NOVA_FONT_ITALIC` (chỉ
+  trong host shim) hoặc ghi trực tiếp các file `/opt/state/font_*`.
+- **Giới hạn:** chỉ áp dụng cho đường TTF (fallback bitmap 8×16 giữ nguyên),
+  icon font Material không đổi kiểu, chưa hỗ trợ tải font do người dùng chọn.
+
+### 15.34 True Tone theo ánh sáng môi trường (2026-12-19)
+
+- **Vị trí:** Cài đặt → Hiển thị → hàng **True Tone** (switch) ngay dưới Độ
+  sáng; phụ đề “Tự chỉnh màu theo ánh sáng môi trường”, giá trị hiển thị lux
+  hiện tại hoặc “Không có cảm biến”.
+- **Trạng thái:** `/opt/state/true_tone` (0/1). Khi bật, shell ấm hoá khung
+  hình theo lux: `<10` → warmth 60, `<50` → 48, `<200` → 36, `<1000` → 22,
+  `<5000` → 10, còn lại trung tính. LUT kênh áp trong `present()` lúc copy
+  sang panel: đỏ giữ nguyên, xanh lá giảm nhẹ, xanh dương giảm nhiều nhất;
+  không đổi độ sáng. Mức warmth 0 thì bỏ qua vòng lặp điểm ảnh.
+- **Nguồn lux:** `/opt/state/ambient_lux` (daemon cảm biến hoặc host preview
+  ghi) trước, sau đó các kênh IIO `in_illuminance_input`. Không có nguồn thì
+  `nv_ambient_lux()` trả -1, UI báo không có cảm biến và không cho bật.
+- **Đồng bộ:** vòng lặp shell chia lux thành 6 bucket, đổi bucket khi True
+  Tone đang bật thì `shell_dirty=1` để vẽ lại (khoảng 1 giây/lần).
+- **Giới hạn phần cứng:** hiện chưa có driver ALS hay daemon SSC nào bind
+  trên máy (xem `DRIVER_STATUS.md`, `HARDWARE_COMPATIBILITY.md`), nên trên
+  thiết bị thật tính năng sẽ báo “Không có cảm biến” cho tới khi sensor
+  service chạy và ghi lux. Phần hiển thị/áp màu đã sẵn sàng.
+- **Preview host:** `SHELL_SCREEN=settings|home`, `NOVA_TRUE_TONE=1`,
+  `NOVA_AMBIENT_LUX=<lux>`; ảnh so sánh cho thấy kênh xanh dương giảm từ
+  trung bình 52,4 (tắt) xuống 39,8 ở 5 lux trong khi đỏ không đổi.

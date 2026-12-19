@@ -18,8 +18,8 @@ tools/launcher/preview.log
 
 # host build scratch
 .hostbuild/
-tools/browser-rs/target/
 tools/media-rs/target/
+tools/drives-rs/target/
 tmp/
 
 # root-level host preview screenshots
@@ -39,6 +39,15 @@ tools/qeaf/test/abi8*.log
 tools/qeaf/test/abi9/
 tools/qeaf/test/abi9-deny/
 tools/qeaf/test/abi9*.log
+tools/qeaf/test/abi10/
+tools/qeaf/test/abi10-deny/
+tools/qeaf/test/abi10*.log
+tools/qeaf/test/abi10.ppm
 tools/qeaf/test/large/
 tools/qeaf/test/large.log
 tools/qeaf/qeaf-verify
+
+# built artifacts installed into the rootfs overlay
+rootfs-overlay/usr/share/vqe/*.vqe
+rootfs-overlay/usr/share/vqe/installed.json
+tools/firefox-rs/target/

@@ -187,7 +187,7 @@ sinh ngay sau khi bắt quán tính được shell chặn để không mở nh�
 - **Package**: nằm trong `source_specs()` của `tools/vqe-os/vqe_os.py`, tự động
   được pack, resolve vào `/root/build/vqe-osui`, link vào mọi app/shell/
   `qeaf-run` qua `build/make_rootfs.sh`, `tools/qeaf/build.sh`,
-  `tools/browser-rs/crates/browser-ui/build.rs`, và được cài vào
+  `tools/media-rs/crates/nova-ui-rs/build.rs`, và được cài vào
   `/usr/share/vqe/` + `installed.json`.
 
 ## 6. Bảng đối chiếu nhanh: lỗi thường gặp và hướng xử lý

@@ -53,7 +53,7 @@ Nhãn trạng thái: `VERIFIED` (E7–E8), `PARTIAL` (E5–E6, thiếu chức n�
 |---|---|---|---|---|---|
 | Snapdragon 675 (SM6150), 8× ARM64 | `CONFIG_ARCH_QCOM`, cpufreq/cpuidle/thermal (vendor) | — | `nova-hw cpu` | VERIFIED | 2 policy cpufreq (`policy0`: CPU0–5, `policy6`: CPU6–7), governor `schedutil`; `/proc/cpuinfo` 8 CPU |
 | RPMh/RPM, regulators, clocks | `CONFIG_QTI_RPMH_API`, `CONFIG_REGULATOR_RPMH`, `CONFIG_COMMON_CLK_QCOM` | — | nova-hw đọc | VERIFIED | DT/sysfs regulator đọc được; charger/codec dùng chung |
-| Adreno 612 (GPU) | `CONFIG_QCOM_KGSL`, devfreq `msm-adreno-tz` | — | **không có** Mesa/GLES/Vulkan trong rootfs | PARTIAL | E5: `kgsl-3d0` = `Adreno612v1`, 290 MHz, 0% busy. `libEGL/libGLESv2/gbm` chỉ có trong `/opt/chromeroot`, không có DRI driver/ICD trong rootfs OS → UI vẫn vẽ CPU |
+| Adreno 612 (GPU) | `CONFIG_QCOM_KGSL`, devfreq `msm-adreno-tz` | — | **không có** Mesa/GLES/Vulkan trong rootfs | PARTIAL | E5: `kgsl-3d0` = `Adreno612v1`, 290 MHz, 0% busy. Không có Mesa/DRI driver/ICD trong rootfs OS (`/opt/chromeroot` đã gỡ) → UI vẫn vẽ CPU |
 | GPU thermal/devfreq | `CONFIG_DEVFREQ_GOV_QCOM_ADRENO_TZ` | — | nova-hw `gpu` | VERIFIED | governor/max_freq đổi được; chưa có workload GPU thật |
 
 ### C. Display và touchscreen
@@ -89,7 +89,7 @@ Nhãn trạng thái: `VERIFIED` (E7–E8), `PARTIAL` (E5–E6, thiếu chức n�
 |---|---|---|---|---|---|
 | ADSP (LPASS) | PIL qua `/sys/kernel/boot_adsp/boot` | `adsp.mdt` + 28 segment (từ stock dump; còn bản trên `/modem`) | `audio-probe` | PARTIAL | ADSP `ONLINE`, soundcard `sm6150idpsndcar` đăng ký; hai nguồn `adsp.mdt` khác hash chưa thống nhất |
 | WCD937x codec | techpack audio (vendor), `sm6150-idp-snd-card` | ACDB | `audio-route`, `tinymix` | PARTIAL | Card 0 có; route tai nghe áp được; `cal_block is NULL` (ACDB chưa nạp) |
-| Tai nghe (headphone playback) | WCD937x | — | `speaker-test -D hw:0,0`, Chromium | VERIFIED | PCM `state: RUNNING`, rc=0; đã nghe được trên máy ở phiên trước |
+| Tai nghe (headphone playback) | WCD937x | — | `speaker-test -D hw:0,0`, `aplay` | VERIFIED | PCM `state: RUNNING`, rc=0; đã nghe được trên máy ở phiên trước |
 | Loa ngoài TAS2563 | `CONFIG_SND_SOC_TAS2563` (I2C `3-004c`, probe OK; aux codec card `sm6150idpsndcar`, DAI `PRI_MI2S_RX`) | `tas2563_uCDSP.bin` | `nova-audio-route speaker/voice`, `aplay -D hw:0,0` | VERIFIED | Cập nhật 2026-12-18: kcontrol `Configuration`, `Amp Output Level`, `Program`, `Calibration` + `PRIM_MI2S_RX Channels One / SampleRate KHZ_48 / Format S16_LE`; `PRI_MI2S_RX Audio Mixer MultiMedia1 On` + `Configuration 0` → nghe rõ TTS espeak-ng; loopback mic đo peak 8306/rms 386 |
 | Microphone | WCD937x AMIC1 (TX CDC DMA, ADC0/DEC0) | ACDB | `nova-audio-route mic/voice`, `arecord -D hw:0,0` | VERIFIED | Cập nhật 2026-12-18: `TX DEC0 MUX SWR_MIC`, `TX SMIC MUX0 ADC0`, `ADC1_MIXER On`, `TX_CDC_DMA_TX_3 One`, `TX_AIF1_CAP Mixer DEC0`, `MultiMedia1 Mixer TX_CDC_DMA_TX_3`; `ADC1 Volume 8`, `TX_DEC0 Volume 84`; `arecord -f S16_LE -r 16000 -c 1` rms 489/peak 7594 khi loopback TTS; whisper base-q5_1 nhận dạng đúng câu lệnh tiếng Việt |
 | A2DP | BlueALSA | — | `bluealsad` | IMPLEMENTED | Phụ thuộc Bluetooth đang BLOCKED |

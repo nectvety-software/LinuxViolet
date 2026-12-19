@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/drv-core",
+    "crates/drv-soc",
+    "crates/drv-fw",
+    "crates/drv-display",
+    "crates/drv-touch",
+    "crates/drv-gpu",
+    "crates/drv-cpufreq",
+    "crates/drv-power",
+    "crates/drv-usb",
+    "crates/drv-storage",
+    "crates/drv-sensors",
+    "crates/drv-wireless",
+    "crates/drv-audio",
+    "crates/drv-camera",
+    "crates/drv-gnss",
+    "crates/drv-telephony",
+    "crates/drv-fingerprint",
+    "crates/drv-ir",
+    "crates/drv-hal",
+    "crates/drv-os",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["drives contributors", "NovaLinux"]
+
+[workspace.dependencies]
+drv-core = { path = "crates/drv-core" }
+drv-soc = { path = "crates/drv-soc" }
+drv-fw = { path = "crates/drv-fw" }
+drv-display = { path = "crates/drv-display" }
+drv-touch = { path = "crates/drv-touch" }
+drv-gpu = { path = "crates/drv-gpu" }
+drv-cpufreq = { path = "crates/drv-cpufreq" }
+drv-power = { path = "crates/drv-power" }
+drv-usb = { path = "crates/drv-usb" }
+drv-storage = { path = "crates/drv-storage" }
+drv-sensors = { path = "crates/drv-sensors" }
+drv-wireless = { path = "crates/drv-wireless" }
+drv-audio = { path = "crates/drv-audio" }
+drv-camera = { path = "crates/drv-camera" }
+drv-gnss = { path = "crates/drv-gnss" }
+drv-telephony = { path = "crates/drv-telephony" }
+drv-fingerprint = { path = "crates/drv-fingerprint" }
+drv-ir = { path = "crates/drv-ir" }
+drv-hal = { path = "crates/drv-hal" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

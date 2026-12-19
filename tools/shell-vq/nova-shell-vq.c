@@ -4,6 +4,7 @@
 #include "nova-kb.h"
 #include "nova-gesture.h"
 #include "nova-scroll.h"
+#include "feedback_vq.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@ static void anim_clear_origin(void);
 
 static uint32_t *shadow;
 static uint32_t *drawn;
+static int fb_redrawing;
 static int disp_w, disp_h;   /* logical size of disp/shadow */
 static vqe_display_t *disp;
 static int screen_off;
@@ -41,6 +43,9 @@ static void present(void *user, const vqe_area_t *area, const uint32_t *fb)
 {
     (void)user;
     drawn = (uint32_t *)fb;
+    if(fb_redrawing && fb != NULL)
+        vq_feedback_paint((uint32_t *)fb, SW(), SH(),
+                          (uint32_t)mono_ms());
     const struct nv_fb *f = nv_fb();
     if(!f || !f->mem || f->bpp != 32 || f->rgb565 ||
        f->w <= 0 || f->h <= 0) return;
@@ -53,10 +58,29 @@ static void present(void *user, const vqe_area_t *area, const uint32_t *fb)
         int y2 = area->y2 >= h ? h - 1 : area->y2;
         if(x1 > x2 || y1 > y2) return;
 
+        /* True Tone warms the frame on the way to the panel; the drawn
+         * buffer is a shadow so tinting it in place is safe. */
+        uint8_t rt[256], gt[256], bt[256];
+        int tint = shell_true_tone_lut(rt, gt, bt);
         size_t row = (size_t)(x2 - x1 + 1) * 4;
-        for(int y = y1; y <= y2; y++)
-            memcpy(f->mem + (size_t)y * (size_t)f->stride + (size_t)x1 * 4,
-                   fb + (size_t)y * (size_t)w + (size_t)x1, row);
+        for(int y = y1; y <= y2; y++) {
+            uint8_t *dst = f->mem + (size_t)y * (size_t)f->stride +
+                           (size_t)x1 * 4;
+            const uint32_t *src = fb + (size_t)y * (size_t)w + (size_t)x1;
+            if(tint) {
+                uint32_t *d32 = (uint32_t *)dst;
+                int n = x2 - x1 + 1;
+                for(int i = 0; i < n; i++) {
+                    uint32_t p = src[i];
+                    d32[i] = (p & 0xFF000000u) |
+                             ((uint32_t)rt[(p >> 16) & 255u] << 16) |
+                             ((uint32_t)gt[(p >> 8) & 255u] << 8) |
+                             (uint32_t)bt[p & 255u];
+                }
+            } else {
+                memcpy(dst, src, row);
+            }
+        }
     }
 
     nv_present();
@@ -64,7 +88,16 @@ static void present(void *user, const vqe_area_t *area, const uint32_t *fb)
 
 static void redraw(void)
 {
+    fb_redrawing = 1;
     vqe_display_refresh(disp);
+    fb_redrawing = 0;
+}
+
+int vq_shell_view_id(void)
+{
+    int id = shell_screen * 1000 + vq_settings_sub;
+    if(shell_screen == S_APPINFO) id += (vq_appinfo_ai + 1) * 100000;
+    return id;
 }
 
 #ifndef NOVA_SHELL_HOST
@@ -504,7 +537,7 @@ static void cc_anim_step(void)
             vq_cc_backdrop_clear();
             cc_cache_drop();
             int back = cc_prev_screen;
-            if(back == S_CONTROL || back < S_LOCK || back > S_POWER)
+            if(back == S_CONTROL || back < S_LOCK || back > S_PHONE)
                 back = S_HOME;
             shell_screen = back;
             shell_dirty = 1;
@@ -924,6 +957,7 @@ static void debug_cmd(const char *cmd)
         else if(!strcmp(s, "control")) go(S_CONTROL);
         else if(!strcmp(s, "recents")) go(S_RECENTS);
         else if(!strcmp(s, "settings")) go(S_SETTINGS);
+        else if(!strcmp(s, "phone")) vq_phone_open();
         else if(!strcmp(s, "oobe")) vq_oobe_begin();
         return;
     }
@@ -1052,6 +1086,11 @@ static void debug_poll(void) { }
 
 static void handle_event(int ev, int x, int y)
 {
+    if(vq_shield_active()) {
+        if(ev == NV_EV_TAP)
+            vq_shield_tap(x, y);
+        return;
+    }
     if(vq_faceid_gate_active()) {
         if(ev == NV_EV_TAP) {
             shell_tap_x = x;
@@ -1064,6 +1103,13 @@ static void handle_event(int ev, int x, int y)
         return;
     }
     if(ev == NV_EV_TAP) {
+        {
+            vqe_node_t *fbn = vq_root() ?
+                              vqe_node_hit(vq_root(), x, y) : NULL;
+            if(fbn)
+                vq_feedback_tap(fbn, x, y, (uint32_t)mono_ms(),
+                                vq_shell_view_id());
+        }
         if(shell_screen == S_APPS || shell_screen == S_SETTINGS) {
             if(list_touch_active) {
                 nv_scroll_touch_cancel(&list_scroll);
@@ -1083,6 +1129,10 @@ static void handle_event(int ev, int x, int y)
             return;
         }
         unlock_swallowed = 0;
+        if(shell_screen == S_PHONE) {
+            vq_phone_tap(x, y);
+            return;
+        }
         if(shell_screen == S_OOBE) {
             vq_oobe_tap(x, y);
             return;
@@ -1094,6 +1144,7 @@ static void handle_event(int ev, int x, int y)
             }
         }
         if(shell_screen == S_LOCK && vq_lock_pin_set()) {
+            if(vq_faceid_lock_tap(x, y)) return;
             int r = vq_lock_pin_tap(x, y);
             if(r == 2) unlock_home();
             if(r) return;
@@ -1130,7 +1181,11 @@ static void handle_event(int ev, int x, int y)
             if(y >= kg.y) {
                 if(vq_folder_rename_active() && kg.tool_h > 0 &&
                    y < kg.row_y0) {
-                    vq_clip_picker_open(vq_folder_clip_apply);
+                    int tool = vq_kb_tool_hit(&kg, x, y);
+                    if(tool == 5)
+                        vq_clip_picker_open(vq_folder_clip_apply);
+                    else if(tool == 6)
+                        vq_kb_voice_toggle();
                     shell_dirty = 1;
                     return;
                 }
@@ -1829,6 +1884,11 @@ int main(void)
             vq_settings_sub = 16;
         }
         else if(!strcmp(want, "power")) shell_screen = S_POWER;
+        else if(!strcmp(want, "phone")) shell_screen = S_PHONE;
+        else if(!strcmp(want, "phone-dial")) {
+            vq_phone_host_number("0912345678");
+            shell_screen = S_PHONE;
+        }
         else if(!strcmp(want, "wifi")) {
             shell_screen = S_SETTINGS;
             vq_settings_sub = 1;
@@ -1841,6 +1901,10 @@ int main(void)
             shell_screen = S_SETTINGS;
             vq_settings_sub = 20;
         }
+        else if(!strcmp(want, "font")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 17;
+        }
         else if(!strcmp(want, "faceid-apps")) {
             shell_screen = S_SETTINGS;
             vq_settings_sub = 21;
@@ -1848,6 +1912,12 @@ int main(void)
         else if(!strcmp(want, "faceid-access")) {
             shell_screen = S_SETTINGS;
             vq_settings_sub = 22;
+        }
+        else if(!strcmp(want, "oobe-pin")) {
+            vq_oobe_host_pin(0);
+        }
+        else if(!strcmp(want, "oobe-pin-confirm")) {
+            vq_oobe_host_pin(1);
         }
         else if(!strcmp(want, "faceid-enroll") ||
                 !strcmp(want, "faceid-alt") ||
@@ -1860,10 +1930,22 @@ int main(void)
             shell_screen = S_HOME;
             vq_faceid_host_preview(want);
         }
+        else if(!strcmp(want, "shield") || !strcmp(want, "shield-pin")) {
+            shell_screen = S_HOME;
+            vq_faceid_host_preview(want);
+        }
     }
 #endif
 
 #ifdef NOVA_SHELL_HOST
+    const char *phonetest = getenv("SHELL_PHONE_TEST");
+    if(phonetest && *phonetest) {
+        int rc = vq_phone_host_test();
+        fprintf(rc ? stderr : stdout, "PHONE_HOST_TEST_%s fails=%d\n",
+                rc ? "FAIL" : "PASS", rc);
+        return rc ? 1 : 0;
+    }
+
     const char *fidtest = getenv("SHELL_FACEID_TEST");
     if(fidtest && *fidtest)
         return vq_faceid_host_test();
@@ -1948,6 +2030,56 @@ int main(void)
     }
 #endif
 
+    const char *fbtap = getenv("SHELL_FEEDBACK_TAP");
+    if(fbtap && *fbtap) {
+        /* Host-preview helper: render once (first present skipped by the
+         * shim), synthesize a tap on the node under x,y, wait the requested
+         * animation time and render the frame with the visual feedback. */
+        shell_rebuild();
+        redraw();
+        int tx = 0, ty = 0;
+        if(sscanf(fbtap, "%d,%d", &tx, &ty) == 2) {
+            vqe_node_t *hit = vq_root() ?
+                              vqe_node_hit(vq_root(), tx, ty) : NULL;
+            const char *ms = getenv("SHELL_FEEDBACK_MS");
+            int wait_ms = ms ? atoi(ms) : 140;
+            if(hit)
+                vq_feedback_tap(hit, tx, ty, (uint32_t)mono_ms(),
+                                vq_shell_view_id());
+            else if(shell_screen == S_PHONE) {
+                vq_phone_tap(tx, ty);
+                shell_rebuild();
+            }
+            if(wait_ms > 0)
+                usleep((useconds_t)wait_ms * 1000);
+            redraw();
+        }
+        return 0;
+    }
+
+    const char *fbreg = getenv("SHELL_FEEDBACK_REGION");
+    if(fbreg && *fbreg) {
+        /* Host-preview helper for custom-drawn controls: synthesize a tap
+         * feedback on an explicit rect (x,y,w,h,radius[,base_rgb]) and render
+         * the animated frame. */
+        shell_rebuild();
+        redraw();
+        int rx = 0, ry = 0, rw = 0, rh = 0, rr = 0;
+        unsigned base = 0xFCFCFAu;
+        if(sscanf(fbreg, "%d,%d,%d,%d,%d,%x", &rx, &ry, &rw, &rh, &rr,
+                  &base) >= 4) {
+            const char *ms = getenv("SHELL_FEEDBACK_MS");
+            int wait_ms = ms ? atoi(ms) : 140;
+            vq_feedback_region(rx, ry, rw, rh, rr, (uint32_t)base,
+                               rx + rw / 2, ry + rh / 2,
+                               (uint32_t)mono_ms(), vq_shell_view_id());
+            if(wait_ms > 0)
+                usleep((useconds_t)wait_ms * 1000);
+            redraw();
+        }
+        return 0;
+    }
+
     const char *frames = getenv("SHELL_FRAMES");
     if(frames) {
         shell_rebuild();
@@ -1958,7 +2090,15 @@ int main(void)
     }
 
 #ifndef NOVA_SHELL_HOST
-    if(access("/opt/state/oobe_done", F_OK) != 0) vq_oobe_begin();
+    if(access("/opt/state/oobe_done", F_OK) != 0) {
+        vq_oobe_begin();
+    } else if(vq_lock_pin_set()) {
+        /* PIN/Face ID configured: open the security lock screen. */
+        shell_screen = S_LOCK;
+    } else {
+        /* No device security configured: go straight to the home screen. */
+        shell_screen = S_HOME;
+    }
 #endif
 
     shell_dirty = 1;
@@ -2088,6 +2228,18 @@ int main(void)
             }
         }
         if(shell_torch_poll()) shell_dirty = 1;
+        /* True Tone: follow ambient light in coarse buckets so the tint
+         * updates about once per second without redrawing on every lux. */
+        {
+            static int tt_bucket = -2;
+            int lux = nv_ambient_lux();
+            int bucket = lux < 0 ? -1 : lux < 10 ? 0 : lux < 50 ? 1 :
+                         lux < 200 ? 2 : lux < 1000 ? 3 : lux < 5000 ? 4 : 5;
+            if(bucket != tt_bucket) {
+                tt_bucket = bucket;
+                if(nv_true_tone_enabled()) shell_dirty = 1;
+            }
+        }
         shell_async_tick();
         if(shell_screen == S_CONTROL && !screen_off && !cc_anim &&
            !cc_opening && !cc_dragging && vq_cc_media_poll())
@@ -2239,6 +2391,15 @@ int main(void)
         } else if(!screen_off) {
             slept = 0;
         }
+        /* Security shield: after the configured idle time, cover the UI
+         * until Face ID or the passcode authenticates again. The lock
+         * screen supersedes it. */
+        if(shell_screen == S_LOCK && vq_shield_active())
+            vq_shield_drop();
+        if(!screen_off && !vq_oobe_active() && shell_screen != S_LOCK &&
+           vq_shield_should_raise(nowt - last_input_ms))
+            vq_shield_raise();
+
         int timeout_s = nv_read_int("/opt/state/screentimeout", 60);
         if(!screen_off && !vq_oobe_active() && timeout_s > 0 &&
            nowt - last_input_ms >= (int64_t)timeout_s * 1000) {
@@ -2258,6 +2419,12 @@ int main(void)
 
         struct tm tm;
         localtime_r(&now, &tm);
+
+        if(!screen_off && shell_screen == S_HOME && vq_conn_notif_poll())
+            shell_dirty = 1;
+
+        if(!screen_off && vq_kb_voice_poll())
+            shell_dirty = 1;
 
         if(!screen_off && (tm.tm_min != last_min || now >= last_batt + 30)) {
             shell_time_save();
@@ -2323,6 +2490,7 @@ int main(void)
            vq_wallpaper_poll())
             shell_dirty = 1;
 
+        int did_redraw = 0;
         if(!screen_off && (!cc_opening && !cc_dragging && !cc_anim) &&
            shell_dirty) {
             int keep_scroll = apps_view ? apps_view->scroll_y : 0;
@@ -2341,9 +2509,21 @@ int main(void)
              * geometry and disabled scroll/slider capture on those screens. */
             apply_capture();
             last_draw = now;
+            did_redraw = 1;
         }
 
         (void)last_draw;
+
+        static int was_fb_active;
+        uint32_t fb_now = (uint32_t)mono_ms();
+        int fb_active = !screen_off && !cc_opening && !cc_dragging &&
+                        !cc_anim && vq_feedback_active(fb_now);
+        if(!shell_quit && !did_redraw &&
+           (fb_active || was_fb_active)) {
+            redraw();
+            did_redraw = 1;
+        }
+        was_fb_active = fb_active;
 
         if(shell_quit) break;
         int live_wait = !screen_off && (shell_screen == S_HOME || shell_screen == S_LOCK) &&
@@ -2355,9 +2535,10 @@ int main(void)
         int vol_loop = shell_screen == S_CONTROL ||
                        nv_volume_holding() || nv_volume_active();
         int fid_anim = !screen_off && vq_faceid_animating();
+        int fb_live = vq_feedback_active((uint32_t)mono_ms()) || was_fb_active;
         nv_wait((cc_anim || app_fling) ? 6 :
                 (screen_off ? 300 : ((live_wait || home_anim || fid_anim) ? 40 :
-                 (vol_loop ? 20 : 120))));
+                 (fb_live ? 12 : (vol_loop ? 20 : 120)))));
     }
 
     shell_job_cleanup();

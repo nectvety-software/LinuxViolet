@@ -29,6 +29,11 @@ static struct nv_fb mock_fb = { .w = PW, .h = PH, .bpp = 32, .stride = PW * 4 };
 
 const struct nv_fb *nv_fb(void) { return &mock_fb; }
 void nv_present(void) {}
+void nv_splash_draw(const char *title, const char *subtitle,
+                    unsigned icon_cp, int percent)
+{
+	(void)title; (void)subtitle; (void)icon_cp; (void)percent;
+}
 
 void nv_fill(int x, int y, int w, int h, uint32_t rgb)
 {

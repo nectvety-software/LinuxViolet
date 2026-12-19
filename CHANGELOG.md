@@ -1033,3 +1033,172 @@ flash**; cần rebuild image theo `docs/novalinux.md` trước khi test máy th�
 - **SDK/ABI:** ABI runtime giữ nguyên v2–v9 (không thêm ABI v10); 9 header hợp đồng runtime đã khớp byte-for-byte; mirror đủ **34 header** VQEAFEngine (`framework/application_api`, `framework/render`, `libs/qeafjson`) vào `tools/qeaf/include/`, bổ sung thư viện mới `haptic`, `visual-feedback`, `cellular`, `audiofy`, `permissions`, `volume`, `fonts`, `render`, `json`, `http/http2`, ... (header-only, không thêm dịch vụ runtime).
 - **Tool/docs:** thêm `tools/qeaf/check-headers.sh` (audit byte mirror + compile freestanding x86_64/arm64); `make-qen.py` dùng `-isystem` cho header SDK; sửa fixture ABI8 host test theo manifest x86_64; thêm `docs/qeaf-libraries.md`; cập nhật `docs/qeaf.md`, `tools/qeaf/README.md`, `docs/SECURITY_DESIGN.md`.
 - **Kiểm chứng:** `check-headers.sh` → `HEADERS_OK (34 headers, x86_64 + arm64)`; build app mẫu visual-feedback/cellular/audiofy thành công; `test-host.sh` → `TEST_HOST_RC=0` (`ABI7_OK`/`ABI8_OK`/`ABI9_OK`...). Chi tiết ở `CHANGELOG/2026-12-19.md`; **không rebuild/flash**, không commit/push.
+
+## Quyết định đổi lộ trình trình duyệt: Fork Gecko/Firefox → NovaBrowser (2026-12-19 06:25 UTC+7)
+
+- **Yêu cầu:** người dùng chọn “trình duyệt web theo mã nguồn mở của Firefox”
+  / **Fork Gecko/Firefox** (trả lời câu hỏi chốt engine), thay cho ràng buộc cũ
+  “không dùng/fork Firefox/Gecko”; ràng buộc **không Chromium/Blink/V8** vẫn giữ.
+- **Tệp mới:** `docs/GECKO_BROWSER_ROADMAP.md` — lộ trình NovaBrowser (Firefox
+  fork) cho NovaLinux; `docs/NOVABROWSER_ROADMAP.md` đánh dấu **đã thay thế**
+  (giữ làm phương án Rust sạch); cập nhật `docs/README.md`.
+- **Nội dung lộ trình Gecko:**
+  - Hệ quả: mã nguồn C++/Rust/JS (MPL-2.0, không còn Cargo workspace thuần
+    Rust); dùng Necko/SpiderMonkey/Gecko/SQLite/e10s của Firefox; tôn trọng
+    thương hiệu Mozilla (tên/icon **NovaBrowser**, không dùng chữ/logo Firefox).
+  - Phát hiện khoá: NovaLinux **không có X11/Wayland/compositor** và GPU chỉ
+    kgsl (không Mesa/GLES/Vulkan) → việc khó nhất là **display bridge** CPU +
+    input, không phải Gecko; rootfs Alpine 3.25 aarch64 musl + `/opt` 106 GB +
+    tiền lệ `/opt/chromeroot` → dùng `/opt/geckoroot` + gói Alpine
+    `firefox`/`firefox-esr` (kiểm APKINDEX ở Phase 0) hoặc fork source theo
+    Alpine aports.
+  - 4 phase + Exit Gate: **P0** Feasibility & Display Bridge (Xorg fbdev +
+    libinput thử trước; weston pixman/compositor wl_shm kế; không build source,
+    chỉ khảo sát; đo khởi động/thời gian mở trang/RSS/CPU/cuộn; gõ URL bằng
+    bàn phím ảo); **P1** Gecko fork build pipeline & NovaBrowser (L2 source
+    fork theo ESR + patch queue/branding/policies, hoặc ADR chốt L1 nếu không
+    build được); **P2** tích hợp OS/input/bảo mật (tile + `job_aware`, bàn phím
+    OS Telex, clipboard, download, font tiếng Việt + giấy phép, Reader/Offline,
+    ETP/mixed content, probe sandbox e10s); **P3** tối ưu, quy trình sync ESR,
+    cutover khỏi `nova-browser` (Chromium) + rollback, flash khi có xác nhận.
+  - Mức fork L1 package-fork / L2 source fork / L3 deep fork; cấu trúc
+    `tools/gecko/{source.lock,mozconfig,patches,branding,policies,prefs,scripts}`
+    + `tools/display-bridge/{xorg,wayland,input}`; prompt con Phase 0 copy-ready;
+    5 câu hỏi chốt cấu hình (mức fork, display backend, ESR/nguồn, phạm vi UI,
+    codec + bàn phím ảo).
+- **Chưa làm:** chưa code/tạo `tools/gecko` hay `tools/display-bridge`, chưa
+  tải gói Firefox, chưa sửa shell/`browser-rs`/rootfs, chưa build/flash; chờ
+  người dùng trả lời 5 câu hỏi (hoặc xác nhận mặc định) rồi chạy prompt Phase 0.
+  Không commit/push.
+
+## Icon Wallpaper mới (VPEPixel) và gỡ ứng dụng YouTube (2026-12-19 07:02 UTC+7)
+
+- **Icon:** `icon_wallpaper()` trong VPEPixel `tools/make_nova_app_icons.py` (tile lavender pastel + khung ảnh glossy + trời/mặt trời/núi) → `wallpaper_128.vpe`/`wallpaper.png` → `tools/launcher/icons/nova_app_icons.h` (23 icon, có `ac_wallpaper`); shell dùng tile màu ở Home/Apps/Dock/Recents.
+- **Gỡ YouTube:** xoá `rootfs-overlay/usr/bin/nova-youtube` + `docs/youtube.md`; bỏ tile builtin, launch/`job_aware`, tint/icon map, AI app list và `chmod` rootfs; cập nhật README/browser/docs/ui. Website youtube.com vẫn mở được qua trình duyệt.
+- **Kiểm chứng:** VPEPixel full regen `VPE_RC=0` (23 tile + sheet); `gen_color_icons.py` 23 icons; `tools/shell/preview.sh` `PREVIEW_RC=0`; build static aarch64 `nova-shell`/`nova-ai`/`nova-mcp` OK. Chi tiết ở `CHANGELOG/2026-12-19.md`; chưa build/flash, chưa commit/push.
+
+## Tích hợp driver/firmware `REDMI-NOTE-7-PRO/drives` vào OS (2026-12-19 07:36 UTC+7)
+
+- **Vendor + bridge:** `tools/drives-rs/` chứa 19 crate Rust `no_std`, docs gốc và crate mới `drv-os` (`hal` 27 feature đối chiếu Linux `/dev`/`/sys`/`/proc`, firmware ELF/MDT/BDF + manifest, NMEA/SMS/IR/QMI codec, battery/charger/rotation/cpufreq/storage model, C FFI + `qeaf_drives_api()`), CLI `nova-drives` (`--json`, `serve` NDJSON), `include/nova_drives.h` + `libnova_drives.a`.
+- **OS:** `build/make_rootfs.sh` build/cài `/usr/bin/nova-drives`; docs `docs/drives.md`, `docs/DRIVER_STATUS.md`, `docs/qeaf-libraries.md`, README/docs index; `.gitignore` target.
+- **Kiểm chứng:** 294 test workspace pass; `test-host.sh` → `FFI_SMOKE_PASS`, `DRIVES_OS_HOST_OK`; cross-build aarch64 static `nova-drives` 1.125.192 B. Chi tiết ở `CHANGELOG/2026-12-19.md`; chưa build rootfs/flash, không commit/push.
+
+### Đính chính build `nova-drives` (2026-12-19 07:47 UTC+7)
+
+- Đổi build sang `aarch64-unknown-linux-musl` + `rust-lld`: `nova-drives` 515.272 B (thay cho bản gnu 1.125.192 B), `libnova_drives.a` 25.613.692 B; `make_rootfs.sh` rc=0, rootfs chứa `/usr/bin/nova-drives`, initramfs LZMA 29.503.946 B. Chưa flash; không commit/push.
+
+## Face ID thật: provider camera `nova-faceid` (2026-12-19 08:11 UTC+7)
+
+- **Provider thật:** `tools/faceid/` + `nova-camera --faceid` + wrapper `/usr/bin/nova-faceid`; backend UVC (`cam.c`) hoặc internal capture command (`/opt/state/faceid_capture_cmd`); face detect YCbCr + template 20×20 `NOVAFACE` cosine + liveness chuyển động; enroll 3 khung/verify primary+alternate; shell chạy job con bất đồng bộ cho enroll/gate/lock, hiển thị nhà cung cấp, không fallback mô phỏng khi đã có template thật, tap để quét lại, PIN luôn dự phòng.
+- **Kiểm chứng:** `tools/faceid/test-host.sh` `FACEID_SELFTEST_PASS` + `FACEID_PROVIDER_HOST_OK`; `SHELL_FACEID_TEST=1` `FACEID_HOST_TEST_PASS fails=0`; `tools/shell/preview.sh` rc=0; `make_rootfs.sh` rc=0 (initramfs 29.512.592 B; `nova-camera` 925.880 B + wrapper `nova-faceid`). Chi tiết ở `CHANGELOG/2026-12-19.md`; chưa build boot/recovery, chưa flash; không commit/push.
+
+## Thêm Gỡ Face ID và Gỡ mật mã trong Cài đặt (2026-12-19 08:25 UTC+7)
+
+- **UI/state:** thẻ tác vụ xoá trong Face ID & Mật mã; `Gỡ Face ID` (xác minh PIN → xoá template/alt/apps + session), `Gỡ mật mã` (xác minh PIN → xoá `pin_sha256`, chặn khi còn Face ID); action/glyph `delete` mới.
+- **Kiểm chứng:** `SHELL_FACEID_TEST=1` → `FACEID_HOST_TEST_PASS fails=0`; preview `out/vqg-demo/shell-faceid-remove.png`; `make_rootfs.sh` rc=0 (`nova-shell` 2.119.320 B, initramfs 29.512.216 B). Chi tiết ở `CHANGELOG/2026-12-19.md`; chưa flash, không commit/push.
+
+## Build/flash rootfs + boot/recovery và kiểm thử driver/firmware trên máy (2026-12-19 09:04 UTC+7)
+
+- **Driver/firmware:** sửa `drv-fw` parse metadata split `.mdt` (`p_offset` ngoài file `.mdt`) và `drv-storage` CID MDT date JEDEC (`10/2018`); `nova-drives` aarch64 musl 515.240 B sha `6dbaf48a…`; workspace **296 test pass**, `test-host.sh` → `DRIVES_OS_HOST_OK`.
+- **Build/flash:** boot 49.082.368 B sha `0733aa43…`, recovery 24.584.192 B sha `3c20cef9…`; flash qua recovery `VERIFIED`, boot `violet-linux`.
+- **Test trên máy:** `adsp.mdt`/`modem.mdt` verify `ok:true` 28 segment; `wlanmdsp.mbn` ELF32, `bdwlan.bin` version 67371009; storage `month=10 year=2018`; GNSS/SMS/IR/QMI/charger/rotation/cpufreq/restart-reason/serve pass; HAL 27 feature (11 READY/10 DEGRADED/5 FAILED/1 DEFERRED) đúng evidence; Face ID selftest pass, status `no_camera_driver`. Chi tiết ở `CHANGELOG/2026-12-19.md`; không commit/push.
+
+## Màn hình khởi động thành terminal nền đen, chống nhấp nháy, log driver lúc boot (2026-12-19 09:48 UTC+7)
+
+- **Boot UI:** `nova-boot` thành terminal nền đen font `DejaVuSansMono.ttf` (343 KB thay Ubuntu 1,07 MB), marker màu `[ OK ]`/`[WARN]`/`[FAIL]`/`[DEF ]`/`[INFO]`, footer kết nối + `[ OK ] Hoàn tất`; bỏ animation/spinner.
+- **Chống flicker:** double DRM dumb buffer + `PAGE_FLIP` + `WAIT_VBLANK` (fallback copy + `DIRTYFB`), chỉ vẽ khi log/status/ready đổi; trên máy `/tmp/bootui.log` → `nova-boot: drm 1080x2340 double=1 flip=ok`.
+- **Driver check:** `/init` chạy `nova-drives hal`, log 27 feature `READY/DEGRADED/FAILED/DEFERRED` + tổng kết vào `/run/boot-log`, lưu `/opt/state/boot-hal.txt`; USB/modem/Wi-Fi/ADSP có marker; `wifi-up.sh` cập nhật log.
+- **Bàn giao UI:** shell vào OOBE nếu chưa xong, màn hình khóa PIN/Face ID nếu có mật mã, ngược lại vào Home.
+- **Build/flash:** sửa `make_recovery.sh` pipefail (`sed -n '1p'` thay `head -1`); rootfs 29.344.349 B; boot 48.914.432 B sha `a8481395…`, recovery 24.584.192 B sha `4ecf0b0…`; flash qua recovery `VERIFIED`, boot `violet-linux`, log HAL đủ 27 dòng, shell `screen=0 lp=1` màn hình **Enter PIN**. Chi tiết ở `CHANGELOG/2026-12-19.md`; không commit/push.
+
+## Thay splash bootloader QeafdropOS bằng logo NovaLinux Os căn giữa nền đen (2026-12-19 10:20 UTC+7)
+
+- **Xác định:** màn hình vạch cyan trong ảnh là bootloader splash ở phân vùng `splash` (`/dev/mmcblk0p73`): `DDPH\x01` + 4 frame BMP 1080×2160 của QeafdropOS, kernel giữ qua continuous splash tới khi `nova-boot` chiếm DRM.
+- **Ảnh mới:** `tools/bootui/make_splash.py` → `out/splash-novalinux.img` (64 MiB, sha `fe6a2fe9…`): nền đen tuyệt đối, căn giữa logo lớn **NovaLinux Os** + dòng **Redmi Note 7 Pro - Violet**, 4 frame tĩnh cùng layout; preview `out/bootui/splash-preview.png`; backup cũ `out/splash-qeafdropOS-backup.img` (sha `713f4bcb…`).
+- **Thiết bị:** đã `dd` vào `/dev/mmcblk0p73` (đọc lại khớp sha), reboot lên `violet-linux` bình thường; boot terminal vẫn `double=1 flip=ok`; bàn giao Home (không PIN, `screen=1`) và khóa PIN (`screen=0`) đều hoạt động. Không cần flash lại boot/recovery; không commit/push.
+
+## Phase 0 trình duyệt Gecko/Firefox (NovaBrowser) — chứng minh khả thi trên thiết bị (2026-12-19 10:20 UTC+7)
+
+- **Môi trường:** thiết bị REDMI Note 7 Pro, kernel `4.14.357-openela-perf-ge03e5ba22586-dirty`, Alpine 3.25 aarch64 (musl), 8 CPU, RAM 5.4 GiB; `/opt/geckoroot` **1,3 GB / 254 gói apk** (persistent ext4 `/opt`), cache `/opt/apkcache` 388,6 MB. Gói chính: **firefox-esr 153.8.0-r0** (sha apk `b3d5e602…`), **xorg-server 21.1.26-r0** (`2748aa94…`), xf86-video-fbdev 0.5.0-r6, xf86-input-libinput 1.5.0-r0, gtk+3.0 3.24.52-r0, font-noto 2026.12.01-r0, clang23 23.1.6-r0, weston 16.0.0-r0. Ghi lại ở `tools/display-bridge/source.lock` + `tools/display-bridge/fetch-geckoroot.sh`.
+- **Display bridge:** fbdev **thất bại** (`(EE) no screens found`), weston pixman 16.0.0 **thất bại** (`weston_drm_format_array_find_format`); **đạt bằng A′ = Xorg modesetting trên DRM/KMS** với 1 patch (`tools/display-bridge/xorg/patches/0001-modesetting-ignore-non-range-enum-props.patch`, sha `683c6cc4…`) bỏ qua prop BITMASK `topology_control` của MSM; `xrandr --output DSI-1 --mode 1080x2340 --fb 1080x2340` + watcher `xdotool windowsize/windowmove` (log `FIT`) → cửa sổ Firefox kín 1080×2340, không WM, render SWGL/CPU software.
+- **Điều khiển & bàn phím ảo:** `nb_helper daemon osk.fifo` tạo uinput `NovaBrowser OSK`/`NovaBrowser Wheel`, `vtouch` (`NovaVirtualTouch`) cho touch thật qua evdev; OSK gõ `Nova 123` vào ô input (PNG 02), `ctrl+l` + `example.com` + Enter → trang `Example Domain` (PNG 03/04). cuộn: wheel 15 nấc đổi **1.291.988 px** rồi **1.382.357 px**, vuốt touch đổi **1.215.922 px** trên trang dài VnExpress.
+- **Trang thật HTTPS tiếng Việt:** vi.wikipedia.org (`Việt Nam – Wikipedia tiếng Việt`) và vnexpress.net (`Báo VnExpress…`) hiển thị đủ dấu tiếng Việt + ảnh (PNG 05/06/07); 7 PNG bằng chứng ở `docs/gecko-phase0/`.
+- **Lỗi/kỹ thuật:** V4L2 Venus `request_firmware` treo ~145 s lúc khởi động Firefox → sửa bằng `/dev` tối giản trong `harness.sh` (`DEV restricted: … video_nodes=0`); FIFO deadlock khi thoát; Wi-Fi flaky sau reboot (tự hồi sau reboot kế, wlan0 192.168.0.7); proxy prefs dính vào `prefs.js` phải xoá riêng; `MediaDecoder … FATAL_ERR` khi tắt ffmpeg/video (chấp nhận theo Q5).
+- **Số đo (sau tinh chỉnh prefs, thời gian tới title / RSS tổng / PSS tổng / CPU):** khởi động 1–2 s; example.com **5 s**, 760 MB (742 MiB) / 491 MiB, idle **2,8 %** một nhân (5 s: 14 ticks); vi.wikipedia **4–5 s**, 931 MiB / 645 MiB, idle ~12 % một nhân (611 ticks/5 s); vnexpress **12 s**, **1,30 GiB (1,42 GB)** / 1,03 GB, idle ~19 % một nhân (988 ticks/5 s). Xorg ~80 MB RSS; firefox-esr 405–540 MB; Web Content 90–573 MB. Budget Phase 0 RSS 600 MB **vượt** ở mọi trang, vnexpress 12 s > 6 s.
+- **Khảo sát build L2:** APKBUILD `community/firefox-esr` 354 dòng, `pkgver=153.8.0`, mozconfig `cairo-gtk3-wayland`, lld, `--enable-system-*`, `--enable-official-branding`, bundled ffmpeg/pulse; tarball `firefox-153.8.0esr.source.tar.xz` **768 MiB**; host i7-8750H 12 luồng / 15,8 GB / `C:` trống 244,9 GB, `D:` trống chỉ 5,2 GB, chưa có clang/lld/make → ước 15–25 GB đĩa, 4–8 h, link cần 6–8 GB RAM cạnh llama-server 2,8 GB → giữ **L1** làm nền, **L2** ở Phase 1 khi đủ đĩa/RAM.
+- **Gate:** 1 ĐẠT (A′), 2 ĐẠT, 3 ĐẠT, 4 ĐẠT một phần (RSS vượt budget, CPU chấp nhận), 5 ĐẠT khảo sát, 6 ĐẠT, 7 ĐẠT. Chi tiết + bảng số ở `docs/gecko-phase0-report.md`, quyết định điền vào `docs/gecko-decisions.md`; báo cáo ngắn ở `CHANGELOG/2026-12-19.md`. Không build source Firefox, không sửa `tools/browser-rs`, `tools/browser`, `tools/shell*`, `build/make_rootfs.sh`; không flash, không commit/push.
+
+## Log khởi động gõ chậm kiểu hacker + kiểm tra firmware thật lúc boot (2026-12-19 10:58 UTC+7)
+
+- **Boot terminal:** `nova-boot` gõ dần 24 ký tự/24 ms, con trỏ khối xanh, nghỉ 45 ms/dòng; khi ready vẫn gõ nốt hàng đợi rồi mới `[ OK ] Hoàn tất`; `clear_screen` dùng `memset`; `/init` watchdog 30 s. Đo trên máy shell vào ~21,9 s (trước ~15,2 s).
+- **Driver/firmware thật:** `/init` chạy `nova-drives hal` (27 feature thật) + `fw verify/inspect`: `adsp.mdt`/`modem.mdt` 28 segment OK, `wlanmdsp.mbn` ELF32 machine 164, `bdwlan.bin` version `0x04040001`, `tas2563_uCDSP.bin` 28.871 B, QCA BT 6 file; log 49 dòng ở `/opt/state/boot.log`, HAL evidence ở `/opt/state/boot-hal.txt`.
+- **Build/flash:** initramfs `29.343.278 B`; boot `48.910.336 B` sha `8605fd5b…`, recovery `24.584.192 B` sha `45f3a622…`; flash recovery `VERIFIED`, boot `violet-linux`, bootui vẫn `double=1 flip=ok`. Chi tiết ở `CHANGELOG/2026-12-19.md`; không commit/push.
+
+## Kiểm thử driver/firmware hoạt động & chưa hoạt động, triển khai cập nhật HAL/firmware/CDSP (2026-12-19 11:17 UTC+7)
+
+- **HAL thật:** 12 READY / 11 DEGRADED / 3 FAILED (sensors, gps, fm-radio) / 1 DEFERRED (infrared); sửa probe wifi (`dev/wlan` → DEGRADED, lên wlan0 → READY) và fingerprint (FPC1020 TEE bound → DEGRADED).
+- **Firmware/CDSP:** `/init` symlink toàn bộ `/modem/image` vào `/lib/firmware` (thêm cdsp/venus/fpctzapp/goodixfp); bật CDSP `8300000.qcom,turing` → dmesg `Brought out of reset`; verify `cdsp.mdt` 9 segment, adsp/modem 28 segment, wlanmdsp/bdwlan/tas2563/QCA OK; báo missing 5 firmware vendor-only (`a612_zap/rgmu`, `a630_sqe`, `ipa_fws`, `CAMERA_ICP`).
+- **Build/flash:** `nova-drives` 515.672 B sha `49987b94…`; boot `48.914.432 B` sha `fadad6cb…`, recovery `24.584.192 B` sha `40f1f97a…`; flash recovery `VERIFIED`, boot `violet-linux`, bootui `double=1 flip=ok`, boot log 57 dòng, wifi READY sau ~86 s. Chi tiết ở `CHANGELOG/2026-12-19.md`; chưa commit/push.
+
+## Sửa lỗi NovaBrowser chỉ hiện màn hình đen (2026-12-19 11:12 UTC+7)
+
+- **Nguyên nhân:** `drmmode_ConvertToKMode()` của xorg-server modesetting không điền `kmode->vrefresh` (bằng 0 sau `memset`) → kernel MSM 4.14 so khớp mode DSI theo `fps` (`msm-dsi-display … failed to find mode for v_active 2340 h_active 1080 fps 0 pclk 183257`; `sde_encoder_virt_atomic_check … failed to get mode info, rc = -22`) → `drmModeSetCrtc` trả `EINVAL`; Xorg vẫn vẽ vào shadow FB nên `xwd`/`xrandr` trông đúng còn panel DSI thật không sáng.
+- **Sửa:** patch `tools/display-bridge/xorg/patches/0002-modesetting-fill-kmode-vrefresh.patch` (sha `6c0ca23e…`) tính `vrefresh = round(Clock*1000 / (HTotal*VTotal))` = 60 trong `drmmode_ConvertToKMode`; rebuild `modesetting_drv.so` trong chroot `/opt/geckoroot` (sha `41607602…`, bản cũ giữ `.pre-vrefresh` sha `1a2746fb…`); ghi vào `tools/display-bridge/source.lock`; đính chính ở `docs/gecko-phase0-report.md` §9.
+- **Kiểm chứng trên máy:** mở NovaBrowser từ tile Home → `xorg-live.log` không còn `(EE) … failed to set mode`, dmesg `[DSI_0] IRQ 443 registered` + `MSM_DRM_BLANK_UNBLANK`, Firefox tới title Wikipedia `1080x2340` + `FIT`; màn hình DSI sáng thật. Chỉ sửa trong `/opt/geckoroot` (persistent `/opt`), chưa flash, không commit/push.
+
+## Gỡ sạch Chromium và trình duyệt Chromium khỏi OS (2026-12-19 11:45 UTC+7)
+
+- **Yêu cầu:** “gỡ sạch Chromium và trình duyệt có Chromium ở os” — gỡ cả trong repo lẫn trên thiết bị; NovaBrowser mặc định vẫn là app Gecko `/opt/apps/novabrowser`.
+- **Repo — xoá:** `tools/browser-rs/` (workspace Rust/Chromium: `browser-core`, `browser-download`, `browser-engine`, `browser-ui`, `nova-browser`, `native/vui.c`), `docs/browser.md`, `docs/BROWSER_AUDIT.md`, `docs/downloads.md`, media C cũ `tools/media/nova-video-player.{c,h}`, `nova-video-main.c`, `test-video-player.{c,sh}`; `.gitignore` bỏ `tools/browser-rs/target/`.
+- **Repo — cứu crate UI dùng chung:** `browser-ui` (shim C nova-ui, không phụ thuộc Chromium) chuyển thành `tools/media-rs/crates/nova-ui-rs` (package `nova-ui-rs`, lib `nova_ui`), `vui.c` → `tools/media-rs/native/vui.c`, `stb_image.h` → `tools/media-rs/third_party/stb/`; `nova-video`/`nova-music-player` đổi `browser_ui::` → `nova_ui::`; `Cargo.toml`/`Cargo.lock` cập nhật; `nova-media` `ff.rs` `lib_dirs()` bỏ `/opt/chromeroot/usr/lib` → `/opt/ffmpeg/lib`.
+- **Repo — FFmpeg & wrapper:** closure `/opt/ffmpeg/lib` (71 file, 71,7 MB) đủ `libavcodec`/`libavformat`/`libavutil`/`libswresample` 9.x; `/usr/bin/nova-video` và `/usr/bin/nova-livewall` (overlay) đặt `LD_LIBRARY_PATH=/opt/ffmpeg/lib:…` + `NOVA_FFMPEG_LIBDIR=/opt/ffmpeg/lib`, kiểm `libavcodec.so.63` rồi exec `nova-video-bin`/`nova-livewall-bin`.
+- **Repo — trình duyệt C dự phòng:** `tools/browser/` + QuickJS (không Chromium) build thành `nova-browser-c`; `tools/shell/shell_core.c` (`job_aware`, mapping tile `browser`), `tools/launcher/launcher.c` (action `browser`) trỏ `/usr/bin/nova-browser-c`; `build/make_rootfs.sh` bỏ build `browser-rs`/`nova-browser` và khỏi manifest; `tools/build-ui.sh` xuất `nova-browser-c`; `tools/files/main.c` thư mục tải `/opt/state/Downloads`; `tools/wallpaper/main.c` bỏ `chromeroot`; `rootfs-overlay/etc/asound.conf` sửa comment.
+- **Repo — docs:** cập nhật tham chiếu sống sang `/opt/ffmpeg/lib`, `nova-ui-rs`, `nova-browser-c`, NovaBrowser = Gecko (README, docs/README, nova-browser-c-updates, media-libraries, app-startup, ui, wallpaper, audio, audio-volume, media-volume, clipboard, keyboard, os-libraries, scrolling, STATUS_BAR, DRIVER_STATUS, HARDWARE_AUDIT); giữ nguyên phần lịch sử trong CHANGELOG/roadmaps.
+- **Thiết bị:** xoá `/opt/chromeroot` (1,4 GB), `/opt/spike_chromium.{sh,log}`, `/opt/state/nova-browser` (chuyển trước 14 `.qeapp` + `TETRIS_egju4g.vxp` sang `/opt/state/Downloads`); `/usr/bin/nova-browser` (binary Rust/Chromium 1.780.752 B) thay bằng symlink → `nova-browser-c` cho shell bản RAM cũ; chép wrapper mới vào `/usr/bin`; bổ sung `/opt/ffmpeg/lib/libavformat.so.63` (3.148.248 B sha `dcbe973d…`, từ Alpine v3.25 `ffmpeg-libavformat-9.1-r0`, khớp `libavcodec` 9.1-r0 sha `2be1b034…` đang chạy) vì closure thiếu file này; `/opt/geckoroot`, `/opt/apps/novabrowser`, `/opt/state/novabrowser-gecko`, `/opt/apkcache`, `/opt/test/nova-browser.c` (bản ELF fallback cũ, không phải Chromium) giữ nguyên.
+- **Kiểm chứng:** `ld-musl --list /opt/ffmpeg/lib/libavformat.so.63` resolve 100 % trong `/opt/ffmpeg/lib` (không `chromeroot`, không `not found`); `/usr/bin/nova-livewall still /opt/storage/Wallpaper/27d09c6abc3438dc32e152d19d9a3dc4.jpg /tmp/wall-new4.bmp 400 800` → rc=0 `STILL-OK /tmp/wall-new4.bmp 400x800` sha `a7907a99…` trùng baseline trước khi gỡ. Chi tiết ở `CHANGELOG/2026-12-19.md`; **chưa build rootfs/flash** (thay đổi `/usr/bin` trên máy chỉ nằm trong RAM; cần WSL `build/make_rootfs.sh` rồi flash `boot`/`recovery` khi người dùng xác nhận), không commit/push.
+
+## UI lại bàn phím nhập mật khẩu và ứng dụng Điện thoại theo mẫu Material light (2026-12-19 12:04 UTC+7)
+
+- **Keypad dùng chung:** `tools/shell-vq/keypad_ui.c` — nền trắng ấm, pill trắng bo tròn + shadow, số lớn + chữ nhỏ (voicemail/ABC…), gọi xanh, dialpad dots, backspace.
+- **Mật khẩu:** màn khoá PIN/Face ID dùng trang sáng + keypad mới; OOBE PIN, Settings tạo/đổi/xác nhận PIN, app-gate PIN dùng chung; logic SHA-256 giữ nguyên.
+- **Phone app:** `S_PHONE` + `screens_phone.c` theo mẫu ảnh (3×4 pill, hàng dialpad/gọi xanh/backspace, nav Calls↔Contacts, nhập `*#`, tab Contacts placeholder); mở từ tile Phone; gọi báo “Chưa hỗ trợ gọi điện”.
+- **Kiểm chứng:** preview `shell-phone(.png)`, `shell-phone-dial`, `shell-lock-pin`, `shell-faceid-pin`, `shell-faceid-gate-pin`, `shell-oobe-pin`; `PHONE_HOST_TEST_PASS fails=0`, `FACEID_HOST_TEST_PASS fails=0`.
+- **Build/flash:** shell sha `2e08b449…`, initramfs `29.103.368 B` sha `cd6efc71…`; boot `48.672.768 B` sha `48d51144…`, recovery `24.584.192 B` sha `57fa1a6c…`; flash recovery `VERIFIED`, boot `violet-linux`. Máy đang có NovaBrowser Gecko harness foreground giữ DRM nên chưa chụp trực tiếp màn mới trên thiết bị. Chi tiết ở `CHANGELOG/2026-12-19.md`; chưa commit/push.
+
+## Thông báo kết nối di động (SIM/Wi-Fi/Bluetooth) trên launcher khi khởi động (2026-12-19 12:41 UTC+7)
+
+- **UI:** thẻ thông báo nền tối “Kết nối di động” trên Home gồm 3 dòng trạng thái thật: Di động/SIM (`Modem + UIM OK · chưa có QMI`), Wi-Fi (`Đang khởi động (WLFW/BDF)` → `Đang kết nối...` → `Đã kết nối: <SSID>`), Bluetooth (`hci0 chưa bind bộ điều khiển`); chấm màu xanh/vàng/đỏ/xám; tự cập nhật ~1 s/lần; nút × đóng.
+- **Kiểm chứng:** preview `out/vqg-demo/shell-home.png`; chụp frame Home thật trên thiết bị thấy thẻ cập nhật từ WLFW → Đang kết nối; shell `44476a6f…`, boot `c7f2d9ae…`, recovery `13c3e8f7…`; flash recovery `VERIFIED`, boot `violet-linux`. Chi tiết ở `CHANGELOG/2026-12-19.md`; chưa commit/push.
+
+## VQEAF Store: địa chỉ dịch vụ cấu hình được, /health và chẩn đoán lỗi (2026-12-19 13:46 UTC+7)
+
+- **Dịch vụ:** `catalog_server.py` thêm `GET /health` JSON ngắn
+  (`{"ok":true,"version":"2.0","apps":N}`), in URL thực tế, gợi ý IP LAN +
+  cấu hình `assets/store.conf` khi `--host 0.0.0.0`.
+- **App VQEAFStore:** đọc `host`/`port`/`addr` từ `assets/store.conf` /
+  `data/store.json` (mặc định `127.0.0.1:8099`; build `-DSTORE_NET_HOST`/
+  `-DSTORE_NET_PORT` qua `VQEAF_CFLAGS`; env host `VQEAF_STORE_ADDR`); thêm
+  quyền `storage.read`; health check không chặn 2,5 s; banner + màn hình
+  Dịch vụ cửa hàng (chạm avatar) hiển thị địa chỉ, mã lỗi
+  `refused`/`timeout`/`bad-response`/`config`, gợi ý sửa, nút **Thử lại**;
+  đổi cấu hình đóng socket cũ và mở lại; giữ catalog nhúng khi lỗi.
+- **Gói preload:** `rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.qeapp`
+  cập nhật sha256 `caa43904…` (`1.037.570` B); docs/novalinux.md, docs/qeaf.md
+  ghi hướng dẫn PC `--host 0.0.0.0`, firewall, `data/store.json`.
+- **Kiểm chứng:** 52 test VQEAFStore OK, `test_vqe_packages` 26/26 OK,
+  `qeaf validate` arm64 + x86_64 OK, snapshot host banner/màn hình dịch vụ;
+  chi tiết ở `CHANGELOG/2026-12-19.md`. Chưa build rootfs/boot/flash, chưa
+  commit/push.
+
+## Bàn phím: nhập bằng giọng nói, chữ/số lớn hơn, icon font DEL/GO/SHIFT (2026-12-19 14:56 UTC+7)
+
+- **Giọng nói:** helper `/usr/bin/nova-kb-voice` (musl static 46.304 B) nối driver mic qua `nova-audio-route mic` → `arecord` 16 kHz mono → `whisper-cli` tiếng Việt (`/opt/model/ggml-base-q5_1.bin`, fallback tiny), client `nova-kb-voice.h`; nút mic trên toolbar hoạt động ở IoT, Files, Browser C, Nova AI, QEAF IME và shell VQE (đổi tên thư mục/Wi-Fi trường chữ; chặn mật khẩu/PIN và ô cổng số IoT); hiển thị trạng thái nghe/nhận dạng/lỗi.
+- **Giao diện:** `nova-kb.c` dùng chữ Roboto lớn hơn (4×/5×, phụ 2×) và Material Icons cho DEL (`U+E14A`), GO (`U+E5CA`), SHIFT (`U+E5D8`), emoji, globe; shell VQE phóng to nhãn phím + thêm pill **Giọng nói** cạnh **Clipboard**.
+- **Đóng gói:** `org.novalinux.keyboard` 0.1.0 thêm `nova-kb-voice.h`; `make_rootfs.sh` build helper musl static; preview `out/iot-preview/iot_*_kb.png`, `out/vqg-demo/shell-wifi*-kb.png`.
+- **Kiểm chứng:** stub test `VOICE_CLIENT_TEST_PASS`; rootfs build rc=0 (`initramfs.cpio.lzma` `29.171.296 B` sha `08d0f392…`), boot image `48.738.304 B` sha `5edd02a4…` (chưa flash); `test_vqe_packages` 26/26 OK; syntax/preview các app OK. Chi tiết ở `CHANGELOG/2026-12-19.md`; chưa commit/push.
+
+## NovaBrowser chế độ điện thoại dùng bàn phím & thành phần OS (2026-12-19 17:07 UTC+7)
+
+- **Kiến trúc:** bỏ `matchbox-keyboard`/`keyboard.xml` và cử chỉ/OSK tự viết. `nova-phone` vẽ thanh trạng thái (`nova-status.c`), dải Home + pill (`nova-home-indicator.c`), bàn phím OS (`nova-kb.c`: 4 hàng, Telex, trang 123, toolbar 7 icon) + clipboard OS (`nova-clipboard.c`) + theme/font OS (Roboto/MaterialIcons); hiện/ẩn bàn phím theo `_MB_IM_INVOKER_COMMAND` từ focus ô nhập của Firefox, ép hình học Firefox 1080×2196 ↔ 1080×1404 (trang reflow `ih=971` ↔ `ih=601`); gõ bằng XTest (pool keycode, Shift cho chữ hoa).
+- **Cảm ứng:** `nova-touch` dùng `nova-gesture.c` (Home/Recents/Control/Back/prev/next theo vùng + ngưỡng OS, ghi `/opt/state/after_app` rồi `run.stop`) và `nova-scroll.c` (slop/khoá trục/quán tính → bánh xe XTest); chạm trang = click, chạm vùng UI = chuột.
+- **Kiểm chứng:** trên máy thật — launch → tiêu đề trang 5–7 s; invoker op=1/2 đổi bàn phím & co giãn Firefox; gõ Telex `việt Á`, trang số, backspace, dán mục clipboard OS thật (`total=10`); cuộn `notches=4 vy=2589px/s` + fling `scroll=395→658→1053`; cử chỉ Back (`Alt+Left`), Home (`after_app=home`, shell `home handoff`), Recents, Control, prev đều chạy. Chi tiết `docs/gecko-phase0-report.md` §10, `docs/gecko-decisions.md` mục 5, `CHANGELOG/2026-12-19.md`; chưa flash, chưa commit/push.

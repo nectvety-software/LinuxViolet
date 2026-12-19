@@ -82,6 +82,23 @@ int  nv_back_strip_width(void);
 int  nv_status_strip_height(void);
 int  nv_read_int(const char *path, int def);
 int  nv_read_str(const char *path, char *buf, int len);
+
+/* Font customization published by nova-ui.h on device; the host preview
+ * links this shim instead of nova-ui.c, so it provides the same entry
+ * points (readable state files + env overrides for rendering tests). */
+int  nv_font_family_count(void);
+const char *nv_font_family_label(int i);
+const char *nv_font_family_path(int i);
+int  nv_font_family_index(void);
+void nv_font_family_set(int i);
+int  nv_font_weight(void);
+void nv_font_weight_set(int w);
+int  nv_font_italic(void);
+void nv_font_italic_set(int on);
+void nv_font_reset(void);
+int  nv_true_tone_enabled(void);
+void nv_true_tone_set(int on);
+int  nv_ambient_lux(void);
 void nv_set_rotation(int deg);
 int  nv_rotation(void);
 

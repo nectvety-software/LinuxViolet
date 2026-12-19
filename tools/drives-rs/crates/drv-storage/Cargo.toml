@@ -1,0 +1,15 @@
+[package]
+name = "drv-storage"
+description = "eMMC/SD storage through the SM6150 SDHCI controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }

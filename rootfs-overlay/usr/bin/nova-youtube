@@ -1,6 +1,0 @@
-#!/bin/sh
-# Dedicated YouTube app: the system Chromium-backed browser in app mode.
-# The website does search/home/playback; this wrapper only selects the URL and
-# hides the browser chrome. It is not a stream extractor and has no DRM path.
-exec env NOVA_URL="https://m.youtube.com/" NOVA_APP_MODE="youtube" \
-    /usr/bin/nova-browser

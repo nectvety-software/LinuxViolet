@@ -1,15 +1,20 @@
-/* novalinux boot screen - DRM/KMS framebuffer splash shown by /init before
- * the VQE shell takes over.  Big Ubuntu-font wordmark, three status tiles
- * (mobile network, Wi-Fi, driver/firmware) and a small scrolling boot log.
+/* novalinux boot terminal - black-background terminal shown by /init before
+ * the VQE shell takes over.  It renders the /run/boot-log stream (connection
+ * bring-up + /usr/bin/nova-drives HAL compatibility checks) with ANSI-like
+ * severity colors, then exits when /run/boot-ready appears.
+ *
+ * The framebuffer is double-buffered through DRM/KMS dumb buffers and updated
+ * with atomic page flips + vblank wait, so log updates never tear or flicker
+ * while the display is scanning out.
  *
  * Device mode:
  *   /usr/bin/nova-boot
  *     reads /run/boot-log, /run/boot-st.{mobile,wifi,fw}, exits when
  *     /run/boot-ready appears.
  * Host preview (no DRM):
- *   nova-boot --preview out.ppm --log sample.log --font fonts/Ubuntu.ttf
+ *   nova-boot --preview out.ppm --log sample.log --font fonts/DejaVuSansMono.ttf
  *     [--preview-mobile ok|loading|warn] [--preview-wifi ...]
- *     [--preview-fw ...] [--preview-time-ms 1200]
+ *     [--preview-fw ...] [--preview-ready] [--preview-time-ms 1200]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +24,6 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
-#include <math.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -37,36 +41,44 @@
 #pragma GCC diagnostic pop
 
 #ifndef NOVA_BOOT_FONT
-#define NOVA_BOOT_FONT "/usr/share/fonts/Ubuntu.ttf"
+#define NOVA_BOOT_FONT "/usr/share/fonts/DejaVuSansMono.ttf"
 #endif
 #ifndef NOVA_BOOT_FALLBACK_FONT
 #define NOVA_BOOT_FALLBACK_FONT "/usr/share/fonts/Roboto.ttf"
 #endif
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
+/* Terminal palette on a pure black background. */
+#define COL_BG     0x000000u
+#define COL_TEXT   0xDCE3EAu
+#define COL_BRIGHT 0xF5F7FAu
+#define COL_DIM    0x7D8896u
+#define COL_LINE   0x2A323Cu
+#define COL_GREEN  0x4ADE80u
+#define COL_YELLOW 0xFBBF24u
+#define COL_RED    0xFF6B6Bu
+#define COL_CYAN   0x5BC0EBu
 #define COL_ORANGE 0xE95420u
-#define COL_TEXT   0xF6F3FAu
-#define COL_MUTED  0x9A96ADu
-#define COL_DIM    0x6E6B84u
-#define COL_OK     0x3DDC84u
-#define COL_WARN   0xFF5A52u
 
-#define MAX_LOG_LINES 64
-#define LOG_LINE_LEN  240
-#define LOG_VISIBLE   5
+#define MAX_LOG_LINES 96
+#define LOG_LINE_LEN  256
+
+/* Slow "hacker terminal" reveal pacing: a line is typed 24 characters per
+ * 24 ms tick, then held for 45 ms before the next line starts. */
+#define TYPE_TICK_MS        24
+#define TYPE_CHARS_PER_TICK 24
+#define LINE_PAUSE_MS       45
 
 /* ---------- framebuffer ---------- */
 static struct {
-    int fd, w, h, bpp, stride, rgb565, drm;
+    int fd, w, h, bpp, stride, rgb565, drm, dbl;
     uint8_t *mem;
+    uint8_t *mem2;
     size_t len;
     uint32_t drm_fb_id;
+    uint32_t drm_fb_id2;
+    uint32_t crtc_id;
 } fb;
 
-static uint32_t *bg_buf;
 static float g_scale = 3.0f;
 
 static int S(float dp)
@@ -137,9 +149,8 @@ static void fill_rect(int x, int y, int w, int h, uint32_t rgb, int alpha)
     if (y + h > fb.h) h = fb.h - y;
     if (w <= 0 || h <= 0 || alpha <= 0) return;
     if (alpha >= 255 && !fb.rgb565) {
-        uint32_t *row;
         for (int j = 0; j < h; j++) {
-            row = (uint32_t *)(fb.mem + (size_t)(y + j) * fb.stride) + x;
+            uint32_t *row = (uint32_t *)(fb.mem + (size_t)(y + j) * fb.stride) + x;
             for (int i = 0; i < w; i++) row[i] = 0xFF000000u | rgb;
         }
     } else {
@@ -149,68 +160,14 @@ static void fill_rect(int x, int y, int w, int h, uint32_t rgb, int alpha)
     }
 }
 
-/* Signed distance to a rounded rectangle (negative inside). */
-static float rrect_sdf(float px, float py, float x, float y,
-                       float w, float h, float r)
+static void clear_screen(void)
 {
-    float hw = w * 0.5f, hh = h * 0.5f;
-    if (r > hw) r = hw;
-    if (r > hh) r = hh;
-    float qx = fabsf(px - (x + hw)) - (hw - r);
-    float qy = fabsf(py - (y + hh)) - (hh - r);
-    float ox = qx > 0 ? qx : 0;
-    float oy = qy > 0 ? qy : 0;
-    float outside = sqrtf(ox * ox + oy * oy);
-    float inside = fminf(fmaxf(qx, qy), 0);
-    return outside + inside - r;
-}
-
-static void draw_rrect(float x, float y, float w, float h, float r,
-                       uint32_t rgb, int alpha, float stroke)
-{
-    if (w <= 0 || h <= 0 || alpha <= 0) return;
-    int x0 = (int)floorf(x - 1), y0 = (int)floorf(y - 1);
-    int x1 = (int)ceilf(x + w + 1), y1 = (int)ceilf(y + h + 1);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > fb.w) x1 = fb.w;
-    if (y1 > fb.h) y1 = fb.h;
-    for (int py = y0; py < y1; py++) {
-        for (int px = x0; px < x1; px++) {
-            float sd = rrect_sdf(px + 0.5f, py + 0.5f, x, y, w, h, r);
-            float cov = 0.5f - sd;
-            if (cov <= 0) continue;
-            if (cov > 1) cov = 1;
-            if (stroke > 0) {
-                float inner = 0.5f - (sd + stroke);
-                if (inner < 0) inner = 0;
-                if (inner > 1) inner = 1;
-                cov -= inner;
-                if (cov <= 0) continue;
-            }
-            int a = (int)(cov * alpha + 0.5f);
-            blend_px(px, py, rgb, a);
-        }
-    }
-}
-
-static void draw_circle_soft(float cx, float cy, float rad,
-                             uint32_t rgb, int alpha)
-{
-    int x0 = (int)floorf(cx - rad - 1), y0 = (int)floorf(cy - rad - 1);
-    int x1 = (int)ceilf(cx + rad + 1), y1 = (int)ceilf(cy + rad + 1);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > fb.w) x1 = fb.w;
-    if (y1 > fb.h) y1 = fb.h;
-    for (int py = y0; py < y1; py++) {
-        for (int px = x0; px < x1; px++) {
-            float dx = px + 0.5f - cx, dy = py + 0.5f - cy;
-            float d = sqrtf(dx * dx + dy * dy);
-            float cov = rad - d + 0.5f;
-            if (cov <= 0) continue;
-            if (cov > 1) cov = 1;
-            blend_px(px, py, rgb, (int)(cov * alpha + 0.5f));
+    for (int y = 0; y < fb.h; y++) {
+        if (fb.rgb565) {
+            memset(fb.mem + (size_t)y * fb.stride, 0, (size_t)fb.w * 2);
+        } else {
+            /* XRGB8888: the X byte is ignored by DRM scanout; zero is black. */
+            memset(fb.mem + (size_t)y * fb.stride, 0, (size_t)fb.w * 4);
         }
     }
 }
@@ -228,7 +185,7 @@ typedef struct {
     int adv, w, h, xoff, yoff;
     unsigned char *bm;
 } glyph_t;
-#define GLYPH_CACHE 768
+#define GLYPH_CACHE 1024
 static glyph_t glyphs[GLYPH_CACHE];
 static int nglyphs, next_glyph;
 
@@ -268,8 +225,8 @@ static int font_load(const char *path, const char *fallback_path)
     if (face_load(path, &font, &font_data) != 0)
         return -1;
     font_ok = 1;
-    /* Ubuntu covers Latin but not every Vietnamese precomposed glyph in the
-     * variable Debian cut; fall back per glyph to the OS Roboto face. */
+    /* DejaVu Sans Mono covers Vietnamese, but keep Roboto as a per-glyph
+     * fallback for any precomposed glyph the mono face lacks. */
     if (fallback_path && *fallback_path &&
         face_load(fallback_path, &fallback_font, &fallback_data) == 0)
         fallback_ok = 1;
@@ -351,8 +308,8 @@ static int text_width(const char *str, int px)
 }
 
 /* y is the line-box top; glyph baseline is derived from the font ascender. */
-static void draw_text_raw(int x, int y, int px, uint32_t rgb,
-                          const char *str, int alpha, int extra_bold)
+static void draw_text(int x, int y, int px, uint32_t rgb,
+                      const char *str, int alpha)
 {
     if (!font_ok) {
         int w = (int)strlen(str) * (px * 3 / 5);
@@ -373,27 +330,12 @@ static void draw_text_raw(int x, int y, int px, uint32_t rgb,
                 for (int i = 0; i < g->w; i++) {
                     if (!row[i]) continue;
                     int a = (int)(row[i] * (long)alpha / 255);
-                    int gx = x + g->xoff + i, gy = baseline + g->yoff + j;
-                    blend_px(gx, gy, rgb, a);
-                    for (int b = 1; b <= extra_bold; b++)
-                        blend_px(gx + b, gy, rgb, a);
+                    blend_px(x + g->xoff + i, baseline + g->yoff + j, rgb, a);
                 }
             }
         }
-        x += g->adv + extra_bold;
+        x += g->adv;
     }
-}
-
-static void draw_text(int x, int y, int px, uint32_t rgb, const char *str, int alpha)
-{
-    draw_text_raw(x, y, px, rgb, str, alpha, 0);
-}
-
-static void draw_text_center(int cx, int y, int px, uint32_t rgb,
-                             const char *str, int alpha)
-{
-    int w = text_width(str, px);
-    draw_text(cx - w / 2, y, px, rgb, str, alpha);
 }
 
 static void truncate_text(const char *in, int px, int maxw,
@@ -427,36 +369,33 @@ static void truncate_text(const char *in, int px, int maxw,
 /* ---------- boot state and log ---------- */
 static char log_lines[MAX_LOG_LINES][LOG_LINE_LEN];
 static int nlog;
+static int reveal_line;          /* lines completely revealed */
+static size_t reveal_bytes;      /* bytes of log_lines[reveal_line] typed */
+static long reveal_last_tick;
+static long reveal_line_done_at;
 static char st_mobile[16] = "loading";
 static char st_wifi[16] = "loading";
 static char st_fw[16] = "loading";
+static long last_log_sig = -1;
 
 static void seed_log(void)
 {
     static const char *seed[] = {
-        "Khởi động NovaLinux cho violet",
-        "Gắn hệ thống tệp ảo",
-        "Gắn USB gadget (RNDIS)",
-        "Gắn userdata /opt",
-        "Nạp firmware modem",
+        "[INFO] Khởi động NovaLinux cho violet",
+        "[INFO] Đang chờ nhật ký khởi động...",
     };
     nlog = 0;
-    for (size_t i = 0; i < sizeof(seed) / sizeof(seed[0]); i++) {
+    for (size_t i = 0; i < sizeof(seed) / sizeof(seed[0]); i++)
         snprintf(log_lines[nlog++], LOG_LINE_LEN, "%s", seed[i]);
-    }
 }
 
 static int read_log(const char *path)
 {
     struct stat st;
-    static long last_sig = -1;
-    if (stat(path, &st) != 0) {
-        if (!nlog) seed_log();
-        return 0;
-    }
+    if (stat(path, &st) != 0) return 0;
     long sig = (long)st.st_mtime ^ ((long)st.st_size << 13) ^ (long)st.st_ino;
-    if (sig == last_sig) return 0;
-    last_sig = sig;
+    if (sig == last_log_sig) return 0;
+    last_log_sig = sig;
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     char tmp[MAX_LOG_LINES][LOG_LINE_LEN];
@@ -475,10 +414,64 @@ static int read_log(const char *path)
     }
     fclose(f);
     if (n > 0) {
+        int rewritten = (nlog == 0 || n < nlog ||
+                         strcmp(log_lines[0], tmp[0]) != 0);
         memcpy(log_lines, tmp, sizeof(tmp[0]) * (size_t)n);
         nlog = n;
+        if (rewritten) {
+            reveal_line = 0;
+            reveal_bytes = 0;
+            reveal_last_tick = 0;
+            reveal_line_done_at = 0;
+        }
     }
     return 1;
+}
+
+static size_t utf8_advance_chars(const char *s, size_t off, int chars)
+{
+    size_t len = strlen(s);
+    while (chars > 0 && off < len) {
+        unsigned char c = (unsigned char)s[off];
+        size_t n = 1;
+        if ((c & 0xE0) == 0xC0) n = 2;
+        else if ((c & 0xF0) == 0xE0) n = 3;
+        else if ((c & 0xF8) == 0xF0) n = 4;
+        if (off + n > len) n = len - off;
+        off += n;
+        chars--;
+    }
+    return off;
+}
+
+/* Advance the typewriter reveal by one step. Returns non-zero if the
+ * visible output changed (so the caller should repaint). */
+static int reveal_advance(long now_ms)
+{
+    if (reveal_line >= nlog) return 0;
+    const char *line = log_lines[reveal_line];
+    size_t len = strlen(line);
+    if (reveal_bytes < len) {
+        if (!reveal_last_tick || now_ms - reveal_last_tick >= TYPE_TICK_MS) {
+            reveal_last_tick = now_ms;
+            reveal_bytes = utf8_advance_chars(line, reveal_bytes,
+                                              TYPE_CHARS_PER_TICK);
+            if (reveal_bytes >= len)
+                reveal_line_done_at = now_ms;
+            return 1;
+        }
+        return 0;
+    }
+    if (!reveal_line_done_at)
+        reveal_line_done_at = now_ms;
+    if (now_ms - reveal_line_done_at >= LINE_PAUSE_MS) {
+        reveal_line++;
+        reveal_bytes = 0;
+        reveal_line_done_at = 0;
+        reveal_last_tick = now_ms;
+        return 1;
+    }
+    return 0;
 }
 
 static int read_status_file(const char *prefix, const char *key,
@@ -509,293 +502,231 @@ static int read_status(const char *prefix)
     return ch;
 }
 
-/* ---------- background and drawing ---------- */
-static void build_bg(void)
-{
-    bg_buf = (uint32_t *)malloc((size_t)fb.w * (size_t)fb.h * 4);
-    if (!bg_buf) return;
-    float sc = (float)fb.w / 360.0f;
-    for (int y = 0; y < fb.h; y++) {
-        float fy = (float)y / (float)(fb.h - 1);
-        float r = 5.0f + 7.0f * fy;
-        float g = 7.0f + 11.0f * fy;
-        float b = 11.0f + 17.0f * fy;
-        for (int x = 0; x < fb.w; x++) {
-            float px = x + 0.5f, py = y + 0.5f;
-            float dx = (px - fb.w * 0.5f) / (sc * 235.0f);
-            float dy = (py - fb.h * 0.245f) / (sc * 235.0f);
-            float d2 = dx * dx + dy * dy;
-            float pr = r, pg = g, pb = b;
-            if (d2 < 1.0f) {
-                float k = 1.0f - d2;
-                k *= k;
-                pr += 233.0f * 0.15f * k;
-                pg += 84.0f * 0.13f * k;
-                pb += 32.0f * 0.09f * k;
-            }
-            dx = (px - fb.w * 0.94f) / (sc * 270.0f);
-            dy = (py - fb.h * 0.76f) / (sc * 270.0f);
-            d2 = dx * dx + dy * dy;
-            if (d2 < 1.0f) {
-                float k = 1.0f - d2;
-                k *= k;
-                pr += 108.0f * 0.10f * k;
-                pg += 58.0f * 0.08f * k;
-                pb += 148.0f * 0.14f * k;
-            }
-            if (pr > 255.0f) pr = 255.0f;
-            if (pg > 255.0f) pg = 255.0f;
-            if (pb > 255.0f) pb = 255.0f;
-            bg_buf[(size_t)y * fb.w + x] =
-                0xFF000000u | ((uint32_t)pr << 16) |
-                ((uint32_t)pg << 8) | (uint32_t)pb;
-        }
-    }
-}
-
-static void copy_bg(void)
-{
-    int row = fb.w * 4;
-    if (!bg_buf) {
-        fill_rect(0, 0, fb.w, fb.h, 0x05070C, 255);
-        return;
-    }
-    if (!fb.rgb565 && fb.stride == row) {
-        memcpy(fb.mem, bg_buf, (size_t)fb.w * fb.h * 4);
-        return;
-    }
-    for (int y = 0; y < fb.h; y++) {
-        if (fb.rgb565) {
-            uint16_t *d = (uint16_t *)(fb.mem + (size_t)y * fb.stride);
-            const uint32_t *s = bg_buf + (size_t)y * fb.w;
-            for (int x = 0; x < fb.w; x++) {
-                uint32_t v = s[x];
-                d[x] = (uint16_t)(((((v >> 16) & 0xff) >> 3) << 11) |
-                                  ((((v >> 8) & 0xff) >> 2) << 5) |
-                                  (((v & 0xff) >> 3)));
-            }
-        } else {
-            memcpy(fb.mem + (size_t)y * fb.stride,
-                   bg_buf + (size_t)y * fb.w, (size_t)row);
-        }
-    }
-}
-
-static int state_kind(const char *s)
+static int status_state(const char *s)
 {
     if (!strcmp(s, "ok")) return 1;
     if (!strcmp(s, "warn")) return 2;
     return 0;
 }
 
-static uint32_t state_color(int kind)
+static uint32_t status_color(int kind)
 {
-    if (kind == 1) return COL_OK;
-    if (kind == 2) return COL_WARN;
-    return COL_ORANGE;
+    if (kind == 1) return COL_GREEN;
+    if (kind == 2) return COL_RED;
+    return COL_YELLOW;
 }
 
-static const char *state_label(int kind, int which)
+static const char *status_label(const char *s)
 {
-    /* which: 0 mobile, 1 wifi, 2 fw */
-    if (kind == 1) return which == 0 ? "Sẵn sàng" : which == 1 ? "Đã kết nối" : "Sẵn sàng";
-    if (kind == 2) return which == 0 ? "Không có modem" : which == 1 ? "Không khả dụng" : "Thiếu firmware";
-    return which == 0 ? "Đang dò" : which == 1 ? "Đang kết nối" : "Đang nạp";
+    if (!strcmp(s, "ok")) return "OK";
+    if (!strcmp(s, "warn")) return "LỖI";
+    return "ĐANG...";
 }
 
-static void icon_mobile(float cx, float cy, float sz, uint32_t col, int alpha)
+/* Map a log prefix to (color, marker length). */
+static uint32_t log_marker_color(const char *line, int *prefix_len)
 {
-    float bw = sz * 0.135f, gap = sz * 0.075f;
-    float total = bw * 4 + gap * 3;
-    float base = cy + sz * 0.46f;
-    static const float hgt[4] = { 0.34f, 0.52f, 0.72f, 0.95f };
-    for (int i = 0; i < 4; i++) {
-        float h = sz * hgt[i];
-        float x = cx - total * 0.5f + i * (bw + gap);
-        draw_rrect(x, base - h, bw, h, bw * 0.5f, col, alpha, 0);
+    if (!strncmp(line, "[ OK ]", 6)) { *prefix_len = 6; return COL_GREEN; }
+    if (!strncmp(line, "[WARN]", 6)) { *prefix_len = 6; return COL_YELLOW; }
+    if (!strncmp(line, "[FAIL]", 6)) { *prefix_len = 6; return COL_RED; }
+    if (!strncmp(line, "[DEF ]", 6)) { *prefix_len = 6; return COL_CYAN; }
+    if (!strncmp(line, "[INFO]", 6)) { *prefix_len = 6; return COL_DIM; }
+    *prefix_len = 0;
+    return COL_TEXT;
+}
+
+static void draw_log_line(int x, int y, int px, const char *line, int maxw,
+                          size_t upto, int cursor)
+{
+    char part[LOG_LINE_LEN];
+    size_t len = strlen(line);
+    if (upto > len) upto = len;
+    if (upto >= sizeof(part)) upto = sizeof(part) - 1;
+    memcpy(part, line, upto);
+    part[upto] = 0;
+
+    char buf[LOG_LINE_LEN];
+    int avail = maxw - (cursor ? px / 2 + 4 : 0);
+    if (avail < 10) avail = maxw;
+    truncate_text(part, px, avail, buf, sizeof(buf));
+    int plen = 0;
+    uint32_t mcol = log_marker_color(buf, &plen);
+    if (plen > 0) {
+        char tag[16];
+        snprintf(tag, sizeof(tag), "%.*s", plen, buf);
+        draw_text(x, y, px, mcol, tag, 255);
+        int tw = text_width(tag, px);
+        const char *rest = buf + plen;
+        uint32_t tcol = mcol == COL_DIM ? COL_DIM : COL_TEXT;
+        if (*rest)
+            draw_text(x + tw, y, px, tcol, rest, 230);
+    } else {
+        draw_text(x, y, px, COL_TEXT, buf, 230);
+    }
+    if (cursor) {
+        int tw = text_width(buf, px);
+        int cw = px / 2;
+        if (cw < 4) cw = 4;
+        int ch = px - px / 6;
+        int cx = x + tw + 3;
+        if (cx + cw > x + maxw) cx = x + maxw - cw;
+        if (cx < x) cx = x;
+        fill_rect(cx, y + px / 6, cw, ch, COL_GREEN, 240);
     }
 }
 
-static void icon_wifi(float cx, float cy, float sz, uint32_t col, int alpha)
+/* ---------- render ---------- */
+static void render(int ready)
 {
-    float bx = cx, by = cy + sz * 0.42f;
-    draw_circle_soft(bx, by - sz * 0.02f, sz * 0.085f, col, alpha);
-    float th = sz * 0.085f;
-    int x0 = (int)floorf(cx - sz * 0.55f), x1 = (int)ceilf(cx + sz * 0.55f);
-    int y0 = (int)floorf(by - sz * 0.62f), y1 = (int)ceilf(by - sz * 0.06f);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > fb.w) x1 = fb.w;
-    if (y1 > fb.h) y1 = fb.h;
-    for (int py = y0; py < y1; py++) {
-        for (int px = x0; px < x1; px++) {
-            float dx = px + 0.5f - bx, dy = (by - sz * 0.02f) - (py + 0.5f);
-            if (dy <= 0) continue;
-            float r = sqrtf(dx * dx + dy * dy);
-            float ang = atan2f(fabsf(dx), dy);
-            if (ang > 0.82f) continue;
-            float acov = (0.82f - ang) * 8.0f;
-            if (acov > 1) acov = 1;
-            for (int i = 0; i < 3; i++) {
-                float ri = sz * (0.26f + 0.23f * i);
-                float cov = th * 0.5f - fabsf(r - ri) + 0.5f;
-                if (cov <= 0) continue;
-                if (cov > 1) cov = 1;
-                blend_px(px, py, col, (int)(cov * acov * alpha + 0.5f));
-                break;
+    clear_screen();
+    int mx = S(14.0f);
+    int maxw = fb.w - 2 * mx;
+    int header_font = S(10.0f);
+    int header_h = S(17.0f);
+    int header_y = S(15.0f);
+    int div_y = header_y + header_h + S(4.0f);
+
+    /* Terminal header. */
+    const char *prompt = "nova@violet:~$ ";
+    const char *cmd = "nova-boot --check-drivers";
+    draw_text(mx, header_y, header_font, COL_GREEN, prompt, 255);
+    int px0 = mx + text_width(prompt, header_font);
+    draw_text(px0, header_y, header_font, COL_BRIGHT, cmd, 255);
+    int px1 = px0 + text_width(cmd, header_font);
+    const char *tagline = "  · NovaLinux terminal · SM6150";
+    if (px1 + text_width(tagline, header_font) < fb.w - mx)
+        draw_text(px1, header_y, header_font, COL_DIM, tagline, 210);
+    fill_rect(mx, div_y, maxw, 1, COL_LINE, 255);
+
+    /* Footer geometry. */
+    int footer_font = S(8.8f);
+    int footer_div_y = fb.h - S(34.0f);
+    int footer_y = footer_div_y + S(5.0f);
+    int log_top = div_y + S(6.0f);
+    int log_bottom = footer_div_y - S(4.0f);
+    int log_font = S(9.3f);
+    int line_h = S(15.5f);
+    int max_lines = (log_bottom - log_top) / line_h;
+    if (max_lines < 1) max_lines = 1;
+
+    int typing = (reveal_line < nlog);
+    int visible_total = reveal_line + (typing ? 1 : 0);
+    if (visible_total > nlog) visible_total = nlog;
+    if (nlog <= 0) {
+        draw_text(mx, log_top, log_font, COL_DIM,
+                  "Đang chờ nhật ký khởi động...", 220);
+    } else if (visible_total > 0) {
+        int first = visible_total > max_lines ? visible_total - max_lines : 0;
+        for (int i = first; i < visible_total; i++) {
+            int y = log_top + (i - first) * line_h;
+            if (y + line_h > log_bottom + line_h) break;
+            if (i < reveal_line) {
+                draw_log_line(mx, y, log_font, log_lines[i], maxw,
+                              strlen(log_lines[i]), 0);
+            } else {
+                draw_log_line(mx, y, log_font, log_lines[i], maxw,
+                              reveal_bytes, 1);
             }
         }
     }
-}
 
-static void icon_firmware(float cx, float cy, float sz, uint32_t col, int alpha)
-{
-    float box = sz * 0.56f;
-    float x = cx - box * 0.5f, y = cy - box * 0.5f;
-    float r = sz * 0.09f;
-    float stroke = sz * 0.075f;
-    draw_rrect(x, y, box, box, r, col, alpha, stroke);
-    float inner = sz * 0.20f;
-    draw_rrect(cx - inner * 0.5f, cy - inner * 0.5f, inner, inner,
-               inner * 0.20f, col, alpha, 0);
-    float pw = sz * 0.075f, plen = sz * 0.15f;
+    fill_rect(mx, footer_div_y, maxw, 1, COL_LINE, 255);
+
+    /* Connection / boot-status footer. */
+    int x = mx;
+    const char *pre = "kết nối  ";
+    draw_text(x, footer_y, footer_font, COL_DIM, pre, 220);
+    x += text_width(pre, footer_font);
+
+    static const char *names[3] = { "modem ", "wifi ", "firmware " };
+    const char *vals[3] = { st_mobile, st_wifi, st_fw };
     for (int i = 0; i < 3; i++) {
-        float off = (i - 1) * sz * 0.19f;
-        draw_rrect(cx + off - pw * 0.5f, y - plen, pw, plen, pw * 0.5f,
-                   col, alpha, 0);
-        draw_rrect(cx + off - pw * 0.5f, y + box, pw, plen, pw * 0.5f,
-                   col, alpha, 0);
-        draw_rrect(x - plen, cy + off - pw * 0.5f, plen, pw, pw * 0.5f,
-                   col, alpha, 0);
-        draw_rrect(x + box, cy + off - pw * 0.5f, plen, pw, pw * 0.5f,
-                   col, alpha, 0);
-    }
-}
-
-static void draw_status_card(float x, float y, float w, float h, int which,
-                             const char *state, long now_ms)
-{
-    int kind = state_kind(state);
-    uint32_t col = state_color(kind);
-    int pulse = 255;
-    if (kind == 0)
-        pulse = 195 + (int)(60.0 * (0.5 + 0.5 * sin((double)now_ms / 240.0 + which)));
-    float r = S(20.0f);
-    draw_rrect(x, y, w, h, r, 0xFFFFFF, 16, 0);
-    draw_rrect(x, y, w, h, r, 0xFFFFFF, 34, S(1.0f));
-
-    float cx = x + w * 0.5f;
-    float icy = y + S(39.0f);
-    float isz = S(34.0f);
-    if (which == 0) icon_mobile(cx, icy, isz, col, pulse);
-    else if (which == 1) icon_wifi(cx, icy, isz, col, pulse);
-    else icon_firmware(cx, icy, isz, col, pulse);
-
-    const char *name = which == 0 ? "Di động" : which == 1 ? "Wi-Fi" : "Driver / Firmware";
-    int lpx = S(which == 2 ? 10.0f : 11.0f);
-    while (text_width(name, lpx) > w - S(12.0f) && lpx > S(6.0f)) lpx--;
-    draw_text_center((int)cx, (int)(y + S(78.0f)), lpx, COL_TEXT, name, 238);
-
-    const char *st = state_label(kind, which);
-    int spx = S(9.0f);
-    while (text_width(st, spx) > w - S(10.0f) && spx > S(6.0f)) spx--;
-    draw_text_center((int)cx, (int)(y + S(101.0f)), spx, col, st, 235);
-}
-
-static void render(long now_ms)
-{
-    copy_bg();
-    int w = fb.w;
-    int cx = w / 2;
-
-    /* Brand mark: large Ubuntu wordmark with a soft dark shadow. */
-    const char *logo = "NovaLinux";
-    int logo_px = S(67.0f);
-    while (text_width(logo, logo_px) > w * 88 / 100 && logo_px > S(28.0f))
-        logo_px -= 2;
-    int lw = text_width(logo, logo_px);
-    int lx = cx - lw / 2;
-    int ly = S(122.0f);
-    int bold = S(1.2f);
-    draw_text_raw(lx + S(2.0f), ly + S(3.0f), logo_px, 0x000000, logo, 110, bold);
-    draw_text_raw(lx, ly, logo_px, COL_TEXT, logo, 255, bold);
-
-    int bar_w = S(46.0f), bar_h = S(3.0f);
-    draw_rrect(cx - bar_w * 0.5f, S(226.0f), bar_w, bar_h,
-               bar_h * 0.5f, COL_ORANGE, 245, 0);
-    draw_text_center(cx, S(240.0f), S(11.0f), COL_MUTED,
-                     "Linux cho Redmi Note 7 Pro · violet", 230);
-
-    /* Animated twelve-dot spinner. */
-    float srad = S(15.0f);
-    int scy = S(303.0f);
-    for (int k = 0; k < 12; k++) {
-        double a = (double)now_ms / 1000.0 * 2.2 + k * (2.0 * M_PI / 12.0);
-        float dx = (float)cos(a) * srad, dy = (float)sin(a) * srad;
-        int al = 30 + 215 * k / 11;
-        draw_circle_soft(cx + dx, scy + dy, S(1.65f), COL_ORANGE, al);
-    }
-
-    /* Three feature tiles: mobile network, Wi-Fi, driver/firmware. */
-    float mx = S(22.0f), gap = S(10.0f);
-    float card_w = (w - 2 * mx - 2 * gap) / 3.0f;
-    float card_y = S(350.0f), card_h = S(134.0f);
-    draw_status_card(mx, card_y, card_w, card_h, 0, st_mobile, now_ms);
-    draw_status_card(mx + card_w + gap, card_y, card_w, card_h, 1, st_wifi, now_ms);
-    draw_status_card(mx + 2 * (card_w + gap), card_y, card_w, card_h, 2, st_fw, now_ms);
-
-    /* Divider and small boot log. */
-    fill_rect(S(28.0f), S(512.0f), w - 2 * S(28.0f), S(1.0f), 0xFFFFFF, 26);
-    draw_circle_soft(S(32.0f), S(532.0f), S(3.2f), COL_ORANGE, 235);
-    draw_text(S(42.0f), S(523.0f), S(8.6f), COL_MUTED,
-              "NHẬT KÝ KHỞI ĐỘNG", 225);
-
-    int line_h = S(21.0f);
-    int log_x = S(29.0f);
-    int log_y = S(550.0f);
-    int log_maxw = w - log_x * 2;
-    int lpx = S(9.2f);
-    if (nlog <= 0) {
-        draw_text(log_x, log_y, lpx, COL_DIM, "Đang chờ nhật ký khởi động...", 190);
-    } else {
-        int first = nlog > LOG_VISIBLE ? nlog - LOG_VISIBLE : 0;
-        int shown = nlog - first;
-        for (int i = 0; i < shown; i++) {
-            int is_last = (first + i == nlog - 1);
-            int yy = log_y + i * line_h;
-            uint32_t col = is_last ? COL_TEXT : COL_MUTED;
-            int al = is_last ? 235 : 170;
-            draw_circle_soft(log_x + S(3.0f), yy + S(6.2f), S(1.9f),
-                             is_last ? COL_ORANGE : COL_DIM, is_last ? 240 : 170);
-            char line[LOG_LINE_LEN];
-            truncate_text(log_lines[first + i], lpx, log_maxw - S(14.0f),
-                          line, sizeof(line));
-            draw_text(log_x + S(12.0f), yy, lpx, col, line, al);
+        if (i > 0) {
+            draw_text(x, footer_y, footer_font, COL_DIM, "· ", 200);
+            x += text_width("· ", footer_font);
         }
+        draw_text(x, footer_y, footer_font, COL_DIM, names[i], 220);
+        x += text_width(names[i], footer_font);
+        draw_text(x, footer_y, footer_font,
+                  status_color(status_state(vals[i])),
+                  status_label(vals[i]), 255);
+        x += text_width(status_label(vals[i]), footer_font);
     }
 
-    /* Indeterminate progress bar. */
-    float tw = S(232.0f), th = S(3.2f);
-    float tx = cx - tw * 0.5f, ty = S(700.0f);
-    draw_rrect(tx, ty, tw, th, th * 0.5f, 0xFFFFFF, 28, 0);
-    float seg = S(76.0f);
-    float ph = (float)(now_ms % 1900) / 1900.0f;
-    float pos = 0.5f - 0.5f * cosf(ph * 2.0f * (float)M_PI);
-    draw_rrect(tx + pos * (tw - seg), ty, seg, th, th * 0.5f,
-               COL_ORANGE, 240, 0);
-
-    draw_text_center(cx, S(733.0f), S(8.2f), COL_DIM,
-                     "NovaLinux 0.1 · Alpine Linux · SM6150", 185);
+    const char *done = ready ? "[ OK ] Hoàn tất" : "Đang khởi động...";
+    uint32_t done_col = ready ? COL_GREEN : COL_YELLOW;
+    int dw = text_width(done, footer_font);
+    int dx = fb.w - mx - dw;
+    if (dx > x + S(8.0f))
+        draw_text(dx, footer_y, footer_font, done_col, done, 255);
 }
 
 /* ---------- DRM / fb setup ---------- */
+static void wait_vblank(void)
+{
+    union drm_wait_vblank vbl;
+    memset(&vbl, 0, sizeof(vbl));
+    vbl.request.type = _DRM_VBLANK_RELATIVE;
+    vbl.request.sequence = 1;
+    (void)ioctl(fb.fd, DRM_IOCTL_WAIT_VBLANK, &vbl);
+}
+
 static void ui_present(void)
 {
     if (!fb.drm) return;
+    if (fb.dbl) {
+        static int reported;
+        struct drm_mode_crtc_page_flip pf;
+        int rc = -1;
+        memset(&pf, 0, sizeof(pf));
+        pf.crtc_id = fb.crtc_id;
+        pf.fb_id = fb.drm_fb_id;
+        /* A flip already queued makes the next one fail with EBUSY. */
+        for (int try = 0; try < 12; try++) {
+            rc = ioctl(fb.fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf);
+            if (rc == 0 || errno != EBUSY)
+                break;
+            usleep(2000);
+        }
+        if (!reported) {
+            reported = 1;
+            fprintf(stderr, "nova-boot: drm %dx%d double=%d flip=%s\n",
+                    fb.w, fb.h, fb.dbl, rc == 0 ? "ok" : strerror(errno));
+        }
+        if (rc == 0) {
+            uint8_t *m = fb.mem;
+            fb.mem = fb.mem2;
+            fb.mem2 = m;
+            uint32_t id = fb.drm_fb_id;
+            fb.drm_fb_id = fb.drm_fb_id2;
+            fb.drm_fb_id2 = id;
+            /* Wait for the flip to commit before drawing into what is still
+             * the scanned-out page; otherwise a fast redraw flickers. */
+            wait_vblank();
+            return;
+        }
+        /* Page flips unavailable: copy the back page to the front page. */
+        if (fb.mem2 && fb.len) {
+            memcpy(fb.mem2, fb.mem, fb.len);
+            struct drm_mode_fb_dirty_cmd d;
+            memset(&d, 0, sizeof(d));
+            d.fb_id = fb.drm_fb_id2;
+            (void)ioctl(fb.fd, DRM_IOCTL_MODE_DIRTYFB, &d);
+            return;
+        }
+    }
     struct drm_mode_fb_dirty_cmd d;
     memset(&d, 0, sizeof(d));
     d.fb_id = fb.drm_fb_id;
-    ioctl(fb.fd, DRM_IOCTL_MODE_DIRTYFB, &d);
+    (void)ioctl(fb.fd, DRM_IOCTL_MODE_DIRTYFB, &d);
+}
+
+static void fill_dumb(uint8_t *mem, int pitch, int w, int h, uint32_t rgb)
+{
+    for (int y = 0; y < h; y++) {
+        uint32_t *row = (uint32_t *)(mem + (size_t)y * pitch);
+        for (int x = 0; x < w; x++) row[x] = 0xFF000000u | rgb;
+    }
 }
 
 static int drm_init(void)
@@ -900,6 +831,42 @@ static int drm_init(void)
     f.pitches[0] = cd.pitch;
     if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &f) < 0)
         goto fail;
+
+    /* Second dumb buffer for flicker-free page flips. */
+    struct drm_mode_create_dumb cd2;
+    struct drm_mode_fb_cmd2 f2;
+    uint8_t *mem2 = NULL;
+    memset(&cd2, 0, sizeof(cd2));
+    memset(&f2, 0, sizeof(f2));
+    cd2.width = mode.hdisplay;
+    cd2.height = mode.vdisplay;
+    cd2.bpp = 32;
+    if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd2) == 0) {
+        struct drm_mode_map_dumb md2;
+        memset(&md2, 0, sizeof(md2));
+        md2.handle = cd2.handle;
+        if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md2) == 0) {
+            mem2 = mmap(NULL, cd2.size, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, fd, md2.offset);
+            if (mem2 == MAP_FAILED) mem2 = NULL;
+        }
+        if (mem2) {
+            f2.width = cd2.width;
+            f2.height = cd2.height;
+            f2.pixel_format = DRM_FORMAT_XRGB8888;
+            f2.handles[0] = cd2.handle;
+            f2.pitches[0] = cd2.pitch;
+            if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &f2) < 0) {
+                munmap(mem2, cd2.size);
+                mem2 = NULL;
+            }
+        }
+    }
+
+    /* Both pages start black so the modeset never flashes a white frame. */
+    fill_dumb(mem, cd.pitch, cd.width, cd.height, COL_BG);
+    if (mem2) fill_dumb(mem2, cd2.pitch, cd2.width, cd2.height, COL_BG);
+
     struct drm_mode_crtc crt;
     memset(&crt, 0, sizeof(crt));
     crt.crtc_id = crtc_id;
@@ -912,7 +879,6 @@ static int drm_init(void)
         goto fail;
 
     fb.fd = fd;
-    fb.mem = mem;
     fb.w = cd.width;
     fb.h = cd.height;
     fb.stride = cd.pitch;
@@ -920,7 +886,21 @@ static int drm_init(void)
     fb.bpp = 32;
     fb.rgb565 = 0;
     fb.drm = 1;
-    fb.drm_fb_id = f.fb_id;
+    fb.crtc_id = crtc_id;
+    if (mem2) {
+        /* Buffer f.fb_id is displayed; draw into mem2/f2 first. */
+        fb.dbl = 1;
+        fb.mem = mem2;
+        fb.drm_fb_id = f2.fb_id;
+        fb.mem2 = mem;
+        fb.drm_fb_id2 = f.fb_id;
+    } else {
+        fb.dbl = 0;
+        fb.mem = mem;
+        fb.drm_fb_id = f.fb_id;
+        fb.mem2 = NULL;
+        fb.drm_fb_id2 = 0;
+    }
     backlight_on();
     return 0;
 fail:
@@ -994,7 +974,9 @@ int main(int argc, char **argv)
     const char *ready_path = "/run/boot-ready";
     const char *preview = NULL;
     const char *pm = NULL, *pw = NULL, *pf = NULL;
-    long ptime = 1250;
+    int pready = 0;
+    (void)argc;
+    (void)argv;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--font") && i + 1 < argc) font_path = argv[++i];
@@ -1007,11 +989,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--preview-mobile") && i + 1 < argc) pm = argv[++i];
         else if (!strcmp(argv[i], "--preview-wifi") && i + 1 < argc) pw = argv[++i];
         else if (!strcmp(argv[i], "--preview-fw") && i + 1 < argc) pf = argv[++i];
+        else if (!strcmp(argv[i], "--preview-ready")) pready = 1;
         else if (!strcmp(argv[i], "--preview-time-ms") && i + 1 < argc)
-            ptime = atol(argv[++i]);
+            (void)argv[++i];
     }
     if (font_load(font_path, fallback_path) != 0) {
-        /* Without the Ubuntu font keep booting: /init ignores our exit. */
+        /* Without the terminal font keep booting: /init ignores our exit. */
         return 1;
     }
 
@@ -1028,14 +1011,17 @@ int main(int argc, char **argv)
         if (pf) snprintf(st_fw, sizeof(st_fw), "%s", pf);
         read_log(log_path);
         if (nlog <= 0) seed_log();
+        reveal_line = nlog;
+        reveal_bytes = 0;
         g_scale = (float)fb.w / 360.0f;
-        build_bg();
-        render(ptime);
+        int ready = pready ||
+            (pm && pw && pf && !strcmp(pm, "ok") &&
+             !strcmp(pw, "ok") && !strcmp(pf, "ok"));
+        render(ready);
         int rc = write_ppm(preview);
         if (rc != 0) fprintf(stderr, "nova-boot: cannot write %s: %s\n",
                              preview, strerror(errno));
         free(fb.mem);
-        free(bg_buf);
         return rc == 0 ? 0 : 1;
     }
 
@@ -1044,31 +1030,33 @@ int main(int argc, char **argv)
         return 1;
     }
     g_scale = (float)fb.w / 360.0f;
-    build_bg();
     read_log(log_path);
     read_status(st_prefix);
-    render(now_ms());
+    int ready = access(ready_path, F_OK) == 0;
+    render(ready && reveal_line >= nlog);
     ui_present();
 
-    long last_draw = now_ms();
+    int final_shown = 0;
     while (1) {
         long now = now_ms();
         int changed = read_log(log_path);
         changed |= read_status(st_prefix);
-        if (access(ready_path, F_OK) == 0) {
-            changed |= read_log(log_path);
-            changed |= read_status(st_prefix);
-            render(now);
+        if (access(ready_path, F_OK) == 0)
+            ready = 1;
+        if (reveal_advance(now))
+            changed = 1;
+        int done = ready && reveal_line >= nlog;
+        if (changed || (done && !final_shown)) {
+            render(done);
             ui_present();
-            usleep(120 * 1000);
+            if (done) final_shown = 1;
+        }
+        if (final_shown) {
+            /* Keep the final frame on screen before handing DRM over. */
+            usleep(250 * 1000);
             break;
         }
-        if (changed || now - last_draw >= 80) {
-            render(now);
-            ui_present();
-            last_draw = now;
-        }
-        usleep(50 * 1000);
+        usleep(20 * 1000);
     }
     return 0;
 }

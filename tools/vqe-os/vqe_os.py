@@ -284,12 +284,14 @@ def source_specs():
             "keyboard",
             "NovaLinux system keyboard",
             "One OS on-screen keyboard: layouts, geometry, hit testing, "
-            "Vietnamese Telex composition and clipboard history panel used "
-            "by shell, apps, Browser and QEAF runtime overlay.",
-            ["nova-kb.h"],
+            "Vietnamese Telex composition, clipboard history panel and "
+            "voice dictation (nova-kb-voice helper API) used by shell, apps, "
+            "Browser and QEAF runtime overlay.",
+            ["nova-kb.h", "nova-kb-voice.h"],
             [(UI / "nova-kb.c", ["-I", str(UI)])],
             [
                 ("include/nova-kb.h", UI / "nova-kb.h"),
+                ("include/nova-kb-voice.h", UI / "nova-kb-voice.h"),
                 ("src/nova-kb.c", UI / "nova-kb.c"),
             ],
             ["docs/keyboard.md"],

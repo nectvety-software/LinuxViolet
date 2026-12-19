@@ -126,7 +126,7 @@ không có alpha. Shell kiểm tra kích thước tệp tối thiểu
 ## Công cụ và CLI
 
 `/usr/bin/nova-livewall` là wrapper shell đặt `LD_LIBRARY_PATH` tới FFmpeg
-trong `/opt/chromeroot` rồi chạy `/usr/bin/nova-livewall-bin` (Rust musl
+trong `/opt/ffmpeg/lib` rồi chạy `/usr/bin/nova-livewall-bin` (Rust musl
 dynamic, dùng crate `nova-media`, cùng mô hình với `nova-video`).
 
 ```sh

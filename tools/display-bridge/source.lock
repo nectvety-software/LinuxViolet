@@ -1,0 +1,58 @@
+# Phase 0 — nguồn gói cho /opt/geckoroot (tải lại được; script: fetch-geckoroot.sh)
+# Máy: REDMI Note 7 Pro (violet), Alpine 3.25 aarch64 (musl), apk-tools 3.0.11-r0.
+# Các file .apk đã tải nằm ở /opt/apkcache trên máy (giữ ngoài repo).
+# Tên file cache của apk-tools có hậu tố hash: <pkg>-<ver>.<8hex>.apk.
+#
+# Nguồn: https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64
+#        https://dl-cdn.alpinelinux.org/alpine/v3.25/community/aarch64
+# APKINDEX trong /opt/apkcache: APKINDEX.2b8034f0.tar.gz (main), APKINDEX.fc9ef6ad.tar.gz (community)
+# APKBUILD tham chiếu (khảo sát build Phase 1): APKBUILD.firefox-esr (pkgver 153.8.0, pkgrel 0, _releasedate 2026-11-24)
+#   nguồn Mozilla: https://archive.mozilla.org/pub/firefox/releases/153.8.0esr/source/firefox-153.8.0esr.source.tar.xz (768 MiB)
+
+## Gói chính (sha256 của file apk trong /opt/apkcache)
+firefox-esr-153.8.0-r0.7d96051a.apk  b3d5e6025a81334c8b2fce063b8034389af368933ae1ba5dab37df763eb3a269  community
+xorg-server-21.1.26-r0.33206fd0.apk  2748aa945c1a1cd0315b97176e5510d8013826c768a999b2e04d012cecb17dd6  community
+xorg-server-common-21.1.26-r0.df660dee.apk  88dce0b84d89b797d5b17d8e0d39a266b640a70b85bdcc7d45e2412d36df8d2d  community
+xorg-server-dev-21.1.26-r0.e2cbb4e0.apk     586228c90aa675ceaa35c3386f8e15a619c4c4b362dc51e7efb833d6b719dd0f  community
+
+## Phiên bản đã cài trong /opt/geckoroot (apk db; 254 gói, /opt/geckoroot ~1.3 GB)
+# firefox-esr        153.8.0-r0
+# xorg-server        21.1.26-r0   (modesetting_drv.so vá: patches/0001-modesetting-ignore-non-range-enum-props.patch
+#                                  + patches/0002-modesetting-fill-kmode-vrefresh.patch)
+# xf86-video-fbdev   0.5.0-r6
+# xf86-input-evdev   2.11.0-r0
+# xf86-input-libinput 1.5.0-r0
+# gtk+3.0            3.24.52-r0
+# fontconfig         2.18.4-r0
+# freetype           2.14.3-r0
+# harfbuzz           15.1.0-r0
+# font-noto          2026.12.01-r0   (font-noto-common, font-noto-math, font-noto-symbols)
+# font-dejavu        2.37-r6
+# mesa-dev           26.3.1-r0
+# clang23            23.1.6-r0
+# meson              1.12.1-r0
+# gdb                16.3-r4
+# weston             16.0.0-r0
+# bubblewrap         0.13.1-r1
+# xdotool            4.20260303.1-r0
+# xwd                1.0.9-r2
+
+## Nguồn cục bộ dựng modesetting_drv.so (trong /opt/apkcache)
+# xs.tar.gz / xs/     : nguồn xorg-server 21.1.26 (từ Alpine); xs/ đã vá 0001 + 0002
+# xs-b/               : thư mục build meson/ninja
+# modesetting_drv.so sau vá 0001+0002: sha256 4160760285d159f2ea999b3819b9273ebceda29a14dc043edb0fed6279063809
+#   (bản chỉ vá 0001, trước khi sửa màn hình đen: 1a2746fba9e5eff9d8bbb423334739cbef3cae73b3c22a4604f1018448ae5b38,
+#    giữ trên máy ở /opt/geckoroot/usr/lib/xorg/modules/drivers/modesetting_drv.so.pre-vrefresh)
+# rebuild trong chroot:
+#   mount --bind /opt/apkcache /opt/geckoroot/opt/apkcache
+#   chroot /opt/geckoroot /usr/bin/ninja -C /opt/apkcache/xs-b hw/xfree86/drivers/modesetting/modesetting_drv.so
+#   cp /opt/apkcache/xs-b/hw/xfree86/drivers/modesetting/modesetting_drv.so /opt/geckoroot/usr/lib/xorg/modules/drivers/
+# mozconfig.firefox-esr : mozconfig của APKBUILD (tham chiếu Phase 1)
+# APKBUILD.firefox, APKBUILD.firefox-esr : APKBUILD aports community
+
+## Ghi chú
+# - Không đưa .apk vào repo; fetch-geckoroot.sh tải lại từ CDN Alpine v3.25.
+# - Firefox ESR trong gói là bản chính thức (mozilla-esr release), phụ thuộc
+#   ffmpeg7-libavcodec (có sẵn codec); DRM/Widevine không cài.
+# - Interface: /dev/video* (Venus) BỊ LOẠI khỏi chroot (harness setup_dev) vì
+#   open() gọi request_firmware không có firmware (treo ~145 s).

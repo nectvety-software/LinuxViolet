@@ -1,2 +1,0 @@
-cargo:rerun-if-changed=/mnt/d/os-system/LinuxViolet/tools/browser-rs/native/vui.c
-cargo:rerun-if-changed=/mnt/d/os-system/LinuxViolet/tools/ui-kit/nova-ui.c

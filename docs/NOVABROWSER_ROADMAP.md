@@ -1,5 +1,8 @@
 # Lộ trình trình duyệt Rust cho NovaLinux — `novabrowser`
 
+> **ĐÃ BỊ THAY THẾ (2026-12-19):** người dùng chọn **Fork Gecko/Firefox** → lộ trình mới là `docs/GECKO_BROWSER_ROADMAP.md`. Tài liệu này được giữ làm phương án Rust sạch (không Firefox/Gecko) để tham khảo.
+
+
 > Tài liệu kiến trúc/lộ trình (chưa phải code). Code từng phase nằm ở
 > workspace mới `tools/novabrowser/`; **không** sửa `tools/browser-rs` trong
 > lộ trình này.

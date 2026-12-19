@@ -13,18 +13,127 @@ mkdir -p /run/lock
 /bin/busybox hostname violet-linux 2>/dev/null
 echo "nameserver 1.1.1.1" > /etc/resolv.conf
 
-# Boot screen: drawn early by /usr/bin/nova-boot (Ubuntu font logo, small
-# log, status tiles for mobile, Wi-Fi, driver/firmware).  /init writes the
-# log and state files while bringing up hardware, then /run/boot-ready
-# hands the display over to the VQE shell.
+# Boot terminal: drawn early by /usr/bin/nova-boot (black terminal with the
+# boot log and driver compatibility checks).  /init writes /run/boot-log and
+# state files while bringing up hardware, then /run/boot-ready hands the
+# display over to the VQE shell (home screen, or lock screen if a PIN/Face ID
+# is configured).
 : > /run/boot-log
 boot_log() { echo "$*" >> /run/boot-log; }
 boot_state() { echo "$2" > "/run/boot-st.$1"; }
 boot_state mobile loading
 boot_state wifi loading
 boot_state fw loading
-boot_log "Khởi động NovaLinux cho violet"
-boot_log "Gắn hệ thống tệp ảo"
+boot_log "[INFO] Khởi động NovaLinux cho violet"
+boot_log "[INFO] Gắn hệ thống tệp ảo"
+
+# Run the read-only driver/firmware HAL census and emit one terminal line per
+# feature (`READY`/`DEGRADED`/`FAILED`/`DEFERRED`) so the boot screen shows
+# which drivers are compatible on this kernel/hardware.
+boot_driver_check() {
+    HAL=/run/boot-hal.txt
+    if [ ! -x /usr/bin/nova-drives ]; then
+        boot_log "[WARN] Không có nova-drives để kiểm tra driver"
+        return
+    fi
+    boot_log "[INFO] Kiểm tra kết nối driver/firmware"
+    if ! /usr/bin/nova-drives hal > "$HAL" 2>/dev/null; then
+        boot_log "[WARN] Không chạy được nova-drives hal"
+        return
+    fi
+    TAB="$(printf '\t')"
+    while IFS="$TAB" read -r feature stage state driver evidence; do
+        [ "$feature" = "feature" ] && continue
+        [ -n "$feature" ] || continue
+        case "$state" in
+            READY) tag=" OK " ;;
+            DEGRADED) tag="WARN" ;;
+            FAILED) tag="FAIL" ;;
+            DEFERRED) tag="DEF " ;;
+            *) tag="INFO" ;;
+        esac
+        boot_log "[$tag] $feature $state $driver"
+    done < "$HAL"
+    nready=$(grep -c 'READY' "$HAL" 2>/dev/null || true)
+    ndeg=$(grep -c 'DEGRADED' "$HAL" 2>/dev/null || true)
+    nfail=$(grep -c 'FAILED' "$HAL" 2>/dev/null || true)
+    ndef=$(grep -c 'DEFERRED' "$HAL" 2>/dev/null || true)
+    boot_log "[INFO] Driver/firmware: $nready READY · $ndeg DEGRADED · $nfail FAILED · $ndef DEFERRED"
+}
+
+# Verify the real firmware images present on this phone: split MDT images
+# against their sibling .bNN files, ELF/board-data headers via nova-drives,
+# the TAS2563 calibration blob and the QCA Bluetooth firmware links.
+boot_fw_verify() {
+    name="$1"; path="$2"
+    if [ ! -e "$path" ]; then
+        boot_log "[WARN] firmware $name missing"
+        return
+    fi
+    out=$(/usr/bin/nova-drives --json fw verify "$path" 2>/dev/null)
+    if echo "$out" | grep -q '"ok":true'; then
+        seg=$(echo "$out" | sed -n 's/.*"segments":\([0-9]*\).*/\1/p')
+        boot_log "[ OK ] firmware $name split image verified ($seg segments)"
+    else
+        boot_log "[FAIL] firmware $name split image verify failed"
+    fi
+}
+
+boot_fw_inspect() {
+    name="$1"; path="$2"
+    if [ ! -e "$path" ]; then
+        boot_log "[WARN] firmware $name missing"
+        return
+    fi
+    out=$(/usr/bin/nova-drives fw inspect "$path" 2>/dev/null)
+    kind=$(printf '%s\n' "$out" | sed -n 's/^kind: //p')
+    cls=$(printf '%s\n' "$out" | sed -n 's/^class: //p')
+    mach=$(printf '%s\n' "$out" | sed -n 's/^machine: //p')
+    ver=$(printf '%s\n' "$out" | sed -n 's/^version: //p')
+    if [ -n "$kind" ]; then
+        if [ -n "$ver" ]; then
+            boot_log "[ OK ] firmware $name $kind version=$ver"
+        elif [ -n "$cls" ]; then
+            boot_log "[ OK ] firmware $name $cls machine=$mach"
+        else
+            boot_log "[ OK ] firmware $name $kind"
+        fi
+    else
+        sz=$(wc -c < "$path" 2>/dev/null | tr -d ' ')
+        boot_log "[INFO] firmware $name raw data present ($sz bytes)"
+    fi
+}
+
+boot_firmware_check() {
+    boot_log "[INFO] Kiểm tra firmware thật trên thiết bị"
+    boot_fw_verify adsp.mdt /lib/firmware/adsp.mdt
+    boot_fw_verify modem.mdt /lib/firmware/modem.mdt
+    boot_fw_verify cdsp.mdt /lib/firmware/cdsp.mdt
+    boot_fw_inspect wlanmdsp.mbn /lib/firmware/wlanmdsp.mbn
+    boot_fw_inspect bdwlan.bin /lib/firmware/bdwlan.bin
+    if [ -f /lib/firmware/tas2563_uCDSP.bin ]; then
+        sz=$(wc -c < /lib/firmware/tas2563_uCDSP.bin | tr -d ' ')
+        boot_log "[ OK ] firmware tas2563_uCDSP.bin present (raw calibration $sz bytes)"
+    else
+        boot_log "[WARN] firmware tas2563_uCDSP.bin missing"
+    fi
+    bt_ok=0
+    for f in /lib/firmware/qca/crbtfw*.tlv /lib/firmware/qca/crnv*.bin; do
+        [ -f "$f" ] && bt_ok=$((bt_ok + 1))
+    done
+    if [ "$bt_ok" -ge 2 ]; then
+        boot_log "[ OK ] firmware qca bluetooth present ($bt_ok files)"
+    else
+        boot_log "[WARN] firmware qca bluetooth missing"
+    fi
+    # Manifest firmware that lives on the vendor partition (not mounted here)
+    # is still reported honestly instead of silently omitted.
+    boot_fw_verify a612_zap.mdt /lib/firmware/a612_zap.mdt
+    boot_fw_inspect a612_rgmu.bin /lib/firmware/a612_rgmu.bin
+    boot_fw_inspect a630_sqe.fw /lib/firmware/a630_sqe.fw
+    boot_fw_verify ipa_fws.mdt /lib/firmware/ipa_fws.mdt
+    boot_fw_inspect CAMERA_ICP.elf /lib/firmware/CAMERA_ICP.elf
+}
 if [ -x /usr/bin/nova-boot ]; then
     /usr/bin/nova-boot >>/tmp/bootui.log 2>&1 &
     BOOTUI_PID=$!
@@ -35,7 +144,7 @@ fi
 # mode is re-applied after /opt is mounted (see below).
 mount -t configfs none /sys/kernel/config 2>/dev/null
 G=/sys/kernel/config/usb_gadget/g1
-boot_log "Gắn USB gadget (RNDIS)"
+boot_log "[INFO] Gắn USB gadget (RNDIS)"
 if [ ! -d "$G" ]; then
     mkdir -p "$G"
     cd "$G" || exit 1
@@ -71,9 +180,9 @@ if [ -n "$NETIF" ]; then
     ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
     sed "s/^interface .*/interface $NETIF/" /etc/udhcpd.conf > /run/udhcpd.conf
     /bin/busybox-extras udhcpd /run/udhcpd.conf 2>/dev/null &
-    boot_log "Mạng USB $NETIF · 192.168.42.1"
+    boot_log "[ OK ] Kết nối USB $NETIF · 192.168.42.1"
 else
-    boot_log "Không thấy mạng USB"
+    boot_log "[WARN] Không thấy mạng USB"
 fi
 
 # serial console on ACM (usb CDC-ACM -> COM port on Windows)
@@ -96,7 +205,7 @@ if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
     mkdir -p /opt
     if mount -t ext4 -o rw "/dev/mmcblk0p$UPN" /opt 2>/dev/null; then
         mkdir -p /opt/apps /opt/state
-        boot_log "Gắn userdata /opt"
+        boot_log "[ OK ] Gắn userdata /opt"
         # the RTC reads 1970; restore the last known wall clock so TLS works
         # (skipped when the user turned off automatic date & time)
         if [ "$(cat /opt/state/time_auto 2>/dev/null || echo 1)" != "0" ]; then
@@ -110,9 +219,9 @@ if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
         if [ -x /usr/bin/qeaf-preload ]; then
             /usr/bin/qeaf-preload >>/opt/state/preload.log 2>&1
         fi
-        boot_log "Nạp ứng dụng hệ thống"
+        boot_log "[ OK ] Nạp ứng dụng hệ thống"
     else
-        boot_log "Không gắn được /opt"
+        boot_log "[WARN] Không gắn được /opt"
     fi
 fi
 
@@ -147,13 +256,20 @@ mount_sd() {
 
 # modem + wlan firmware live in the FAT "modem" partition. The QRTR stack and
 # the WLFW BDF/cal handshake are started from wifi-up.sh below.
-boot_log "Nạp firmware modem"
+boot_log "[INFO] Nạp firmware modem"
 MODEM_FW_OK=0
 MPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^modem \([0-9][0-9]*\) .*/\1/p' | head -1)
 if [ -n "$MPN" ] && [ -b "/dev/mmcblk0p$MPN" ]; then
     mkdir -p /modem
     if mount -t vfat -o ro "/dev/mmcblk0p$MPN" /modem 2>/dev/null; then
-        for f in /modem/image/modem.*; do ln -sf "$f" /lib/firmware/ 2>/dev/null; done
+        # Expose every firmware file from the modem partition in /lib/firmware
+        # without overwriting rootfs-owned files (adsp/bdwlan/wlanmdsp/...).
+        # This adds cdsp.mdt + cdsp.bNN, venus, fpctzapp, goodixfp, etc.
+        for f in /modem/image/*; do
+            [ -f "$f" ] || continue
+            b=$(basename "$f")
+            [ -e "/lib/firmware/$b" ] || ln -s "$f" "/lib/firmware/$b" 2>/dev/null
+        done
         # Bluetooth firmware (WCN3990): hci_qca looks in /lib/firmware/qca
         mkdir -p /lib/firmware/qca
         for f in /modem/image/crbt* /modem/image/crnv* /modem/image/*bt*.tlv \
@@ -164,23 +280,23 @@ if [ -n "$MPN" ] && [ -b "/dev/mmcblk0p$MPN" ]; then
         done
         MODEM_FW_OK=1
         boot_state mobile ok
-        boot_log "Firmware modem sẵn sàng"
+        boot_log "[ OK ] Firmware modem sẵn sàng"
     else
         boot_state mobile warn
-        boot_log "Không gắn được firmware modem"
+        boot_log "[WARN] Không gắn được firmware modem"
     fi
 else
     boot_state mobile warn
-    boot_log "Không có phân vùng modem"
+    boot_log "[WARN] Không có phân vùng modem"
 fi
 
 # Wi-Fi: QRTR stack + modem PIL boot + WLFW BDF/cal + wpa_supplicant
-boot_log "Khởi động Wi-Fi (QRTR + WLFW)"
+boot_log "[INFO] Khởi động Wi-Fi (QRTR + WLFW)"
 ( sleep 2; /usr/bin/wifi-up.sh ) &
 
 # Bluetooth firmware lives on the dedicated 'bluetooth' partition (FAT16
 # with 8.3 names: CRBTFW21TLV, CRNV21BIN). hci_qca reads /lib/firmware/qca.
-boot_log "Nạp firmware Bluetooth"
+boot_log "[INFO] Nạp firmware Bluetooth"
 BPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^bluetooth \([0-9][0-9]*\) .*/\1/p' | head -1)
 if [ -n "$BPN" ] && [ -b "/dev/mmcblk0p$BPN" ]; then
     mkdir -p /btfw /lib/firmware/qca
@@ -249,13 +365,25 @@ fi
 if [ -e /sys/kernel/boot_adsp/boot ]; then
     echo 1 > /sys/kernel/boot_adsp/boot 2>/dev/null
 fi
-boot_log "Khởi động ADSP (âm thanh)"
+boot_log "[INFO] Khởi động ADSP (âm thanh)"
+# CDSP (8300000.qcom,turing): firmware comes from the modem partition links
+# above; boot it too so FastRPC/camera/audio compute services are available.
+if [ -e /sys/kernel/boot_cdsp/boot ]; then
+    boot_log "[INFO] Khởi động CDSP (compute DSP)"
+    echo 1 > /sys/kernel/boot_cdsp/boot 2>/dev/null
+    sleep 1
+    if ls /sys/bus/rpmsg/devices 2>/dev/null | grep -q 'cdsp'; then
+        boot_log "[ OK ] CDSP sẵn sàng (8300000.qcom,turing)"
+    else
+        boot_log "[WARN] CDSP chưa lên"
+    fi
+fi
 if [ "$MODEM_FW_OK" = "1" ]; then
     boot_state fw ok
-    boot_log "Driver & firmware sẵn sàng"
+    boot_log "[ OK ] Driver & firmware sẵn sàng"
 else
     boot_state fw warn
-    boot_log "Thiếu firmware modem"
+    boot_log "[WARN] Thiếu firmware modem"
 fi
 # Mixer route for the WCD937x headphone path once the card appears; without
 # it the AFE port is rejected and every player is silent.
@@ -318,11 +446,16 @@ for c in /sys/devices/system/cpu/cpu[0-7]; do
 done
 [ -e /sys/class/backlight/panel0-backlight/brightness ] && \
     echo 3200 > /sys/class/backlight/panel0-backlight/brightness
-boot_log "Khởi động giao diện NovaLinux"
+boot_driver_check
+boot_firmware_check
+boot_log "[ OK ] Khởi động giao diện NovaLinux"
 cp /run/boot-log /opt/state/boot.log 2>/dev/null
+cp /run/boot-hal.txt /opt/state/boot-hal.txt 2>/dev/null
 touch /run/boot-ready
 if [ -n "${BOOTUI_PID:-}" ]; then
-    ( sleep 3; kill -9 "$BOOTUI_PID" 2>/dev/null ) &
+    # nova-boot reveals the log at a slow typewriter pace and drains any
+    # queued lines before exiting, so allow enough time after boot-ready.
+    ( sleep 30; kill -9 "$BOOTUI_PID" 2>/dev/null ) &
     wait "$BOOTUI_PID" 2>/dev/null
 fi
 (

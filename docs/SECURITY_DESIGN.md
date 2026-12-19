@@ -65,11 +65,19 @@ nào dưới mục "đích" được coi là đã hoạt động.
   công tắc mở khóa điện thoại / tự động điền mật khẩu, diện mạo thay thế,
   đổi mật mã, danh sách ứng dụng yêu cầu Face ID và cài đặt truy cập; shell
   khóa ứng dụng và tự mở khóa màn hình khóa theo cấu hình này.
-- **Lưu ý bảo mật:** chưa có pipeline camera/nhận diện khuôn mặt ổn định trên
-  máy nên provider Face ID hiện là provider cục bộ mô phỏng (token lưu trong
-  `/opt/state/faceid_template`, quét tự động xác thực, mật mã luôn là dự
-  phòng). Đây không phải sinh trắc học thật; cần thay provider khi có camera
-  nhận diện. PIN 4 số băm SHA-256 không muối, chưa giới hạn số lần thử.
+- **Provider thật (khi đủ camera driver):** `nova-faceid` (wrapper của
+  `nova-camera --faceid`) dùng UVC camera hoặc lệnh capture camera trước cấu
+  hình ở `/opt/state/faceid_capture_cmd`; đăng ký/xác thực thật bằng phát hiện
+  vùng mặt màu da + template 20×20 grayscale cosine + kiểm tra chuyển động
+  khung hình cơ bản. Đây là **face unlock 2D**, không phải sinh trắc học 3D/IR
+  an toàn: template descriptor lưu `/opt/state/faceid_template` (mode 0600,
+  chưa mã hoá), chưa có matching trong TEE, liveness chưa chống spoof nâng cao.
+- **Máy hiện trạng:** camera trước nội bộ violet chưa có pipeline capture hoàn
+  chỉnh nên `nova-faceid status` chưa READY trên máy trừ khi dùng UVC/cấu
+  hình capture command; khi đó UI dùng provider mô phỏng (token 64 hex) và
+  ghi rõ trên màn hình. Template thật `NOVAFACE` không bao giờ fallback sang
+  mô phỏng khi thiếu provider — mật mã luôn là dự phòng. PIN 4 số băm SHA-256
+  không muối, chưa giới hạn số lần thử.
 
 ## 2. Thiết kế đích
 

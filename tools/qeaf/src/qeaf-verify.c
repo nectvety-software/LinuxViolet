@@ -866,7 +866,7 @@ static int validate_qen(const uint8_t *m, size_t len, int manifest_abi,
         set_err(err, "MODULE_INVALID", "Module .qen sai phiên bản định dạng");
         return -1;
     }
-    if (abi < 2 || abi > 9) {
+    if (abi < 2 || abi > 10) {
         set_err(err, "ABI_UNSUPPORTED", "ABI module %u không được hỗ trợ", abi);
         return -1;
     }
@@ -921,7 +921,7 @@ static int validate_qen(const uint8_t *m, size_t len, int manifest_abi,
         }
         if (n == strlen(want_import) && memcmp(name, want_import, n) == 0)
             seen_import = 1;
-        for (uint32_t other = 2; other <= 9; other++) {
+        for (uint32_t other = 2; other <= 10; other++) {
             if (other == abi) continue;
             char oname[32];
             snprintf(oname, sizeof(oname), "qeaf_app_api_v%u", other);
@@ -1265,10 +1265,10 @@ static int verify_qeapp(const char *pkg, verr_t *err)
         return -1;
     }
     if (json_int_in(root_s, root_e, "abi_version", &abi) != 0 ||
-        abi < 2 || abi > 9) {
+        abi < 2 || abi > 10) {
         free(mb);
         zip_close(&z);
-        set_err(err, "ABI_UNSUPPORTED", "abi_version phải là 2..9");
+        set_err(err, "ABI_UNSUPPORTED", "abi_version phải là 2..10");
         return -1;
     }
     if (entry[0] == 0 || strlen(entry) >= 128 || entry[0] == '/' ||

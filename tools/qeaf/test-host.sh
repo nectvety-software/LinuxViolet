@@ -258,3 +258,53 @@ grep -q "V9-OPEN -2" test/abi9-deny.log
 grep -q "V9-STOP 1" test/abi9-deny.log
 echo "ABI9_PERMISSION_OK"
 
+# ABI v10: OS-owned system overlay. The probe shows three pills, hits the
+# queue limit, updates progress, polls actions and hides one; the headless
+# snapshot includes the OS-drawn pills because qeaf_host_snapshot() composes
+# them into the canvas.
+echo "== ABI v10 system overlay"
+V10SRC=/mnt/d/desktop-webapps/VQEAFEngine/examples/abi10-overlay-qeapp-native
+rm -rf test/abi10 test/abi10-deny
+mkdir -p test/abi10/native/x86_64 test/abi10-deny/native/x86_64
+python3 - <<'EOF'
+import json
+src = "/mnt/d/desktop-webapps/VQEAFEngine/examples/abi10-overlay-qeapp-native/manifest.json"
+m = json.load(open(src))
+m["entry"] = "native/x86_64/app.qen"
+m["architecture"] = ["x86_64"]
+open("test/abi10/manifest.json", "w").write(json.dumps(m, indent=2) + "\n")
+EOF
+python3 make-qen.py "$V10SRC/src" test/abi10/native/x86_64/app.qen --abi 10 --arch x86_64
+QEAF_HEADLESS=1 QEAF_SNAPSHOT=test/abi10.ppm \
+    ./qeaf-run-host test/abi10 >test/abi10.log 2>&1
+grep -q "V10-CREATE abi=10" test/abi10.log
+grep -q "V10-SHOW1 0" test/abi10.log
+grep -q "V10-SHOW2 0" test/abi10.log
+grep -q "V10-SHOW3 0" test/abi10.log
+grep -q "V10-LIMIT -4" test/abi10.log
+grep -q "V10-UPDATE 0" test/abi10.log
+grep -q "V10-BADUPDATE -5" test/abi10.log
+grep -q "V10-POLL 0" test/abi10.log
+grep -q "V10-POLLBITS 0" test/abi10.log
+grep -q "V10-HIDE2 0" test/abi10.log
+grep -q "V10-BADHIDE -5" test/abi10.log
+grep -q "V10-STOP 1" test/abi10.log
+test -s test/abi10.ppm
+echo "ABI10_OK"
+
+# Same v10 module without ui.overlay: every overlay call is denied (-2).
+cp test/abi10/manifest.json test/abi10-deny/manifest.json
+python3 - <<'EOF'
+import json
+path = "test/abi10-deny/manifest.json"
+m = json.load(open(path))
+m["permissions"] = ["ui.display"]
+open(path, "w").write(json.dumps(m, indent=2) + "\n")
+EOF
+cp test/abi10/native/x86_64/app.qen test/abi10-deny/native/x86_64/app.qen
+QEAF_HEADLESS=1 ./qeaf-run-host test/abi10-deny >test/abi10-deny.log 2>&1
+grep -q "V10-CREATE abi=10" test/abi10-deny.log
+grep -q "V10-SHOW1 -2" test/abi10-deny.log
+grep -q "V10-STOP 1" test/abi10-deny.log
+echo "ABI10_PERMISSION_OK"
+

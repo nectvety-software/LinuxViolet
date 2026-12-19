@@ -7,14 +7,14 @@ kiểm thử host biên dịch được cùng bộ API với SDK. Các thư vi�
 app, **không thêm bảng hàm ABI, không thêm entry runtime và không thêm dịch vụ
 OS**.
 
-- **ABI runtime OS:** vẫn là **v2–v9** (v6/v7/v8/v9), không đổi so với
+- **ABI runtime OS:** nay là **v2–v10** (v6/v7/v8/v9/v10), xem
   `docs/qeaf.md`; `qeaf-run`, `qen_loader`, `qeaf-verify` và `qeaf-install`
-  không cần sửa khi chỉ đồng bộ các header này.
+  đọc cùng bộ header này.
 - **Nguồn sự thật:** `D:\desktop-webapps\VQEAFEngine`
-  - `framework/application_api/*.h` — 30 header ABI/thư viện
+  - `framework/application_api/*.h` — 34 header ABI/thư viện
   - `framework/render/*.h` — 3 header render backend
   - `libs/qeafjson/include/qeaf_json.h` — 1 header JSON
-  - Tổng: **34 header**, mirror byte-for-byte, không vá nội dung.
+  - Tổng: **38 header**, mirror byte-for-byte, không vá nội dung.
 - **Đóng gói SDK:** VQEAFEngine phát hành các thư viện trên thành package
   `.vqe` (`org.vqeafengine.*`, kind `header`) trong `dist/vqe/`; bundle
   `vqeafengine-libraries-0.1.0.vqe` gom các gói này cùng VQGraphies và OS UI
@@ -26,10 +26,10 @@ OS**.
 ```sh
 cd tools/qeaf
 bash check-headers.sh
-# header mirror: 34 files match .../VQEAFEngine SDK header dirs
-# header compile (x86_64): 34 headers OK
-# header compile (arm64): 34 headers OK
-# HEADERS_OK (34 headers, x86_64 + arm64)
+# header mirror: 38 files match .../VQEAFEngine SDK header dirs
+# header compile (x86_64): 38 headers OK
+# header compile (arm64): 38 headers OK
+# HEADERS_OK (38 headers, x86_64 + arm64)
 ```
 
 `check-headers.sh` so từng file bằng `cmp` với 3 thư mục nguồn của VQEAFEngine
@@ -78,6 +78,11 @@ Các header ABI/runtime trước đây (`qeaf_api.h`, `qeaf_native_abi.h`,
 byte-for-byte; đợt sync này bổ sung 25 header còn thiếu (gồm toàn bộ thư viện
 mới và các thư viện SDK đã có trước đó nhưng OS chưa mirror).
 
+- **Driver census API:** `qeaf_drives_api_v1` trong `qeaf_drives_api.h` được
+  hiện thực trên LinuxViolet bởi `qeaf_drives_api()` trong `libnova_drives.a`
+  (`tools/drives-rs/crates/drv-os`): `count()=27` feature, `info()` trạng thái
+  `READY/DEGRADED/FAILED/DEFERRED`, `report()` text; xem `docs/drives.md`.
+
 ## 3. Thư viện mới — giới hạn thật trên ABI v9
 
 Các thư viện dưới đây là **model/policy + hook do app tự gắn**. Chúng không
@@ -95,6 +100,9 @@ tự mở phần cứng, không tự gọi service OS và không thay đổi ABI
   phải gọi lại `qeaf_vf_paint()` trong `on_tick` khi còn animation.
 - Giới hạn: không đọc ngược framebuffer (ripple/highlight trộn với `base` app
   truyền vào), RGB565 không có alpha thật, không blur.
+- Shell VQE dùng thư viện này qua `tools/shell-vq/feedback_vq.c` (trộn hiệu ứng
+  lên canvas RGBA 32-bit): tap trên VQE node (card, tile, row, nút) và
+  `vq_feedback_region()` cho control tự vẽ (PIN keypad, dialer điện thoại).
 
 ### `qeaf_haptic.h` (`org.vqeafengine.haptic`)
 

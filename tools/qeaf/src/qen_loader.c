@@ -63,6 +63,7 @@ static const char *import_for_abi(uint32_t abi)
     case 7: return "qeaf_app_api_v7";
     case 8: return "qeaf_app_api_v8";
     case 9: return "qeaf_app_api_v9";
+    case 10: return "qeaf_app_api_v10";
     default: return NULL;
     }
 }
@@ -143,7 +144,7 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
         size_t n = (size_t)(nul - (const uint8_t *)name);
         if (n == 0) { set_err(err, errlen, "empty import name"); goto bad; }
         if (strcmp(name, want_import) == 0) seen_import = 1;
-        for (uint32_t other = 2; other <= 9; other++) {
+        for (uint32_t other = 2; other <= 10; other++) {
             const char *oname = import_for_abi(other);
             if (other != abi && oname != NULL && n == strlen(oname) &&
                 memcmp(name, oname, n) == 0) {

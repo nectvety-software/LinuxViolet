@@ -1,0 +1,15 @@
+[package]
+name = "drv-power"
+description = "PMIC stack: SPMI transport, charger, gauge, battery, keys, vibrator, flashlight, deep sleep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }

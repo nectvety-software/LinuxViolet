@@ -1,6 +1,7 @@
 #include "shell_vq.h"
 #include "screens.h"
 #include "nova-kb.h"
+#include "feedback_vq.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -645,8 +646,7 @@ static void cc_media_card(vqe_node_t *p, int x, int y, int w, int h,
     if(art < SDP(28)) art = SDP(28);
     int ax = x + SDP(14), ay = y + (h - art) / 2;
     vq_fill(p, ax, ay, art, art, C(0xFFFFFF), 26, SDP(14));
-    int is_video = strstr(m->app, "video") || strstr(m->app, "browser") ||
-                   strstr(m->app, "youtube");
+    int is_video = strstr(m->app, "video") || strstr(m->app, "browser");
     const char *art_icon = is_video ? "video" : "music";
     int isz = compact ? SDP(22) : SDP(26);
     vq_icon(p, shell_icon_cp(art_icon), ax + (art - isz) / 2,
@@ -2165,6 +2165,22 @@ static int font_level_for(int pct)
     return best;
 }
 
+/* Whole-shell zoom presets: every shell control is laid out through SDP(),
+ * so these scale text and controls together. */
+static const int ZOOM_PCTS[] = { 100, 110, 120 };
+static const char *ZOOM_NAMES[] = { "Mặc định", "Chữ lớn", "Lớn" };
+#define NZOOM_LEVELS ((int)(sizeof(ZOOM_PCTS) / sizeof(ZOOM_PCTS[0])))
+
+static int zoom_level_for(int pct)
+{
+    int best = 0, bd = 1000000;
+    for(int i = 0; i < NZOOM_LEVELS; i++) {
+        int d = ZOOM_PCTS[i] > pct ? ZOOM_PCTS[i] - pct : pct - ZOOM_PCTS[i];
+        if(d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
 void vq_font_cycle(void)
 {
     int pct = shell_font_scale_percent();
@@ -2211,6 +2227,66 @@ vqe_node_t *vq_build_accessibility(vqe_node_t *root)
     set_row(sl, x, ry, cw, rh, "settings", 0x5F6368,
             "Tự động xoay màn hình", "Cần cảm biến gia tốc",
             "Chưa hỗ trợ", 0, 0, 0, 0, 1);
+    vq_toast(root);
+    return root;
+}
+
+/* ---------- display customization (vq_settings_sub == 17) ---------- */
+vqe_node_t *vq_build_display_custom(vqe_node_t *root)
+{
+    vqe_node_t *sl = sub_screen(root, "Tùy chỉnh");
+    const shell_pal_t *P = pal();
+    int cw = SW() - SDP(32), x = SDP(16), y = SDP(8), rh = SET_ROW_H;
+    vqe_color_t card = shell_theme_dark ? C(0x1C1C1E) : P->card;
+    static const char *WN[] = { "Chuẩn", "Đậm vừa", "Đậm" };
+
+    int fam = nv_font_family_index();
+    int wt = nv_font_weight();
+    int it = nv_font_italic();
+    int flvl = font_level_for(shell_font_scale_percent());
+    char fv[64];
+    snprintf(fv, sizeof(fv), "%s · %d%%", FONT_NAMES[flvl], FONT_PCTS[flvl]);
+
+    int zlvl = zoom_level_for(shell_display_scale_percent());
+    char zv[64];
+    snprintf(zv, sizeof(zv), "%s · %d%%", ZOOM_NAMES[zlvl], ZOOM_PCTS[zlvl]);
+    vq_fill(sl, x, y, cw, rh, card, 255, SDP(18));
+    set_row(sl, x, y, cw, rh, "rotate", 0x2A8FA8,
+            "Thu phóng màn hình", "Mặc định hiển thị nhiều nội dung hơn",
+            zv, 0, 0, 1, A_DISPLAY_ZOOM, 1);
+    y += rh + SDP(12);
+
+    /* Live preview: drawn with shell_font() so it already uses the choice. */
+    int ph = SDP(104);
+    vq_fill(sl, x, y, cw, ph, card, 255, SDP(18));
+    vqe_node_t *big = vq_lab(sl, "Aa", SDP(34), P->ink, VQE_TEXT_LEFT);
+    vq_text_in(big, x + SDP(20), y + SDP(12), SDP(90), SDP(48),
+               VQE_TEXT_LEFT);
+    vqe_node_t *sm = vq_lab(sl, "NovaLinux · Điện thoại",
+                            SDP(14), P->ink2, VQE_TEXT_LEFT);
+    vq_text_in(sm, x + SDP(20), y + SDP(62), cw - SDP(40), SDP(26),
+               VQE_TEXT_LEFT);
+    y += ph + SDP(12);
+
+    vq_fill(sl, x, y, cw, 4 * rh, card, 255, SDP(18));
+    int ry = y;
+    ry = set_row(sl, x, ry, cw, rh, "settings", 0x8A78D8,
+                 "Phông chữ", "Shell và mọi app hệ thống",
+                 nv_font_family_label(fam), 0, 0, 1, A_FONT_FAMILY, 0);
+    ry = set_row(sl, x, ry, cw, rh, "settings", 0x5F6368,
+                 "Cỡ chữ", "Kích thước chữ toàn hệ thống", fv, 0, 0, 1,
+                 A_ACC_FONT, 0);
+    ry = set_row(sl, x, ry, cw, rh, "settings", 0x1A73E8,
+                 "Độ đậm", "Nét chữ", WN[wt], 0, 0, 1, A_FONT_WEIGHT, 0);
+    ry = set_row(sl, x, ry, cw, rh, "settings", 0xE37400,
+                 "Chữ nghiêng", NULL, NULL, 1, it, 0, A_FONT_ITALIC, 1);
+    y += 4 * rh + SDP(12);
+
+    vq_fill(sl, x, y, cw, rh, card, 255, SDP(18));
+    set_row(sl, x, y, cw, rh, "settings", 0xD93025,
+            "Đặt lại mặc định", "Roboto · 100% · Chuẩn", NULL, 0, 0, 0,
+            A_FONT_RESET, 1);
+
     vq_toast(root);
     return root;
 }
@@ -2922,6 +2998,8 @@ vqe_node_t *vq_build_settings(vqe_node_t *root)
         return vq_build_accessibility(root);
     if(vq_settings_sub == 16)
         return vq_build_widget_picker(root);
+    if(vq_settings_sub == 17)
+        return vq_build_display_custom(root);
     if(vq_settings_sub >= 20 && vq_settings_sub <= 25)
         return vq_build_faceid_settings(root);
     if(vq_settings_sub)
@@ -2967,7 +3045,7 @@ vqe_node_t *vq_build_settings(vqe_node_t *root)
     int cw = SW() - SDP(32);
     int x = SDP(16);
     int y = 0;
-    vq_fill(sl, x, y, cw, SDP(576 + 72 + 96 + 48 + 84), card_col, 255, SDP(18));
+    vq_fill(sl, x, y, cw, SDP(576 + 72 + 96 + 48 + 84 + 80), card_col, 255, SDP(18));
 
     int ry = y;
     char rotv[16];
@@ -2990,6 +3068,21 @@ vqe_node_t *vq_build_settings(vqe_node_t *root)
                  "Xoay màn hình", NULL, rotv, 0, 0, 1, A_ROTATE, 0);
     ry = set_row(sl, x, ry, cw, SET_ROW_H, "sun", 0xE37400,
                  "Độ sáng", NULL, bp, 0, 0, 1, A_BRIGHT, 0);
+    {
+        int tt_on = nv_true_tone_enabled();
+        int tt_lux = nv_ambient_lux();
+        char ttv[48];
+        if(tt_lux >= 0)
+            snprintf(ttv, sizeof(ttv), "%d lux", tt_lux);
+        else
+            snprintf(ttv, sizeof(ttv), "Không có cảm biến");
+        ry = set_row(sl, x, ry, cw, SET_ROW_H, "sun", 0xE37400,
+                     "True Tone", "Tự chỉnh màu theo ánh sáng môi trường",
+                     ttv, 1, tt_on, 0, A_TRUE_TONE, 0);
+    }
+    ry = set_row(sl, x, ry, cw, SET_ROW_H, "settings", 0x8A78D8,
+                 "Tùy chỉnh hiển thị", "Phông chữ, cỡ chữ, độ đậm, nghiêng",
+                 NULL, 0, 0, 1, A_DISPLAY_CUSTOM, 0);
     ry = set_row(sl, x, ry, cw, SET_ROW_H, "volume", 0x1A73E8,
                  "Âm lượng", NULL, volv, 0, 0, 1, A_VOLUME, 1);
 
@@ -3033,7 +3126,7 @@ vqe_node_t *vq_build_settings(vqe_node_t *root)
             "Ngủ sâu", NULL, NULL, 1, shell_deepsleep, 0, A_DEEP, 1);
 
     /* footer card: about this build */
-    int fy = y + SDP(576 + 72 + 96 + 48 + 84) + SDP(12);
+    int fy = y + SDP(576 + 72 + 96 + 48 + 84 + 80) + SDP(12);
     vq_fill(sl, SDP(28), fy, SW() - SDP(56), SET_ROW_H, card_col, 255,
             SDP(18));
     set_row(sl, SDP(28), fy, SW() - SDP(56), SET_ROW_H, "info",
@@ -3338,6 +3431,7 @@ void shell_rebuild(void)
     qeaf_forget_all();
     vq_apply_theme();
     cc_reset_nodes();
+    vq_feedback_sync_view(vq_shell_view_id());
 
     vqg_sheet_t *ns = vqg_sheet_new();
     if(!ns) {
@@ -3350,7 +3444,9 @@ void shell_rebuild(void)
     apps_view = NULL;
     settings_view = NULL;
 
-    if(vq_faceid_gate_active()) {
+    if(vq_shield_active()) {
+        vq_build_shield(ns);
+    } else if(vq_faceid_gate_active()) {
         vq_build_faceid_gate(ns);
     } else switch(shell_screen) {
     case S_LOCK:     vq_build_lock(ns);     break;
@@ -3363,6 +3459,7 @@ void shell_rebuild(void)
     case S_APPINFO:  vq_build_appinfo(ns);  break;
     case S_FOLDER:   vq_build_folder(ns);   break;
     case S_POWER:    vq_build_power(ns);    break;
+    case S_PHONE:    vq_build_phone(ns);    break;
     default:         vq_build_home(ns);     break;
     }
 
@@ -3385,6 +3482,7 @@ void shell_rebuild(void)
         if(shell_wallpaper(&ww, &wh)) ns->style.bg_opa = 0;
         break;
     case S_OOBE:
+    case S_PHONE:
         ns->style.bg_opa = 0;
         break;
     default:

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/nova-media",
+    "crates/nova-ui-rs",
     "crates/nova-music-player",
     "crates/nova-video",
     "crates/nova-livewall",

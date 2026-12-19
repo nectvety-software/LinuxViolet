@@ -2,8 +2,8 @@
 name = "nova-video"
 version = "0.1.0"
 edition = "2021"
-description = "NovaLinux native local-video player UI (Rust, musl-dynamic). Decodes local files with the FFmpeg libraries in the Chromium chroot via nova-media; web video stays in the browser's JS/HTML5 stack."
+description = "NovaLinux native local-video player UI (Rust, musl-dynamic). Decodes local files with the FFmpeg libraries in /opt/ffmpeg/lib via nova-media; web video stays in the browser's JS/HTML5 stack."
 
 [dependencies]
 nova-media = { path = "../nova-media" }
-browser-ui = { path = "../../../browser-rs/crates/browser-ui" }
+nova-ui-rs = { path = "../nova-ui-rs" }

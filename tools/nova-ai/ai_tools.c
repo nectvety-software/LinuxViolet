@@ -655,7 +655,7 @@ static int t_exec(const struct aj_val *args, struct aj_buf *out)
 
 static const char *const BUILTIN_APPS[] = {
 	"phone", "messages", "camera", "gallery", "calendar", "weather",
-	"iot", "browser", "youtube", "settings", "files", "wallpaper",
+	"iot", "browser", "settings", "files", "wallpaper",
 	"music", "recents", "ai",
 };
 

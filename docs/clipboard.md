@@ -47,9 +47,9 @@ int nv_clip_remove(int idx);
 void nv_clip_clear(void);
 ```
 
-Browser Rust dùng cùng kho qua FFI mỏng trong `tools/browser-rs/native/vui.c`
-(`vui_clip_add_text/uri/file`, bọc ở `browser_ui::clip_*` trong
-`crates/browser-ui/src/lib.rs`).
+Các app Rust (music/video player) dùng cùng kho qua FFI mỏng trong
+`tools/media-rs/native/vui.c` (`vui_clip_add_text/uri/file`, bọc ở
+`nova_ui::clip_*` trong `crates/nova-ui-rs/src/lib.rs`).
 
 ## Điểm nối UI hiện có
 
@@ -76,7 +76,13 @@ Browser Rust dùng cùng kho qua FFI mỏng trong `tools/browser-rs/native/vui.c
 
 Cài đặt → Trợ năng → **Kích thước chữ**: 5 mức Nhỏ 85% / Mặc định 100% /
 Lớn 115% / Rất lớn 130% / Cực lớn 150%, lưu phần trăm ở
-`/opt/state/font_scale` (70..200). Mọi app dùng chung một mức:
+`/opt/state/font_scale` (70..200). Từ 2026-12-19 còn có
+Cài đặt → Hiển thị → **Tùy chỉnh hiển thị**: phông chữ (Roboto, Montserrat,
+Ubuntu, DejaVu Mono), cùng 5 mức cỡ chữ, độ đậm (Chuẩn/Đậm vừa/Đậm), chữ
+nghiêng và thu phóng màn hình (Mặc định 100% / Chữ lớn 110% / Lớn 120%,
+`/opt/state/display_scale` cho toàn bộ layout shell), lưu ở
+`/opt/state/font_family`, `font_weight`, `font_italic`; nút
+Đặt lại mặc định xoá ba file và trả cỡ chữ về 100%. Mọi app dùng chung:
 
 - App nova-ui: `nv_font_scale_percent()`/`nv_font_scale_set()` trong
   `nova-ui.c` — `nv_text()`/`nv_textw()` tự nhân cỡ glyph (đường TTF và
@@ -84,7 +90,9 @@ Lớn 115% / Rất lớn 130% / Cực lớn 150%, lưu phần trăm ở
   Giá trị được cache trong tiến trình: đổi cỡ chữ trong Cài đặt áp dụng
   ngay cho shell ("Đang dùng" đổi sau khi mở lại app nova-ui).
 - Shell VQE: `shell_font()` nhân cỡ theo cùng file; cache font khoá theo
-  cỡ hiệu dụng nên đổi mức áp dụng ngay khi vẽ lại màn hình.
+  cỡ hiệu dụng + phông + độ đậm + nghiêng nên đổi mức áp dụng ngay khi vẽ
+  lại màn hình. Độ đậm/nghiêng là tổng hợp (thêm mực ngang, shear glyph)
+  trong `vqe_font_open_style()` và đường TTF của `nova-ui.c`.
 - App QEAF: runtime `qeaf-run` ánh xạ font-scale xuống API ABI v8
   `font_scale_percent` (đọc `/opt/state/font_scale`, kẹp 85–150); app nhân
   cỡ chữ Material của mình theo `qeaf_font_scale_percent()` (xem

@@ -41,6 +41,7 @@ static void sys_exit(int code) { _exit(code); }
 #include "nova-ui.h"
 #include "nova-status.h"
 #include "nova-kb.h"
+#include "nova-kb-voice.h"
 #include "nova-clipboard.h"
 #include "iot.h"
 
@@ -760,6 +761,16 @@ static int kb_tap(int x, int y)
 		if (tool == 5) {
 			kb_clip_open = 1;
 			kb_clip_offset = 0;
+		} else if (tool == 6) {
+			if (view == V_ADD && add_focus == F_PORT) {
+				toast("Không dùng giọng nói cho ô số");
+			} else {
+				int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
+				if (vr < 0)
+					toast("Thiếu nova-kb-voice hoặc không mở được mic");
+				else if (vr == 1)
+					toast("Đang nghe… chạm mic để dừng");
+			}
 		}
 		return 1;
 	}
@@ -2380,7 +2391,35 @@ int main(void)
 	draw();
 
 	int drag_last = -1;
+	int voice_last = -1;
 	while (running) {
+		int voice_changed = 0;
+		int vs = kb_voice_ui_state(NULL, 0);
+		if (vs != voice_last) {
+			voice_last = vs;
+			voice_changed = 1;
+			if (vs == KB_VOICE_LISTENING)
+				toast("Đang nghe… chạm mic để dừng");
+			else if (vs == KB_VOICE_TRANSCRIBING)
+				toast("Đang nhận dạng…");
+		}
+		char vtext[512], verr[160];
+		int vres = kb_voice_poll(vtext, sizeof(vtext), verr, sizeof(verr));
+		if (vres == 1) {
+			struct edit_field fs;
+			struct edit_field *f = (view == V_ADD && add_focus == F_PORT)
+						       ? NULL : active_field(&fs);
+			if (f) {
+				kb_telex_end(&tl);
+				field_insert_text(f, vtext);
+			}
+			voice_changed = 1;
+		} else if (vres < 0) {
+			toast("%s", verr[0] ? verr : "Không nhận dạng được giọng nói.");
+			voice_changed = 1;
+		}
+		if (voice_changed)
+			draw();
 		int x = 0, y = 0;
 		int ev = nv_poll(&x, &y);
 		if (ev == NV_EV_TAP) {

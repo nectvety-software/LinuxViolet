@@ -4,7 +4,7 @@
 //!
 //! * Local files on the device use these native backends — music via
 //!   mpg123/aplay (`music`), video via FFmpeg libraries dlopened from
-//!   the Chromium chroot (`video`, musl builds only).
+//!   /opt/ffmpeg/lib (`video`, musl builds only).
 //! * Media inside web pages uses the browser's JS/HTML5 stack and
 //!   never touches this library.
 

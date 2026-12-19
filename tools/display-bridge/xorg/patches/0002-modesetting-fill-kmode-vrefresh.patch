@@ -1,0 +1,21 @@
+--- a/hw/xfree86/drivers/modesetting/drmmode_display.c
++++ b/hw/xfree86/drivers/modesetting/drmmode_display.c
+@@ -1428,6 +1428,18 @@
+     kmode->vtotal = mode->VTotal;
+     kmode->vscan = mode->VScan;
+ 
++    /* novabrowser phase0: MSM 4.14 (sde/dsi) matches the DSI panel mode by
++     * fps, and drm_mode_convert_umode copies vrefresh verbatim. Leaving it 0
++     * made drmModeSetCrtc fail with EINVAL ("failed to find mode ... fps 0")
++     * so the panel stayed black although Xorg drew into its shadow FB. */
++    if (mode->HTotal > 0 && mode->VTotal > 0) {
++        double hz = (double)mode->Clock * 1000.0 /
++                    ((double)mode->HTotal * (double)mode->VTotal);
++        kmode->vrefresh = (int)(hz + 0.5);
++        if (kmode->vrefresh == 0)
++            kmode->vrefresh = 1;
++    }
++
+     kmode->flags = mode->Flags; //& FLAG_BITS;
+     if (mode->name)
+         strncpy(kmode->name, mode->name, DRM_DISPLAY_MODE_LEN);

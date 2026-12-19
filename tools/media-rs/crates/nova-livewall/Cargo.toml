@@ -2,7 +2,7 @@
 name = "nova-livewall"
 version = "0.1.0"
 edition = "2021"
-description = "NovaLinux wallpaper media helper (musl-dynamic). Extracts looping NVLP live-wallpaper packs from videos and still BMP frames through FFmpeg in the Chromium chroot via nova-media."
+description = "NovaLinux wallpaper media helper (musl-dynamic). Extracts looping NVLP live-wallpaper packs from videos and still BMP frames through FFmpeg in /opt/ffmpeg/lib via nova-media."
 
 [dependencies]
 nova-media = { path = "../nova-media" }

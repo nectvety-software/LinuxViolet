@@ -671,6 +671,192 @@ void nv_font_scale_set(int pct)
 	}
 }
 
+/* ---------- font family / weight / italic ----------
+ * Same state files for every process: the shell writes them from
+ * Settings > Display > Customize and nova-ui apps read them at startup
+ * (the value is cached per process). */
+#define NV_FONT_FAMILY_FILE "/opt/state/font_family"
+#define NV_FONT_WEIGHT_FILE "/opt/state/font_weight"
+#define NV_FONT_ITALIC_FILE "/opt/state/font_italic"
+
+static const struct {
+	const char *label;
+	const char *file;
+} s_font_families[] = {
+	{ "Roboto", "Roboto.ttf" },
+	{ "Montserrat", "Montserrat-Medium.ttf" },
+	{ "Ubuntu", "Ubuntu.ttf" },
+	{ "DejaVu Mono", "DejaVuSansMono.ttf" },
+};
+#define NV_FONT_FAMILIES ((int)(sizeof(s_font_families) / sizeof(s_font_families[0])))
+
+static int g_font_family = -1, g_font_weight_v = -1, g_font_italic_v = -1;
+
+int nv_font_family_count(void) { return NV_FONT_FAMILIES; }
+
+const char *nv_font_family_label(int i)
+{
+	if (i < 0 || i >= NV_FONT_FAMILIES)
+		i = 0;
+	return s_font_families[i].label;
+}
+
+const char *nv_font_family_path(int i)
+{
+	static char buf[256];
+	if (i < 0 || i >= NV_FONT_FAMILIES)
+		i = 0;
+	const char *dir = getenv("NOVA_FONT_DIR");
+	if (dir && *dir) {
+		snprintf(buf, sizeof(buf), "%s/%s", dir, s_font_families[i].file);
+		if (access(buf, R_OK) == 0)
+			return buf;
+	}
+	if (i == 0) {
+		const char *p = getenv("NOVA_FONT_FILE");
+		if (p && *p)
+			return p;
+	}
+	snprintf(buf, sizeof(buf), "/usr/share/fonts/%s", s_font_families[i].file);
+	return buf;
+}
+
+int nv_font_family_index(void)
+{
+	if (g_font_family >= 0)
+		return g_font_family;
+	int i = nv_read_int(NV_FONT_FAMILY_FILE, 0);
+	if (i < 0 || i >= NV_FONT_FAMILIES)
+		i = 0;
+	g_font_family = i;
+	return i;
+}
+
+static void font_state_write(const char *path, int v)
+{
+	FILE *f = fopen(path, "w");
+	if (f) {
+		fprintf(f, "%d\n", v);
+		fclose(f);
+	}
+}
+
+void nv_font_family_set(int i)
+{
+	if (i < 0 || i >= NV_FONT_FAMILIES)
+		i = 0;
+	g_font_family = i;
+	font_state_write(NV_FONT_FAMILY_FILE, i);
+}
+
+int nv_font_weight(void)
+{
+	if (g_font_weight_v >= 0)
+		return g_font_weight_v;
+	int w = nv_read_int(NV_FONT_WEIGHT_FILE, 0);
+	if (w < 0)
+		w = 0;
+	if (w > 2)
+		w = 2;
+	g_font_weight_v = w;
+	return w;
+}
+
+void nv_font_weight_set(int w)
+{
+	if (w < 0)
+		w = 0;
+	if (w > 2)
+		w = 2;
+	g_font_weight_v = w;
+	font_state_write(NV_FONT_WEIGHT_FILE, w);
+}
+
+int nv_font_italic(void)
+{
+	if (g_font_italic_v >= 0)
+		return g_font_italic_v;
+	g_font_italic_v = nv_read_int(NV_FONT_ITALIC_FILE, 0) ? 1 : 0;
+	return g_font_italic_v;
+}
+
+void nv_font_italic_set(int on)
+{
+	g_font_italic_v = on ? 1 : 0;
+	font_state_write(NV_FONT_ITALIC_FILE, g_font_italic_v);
+}
+
+void nv_font_reset(void)
+{
+	unlink(NV_FONT_FAMILY_FILE);
+	unlink(NV_FONT_WEIGHT_FILE);
+	unlink(NV_FONT_ITALIC_FILE);
+	g_font_family = 0;
+	g_font_weight_v = 0;
+	g_font_italic_v = 0;
+}
+
+/* ---------- True Tone ----------
+ * Warms the display when the room is dim so white stays comfortable in
+ * every light. Lux comes from an IIO illuminance channel, or from
+ * /opt/state/ambient_lux for a sensor daemon / host preview. Without a
+ * source the UI reports the sensor as unavailable instead of pretending. */
+#define NV_TRUE_TONE_FILE "/opt/state/true_tone"
+#define NV_AMBIENT_LUX_FILE "/opt/state/ambient_lux"
+
+static int g_true_tone = -1;
+static int g_lux = -2;
+static int64_t g_lux_ms;
+
+static int64_t nv_mono_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+int nv_true_tone_enabled(void)
+{
+	if (g_true_tone < 0)
+		g_true_tone = nv_read_int(NV_TRUE_TONE_FILE, 0) ? 1 : 0;
+	return g_true_tone;
+}
+
+void nv_true_tone_set(int on)
+{
+	g_true_tone = on ? 1 : 0;
+	FILE *f = fopen(NV_TRUE_TONE_FILE, "w");
+	if (f) {
+		fprintf(f, "%d\n", g_true_tone);
+		fclose(f);
+	}
+}
+
+int nv_ambient_lux(void)
+{
+	int64_t now = nv_mono_ms();
+	if (g_lux != -2 && now - g_lux_ms < 1000)
+		return g_lux;
+	g_lux_ms = now;
+	g_lux = -1;
+	int v = nv_read_int(NV_AMBIENT_LUX_FILE, -9999);
+	if (v != -9999 && v >= 0) {
+		g_lux = v;
+		return g_lux;
+	}
+	for (int i = 0; i < 8; i++) {
+		char p[128];
+		snprintf(p, sizeof(p),
+			 "/sys/bus/iio/devices/iio:device%d/in_illuminance_input", i);
+		v = nv_read_int(p, -9999);
+		if (v != -9999 && v >= 0) {
+			g_lux = v;
+			break;
+		}
+	}
+	return g_lux;
+}
+
 static int bitmap_eff(int s)
 {
 	int e = (s * nv_font_scale_percent() + 50) / 100;
@@ -730,7 +916,7 @@ static void bitmap_text(int x, int y, int s, uint32_t rgb, const char *str)
  * whatever the app already painted, so text works on every surface. */
 #ifndef NOVA_UI_NO_TTF
 typedef struct {
-	int cp, px;
+	int cp, px, style;
 	int advance, w, h, xoff, yoff;
 	unsigned char *bm;
 } ttf_glyph_t;
@@ -746,10 +932,14 @@ static int ttf_load(void)
 	if (ttf_state)
 		return ttf_state > 0;
 	ttf_state = -1;
-	const char *path = getenv("NOVA_FONT_FILE");
-	if (!path || !*path)
-		path = NOVA_FONT_FILE;
-	FILE *f = fopen(path, "rb");
+	const char *path = nv_font_family_path(nv_font_family_index());
+	FILE *f = (path && *path) ? fopen(path, "rb") : NULL;
+	if (!f) {
+		path = getenv("NOVA_FONT_FILE");
+		if (!path || !*path)
+			path = NOVA_FONT_FILE;
+		f = fopen(path, "rb");
+	}
 	if (!f)
 		return 0;
 	fseek(f, 0, SEEK_END);
@@ -798,9 +988,10 @@ static void ttf_blend(int x, int y, uint32_t rgb, int a)
 
 static ttf_glyph_t *ttf_glyph(int cp, int px)
 {
+	int style = nv_font_weight() * 2 + (nv_font_italic() ? 1 : 0);
 	for (int i = 0; i < ttf_nglyph; i++) {
 		ttf_glyph_t *g = &ttf_cache[i];
-		if (g->cp == cp && g->px == px)
+		if (g->cp == cp && g->px == px && g->style == style)
 			return g;
 	}
 	ttf_glyph_t *g;
@@ -813,6 +1004,7 @@ static ttf_glyph_t *ttf_glyph(int cp, int px)
 	memset(g, 0, sizeof(*g));
 	g->cp = cp;
 	g->px = px;
+	g->style = style;
 
 	float scale = stbtt_ScaleForPixelHeight(&ttf, (float)px);
 	int gi = stbtt_FindGlyphIndex(&ttf, cp);
@@ -823,6 +1015,15 @@ static ttf_glyph_t *ttf_glyph(int cp, int px)
 	int adv = 0, lsb = 0;
 	stbtt_GetGlyphHMetrics(&ttf, gi, &adv, &lsb);
 	g->advance = (int)(adv * scale + 0.5f);
+	/* Synthetic weight widens the cell like a real bold face; italic adds
+	 * the shear overhang so the next glyph does not collide. */
+	int weight = nv_font_weight();
+	if (weight == 1)
+		g->advance += (px + 12) / 24;
+	else if (weight >= 2)
+		g->advance += (px + 6) / 12;
+	if (nv_font_italic())
+		g->advance += (px + 8) / 16;
 	unsigned char *bm = stbtt_GetGlyphBitmap(&ttf, 0, scale, gi, &g->w, &g->h,
 						 &g->xoff, &g->yoff);
 	if (bm && g->w > 0 && g->h > 0) {
@@ -859,17 +1060,27 @@ static void ttf_text(int x, int y, int s, uint32_t rgb, const char *str)
 	int asc = 0, desc = 0, gap = 0;
 	stbtt_GetFontVMetrics(&ttf, &asc, &desc, &gap);
 	int baseline = y + (int)(asc * scale + 0.5f);
+	int weight = nv_font_weight();
+	int shear = nv_font_italic() ? (px * 22 + 50) / 100 : 0;
 	while (*str) {
 		int cp = utf8_next(&str);
 		ttf_glyph_t *g = ttf_glyph(cp, px);
 		if (g->bm) {
+			int denom = g->h > 1 ? g->h - 1 : 1;
 			for (int j = 0; j < g->h; j++) {
 				const unsigned char *row = g->bm + (size_t)j * g->w;
-				for (int i = 0; i < g->w; i++)
-					if (row[i])
-						ttf_blend(x + g->xoff + i,
-							  baseline + g->yoff + j,
-							  rgb, row[i]);
+				int sx = shear ? (g->h - 1 - j) * shear / denom : 0;
+				for (int i = 0; i < g->w; i++) {
+					if (!row[i])
+						continue;
+					int gx = x + g->xoff + i + sx;
+					int gy = baseline + g->yoff + j;
+					ttf_blend(gx, gy, rgb, row[i]);
+					if (weight > 0)
+						ttf_blend(gx + 1, gy, rgb, row[i]);
+					if (weight > 1)
+						ttf_blend(gx + 2, gy, rgb, row[i]);
+				}
 			}
 		}
 		x += g->advance;

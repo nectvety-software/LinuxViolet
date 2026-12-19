@@ -68,11 +68,12 @@ static int st_torch;
 
 int SW(void) { return nv_fb()->w; }
 int SH(void) { return nv_fb()->h; }
-/* Density follows the short edge so a rotation keeps physical sizes. */
+/* Density follows the short edge so a rotation keeps physical sizes; the
+ * display-zoom setting scales it for larger text/controls. */
 int SDP(int dp)
 {
     int a = SW(), b = SH();
-    return dp * (a < b ? a : b) / 360;
+    return dp * (a < b ? a : b) * shell_display_scale_percent() / 36000;
 }
 
 /* ---------- wallpaper: separate home/lock, static or live pack ----------
@@ -511,8 +512,8 @@ static const shell_pal_t LIGHT = {
 const shell_pal_t *pal(void) { return shell_theme_dark ? &DARK : &LIGHT; }
 
 /* ---------- fonts ---------- */
-static vqe_font_t *fonts[24];
-static int font_px[24];
+static vqe_font_t *fonts[48];
+static unsigned font_keys[48];
 static int nfonts;
 
 int shell_font_scale;
@@ -543,21 +544,84 @@ void shell_set_font_scale(int pct)
     }
 }
 
+int shell_display_scale;
+static int display_scale_loaded;
+
+int shell_display_scale_percent(void)
+{
+    if(!display_scale_loaded) {
+        display_scale_loaded = 1;
+        int pct = nv_read_int(STATE_DIR "/display_scale", 100);
+        if(pct < 85) pct = 85;
+        if(pct > 130) pct = 130;
+        shell_display_scale = pct;
+    }
+    return shell_display_scale > 0 ? shell_display_scale : 100;
+}
+
+void shell_set_display_scale(int pct)
+{
+    if(pct < 85) pct = 85;
+    if(pct > 130) pct = 130;
+    display_scale_loaded = 1;
+    shell_display_scale = pct;
+    FILE *f = fopen(STATE_DIR "/display_scale", "w");
+    if(f) {
+        fprintf(f, "%d\n", pct);
+        fclose(f);
+    }
+}
+
+/* True Tone white-balance LUTs. Low ambient light warms the frame (less
+ * blue, a little less green) so white looks consistent in a dark room, a lit
+ * room and daylight; brightness of the panel is not touched. Returns the
+ * warmth 0..64 so the caller can skip the per-pixel loop at 0. */
+int shell_true_tone_lut(uint8_t r[256], uint8_t g[256], uint8_t b[256])
+{
+    if(!nv_true_tone_enabled()) return 0;
+    int lux = nv_ambient_lux();
+    int warmth;
+    if(lux < 0) return 0;
+    if(lux < 10) warmth = 60;
+    else if(lux < 50) warmth = 48;
+    else if(lux < 200) warmth = 36;
+    else if(lux < 1000) warmth = 22;
+    else if(lux < 5000) warmth = 10;
+    else warmth = 0;
+    if(warmth <= 0) return 0;
+    for(int i = 0; i < 256; i++) {
+        r[i] = (uint8_t)i;
+        g[i] = (uint8_t)(i * (256 - warmth / 4) / 256);
+        b[i] = (uint8_t)(i * (256 - warmth) / 256);
+    }
+    return warmth;
+}
+
 vqe_font_t *shell_font(int px)
 {
-    /* Cache key is the effective (scaled) size, so changing the system
-     * font size needs no cache flush: new sizes simply miss and load. */
+    /* Cache key folds in the effective (scaled) size and the family/style
+     * choice, so changing any font setting simply misses and loads. */
     int eff = px * shell_font_scale_percent() / 100;
     if(eff < 6) eff = 6;
+    int weight = nv_font_weight();
+    int italic = nv_font_italic();
+    unsigned key = (unsigned)eff |
+                   ((unsigned)nv_font_family_index() << 10) |
+                   ((unsigned)weight << 14) | ((unsigned)italic << 17);
     for(int i = 0; i < nfonts; i++)
-        if(font_px[i] == eff) return fonts[i];
+        if(font_keys[i] == key) return fonts[i];
 
-    vqe_font_t *f = vqe_font_open(NOVA_FONT_FILE, eff);
+    const char *path = nv_font_family_path(nv_font_family_index());
+    vqe_font_t *f = vqe_font_open_style(path, eff, (uint8_t)weight,
+                                       (uint8_t)italic);
+    if(!f)
+        f = vqe_font_open_style(NOVA_FONT_FILE, eff, (uint8_t)weight,
+                                (uint8_t)italic);
     if(!f) return NULL;
 
     if(nfonts < 24) {
         fonts[nfonts] = f;
-        font_px[nfonts] = eff;
+        font_keys[nfonts] = key;
         nfonts++;
     }
     return f;
@@ -653,7 +717,6 @@ static const struct { const char *id, *name; } BUILTINS[] = {
     { "iot",       "IoT"       },
     { "ai",        "Nova AI"   },
     { "browser",   "Browser"   },
-    { "youtube",   "YouTube"   },
     { "settings",  "Settings"  },
     { "files",     "Files"     },
     { "wallpaper", "Wallpaper" },
@@ -1417,8 +1480,7 @@ static int wait_foreground(pid_t p)
 /* Apps that can release the display and stop themselves on Home. */
 static int job_aware(const char *path)
 {
-    return !strcmp(path, "/usr/bin/nova-browser")
-        || !strcmp(path, "/usr/bin/nova-youtube");
+    return !strcmp(path, "/usr/bin/nova-browser-c");
 }
 
 static pid_t spawn_app(const char *path, const char *dir, const char *env_start,
@@ -1474,7 +1536,11 @@ void shell_launch(int i)
             return;
         }
         if(!strcmp(id, "phone")) {
-            shell_toast("Điện thoại không khả dụng");
+            /* Provided by the VQE shell (screens_phone.c); the classic
+             * launcher lacks it and falls back to the toast. */
+            extern void vq_phone_open(void) __attribute__((weak));
+            if(vq_phone_open) vq_phone_open();
+            else shell_toast("Điện thoại không khả dụng");
             return;
         }
         if(!strcmp(id, "messages")) {
@@ -1490,9 +1556,7 @@ void shell_launch(int i)
         if(!strcmp(id, "camera"))
             snprintf(path, sizeof(path), "/usr/bin/nova-camera");
         else if(!strcmp(id, "browser"))
-            snprintf(path, sizeof(path), "/usr/bin/nova-browser");
-        else if(!strcmp(id, "youtube"))
-            snprintf(path, sizeof(path), "/usr/bin/nova-youtube");
+            snprintf(path, sizeof(path), "/usr/bin/nova-browser-c");
         else if(!strcmp(id, "files"))
             snprintf(path, sizeof(path), "/usr/bin/nova-files");
         else if(!strcmp(id, "gallery"))

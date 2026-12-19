@@ -31,6 +31,7 @@
 #include "nova-status.h"
 #include "nova-home-indicator.h"
 #include "nova-kb.h"
+#include "nova-kb-voice.h"
 #include "nova-clipboard.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
@@ -374,34 +375,20 @@ static void load_state(void)
 		sort_mode = SORT_NAME;
 }
 
-/* Current browser download folder (from its settings), else the shared one. */
+/* Shared downloads folder used by the browser and other apps. */
 static void download_dir(char *out, size_t n)
 {
-	char line[256];
-	FILE *f = fopen("/opt/state/nova-browser/settings", "r");
-	while (f && fgets(line, sizeof(line), f)) {
-		char *nl = strchr(line, '\n');
-		if (nl)
-			*nl = 0;
-		if (!strncmp(line, "download_dir=", 13)) {
-			snprintf(out, n, "%s", line + 13);
-			fclose(f);
-			return;
-		}
-	}
-	if (f)
-		fclose(f);
 	snprintf(out, n, "/opt/state/Downloads");
 }
 
-/* Keep the browser download folders one tap away in Favourites. */
+/* Keep the downloads folder one tap away in Favourites. */
 static void seed_download_fav(void){
 	static const char *dirs[] = {
-		"/opt/state/nova-browser/Downloads",
 		"/opt/state/Downloads",
 	};
 	int changed = 0;
-	for (int i = 0; i < 2; i++) {
+	int ndirs = (int)(sizeof(dirs) / sizeof(dirs[0]));
+	for (int i = 0; i < ndirs; i++) {
 		if (access(dirs[i], F_OK) != 0)
 			continue;
 		if (path_index(fav_paths, nfav, dirs[i]) >= 0)
@@ -3874,8 +3861,8 @@ static void write_after_app(const char *dest)
 static int ui_reacquire(void)
 {
 	/* Re-acquiring the display can lose a race with the app exiting
-	 * (Chromium shutdown is slow and its renderers linger on the DRM
-	 * node); retry for a while instead of drawing into a dead
+	 * (a browser app's shutdown is slow and its processes may linger on
+	 * the DRM node); retry for a while instead of drawing into a dead
 	 * framebuffer, and give up cleanly if it never comes back. */
 	for (int i = 0; i < 60; i++) {
 		if (nv_ui_init() == 0)
@@ -4530,6 +4517,18 @@ static void tap(int x, int y)
 				if (tool == 5) {
 					kb_clip_open = 1;
 					kb_clip_offset = 0;
+				} else if (tool == 6) {
+					if (mode == M_INPUT && (inp_action == CTX_SETPIN ||
+							 inp_action == CTX_UNPIN ||
+							 inp_action == CTX_UNLOCK)) {
+						toast("Không dùng giọng nói cho mật mã");
+					} else {
+						int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
+						if (vr < 0)
+							toast("Thiếu nova-kb-voice hoặc không mở được mic");
+						else if (vr == 1)
+							toast("Đang nghe… chạm mic để dừng");
+					}
 				}
 				return;
 			}
@@ -4716,6 +4715,18 @@ static void tap(int x, int y)
 				if (tool == 5) {
 					kb_clip_open = 1;
 					kb_clip_offset = 0;
+				} else if (tool == 6) {
+					if (mode == M_INPUT && (inp_action == CTX_SETPIN ||
+							 inp_action == CTX_UNPIN ||
+							 inp_action == CTX_UNLOCK)) {
+						toast("Không dùng giọng nói cho mật mã");
+					} else {
+						int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
+						if (vr < 0)
+							toast("Thiếu nova-kb-voice hoặc không mở được mic");
+						else if (vr == 1)
+							toast("Đang nghe… chạm mic để dừng");
+					}
 				}
 				return;
 			}
@@ -5066,7 +5077,47 @@ int main(void)
 	int last_min = clock_tm.tm_min;
 
 	draw();
+	int voice_last = -1;
 	while (running) {
+		int voice_changed = 0;
+		int vs = kb_voice_ui_state(NULL, 0);
+		if (vs != voice_last) {
+			voice_last = vs;
+			voice_changed = 1;
+			if (vs == KB_VOICE_LISTENING)
+				toast("Đang nghe… chạm mic để dừng");
+			else if (vs == KB_VOICE_TRANSCRIBING)
+				toast("Đang nhận dạng…");
+		}
+		char vtext[512], verr[160];
+		int vres = kb_voice_poll(vtext, sizeof(vtext), verr, sizeof(verr));
+		if (vres == 1) {
+			if (mode == M_EDIT) {
+				edit_insert_text(vtext, strlen(vtext));
+				voice_changed = 1;
+			} else if (mode == M_INPUT &&
+				   inp_action != CTX_SETPIN && inp_action != CTX_UNPIN &&
+				   inp_action != CTX_UNLOCK) {
+				for (const char *q = vtext; q && *q; q++) {
+					char c = *q;
+					if (c == '\n' || c == '\r' || c == '\t')
+						c = ' ';
+					if ((unsigned char)c < 32)
+						continue;
+					size_t n = strlen(inp_text);
+					if (n + 1 < sizeof(inp_text)) {
+						inp_text[n] = c;
+						inp_text[n + 1] = 0;
+					}
+				}
+				voice_changed = 1;
+			}
+		} else if (vres < 0) {
+			toast("%s", verr[0] ? verr : "Không nhận dạng được giọng nói.");
+			voice_changed = 1;
+		}
+		if (voice_changed)
+			draw();
 		int x = 0, y = 0;
 		int ev = nv_poll(&x, &y);
 		if (ev == NV_EV_TAP) {

@@ -26,30 +26,30 @@ extern "C" {
 const SIGSTOP: i32 = 19;
 
 fn dp(v: i32) -> i32 {
-    browser_ui::dp(v)
+    nova_ui::dp(v)
 }
 fn w() -> i32 {
-    browser_ui::w()
+    nova_ui::w()
 }
 fn h() -> i32 {
-    browser_ui::h()
+    nova_ui::h()
 }
 
 fn media_audio_process(samples: &mut [i16], channels: usize) {
-    browser_ui::media_volume_process_s16(samples, channels);
+    nova_ui::media_volume_process_s16(samples, channels);
 }
 
-// Text size helpers: browser-ui bumps sizes by one step on this 3x
+// Text size helpers: nova-ui-rs bumps sizes by one step on this 3x
 // panel; subtract it back so the numbers below mean what the C player
 // used (title 5, body 3).
 fn tx(x: i32, y: i32, s: i32, c: u32, t: &str) {
-    browser_ui::text(x, y, s - 1, c, t);
+    nova_ui::text(x, y, s - 1, c, t);
 }
 fn tw(s: i32, t: &str) -> i32 {
-    browser_ui::textw(s - 1, t)
+    nova_ui::textw(s - 1, t)
 }
 fn trunc(t: &str, s: i32, maxpx: i32) -> String {
-    browser_ui::truncate(s - 1, t, maxpx)
+    nova_ui::truncate(s - 1, t, maxpx)
 }
 
 const INK: u32 = 0xFFFFFF;
@@ -74,7 +74,7 @@ const IC_LIBRARY_MUSIC: u32 = 0xE030;
 const IC_MUSIC_NOTE: u32 = 0xE405;
 
 fn ic(cx: i32, cy: i32, size: i32, cp: u32, col: u32) {
-    browser_ui::icon(cx, cy, size, cp, col);
+    nova_ui::icon(cx, cy, size, cp, col);
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +107,7 @@ struct Layout {
 
 fn layout() -> Layout {
     let margin = dp(16);
-    let sbh = browser_ui::status_h().max(dp(24));
+    let sbh = nova_ui::status_h().max(dp(24));
     let ax = margin + dp(8);
     let ay = sbh + dp(58);
     let mut aw = w() - 2 * ax;
@@ -286,7 +286,7 @@ fn average_accent(rgb: &[u8], sw: i32, sh: i32) -> u32 {
 
 fn decode_cover(meta: &Meta) -> Option<CoverArt> {
     let bytes = meta.cover.as_ref()?;
-    let (rgb, sw, sh) = browser_ui::decode_jpeg(bytes)?;
+    let (rgb, sw, sh) = nova_ui::decode_jpeg(bytes)?;
     if sw <= 0 || sh <= 0 {
         return None;
     }
@@ -404,7 +404,7 @@ impl App {
         let playing_now = self.player.state() == MusicState::Playing;
         if self.vol_active != playing_now {
             self.vol_active = playing_now;
-            browser_ui::media_volume_set_active(playing_now);
+            nova_ui::media_volume_set_active(playing_now);
         }
         let idx = self.player.index();
         if idx < 0 {
@@ -572,25 +572,25 @@ impl App {
     }
 
     fn draw(&mut self) {
-        let pal = browser_ui::palette(browser_ui::system_dark());
+        let pal = nova_ui::palette(nova_ui::system_dark());
         let l = layout();
-        browser_ui::fill(0, 0, w(), h(), pal.bg);
+        nova_ui::fill(0, 0, w(), h(), pal.bg);
         if let Some(bg) = &self.bg {
-            browser_ui::blit_rgba(0, 0, w(), h(), bg, w(), h());
+            nova_ui::blit_rgba(0, 0, w(), h(), bg, w(), h());
         } else {
-            let top = browser_ui::mix(self.accent, 0x000000, 42);
-            let bot = browser_ui::mix(self.accent, 0x07070A, 196);
+            let top = nova_ui::mix(self.accent, 0x000000, 42);
+            let bot = nova_ui::mix(self.accent, 0x07070A, 196);
             for y in 0..h() {
-                browser_ui::fill(
+                nova_ui::fill(
                     0,
                     y,
                     w(),
                     1,
-                    browser_ui::mix(top, bot, y * 255 / (h() - 1).max(1)),
+                    nova_ui::mix(top, bot, y * 255 / (h() - 1).max(1)),
                 );
             }
         }
-        browser_ui::status(pal.text, pal.text2);
+        nova_ui::status(pal.text, pal.text2);
 
         // app bar
         let bx = l.margin + dp(12);
@@ -608,7 +608,7 @@ impl App {
         );
 
         // album art
-        browser_ui::rrect(
+        nova_ui::rrect(
             l.ax - dp(2),
             l.ay + dp(8),
             l.aw + dp(4),
@@ -617,23 +617,23 @@ impl App {
             0x07070A,
         );
         if let Some(art) = &self.art {
-            browser_ui::blit_rgba(l.ax, l.ay, l.aw, l.ah, art, l.aw, l.ah);
-            browser_ui::rrect_out(l.ax, l.ay, l.aw, l.ah, l.rad, dp(1), 0x3B3B42);
+            nova_ui::blit_rgba(l.ax, l.ay, l.aw, l.ah, art, l.aw, l.ah);
+            nova_ui::rrect_out(l.ax, l.ay, l.aw, l.ah, l.rad, dp(1), 0x3B3B42);
         } else {
-            browser_ui::rrect(
+            nova_ui::rrect(
                 l.ax,
                 l.ay,
                 l.aw,
                 l.ah,
                 l.rad,
-                browser_ui::mix(self.accent, 0x000000, 90),
+                nova_ui::mix(self.accent, 0x000000, 90),
             );
             ic(
                 l.ax + l.aw / 2,
                 l.ay + l.ah / 2 - dp(20),
                 dp(80),
                 IC_MUSIC_NOTE,
-                browser_ui::mix(self.accent, 0xFFFFFF, 125),
+                nova_ui::mix(self.accent, 0xFFFFFF, 125),
             );
             let t = "NO ARTWORK";
             tx(
@@ -694,9 +694,9 @@ impl App {
         let eqx = w() - l.margin - dp(22);
         let hx = eqx - dp(46);
         let dx = eqx - dp(92);
-        browser_ui::disc(eqx, l.fav_y, ar, 0x26262D);
-        browser_ui::disc(hx, l.fav_y, ar, 0x26262D);
-        browser_ui::disc(dx, l.fav_y, ar, 0x26262D);
+        nova_ui::disc(eqx, l.fav_y, ar, 0x26262D);
+        nova_ui::disc(hx, l.fav_y, ar, 0x26262D);
+        nova_ui::disc(dx, l.fav_y, ar, 0x26262D);
         let fav = cur.as_deref().map(is_favourite).unwrap_or(false);
         ic(
             dx,
@@ -725,14 +725,14 @@ impl App {
         } else {
             0.0
         };
-        browser_ui::fill(l.seek_x, l.seek_y, l.seek_w, dp(3), 0x56565D);
+        nova_ui::fill(l.seek_x, l.seek_y, l.seek_w, dp(3), 0x56565D);
         let fw = (l.seek_w as f32 * frac) as i32;
         if fw > 0 {
-            browser_ui::fill(l.seek_x, l.seek_y, fw, dp(3), self.accent);
+            nova_ui::fill(l.seek_x, l.seek_y, fw, dp(3), self.accent);
         }
         let kx = l.seek_x + fw;
-        browser_ui::disc(kx, l.seek_y + dp(1), dp(7), INK);
-        browser_ui::disc(kx, l.seek_y + dp(1), dp(3), self.accent);
+        nova_ui::disc(kx, l.seek_y + dp(1), dp(7), INK);
+        nova_ui::disc(kx, l.seek_y + dp(1), dp(3), self.accent);
         tx(l.seek_x, l.seek_y + dp(14), 2, SUB, &fmt_ms(pos));
         let durs = fmt_ms(dur);
         tx(
@@ -766,11 +766,11 @@ impl App {
                 0xC3C7CE
             },
         );
-        browser_ui::disc(l.prev_x, l.tcy, dp(26), 0x24242B);
+        nova_ui::disc(l.prev_x, l.tcy, dp(26), 0x24242B);
         ic(l.prev_x, l.tcy, dp(24), IC_SKIP_PREV, INK);
-        browser_ui::disc(l.next_x, l.tcy, dp(26), 0x24242B);
+        nova_ui::disc(l.next_x, l.tcy, dp(26), 0x24242B);
         ic(l.next_x, l.tcy, dp(24), IC_SKIP_NEXT, INK);
-        browser_ui::disc(l.pcx, l.tcy, dp(36), 0xFFFFFF);
+        nova_ui::disc(l.pcx, l.tcy, dp(36), 0xFFFFFF);
         ic(
             l.pcx,
             l.tcy,
@@ -785,19 +785,19 @@ impl App {
 
         // volume
         ic(l.ax + dp(8), l.vol_y, dp(20), IC_VOLUME_UP, 0xC3C7CE);
-        browser_ui::fill(l.vol_x, l.vol_y - dp(1), l.vol_w, dp(3), 0x55555C);
+        nova_ui::fill(l.vol_x, l.vol_y - dp(1), l.vol_w, dp(3), 0x55555C);
         let vol = self.volume.clamp(0, 100);
-        browser_ui::fill(
+        nova_ui::fill(
             l.vol_x,
             l.vol_y - dp(1),
             l.vol_w * vol / 100,
             dp(3),
             self.accent,
         );
-        browser_ui::disc(l.vol_x + l.vol_w * vol / 100, l.vol_y, dp(6), INK);
+        nova_ui::disc(l.vol_x + l.vol_w * vol / 100, l.vol_y, dp(6), INK);
 
         // bottom navigation
-        browser_ui::fill(0, h() - dp(70), w(), dp(1), 0x3A3A40);
+        nova_ui::fill(0, h() - dp(70), w(), dp(1), 0x3A3A40);
         let third = w() / 3;
         let labels = ["Lyrics", "Up next", "Related"];
         for (i, label) in labels.iter().enumerate() {
@@ -813,7 +813,7 @@ impl App {
             let lw = tw(2, label);
             tx(cx - lw / 2, h() - dp(36), 2, col, label);
         }
-        browser_ui::fill(w() / 2 - dp(20), h() - dp(4), dp(40), dp(3), 0x7A7A82);
+        nova_ui::fill(w() / 2 - dp(20), h() - dp(4), dp(40), dp(3), 0x7A7A82);
 
         let err = self.player.error();
         if !err.is_empty() {
@@ -826,7 +826,7 @@ impl App {
                 &t,
             );
         }
-        browser_ui::present();
+        nova_ui::present();
         self.dirty = false;
     }
 
@@ -912,7 +912,7 @@ impl App {
         if y >= l.vol_y - dp(24) && y <= l.vol_y + dp(24) && x >= l.vol_x && x <= l.vol_x + l.vol_w
         {
             let v = ((x - l.vol_x) * 100 / l.vol_w.max(1)).clamp(0, 100);
-            self.volume = browser_ui::media_volume_set_level(v);
+            self.volume = nova_ui::media_volume_set_level(v);
             self.player.set_volume(self.volume);
             self.dirty = true;
         }
@@ -951,19 +951,19 @@ fn suspend_handoff(app: &mut App, dest: &str) {
         sync();
     }
     if dest == "control" {
-        browser_ui::save_backdrop();
+        nova_ui::save_backdrop();
     }
     if app.vol_active {
         app.vol_active = false;
-        browser_ui::media_volume_set_active(false);
+        nova_ui::media_volume_set_active(false);
     }
-    browser_ui::release();
+    nova_ui::release();
     unsafe {
         raise(SIGSTOP);
     }
     let mut ok = false;
     for _ in 0..60 {
-        if browser_ui::init() {
+        if nova_ui::init() {
             ok = true;
             break;
         }
@@ -972,7 +972,7 @@ fn suspend_handoff(app: &mut App, dest: &str) {
     if !ok {
         std::process::exit(1);
     }
-    browser_ui::drain();
+    nova_ui::drain();
     let idx = app.player.index();
     if idx >= 0 {
         app.load_track_ui(idx);
@@ -985,10 +985,10 @@ fn main() {
     if arg.is_empty() {
         std::process::exit(2);
     }
-    if !browser_ui::init() {
+    if !nova_ui::init() {
         std::process::exit(1);
     }
-    browser_ui::splash("Âm nhạc", "Đang chuẩn bị thư viện...", 15);
+    nova_ui::splash("Âm nhạc", "Đang chuẩn bị thư viện...", 15);
     // playlist: audio siblings of the tapped file, sorted by name
     let (dir, base) = match arg.rfind('/') {
         Some(0) => ("/".to_string(), arg[1..].to_string()),
@@ -1018,7 +1018,7 @@ fn main() {
         .unwrap_or(0);
 
     nova_media::set_audio_processor(Some(media_audio_process));
-    let initial_volume = browser_ui::media_volume_level().clamp(0, 100);
+    let initial_volume = nova_ui::media_volume_level().clamp(0, 100);
     let mut player = MusicPlayer::new();
     player.set_playlist(tracks.clone());
     player.set_repeat(Repeat::All);
@@ -1052,12 +1052,12 @@ fn main() {
     let mut last_draw = Instant::now();
     while app.running {
         let (mut x, mut y) = (0, 0);
-        let ev = browser_ui::poll(&mut x, &mut y);
+        let ev = nova_ui::poll(&mut x, &mut y);
         app.player.poll();
-        if browser_ui::volume_tick() {
+        if nova_ui::volume_tick() {
             app.dirty = true;
         }
-        let vnow = browser_ui::media_volume_level().clamp(0, 100);
+        let vnow = nova_ui::media_volume_level().clamp(0, 100);
         if vnow != app.volume {
             app.volume = vnow;
             app.player.set_volume(vnow);
@@ -1080,26 +1080,26 @@ fn main() {
             app.media_command(&cmd);
         }
         match ev {
-            browser_ui::EV_TAP => {
+            nova_ui::EV_TAP => {
                 app.tap(x, y);
             }
-            browser_ui::EV_GESTURE => {
-                let g = browser_ui::gesture();
-                if g == browser_ui::G_NOTIF {
+            nova_ui::EV_GESTURE => {
+                let g = nova_ui::gesture();
+                if g == nova_ui::G_NOTIF {
                     suspend_handoff(&mut app, "control");
-                } else if g == browser_ui::G_HOME {
+                } else if g == nova_ui::G_HOME {
                     suspend_handoff(&mut app, "home");
-                } else if g == browser_ui::G_RECENTS || g == browser_ui::G_APP_SWITCH {
+                } else if g == nova_ui::G_RECENTS || g == nova_ui::G_APP_SWITCH {
                     suspend_handoff(&mut app, "recents");
-                } else if g == browser_ui::G_APP_PREV {
+                } else if g == nova_ui::G_APP_PREV {
                     suspend_handoff(&mut app, "prev");
-                } else if g == browser_ui::G_APP_NEXT {
+                } else if g == nova_ui::G_APP_NEXT {
                     suspend_handoff(&mut app, "next");
-                } else if g == browser_ui::G_BACK {
+                } else if g == nova_ui::G_BACK {
                     app.running = false;
                 }
             }
-            browser_ui::EV_KEY => {
+            nova_ui::EV_KEY => {
                 if x == 116 {
                     app.running = false;
                 }
@@ -1109,18 +1109,18 @@ fn main() {
         app.publish_media(false);
         if ev == 0 {
             app.debug_cmd();
-            let wait_ms = if browser_ui::volume_holding() {
+            let wait_ms = if nova_ui::volume_holding() {
                 20
-            } else if browser_ui::volume_active() {
+            } else if nova_ui::volume_active() {
                 40
             } else {
                 50
             };
-            browser_ui::wait(wait_ms);
+            nova_ui::wait(wait_ms);
         }
         if std::path::Path::new("/opt/state/debug/want_frame").exists() {
             let _ = std::fs::remove_file("/opt/state/debug/want_frame");
-            browser_ui::dump_ppm("/opt/state/debug/frame.ppm");
+            nova_ui::dump_ppm("/opt/state/debug/frame.ppm");
         }
         let playing = app.player.state() == MusicState::Playing;
         if playing || app.dirty || last_draw.elapsed() > std::time::Duration::from_millis(200) {
@@ -1133,8 +1133,8 @@ fn main() {
         s.close();
     }
     if app.vol_active {
-        browser_ui::media_volume_set_active(false);
+        nova_ui::media_volume_set_active(false);
     }
     drop(app.player);
-    browser_ui::release();
+    nova_ui::release();
 }

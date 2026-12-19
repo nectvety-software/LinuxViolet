@@ -19,6 +19,7 @@
 
 #include "nova-clipboard.h"
 #include "nova-kb.h"
+#include "nova-kb-voice.h"
 #include "nova-ui.h"
 #include "nova-status.h"
 #include "nova-home-indicator.h"
@@ -44,6 +45,8 @@ static int g_ime_len;
 static int g_kb_page, g_kb_shift, g_kb_vi;
 static int g_kb_clip_open, g_kb_clip_offset;
 static struct kb_telex g_kb_tl;
+static int g_kb_voice_last = -1;
+static char g_kb_voice_msg[160];
 
 static void net_reset_all(void);
 
@@ -326,6 +329,24 @@ static int QEAF_APP_CALL api_read_file(const char *path, void **out, size_t *siz
     *out = NULL;
     *size = 0;
     if (!(g_granted & QEAF_PERM_STORAGE_READ)) return -1;
+    /* Host-side endpoint override for VQEAF Store: with VQEAF_STORE_ADDR set
+     * (tests, LAN/PC server), the packaged assets/store.conf resolves to that
+     * host:port. Device builds without the env var read the package file. */
+    if (path != NULL && strcmp(path, "assets/store.conf") == 0) {
+        const char *addr = getenv("VQEAF_STORE_ADDR");
+        if (addr != NULL && addr[0] != '\0') {
+            size_t n = strlen(addr);
+            char *override = (char *)malloc(n + 7);
+            if (override == NULL) return -1;
+            memcpy(override, "addr=", 5);
+            memcpy(override + 5, addr, n);
+            override[5 + n] = '\n';
+            override[6 + n] = '\0';
+            *out = override;
+            *size = n + 6;
+            return 0;
+        }
+    }
     char real[700];
     if (read_path(path, real, sizeof(real)) != 0) return -1;
     size_t len = 0;
@@ -560,6 +581,8 @@ static void ime_backspace(void)
 static void ime_commit(void)
 {
     kb_telex_end(&g_kb_tl);
+    if (kb_voice_active()) kb_voice_cancel();
+    g_kb_voice_msg[0] = 0;
     g_ime_open = 0;
     g_ime_done = 1;
     g_kb_clip_open = 0;
@@ -570,10 +593,12 @@ void qeaf_host_ime_set_ui(int enabled)
 {
     g_ime_ui = enabled ? 1 : 0;
     if (!enabled) {
+        if (kb_voice_active()) kb_voice_cancel();
         g_ime_open = 0;
         g_ime_done = 0;
         g_ime_cancelled = 0;
         g_kb_clip_open = 0;
+        g_kb_voice_msg[0] = 0;
     } else {
         g_kb_vi = nv_read_int("/opt/state/kb_vi", 0) != 0;
     }
@@ -602,6 +627,8 @@ static int QEAF_APP_CALL api_ime_request(qeaf_ime_kind_t kind,
     g_kb_shift = 0;
     g_kb_clip_open = 0;
     g_kb_clip_offset = 0;
+    g_kb_voice_msg[0] = 0;
+    g_kb_voice_last = -1;
     memset(&g_kb_tl, 0, sizeof(g_kb_tl));
     g_ime_open = 1;
     g_dirty = 1;
@@ -631,6 +658,8 @@ static int QEAF_APP_CALL api_ime_poll(char *out, size_t cap)
 static void QEAF_APP_CALL api_ime_cancel(void)
 {
     if (g_ime_open) g_ime_cancelled = 1;
+    if (kb_voice_active()) kb_voice_cancel();
+    g_kb_voice_msg[0] = 0;
     g_ime_open = 0;
     g_ime_done = 0;
     g_kb_clip_open = 0;
@@ -733,12 +762,70 @@ int qeaf_host_ime_touch(int x, int y)
         if (tool == 5 && g_ime_kind == QEAF_IME_TEXT) {
             g_kb_clip_open = 1;
             g_kb_clip_offset = 0;
+        } else if (tool == 6) {
+            if (g_ime_kind != QEAF_IME_TEXT) {
+                snprintf(g_kb_voice_msg, sizeof(g_kb_voice_msg),
+                         "Không dùng giọng nói cho mật khẩu hoặc số");
+            } else {
+                int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
+                if (vr < 0)
+                    snprintf(g_kb_voice_msg, sizeof(g_kb_voice_msg),
+                             "Thiếu nova-kb-voice hoặc không mở được mic");
+                else if (vr == 1)
+                    snprintf(g_kb_voice_msg, sizeof(g_kb_voice_msg),
+                             "Đang nghe… chạm mic để dừng");
+            }
         }
         g_dirty = 1;
         return 1;
     }
     ime_key_tap(kb_hit(&g, g_kb_page, x, y));
     return 1;
+}
+
+/* Poll keyboard voice dictation from the runtime loop. Returns 1 when the
+ * IME text or status overlay changed (so the caller repaints). */
+int qeaf_host_ime_tick(void)
+{
+    if (!g_ime_ui || !g_ime_open) return 0;
+    int changed = 0;
+    char msg[160];
+    int vs = kb_voice_ui_state(msg, sizeof(msg));
+    if (vs != g_kb_voice_last) {
+        g_kb_voice_last = vs;
+        changed = 1;
+        if (vs == KB_VOICE_LISTENING || vs == KB_VOICE_TRANSCRIBING)
+            snprintf(g_kb_voice_msg, sizeof(g_kb_voice_msg), "%s",
+                     msg[0] ? msg : "Đang nghe…");
+        else if (vs == KB_VOICE_IDLE)
+            g_kb_voice_msg[0] = 0;
+    }
+    char text[512], err[160];
+    int vr = kb_voice_poll(text, sizeof(text), err, sizeof(err));
+    if (vr == 1) {
+        kb_telex_end(&g_kb_tl);
+        if (g_ime_kind == QEAF_IME_TEXT) {
+            for (const char *q = text; q && *q; q++) {
+                unsigned char c = (unsigned char)*q;
+                if (c == '\n' || c == '\r' || c == '\t')
+                    c = ' ';
+                if (c < 32)
+                    continue;
+                if (g_ime_len < (int)sizeof(g_ime_buf) - 1) {
+                    g_ime_buf[g_ime_len++] = (char)c;
+                    g_ime_buf[g_ime_len] = 0;
+                }
+            }
+        }
+        g_kb_voice_msg[0] = 0;
+        changed = 1;
+    } else if (vr < 0) {
+        snprintf(g_kb_voice_msg, sizeof(g_kb_voice_msg), "%s",
+                 err[0] ? err : "Không nhận dạng được giọng nói.");
+        changed = 1;
+    }
+    if (changed) g_dirty = 1;
+    return changed;
 }
 
 static int QEAF_APP_CALL api_font_scale_percent(void)
@@ -1038,6 +1125,304 @@ static int QEAF_APP_CALL api_net_close(int sock)
     return 0;
 }
 
+/* ---------- system overlay (ABI v10) ----------
+ * The OS owns the pill: the app only sends metadata, the host draws it into
+ * the canvas above the app and below the IME, and routes touches inside the
+ * pill rect before the app sees them. Slots are freed on hide, auto-hide and
+ * qeaf_host_overlay_reset() at app exit. */
+#define OS_OVERLAY_MAX 3
+#define OS_OVERLAY_X 16
+#define OS_OVERLAY_Y 12
+#define OS_OVERLAY_W 688
+#define OS_OVERLAY_H 64
+#define OS_OVERLAY_H_EXPANDED 100
+#define OS_OVERLAY_GAP 8
+#define OS_OVERLAY_HIDE_MS 2200u
+
+typedef struct {
+    int used;
+    uint32_t id;
+    uint32_t progress;
+    uint32_t flags;
+    uint32_t actions;
+    uint8_t state;
+    char title[QEAF_OVERLAY_TITLE_MAX];
+    char detail[QEAF_OVERLAY_DETAIL_MAX];
+    uint64_t hide_at;
+    int expanded;
+} os_overlay_t;
+
+static os_overlay_t g_overlays[OS_OVERLAY_MAX];
+static uint32_t g_overlay_next_id = 1;
+static int g_overlay_touch_id = -1;
+static int g_overlay_touch_y0;
+static int g_overlay_saved_n;
+static struct { int x, y, w, h; } g_overlay_saved_rect[OS_OVERLAY_MAX];
+static uint16_t g_overlay_saved[OS_OVERLAY_MAX]
+                              [OS_OVERLAY_W * OS_OVERLAY_H_EXPANDED];
+
+static void overlay_copy_text(char *dst, size_t cap, const char *src)
+{
+    size_t i = 0;
+    if (src != NULL) {
+        for (; i + 1 < cap && src[i] != 0; i++) dst[i] = src[i];
+    }
+    dst[i] = 0;
+}
+
+static os_overlay_t *overlay_find(uint32_t id)
+{
+    for (int i = 0; i < OS_OVERLAY_MAX; i++)
+        if (g_overlays[i].used && g_overlays[i].id == id) return &g_overlays[i];
+    return NULL;
+}
+
+static void overlay_expire(void)
+{
+    uint64_t now = host_monotonic_ms();
+    for (int i = 0; i < OS_OVERLAY_MAX; i++) {
+        os_overlay_t *o = &g_overlays[i];
+        if (!o->used || o->hide_at == 0) continue;
+        if (now < o->hide_at) continue;
+        o->actions |= QEAF_OVERLAY_ACTION_DISMISS;
+        memset(o, 0, sizeof(*o));
+    }
+}
+
+static int QEAF_APP_CALL api_overlay_show(const qeaf_overlay_info_t *info,
+                                          uint32_t *out_id)
+{
+    if (!(g_granted & QEAF_PERM_UI_OVERLAY)) return QEAF_OVERLAY_ERR_PERM;
+    if (info == NULL || info->size < sizeof(qeaf_overlay_info_t))
+        return QEAF_OVERLAY_ERR_ARG;
+    int slot = -1;
+    for (int i = 0; i < OS_OVERLAY_MAX; i++)
+        if (!g_overlays[i].used) { slot = i; break; }
+    if (slot < 0) return QEAF_OVERLAY_ERR_LIMIT;
+    os_overlay_t *o = &g_overlays[slot];
+    memset(o, 0, sizeof(*o));
+    o->used = 1;
+    o->id = info->id != 0 && overlay_find(info->id) == NULL ? info->id
+                                                           : g_overlay_next_id++;
+    if (g_overlay_next_id <= o->id) g_overlay_next_id = o->id + 1;
+    o->progress = info->progress;
+    o->flags = info->flags;
+    o->state = info->state;
+    overlay_copy_text(o->title, sizeof(o->title), info->title);
+    overlay_copy_text(o->detail, sizeof(o->detail), info->detail);
+    if (o->title[0] == 0) overlay_copy_text(o->title, sizeof(o->title), "Thong bao");
+    if (o->flags & QEAF_OVERLAY_TRANSIENT)
+        o->hide_at = host_monotonic_ms() + OS_OVERLAY_HIDE_MS;
+    g_dirty = 1;
+    if (out_id != NULL) *out_id = o->id;
+    return 0;
+}
+
+static int QEAF_APP_CALL api_overlay_update(uint32_t id,
+                                            const qeaf_overlay_info_t *info)
+{
+    if (!(g_granted & QEAF_PERM_UI_OVERLAY)) return QEAF_OVERLAY_ERR_PERM;
+    if (info == NULL || info->size < sizeof(qeaf_overlay_info_t))
+        return QEAF_OVERLAY_ERR_ARG;
+    os_overlay_t *o = overlay_find(id);
+    if (o == NULL) return QEAF_OVERLAY_ERR_ID;
+    o->progress = info->progress;
+    o->flags = info->flags;
+    o->state = info->state;
+    overlay_copy_text(o->title, sizeof(o->title), info->title);
+    overlay_copy_text(o->detail, sizeof(o->detail), info->detail);
+    if (o->state != QEAF_OVERLAY_RUNNING && !(o->flags & QEAF_OVERLAY_STICKY))
+        o->hide_at = host_monotonic_ms() + OS_OVERLAY_HIDE_MS;
+    else if (o->state == QEAF_OVERLAY_RUNNING &&
+             !(o->flags & QEAF_OVERLAY_TRANSIENT))
+        o->hide_at = 0;
+    g_dirty = 1;
+    return 0;
+}
+
+static int QEAF_APP_CALL api_overlay_hide(uint32_t id)
+{
+    if (!(g_granted & QEAF_PERM_UI_OVERLAY)) return QEAF_OVERLAY_ERR_PERM;
+    os_overlay_t *o = overlay_find(id);
+    if (o == NULL) return QEAF_OVERLAY_ERR_ID;
+    memset(o, 0, sizeof(*o));
+    g_dirty = 1;
+    return 0;
+}
+
+static int QEAF_APP_CALL api_overlay_poll(uint32_t id, uint32_t *action_bits)
+{
+    if (action_bits != NULL) *action_bits = 0;
+    if (!(g_granted & QEAF_PERM_UI_OVERLAY)) return QEAF_OVERLAY_ERR_PERM;
+    os_overlay_t *o = overlay_find(id);
+    if (o == NULL) return QEAF_OVERLAY_ERR_ID;
+    if (action_bits != NULL) {
+        *action_bits = o->actions;
+        o->actions = 0;
+    }
+    return 0;
+}
+
+void qeaf_host_overlay_reset(void)
+{
+    memset(g_overlays, 0, sizeof(g_overlays));
+    g_overlay_touch_id = -1;
+}
+
+static void overlay_geom(int *x, int *w)
+{
+    int ow = g_canvas_w - 32;
+    if (ow > OS_OVERLAY_W) ow = OS_OVERLAY_W;
+    if (ow < 64) ow = g_canvas_w;
+    *w = ow;
+    *x = (g_canvas_w - ow) / 2;
+}
+
+static int overlay_rect(int idx, int *x, int *y, int *w, int *h)
+{
+    int ox, ow;
+    overlay_geom(&ox, &ow);
+    int cy = OS_OVERLAY_Y;
+    for (int i = 0; i < OS_OVERLAY_MAX; i++) {
+        if (!g_overlays[i].used) continue;
+        int ch = g_overlays[i].expanded ? OS_OVERLAY_H_EXPANDED
+                                        : OS_OVERLAY_H;
+        if (i == idx) {
+            *x = ox;
+            *y = cy;
+            *w = ow;
+            *h = ch;
+            return 1;
+        }
+        cy += ch + OS_OVERLAY_GAP;
+    }
+    return 0;
+}
+
+static uint16_t overlay_state_color(uint8_t state)
+{
+    if (state == QEAF_OVERLAY_DONE) return 0x362B;      /* green */
+    if (state == QEAF_OVERLAY_FAILED) return 0xFA27;    /* red */
+    if (state == QEAF_OVERLAY_CANCELLED) return 0x8C72; /* gray */
+    return 0x4C7E;                                     /* accent blue */
+}
+
+static void overlay_draw_one(int idx, int x, int y, int w, int h)
+{
+    os_overlay_t *o = &g_overlays[idx];
+    uint16_t accent = overlay_state_color(o->state);
+    crounded(x, y, w, h, 20, 0x2105);
+    crounded(x, y, 6, h, 3, accent);
+    text_core(x + 18, y + 8, o->title, 16, QEAF_TEXT_WEIGHT_REGULAR,
+              0xFFFF, 0, 0);
+    if (o->detail[0])
+        text_core(x + 18, y + 30, o->detail, 8, QEAF_TEXT_WEIGHT_REGULAR,
+                  0xB5B8, 0, 0);
+    int bar_x = x + 18, bar_y = y + h - 12, bar_w = w - 36;
+    if (o->expanded) bar_w -= 88;
+    crounded(bar_x, bar_y, bar_w, 5, 2, 0x39C8);
+    uint32_t p = o->progress;
+    if (p == QEAF_OVERLAY_PROGRESS_INDETERMINATE) {
+        int seg = 72;
+        int span = bar_w > seg ? bar_w - seg : 1;
+        int pos = (int)((host_monotonic_ms() / 3u) % (uint32_t)span);
+        crounded(bar_x + pos, bar_y, seg, 5, 2, accent);
+    } else {
+        if (p > 1000u) p = 1000u;
+        int fill = (int)((uint64_t)bar_w * p / 1000u);
+        if (fill > 0) crounded(bar_x, bar_y, fill, 5, 2, accent);
+    }
+    if (o->expanded && (o->flags & QEAF_OVERLAY_CANCELLABLE)) {
+        int bx = x + w - 88, by = y + 16, bw = 72, bh = 30;
+        crounded(bx, by, bw, bh, 15, 0x4C7E);
+        text_core(bx + 20, by + 7, "Huy", 16, QEAF_TEXT_WEIGHT_REGULAR,
+                  0xFFFF, 0, 0);
+    }
+}
+
+static void overlay_draw_canvas(int save)
+{
+    overlay_expire();
+    int ox, ow;
+    overlay_geom(&ox, &ow);
+    int n = 0;
+    int cy = OS_OVERLAY_Y;
+    for (int i = 0; i < OS_OVERLAY_MAX; i++) {
+        if (!g_overlays[i].used) continue;
+        int ch = g_overlays[i].expanded ? OS_OVERLAY_H_EXPANDED
+                                        : OS_OVERLAY_H;
+        if (save) {
+            g_overlay_saved_rect[n].x = ox;
+            g_overlay_saved_rect[n].y = cy;
+            g_overlay_saved_rect[n].w = ow;
+            g_overlay_saved_rect[n].h = ch;
+            for (int r = 0; r < ch; r++)
+                memcpy(g_overlay_saved[n] + (size_t)r * OS_OVERLAY_W,
+                       g_canvas + (size_t)(cy + r) * g_canvas_w + ox,
+                       (size_t)ow * 2);
+        }
+        overlay_draw_one(i, ox, cy, ow, ch);
+        n++;
+        cy += ch + OS_OVERLAY_GAP;
+    }
+    if (save) g_overlay_saved_n = n;
+}
+
+static void overlay_restore_canvas(void)
+{
+    for (int k = 0; k < g_overlay_saved_n; k++) {
+        int x = g_overlay_saved_rect[k].x, y = g_overlay_saved_rect[k].y;
+        int w = g_overlay_saved_rect[k].w, h = g_overlay_saved_rect[k].h;
+        for (int r = 0; r < h; r++)
+            memcpy(g_canvas + (size_t)(y + r) * g_canvas_w + x,
+                   g_overlay_saved[k] + (size_t)r * w, (size_t)w * 2);
+    }
+    g_overlay_saved_n = 0;
+}
+
+/* Input routing: 1 = down, 2 = move, 0 = up. Returns non-zero when the
+ * overlay consumed the touch, so the app never sees it. */
+int qeaf_host_overlay_touch(int x, int y, int phase)
+{
+    if (phase == 1) {
+        for (int i = 0; i < OS_OVERLAY_MAX; i++) {
+            int rx, ry, rw, rh;
+            if (!g_overlays[i].used || !overlay_rect(i, &rx, &ry, &rw, &rh))
+                continue;
+            if (x < rx || x >= rx + rw || y < ry || y >= ry + rh) continue;
+            g_overlay_touch_id = i;
+            g_overlay_touch_y0 = y;
+            return 1;
+        }
+        return 0;
+    }
+    if (g_overlay_touch_id < 0) return 0;
+    if (phase == 2) {
+        if (y < g_overlay_touch_y0 - 40) {
+            memset(&g_overlays[g_overlay_touch_id], 0,
+                   sizeof(g_overlays[0]));
+            g_overlay_touch_id = -1;
+            g_dirty = 1;
+        }
+        return 1;
+    }
+    int i = g_overlay_touch_id;
+    g_overlay_touch_id = -1;
+    if (i < 0 || !g_overlays[i].used) return 1;
+    os_overlay_t *o = &g_overlays[i];
+    int rx, ry, rw, rh;
+    overlay_rect(i, &rx, &ry, &rw, &rh);
+    if (o->expanded && (o->flags & QEAF_OVERLAY_CANCELLABLE) &&
+        x >= rx + rw - 88 && x < rx + rw - 16 && y >= ry + 16 && y < ry + 46) {
+        o->actions |= QEAF_OVERLAY_ACTION_CANCEL;
+        memset(o, 0, sizeof(*o));
+    } else {
+        o->expanded = !o->expanded;
+    }
+    g_dirty = 1;
+    return 1;
+}
+
 static const qeaf_app_api_v6 g_api_v6 = {
     sizeof(qeaf_app_api_v6),
     VQEAF_APP_API_V6_VERSION,
@@ -1148,6 +1533,48 @@ static const qeaf_app_api_v9 g_api_v9 = {
     api_net_close,
 };
 
+static const qeaf_app_api_v10 g_api_v10 = {
+    sizeof(qeaf_app_api_v10),
+    VQEAF_APP_API_V10_VERSION,
+    api_log_utf8,
+    api_draw_text,
+    api_request_permission,
+    api_read_file,
+    api_free,
+    api_blit_pixels,
+    api_read_file_part,
+    api_draw_text_weighted,
+    api_layout_split_weighted,
+    api_measure_text,
+    api_draw_text_ex,
+    api_fill_rounded_rect,
+    api_draw_elevation,
+    api_write_file,
+    api_list_dir,
+    api_remove_file,
+    api_now_ms,
+    api_clip_set_text,
+    api_clip_set_uri,
+    api_clip_set_file,
+    api_clip_peek,
+    api_clip_count,
+    api_clip_clear,
+    api_ime_request,
+    api_ime_poll,
+    api_ime_cancel,
+    api_font_scale_percent,
+    api_net_resolve,
+    api_net_open,
+    api_net_state,
+    api_net_send,
+    api_net_recv,
+    api_net_close,
+    api_overlay_show,
+    api_overlay_update,
+    api_overlay_hide,
+    api_overlay_poll,
+};
+
 const qeaf_app_api_v6 *qeaf_host_api_v6(void)
 {
     return &g_api_v6;
@@ -1166,6 +1593,11 @@ const qeaf_app_api_v8 *qeaf_host_api_v8(void)
 const qeaf_app_api_v9 *qeaf_host_api_v9(void)
 {
     return &g_api_v9;
+}
+
+const qeaf_app_api_v10 *qeaf_host_api_v10(void)
+{
+    return &g_api_v10;
 }
 
 /* ---------- presentation ---------- */
@@ -1200,6 +1632,9 @@ void qeaf_host_present(void)
     if (fb == NULL || fb->mem == NULL || fb->w <= 0 || fb->h <= 0) return;
     int ox, oy, vw, vh;
     canvas_view(fb->w, fb->h, &ox, &oy, &vw, &vh);
+    /* System overlay sits above the app canvas and below the IME. */
+    int draw_overlay = !qeaf_host_ime_active();
+    if (draw_overlay) overlay_draw_canvas(1);
     for (int dy = 0; dy < fb->h; dy++)
         memset(fb->mem + (size_t)dy * fb->stride, 0,
                (size_t)fb->w * (fb->rgb565 ? 2 : 4));
@@ -1229,6 +1664,7 @@ void qeaf_host_present(void)
             }
         }
     }
+    if (draw_overlay) overlay_restore_canvas();
 
     /* System status bar lives in the reserved top band, above the app. */
     int top = nv_status_height();
@@ -1248,6 +1684,22 @@ void qeaf_host_present(void)
             kb_draw_toolbar(&g, NULL);
             kb_draw(&g, g_kb_page, g_kb_shift,
                     g_ime_kind == QEAF_IME_TEXT ? g_kb_vi : 0, NULL);
+            if (g_kb_voice_msg[0]) {
+                char msg[80];
+                snprintf(msg, sizeof(msg), "%s", g_kb_voice_msg);
+                int pw = fb->w - 32;
+                int py = g.y - 46;
+                if (py < top + 8) py = top + 8;
+                nv_rrect(16, py, pw, 38, 19, NV_PANEL2);
+                int tw = nv_textw(2, msg);
+                if (tw > pw - 28) {
+                    int cut = (pw - 36) / 16;
+                    if (cut < (int)sizeof(msg)) msg[cut > 3 ? cut : 3] = 0;
+                }
+                tw = nv_textw(2, msg);
+                nv_text(16 + (pw - tw) / 2, py + (38 - 32) / 2, 2,
+                        NV_TEXT, msg);
+            }
         }
         nv_fill(0, g.y, fb->w, 2, NV_PANEL2);
     }
@@ -1257,6 +1709,9 @@ void qeaf_host_present(void)
 
 int qeaf_host_snapshot(const char *path)
 {
+    /* Host tests snapshot the canvas: include the OS overlay so the pill is
+     * verifiable offline (present() draws and restores around the scale). */
+    if (!qeaf_host_ime_active()) overlay_draw_canvas(0);
     FILE *f = fopen(path, "wb");
     if (f == NULL) return -1;
     fprintf(f, "P6\n%d %d\n255\n", g_canvas_w, g_canvas_h);

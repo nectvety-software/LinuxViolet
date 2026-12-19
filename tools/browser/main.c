@@ -21,6 +21,7 @@
 #include "nova-ui.h"
 #include "nova-status.h"
 #include "nova-kb.h"
+#include "nova-kb-voice.h"
 #include "nova-clipboard.h"
 #include "browser.h"
 #include "js.h"
@@ -1916,6 +1917,12 @@ static void kb_tap(int x, int y)
 		if (tool == 5) {
 			kb_clip_open = 1;
 			kb_clip_offset = 0;
+		} else if (tool == 6) {
+			int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
+			if (vr < 0)
+				toast("Thiếu nova-kb-voice hoặc không mở được mic");
+			else if (vr == 1)
+				toast("Đang nghe… chạm mic để dừng");
 		}
 		return;
 	}
@@ -3265,7 +3272,37 @@ int main(void)
 	double anim_v = 0;
 	int64_t anim_t = 0;
 
+	int voice_last = -1;
 	while (running) {
+		int voice_changed = 0;
+		int vs = kb_voice_ui_state(NULL, 0);
+		if (vs != voice_last) {
+			voice_last = vs;
+			voice_changed = 1;
+			if (vs == KB_VOICE_LISTENING)
+				toast("Đang nghe… chạm mic để dừng");
+			else if (vs == KB_VOICE_TRANSCRIBING)
+				toast("Đang nhận dạng…");
+		}
+		char vtext[512], verr[160];
+		int vres = kb_voice_poll(vtext, sizeof(vtext), verr, sizeof(verr));
+		if (vres == 1) {
+			if (editing) {
+				kb_telex_end(&tl);
+				for (const char *q = vtext; q && *q; q++) {
+					unsigned char c = (unsigned char)*q;
+					if (c < 32)
+						continue;
+					text_add((char)c);
+				}
+			}
+			voice_changed = 1;
+		} else if (vres < 0) {
+			toast(verr[0] ? verr : "Không nhận dạng được giọng nói.");
+			voice_changed = 1;
+		}
+		if (voice_changed)
+			draw();
 		int x = 0, y = 0;
 		if (view == V_PAGE && !editing && !menu_open) {
 			int bx = nv_back_strip_width();

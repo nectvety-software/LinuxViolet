@@ -638,6 +638,127 @@ static inline const qeaf_app_api_v9 *qeaf_api_v9(const qeaf_app_api_v6 *api)
     return qeaf_api_supports_v9(api) ? (const qeaf_app_api_v9 *)api : NULL;
 }
 
+/* Framework API v10: system overlay notifications.
+ *
+ * Strict superset of v9; the v2-v9 prefix is byte-identical and old modules
+ * keep their frozen tables. A v10 module can ask the OS-owned overlay layer
+ * to show a download/toast pill above the app canvas, below the system
+ * keyboard and secure dialogs. The app only sends metadata (title, detail,
+ * progress, flags) - it never receives overlay pixels and cannot draw on it.
+ * The overlay is removed when the app stops, is destroyed or crashes.
+ */
+#define VQEAF_APP_API_V10_VERSION 10u
+
+#define QEAF_OVERLAY_TITLE_MAX  64u
+#define QEAF_OVERLAY_DETAIL_MAX 96u
+/* progress is 0..1000; this value means "indeterminate". */
+#define QEAF_OVERLAY_PROGRESS_INDETERMINATE 0xFFFFFFFFu
+
+#define QEAF_OVERLAY_CANCELLABLE 1u
+#define QEAF_OVERLAY_TRANSIENT    2u   /* short toast, hides itself */
+#define QEAF_OVERLAY_STICKY     4u
+
+/* state field of qeaf_overlay_info_t. */
+typedef enum {
+    QEAF_OVERLAY_RUNNING = 0,
+    QEAF_OVERLAY_DONE = 1,
+    QEAF_OVERLAY_FAILED = 2,
+    QEAF_OVERLAY_CANCELLED = 3
+} qeaf_overlay_state_t;
+
+/* action bits returned by overlay_poll(). */
+#define QEAF_OVERLAY_ACTION_CANCEL  1u
+#define QEAF_OVERLAY_ACTION_OPEN    2u
+#define QEAF_OVERLAY_ACTION_DISMISS 4u
+
+/* Negative results shared by the v10 overlay calls. */
+#define QEAF_OVERLAY_ERR_GENERIC (-1)
+#define QEAF_OVERLAY_ERR_PERM    (-2)
+#define QEAF_OVERLAY_ERR_ARG     (-3)
+#define QEAF_OVERLAY_ERR_LIMIT   (-4)
+#define QEAF_OVERLAY_ERR_ID      (-5)
+
+typedef struct {
+    uint32_t size;        /* sizeof(qeaf_overlay_info_t) */
+    uint32_t id;          /* 0 = OS assigns */
+    uint32_t progress;    /* 0..1000 or QEAF_OVERLAY_PROGRESS_INDETERMINATE */
+    uint32_t flags;       /* QEAF_OVERLAY_* */
+    uint8_t  state;       /* qeaf_overlay_state_t */
+    char     title[64];
+    char     detail[96];
+} qeaf_overlay_info_t;
+
+/* Shows an overlay; writes the OS id to out_id when non-NULL. Requires the
+ * ui.overlay permission. Returns 0 or a negative QEAF_OVERLAY_ERR_*. */
+typedef int (QEAF_APP_CALL *qeaf_overlay_show_fn)(
+    const qeaf_overlay_info_t *info, uint32_t *out_id);
+/* Replaces title/detail/progress/state of an existing overlay. */
+typedef int (QEAF_APP_CALL *qeaf_overlay_update_fn)(
+    uint32_t id, const qeaf_overlay_info_t *info);
+/* Removes one overlay now. */
+typedef int (QEAF_APP_CALL *qeaf_overlay_hide_fn)(uint32_t id);
+/* Non-blocking read of user actions (QEAF_OVERLAY_ACTION_*); 0 when none.
+ * The app calls it from on_tick and handles the bits itself. */
+typedef int (QEAF_APP_CALL *qeaf_overlay_poll_fn)(uint32_t id,
+                                                  uint32_t *action_bits);
+
+typedef struct {
+    /* v2-v9 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+    qeaf_net_resolve_fn net_resolve;
+    qeaf_net_open_fn net_open;
+    qeaf_net_state_fn net_state;
+    qeaf_net_send_fn net_send;
+    qeaf_net_recv_fn net_recv;
+    qeaf_net_close_fn net_close;
+    /* v10 system overlay. */
+    qeaf_overlay_show_fn overlay_show;
+    qeaf_overlay_update_fn overlay_update;
+    qeaf_overlay_hide_fn overlay_hide;
+    qeaf_overlay_poll_fn overlay_poll;
+} qeaf_app_api_v10;
+
+static inline int qeaf_api_supports_v10(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v10) &&
+           head[1] >= VQEAF_APP_API_V10_VERSION;
+}
+
+static inline const qeaf_app_api_v10 *qeaf_api_v10(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v10(api) ? (const qeaf_app_api_v10 *)api : NULL;
+}
+
 /* Lifecycle exports. create returns an app handle (NULL on failure);
  * start/pause/resume/stop return 0 on success; destroy returns void. */
 typedef void *(QEAF_APP_CALL *qeapp_create_fn)(const qeaf_app_api_v2 *api);

@@ -1,0 +1,8 @@
+[package]
+name = "nova-ui-rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nova_ui"
+path = "src/lib.rs"

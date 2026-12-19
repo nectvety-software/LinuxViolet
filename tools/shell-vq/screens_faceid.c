@@ -12,24 +12,35 @@
  *   faceid_apps           newline-separated app ids protected by Face ID
  *   pin_sha256            4-digit passcode hash (shared with OOBE / lock)
  *
- * The phone has no kernel face-recognition provider yet, so enrollment and
- * lock/gate verification use the local Face ID provider below: enrollment
- * shows a two-pass scan and stores a local appearance token, verification
- * runs a guarded scan and unlocks on success, and the passcode keypad stays
- * available as the fallback factor on every screen. */
+ * Two providers are supported:
+ *   - real camera provider: /usr/bin/nova-faceid (nova-camera --faceid) when
+ *     a camera backend is ready (UVC or configured internal capture command);
+ *     templates start with the NOVAFACE magic and verification actually
+ *     captures/detects/compares a face (2D camera face unlock);
+ *   - simulated local provider: used only when no camera driver is ready and
+ *     no real template exists (legacy enrollment), clearly labelled in UI.
+ * The passcode keypad remains the fallback factor on every screen. */
 #define _GNU_SOURCE 1
 #include "shell_vq.h"
 #include "screens.h"
+#include "feedback_vq.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
-#define FID_ENROLL_MS 1400   /* each of the two enrollment passes */
-#define FID_SCAN_MS    950   /* lock / app-gate scan duration */
+#define FID_ENROLL_MS 1400   /* each simulated enrollment pass */
+#define FID_SCAN_MS    950   /* simulated lock / app-gate scan duration */
+#define FID_REAL_ENROLL_MS 2600
+#define FID_REAL_VERIFY_MS 1600
+#define FID_JOB_TIMEOUT_MS 10000
 
 /* ---------- storage helpers ---------- */
 static void fid_dir(char *out, size_t n)
@@ -110,6 +121,162 @@ static int64_t fid_now(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* ---------- real camera provider bridge (nova-faceid) ---------- */
+static const char *fid_provider_bin(void)
+{
+    const char *b = getenv("NOVA_FACEID_BIN");
+    return (b && *b) ? b : "/usr/bin/nova-faceid";
+}
+
+static int fid_real_magic_path(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if(!f) return 0;
+    char m[8];
+    size_t n = fread(m, 1, sizeof(m), f);
+    fclose(f);
+    return n == 8 && !memcmp(m, "NOVAFACE", 8);
+}
+
+static int fid_template_real_name(const char *name)
+{
+    char p[420];
+    fid_path(name, p, sizeof(p));
+    return fid_real_magic_path(p);
+}
+
+int vq_faceid_real_enrolled(void)
+{
+    return fid_template_real_name("faceid_template");
+}
+
+/* Probe the provider (`nova-faceid status`). Cached for 4 s unless forced. */
+static int fid_provider_ready(int force, char *detail, size_t dn)
+{
+    static int valid, ready;
+    static int64_t cached_at;
+    static char info[96];
+    int64_t now = fid_now();
+    if(force || !valid || now < cached_at || now - cached_at > 4000) {
+        valid = 1;
+        cached_at = now;
+        ready = 0;
+        info[0] = 0;
+        char cmd[640];
+        snprintf(cmd, sizeof(cmd), "%s status 2>/dev/null", fid_provider_bin());
+        FILE *p = popen(cmd, "r");
+        if(p) {
+            char line[160];
+            if(fgets(line, sizeof(line), p)) {
+                size_t l = strlen(line);
+                while(l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+                    line[--l] = 0;
+                if(!strncmp(line, "READY", 5)) {
+                    ready = 1;
+                    snprintf(info, sizeof(info), "%s", line);
+                }
+            }
+            int rc = pclose(p);
+            if(rc != 0) ready = 0;
+        }
+    }
+    if(detail && dn) snprintf(detail, dn, "%s", info);
+    return ready;
+}
+
+enum { FJ_NONE = 0, FJ_ENROLL = 1, FJ_GATE = 2, FJ_LOCK = 3, FJ_SHIELD = 4 };
+static struct {
+    int mode, active, status;
+    pid_t pid;
+    int64_t t0;
+    char tmp[420];
+} fid_job;
+
+static void fid_job_reset(void)
+{
+    memset(&fid_job, 0, sizeof(fid_job));
+    fid_job.pid = -1;
+    fid_job.status = -1;
+}
+
+static void fid_job_cancel(void)
+{
+    if(fid_job.active && fid_job.pid > 0) {
+        kill(fid_job.pid, SIGKILL);
+        int st;
+        while(waitpid(fid_job.pid, &st, 0) < 0 && errno == EINTR) { }
+    }
+    if(fid_job.tmp[0]) unlink(fid_job.tmp);
+    fid_job_reset();
+}
+
+static int fid_job_spawn(int mode, char *const argv[], const char *tmp)
+{
+    fid_job_cancel();
+    pid_t pid = fork();
+    if(pid == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if(dn >= 0) {
+            dup2(dn, 0);
+            dup2(dn, 1);
+            dup2(dn, 2);
+            if(dn > 2) close(dn);
+        }
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    if(pid < 0) return 0;
+    fid_job.mode = mode;
+    fid_job.active = 1;
+    fid_job.pid = pid;
+    fid_job.status = -1;
+    fid_job.t0 = fid_now();
+    if(tmp) snprintf(fid_job.tmp, sizeof(fid_job.tmp), "%s", tmp);
+    return 1;
+}
+
+static int fid_job_poll(void)
+{
+    if(!fid_job.active) return 1;
+    int st = 0;
+    pid_t r = waitpid(fid_job.pid, &st, WNOHANG);
+    if(r == 0) return 0;
+    fid_job.active = 0;
+    if(r == fid_job.pid && WIFEXITED(st))
+        fid_job.status = WEXITSTATUS(st);
+    else
+        fid_job.status = -2;
+    return 1;
+}
+
+static int fid_job_timed_out(int64_t now)
+{
+    return fid_job.active && now - fid_job.t0 > FID_JOB_TIMEOUT_MS;
+}
+
+/* Start a real verify job for the enrolled template. Returns 1 started,
+ * 0 provider unavailable/error, -1 template is legacy simulated. */
+static int fid_start_verify(int mode)
+{
+    char primary[420], alt[420];
+    fid_path("faceid_template", primary, sizeof(primary));
+    if(!fid_real_magic_path(primary)) return -1;
+    if(!fid_provider_ready(1, NULL, 0)) return 0;
+    char *argv[8];
+    int n = 0;
+    argv[n++] = (char *)fid_provider_bin();
+    argv[n++] = (char *)"verify";
+    argv[n++] = (char *)"--template";
+    argv[n++] = primary;
+    fid_path("faceid_alt_template", alt, sizeof(alt));
+    if(fid_real_magic_path(alt)) {
+        argv[n++] = (char *)"--alt";
+        argv[n++] = alt;
+    }
+    argv[n] = NULL;
+    return fid_job_spawn(mode, argv, NULL) ? 1 : 0;
 }
 
 /* ---------- Face ID state ---------- */
@@ -279,17 +446,99 @@ static void fid_make_template(char out[65])
 
 /* ---------- enrollment flow ---------- */
 enum { FE_NONE = 0, FE_CREATE = 1, FE_RESET = 2, FE_ALT = 3 };
-static int en_mode, en_progress, en_stage;
+static int en_mode, en_progress, en_stage, en_real;
 static int64_t en_t0;
+
+static void fid_enroll_reset_state(void)
+{
+    en_mode = FE_NONE;
+    en_progress = 0;
+    en_stage = 0;
+    en_real = 0;
+}
 
 static void fid_enroll_begin(int mode)
 {
+    fid_job_cancel();
+    int real_mode = vq_faceid_real_enrolled();
+    int ready = fid_provider_ready(1, NULL, 0);
+    if(real_mode && !ready) {
+        shell_toast("Face ID thật cần driver camera - không thể đặt lại");
+        shell_dirty = 1;
+        return;
+    }
     en_mode = mode;
     en_t0 = fid_now();
     en_progress = 0;
     en_stage = 0;
+    en_real = 0;
     vq_settings_sub = 23;
     shell_screen = S_SETTINGS;
+    if(ready) {
+        char dir[320], tmp[420];
+        fid_dir(dir, sizeof(dir));
+        snprintf(tmp, sizeof(tmp), "%s/.faceid-enroll-XXXXXX", dir);
+        int fd = mkstemp(tmp);
+        if(fd < 0) {
+            shell_toast("Không tạo được tệp tạm Face ID");
+            fid_enroll_reset_state();
+            shell_dirty = 1;
+            return;
+        }
+        close(fd);
+        chmod(tmp, 0600);
+        char *argv[5];
+        argv[0] = (char *)fid_provider_bin();
+        argv[1] = (char *)"enroll";
+        argv[2] = (char *)"--out";
+        argv[3] = tmp;
+        argv[4] = NULL;
+        if(!fid_job_spawn(FJ_ENROLL, argv, tmp)) {
+            unlink(tmp);
+            shell_toast("Không chạy được Face ID provider");
+            fid_enroll_reset_state();
+            shell_dirty = 1;
+            return;
+        }
+        en_real = 1;
+    }
+    shell_dirty = 1;
+}
+
+static void fid_enroll_finish_real(int ok)
+{
+    int mode = en_mode;
+    char tmp[420];
+    snprintf(tmp, sizeof(tmp), "%s", fid_job.tmp);
+    if(ok && tmp[0]) {
+        char dst[420], name[32];
+        snprintf(name, sizeof(name), "%s",
+                 mode == FE_ALT ? "faceid_alt_template" : "faceid_template");
+        fid_path(name, dst, sizeof(dst));
+        if(rename(tmp, dst) != 0) {
+            ok = 0;
+        } else {
+            chmod(dst, 0600);
+            fid_job.tmp[0] = 0;
+        }
+    }
+    if(ok) {
+        if(mode == FE_ALT) {
+            shell_toast("Đã thiết lập diện mạo thay thế");
+        } else {
+            if(mode == FE_RESET)
+                fid_remove("faceid_alt_template");
+            shell_toast(mode == FE_RESET ? "Đã đặt lại Face ID"
+                                         : "Đã thiết lập Face ID");
+        }
+        shell_vibrate(15);
+    } else {
+        shell_toast("Không nhận diện được khuôn mặt - thử lại");
+        shell_vibrate(15);
+    }
+    fid_job_cancel();
+    fid_enroll_reset_state();
+    vq_settings_sub = 20;
     shell_dirty = 1;
 }
 
@@ -308,9 +557,20 @@ static void fid_enroll_finish(void)
                                         : "Đã thiết lập Face ID");
     }
     shell_vibrate(15);
-    en_mode = FE_NONE;
-    en_progress = 0;
-    en_stage = 0;
+    fid_enroll_reset_state();
+    vq_settings_sub = 20;
+    shell_dirty = 1;
+}
+
+static void fid_remove_faceid(void)
+{
+    fid_job_cancel();
+    fid_remove("faceid_template");
+    fid_remove("faceid_alt_template");
+    fid_remove("faceid_apps");
+    fid_session_clear();
+    shell_toast("Đã gỡ Face ID");
+    shell_vibrate(15);
     vq_settings_sub = 20;
     shell_dirty = 1;
 }
@@ -318,7 +578,8 @@ static void fid_enroll_finish(void)
 /* ---------- passcode flow ---------- */
 enum { PS_NONE = 0, PS_VERIFY, PS_NEW, PS_CONFIRM };
 enum { PA_MAIN = 0, PA_ENROLL_NEW = 1, PA_RESET_FACE = 2,
-       PA_ALT = 3, PA_CHANGE_PIN = 4 };
+       PA_ALT = 3, PA_CHANGE_PIN = 4, PA_REMOVE_FACE = 5,
+       PA_REMOVE_PIN = 6 };
 static int pin_stage, pin_after, pin_change_was_set;
 static char pin_buf[8], pin_new[8];
 static int pin_len, pin_bad_msg;
@@ -354,6 +615,16 @@ static void fid_pin_submit(void)
             } else if(pin_after == PA_ALT) {
                 pin_stage = PS_NONE;
                 fid_enroll_begin(FE_ALT);
+            } else if(pin_after == PA_REMOVE_FACE) {
+                pin_stage = PS_NONE;
+                fid_remove_faceid();
+            } else if(pin_after == PA_REMOVE_PIN) {
+                pin_stage = PS_NONE;
+                vq_pin_clear();
+                shell_toast("Đã gỡ mật mã");
+                shell_vibrate(15);
+                vq_settings_sub = 20;
+                shell_dirty = 1;
             } else {
                 pin_stage = PS_NONE;
                 vq_settings_sub = 20;
@@ -430,6 +701,7 @@ int vq_faceid_pin_tap(int x, int y)
 /* ---------- app launch gate ---------- */
 static int gate_app = -1;
 static int gate_fallback, gate_pin_len, gate_pin_bad, gate_progress;
+static int gate_failed, gate_unavail;
 static char gate_pin[8];
 static int64_t gate_t0;
 static int gate_bypass_app = -1;
@@ -452,22 +724,28 @@ int vq_faceid_launch_blocked(int app_index)
 
 void vq_faceid_gate_open(int app_index)
 {
+    if(fid_job.mode == FJ_GATE) fid_job_cancel();
     gate_app = app_index;
     gate_fallback = 0;
     gate_pin_len = 0;
     gate_pin_bad = 0;
     gate_progress = 0;
+    gate_failed = 0;
+    gate_unavail = 0;
     gate_t0 = fid_now();
     shell_dirty = 1;
 }
 
 void vq_faceid_gate_cancel(void)
 {
+    if(fid_job.mode == FJ_GATE) fid_job_cancel();
     gate_app = -1;
     gate_fallback = 0;
     gate_progress = 0;
     gate_pin_len = 0;
     gate_pin_bad = 0;
+    gate_failed = 0;
+    gate_unavail = 0;
     shell_dirty = 1;
 }
 
@@ -483,6 +761,8 @@ static void fid_gate_succeed(void)
     gate_app = -1;
     gate_fallback = 0;
     gate_progress = 100;
+    gate_failed = 0;
+    gate_unavail = 0;
     gate_bypass_app = app;
     pending_launch = app;
     shell_dirty = 1;
@@ -568,20 +848,203 @@ int vq_faceid_gate_tap(int x, int y)
         }
     }
     /* Tapping the scan area restarts the scan. */
+    if(fid_job.mode == FJ_GATE) fid_job_cancel();
+    gate_failed = 0;
+    gate_unavail = 0;
     gate_t0 = fid_now();
     gate_progress = 0;
     shell_dirty = 1;
     return 1;
 }
 
+/* ---------- security shield (privacy overlay) ----------
+ * Covers the whole screen after the idle timeout and only lifts after the
+ * enrolled face (or the passcode) authenticates again. The screen underneath
+ * is not changed, so dismissing returns exactly where the user left off. */
+static int shield_active, shield_fallback, shield_pin_len, shield_pin_bad;
+static int shield_progress, shield_failed, shield_unavail;
+static char shield_pin[8];
+static int64_t shield_t0, shield_hold_until;
+
+int vq_shield_enabled(void) { return fid_read_int("faceid_shield", 0) != 0; }
+
+int vq_shield_timeout_s(void)
+{
+    int t = fid_read_int("shield_timeout", 30);
+    return t < 15 ? 15 : t > 600 ? 600 : t;
+}
+
+int vq_shield_armed(void)
+{
+    return vq_shield_enabled() && vq_faceid_enrolled() && vq_lock_pin_set();
+}
+
+int vq_shield_active(void) { return shield_active; }
+
+void vq_shield_drop(void)
+{
+    if(!shield_active) return;
+    if(fid_job.mode == FJ_SHIELD) fid_job_cancel();
+    shield_active = 0;
+    shield_fallback = 0;
+    shield_pin_len = 0;
+    shield_pin_bad = 0;
+    shield_progress = 0;
+    shield_failed = 0;
+    shield_unavail = 0;
+    /* Do not raise again immediately after a successful unlock. */
+    shield_hold_until = fid_now() + (int64_t)vq_shield_timeout_s() * 1000;
+    shell_dirty = 1;
+}
+
+void vq_shield_raise(void)
+{
+    if(shield_active || !vq_shield_armed()) return;
+    shield_active = 1;
+    shield_fallback = 0;
+    shield_pin_len = 0;
+    shield_pin_bad = 0;
+    shield_progress = 0;
+    shield_failed = 0;
+    shield_unavail = 0;
+    shield_t0 = fid_now();
+    if(fid_job.mode == FJ_SHIELD) fid_job_cancel();
+    vq_feedback_cancel_all();
+    shell_dirty = 1;
+}
+
+int vq_shield_should_raise(int64_t idle_ms)
+{
+    if(shield_active || fid_now() < shield_hold_until) return 0;
+    return vq_shield_armed() && idle_ms >= (int64_t)vq_shield_timeout_s() * 1000;
+}
+
+void vq_shield_toggle(void)
+{
+    int on = vq_shield_enabled();
+    fid_write_int("faceid_shield", on ? 0 : 1);
+    if(on) vq_shield_drop();
+}
+
+void vq_shield_timeout_cycle(void)
+{
+    int t = vq_shield_timeout_s();
+    t = t <= 30 ? 60 : t <= 60 ? 300 : 30;
+    fid_write_int("shield_timeout", t);
+}
+
+static void shield_btn_geo(int *left_x, int *right_x, int *by,
+                           int *bw, int *bh)
+{
+    *bw = SDP(150);
+    *bh = SDP(46);
+    int gap = SDP(12);
+    int total = 2 * (*bw) + gap;
+    *left_x = (SW() - total) / 2;
+    *right_x = *left_x + *bw + gap;
+    *by = SH() - SDP(128);
+    int min_y = SH() * 70 / 100;
+    if(*by < min_y) *by = min_y;
+}
+
+int vq_shield_tap(int x, int y)
+{
+    if(!shield_active) return 0;
+    if(shield_fallback) {
+        int mw = SDP(92), mh = SDP(30);
+        int mx = SW() - SDP(16) - mw, my = SDP(44);
+        if(x >= mx && x < mx + mw && y >= my && y < my + mh) {
+            shield_fallback = 0;
+            shield_t0 = fid_now();
+            shield_progress = 0;
+            shell_dirty = 1;
+            return 1;
+        }
+        int d = vq_pinpad_hit(x, y);
+        if(d == -3) return 1;
+        if(d == -1) {
+            if(shield_pin_len > 0) shield_pin_len--;
+            shield_pin_bad = 0;
+            shell_dirty = 1;
+            return 1;
+        }
+        if(d == -2) return 1;
+        shield_pin_bad = 0;
+        if(shield_pin_len < 4) shield_pin[shield_pin_len++] = (char)('0' + d);
+        if(shield_pin_len == 4) {
+            shield_pin[4] = 0;
+            if(vq_pin_check(shield_pin)) {
+                vq_shield_drop();
+            } else {
+                shield_pin_bad = 1;
+                shield_pin_len = 0;
+                shell_vibrate(15);
+                shell_dirty = 1;
+            }
+        } else {
+            shell_dirty = 1;
+        }
+        return 1;
+    }
+    int lx, rx, by, bw, bh;
+    shield_btn_geo(&lx, &rx, &by, &bw, &bh);
+    if(y >= by && y < by + bh) {
+        if(x >= lx && x < lx + bw) {
+            vq_shield_drop();
+            shell_screen = S_LOCK;
+            shell_dirty = 1;
+            return 1;
+        }
+        if(x >= rx && x < rx + bw) {
+            shield_fallback = 1;
+            shield_pin_len = 0;
+            shield_pin_bad = 0;
+            shell_dirty = 1;
+            return 1;
+        }
+    }
+    /* Tapping the scan area restarts the scan. */
+    if(fid_job.mode == FJ_SHIELD) fid_job_cancel();
+    shield_failed = 0;
+    shield_unavail = 0;
+    shield_t0 = fid_now();
+    shield_progress = 0;
+    shell_dirty = 1;
+    return 1;
+}
+
 /* ---------- lock-screen Face ID ---------- */
 static int lock_tracking, lock_progress, lock_done, lock_ready;
+static int lock_failed, lock_unavail;
 static int64_t lock_t0;
 
 int vq_faceid_take_unlock(void)
 {
     if(!lock_ready) return 0;
     lock_ready = 0;
+    return 1;
+}
+
+int vq_faceid_lock_tap(int x, int y)
+{
+    if(shell_screen != S_LOCK || !vq_lock_pin_set()) return 0;
+    if(!vq_faceid_lock_active() || !vq_faceid_real_enrolled()) return 0;
+    int landscape = SW() > SH();
+    int cw = landscape ? SW() / 2 : SW();
+    int cx = cw / 2;
+    int tile = landscape ? SDP(34) : SDP(56);
+    int ty = landscape ? SH() * 50 / 100 : SH() * 32 / 100;
+    int y0 = ty - SDP(74), y1 = ty + tile + SDP(74);
+    if(x < cx - SDP(170) || x > cx + SDP(170) || y < y0 || y > y1)
+        return 0;
+    if(fid_job.mode == FJ_LOCK) fid_job_cancel();
+    lock_failed = 0;
+    lock_unavail = 0;
+    lock_done = 0;
+    lock_ready = 0;
+    lock_progress = 0;
+    lock_t0 = fid_now();
+    shell_dirty = 1;
     return 1;
 }
 
@@ -610,27 +1073,76 @@ int vq_faceid_tick(int64_t now)
             lock_progress = 0;
             lock_done = 0;
             lock_ready = 0;
+            lock_failed = 0;
+            lock_unavail = 0;
+            if(fid_job.mode == FJ_LOCK) fid_job_cancel();
             fid_session_clear();
             changed = 1;
         }
-        int64_t el = now - lock_t0;
-        int pct = (int)(el * 100 / FID_SCAN_MS);
-        if(pct < 0) pct = 0;
-        if(pct > 100) pct = 100;
-        if(pct != lock_progress) {
-            lock_progress = pct;
-            changed = 1;
-        }
-        if(!lock_done && el >= FID_SCAN_MS) {
-            lock_done = 1;
-            lock_ready = 1;
-            changed = 1;
+        if(vq_faceid_real_enrolled()) {
+            if(!lock_done && !lock_failed && !lock_unavail) {
+                if(!(fid_job.active && fid_job.mode == FJ_LOCK)) {
+                    int started = fid_start_verify(FJ_LOCK);
+                    if(started == 0) {
+                        lock_unavail = 1;
+                        lock_progress = 0;
+                        changed = 1;
+                    }
+                }
+                int64_t el = now - lock_t0;
+                int pct = (int)(el * 100 / FID_REAL_VERIFY_MS);
+                if(pct < 0) pct = 0;
+                if(pct > 92) pct = 92;
+                if(pct != lock_progress) {
+                    lock_progress = pct;
+                    changed = 1;
+                }
+                if(fid_job.active && fid_job.mode == FJ_LOCK) {
+                    if(fid_job_poll()) {
+                        if(fid_job.status == 0) {
+                            lock_done = 1;
+                            lock_ready = 1;
+                            lock_progress = 100;
+                        } else if(fid_job.status == 1) {
+                            lock_failed = 1;
+                            lock_progress = 0;
+                            shell_vibrate(15);
+                        } else {
+                            lock_unavail = 1;
+                            lock_progress = 0;
+                        }
+                        changed = 1;
+                    } else if(fid_job_timed_out(now)) {
+                        fid_job_cancel();
+                        lock_failed = 1;
+                        lock_progress = 0;
+                        changed = 1;
+                    }
+                }
+            }
+        } else {
+            int64_t el = now - lock_t0;
+            int pct = (int)(el * 100 / FID_SCAN_MS);
+            if(pct < 0) pct = 0;
+            if(pct > 100) pct = 100;
+            if(pct != lock_progress) {
+                lock_progress = pct;
+                changed = 1;
+            }
+            if(!lock_done && el >= FID_SCAN_MS) {
+                lock_done = 1;
+                lock_ready = 1;
+                changed = 1;
+            }
         }
     } else if(lock_tracking) {
         lock_tracking = 0;
         lock_progress = 0;
         lock_done = 0;
         lock_ready = 0;
+        lock_failed = 0;
+        lock_unavail = 0;
+        if(fid_job.mode == FJ_LOCK) fid_job_cancel();
         changed = 1;
     }
 
@@ -641,16 +1153,120 @@ int vq_faceid_tick(int64_t now)
             gate_fallback = 0;
             changed = 1;
         } else if(!gate_fallback) {
-            int64_t el = now - gate_t0;
+            if(vq_faceid_real_enrolled()) {
+                if(!gate_failed && !gate_unavail) {
+                    if(!(fid_job.active && fid_job.mode == FJ_GATE)) {
+                        int started = fid_start_verify(FJ_GATE);
+                        if(started == 0) {
+                            gate_unavail = 1;
+                            gate_progress = 0;
+                            changed = 1;
+                        }
+                    }
+                    int64_t el = now - gate_t0;
+                    int pct = (int)(el * 100 / FID_REAL_VERIFY_MS);
+                    if(pct < 0) pct = 0;
+                    if(pct > 92) pct = 92;
+                    if(pct != gate_progress) {
+                        gate_progress = pct;
+                        changed = 1;
+                    }
+                    if(fid_job.active && fid_job.mode == FJ_GATE) {
+                        if(fid_job_poll()) {
+                            if(fid_job.status == 0) {
+                                gate_progress = 100;
+                                fid_gate_succeed();
+                            } else if(fid_job.status == 1) {
+                                gate_failed = 1;
+                                gate_progress = 0;
+                                gate_t0 = now;
+                                shell_vibrate(15);
+                            } else {
+                                gate_unavail = 1;
+                                gate_progress = 0;
+                            }
+                            changed = 1;
+                        } else if(fid_job_timed_out(now)) {
+                            fid_job_cancel();
+                            gate_failed = 1;
+                            gate_progress = 0;
+                            gate_t0 = now;
+                            changed = 1;
+                        }
+                    }
+                }
+            } else {
+                int64_t el = now - gate_t0;
+                int pct = (int)(el * 100 / FID_SCAN_MS);
+                if(pct < 0) pct = 0;
+                if(pct > 100) pct = 100;
+                if(pct != gate_progress) {
+                    gate_progress = pct;
+                    changed = 1;
+                }
+                if(el >= FID_SCAN_MS) {
+                    fid_gate_succeed();
+                    changed = 1;
+                }
+            }
+        }
+    }
+
+    /* Security shield scan. */
+    if(shield_active && !shield_fallback) {
+        if(vq_faceid_real_enrolled()) {
+            if(!shield_failed && !shield_unavail) {
+                if(!(fid_job.active && fid_job.mode == FJ_SHIELD)) {
+                    int started = fid_start_verify(FJ_SHIELD);
+                    if(started == 0) {
+                        shield_unavail = 1;
+                        shield_progress = 0;
+                        changed = 1;
+                    }
+                }
+                int64_t el = now - shield_t0;
+                int pct = (int)(el * 100 / FID_REAL_VERIFY_MS);
+                if(pct < 0) pct = 0;
+                if(pct > 92) pct = 92;
+                if(pct != shield_progress) {
+                    shield_progress = pct;
+                    changed = 1;
+                }
+                if(fid_job.active && fid_job.mode == FJ_SHIELD) {
+                    if(fid_job_poll()) {
+                        if(fid_job.status == 0) {
+                            shield_progress = 100;
+                            vq_shield_drop();
+                        } else if(fid_job.status == 1) {
+                            shield_failed = 1;
+                            shield_progress = 0;
+                            shield_t0 = now;
+                            shell_vibrate(15);
+                        } else {
+                            shield_unavail = 1;
+                            shield_progress = 0;
+                        }
+                        changed = 1;
+                    } else if(fid_job_timed_out(now)) {
+                        fid_job_cancel();
+                        shield_failed = 1;
+                        shield_progress = 0;
+                        shield_t0 = now;
+                        changed = 1;
+                    }
+                }
+            }
+        } else {
+            int64_t el = now - shield_t0;
             int pct = (int)(el * 100 / FID_SCAN_MS);
             if(pct < 0) pct = 0;
             if(pct > 100) pct = 100;
-            if(pct != gate_progress) {
-                gate_progress = pct;
+            if(pct != shield_progress) {
+                shield_progress = pct;
                 changed = 1;
             }
             if(el >= FID_SCAN_MS) {
-                fid_gate_succeed();
+                vq_shield_drop();
                 changed = 1;
             }
         }
@@ -659,35 +1275,66 @@ int vq_faceid_tick(int64_t now)
     /* Enrollment scan. */
     if(shell_screen == S_SETTINGS && vq_settings_sub == 23 && en_mode) {
         int64_t el = now - en_t0;
-        int total = FID_ENROLL_MS * 2;
-        int pct = (int)(el * 100 / total);
-        if(pct < 0) pct = 0;
-        if(pct > 100) pct = 100;
-        if(pct != en_progress) {
-            en_progress = pct;
-            changed = 1;
-        }
-        int st = el >= FID_ENROLL_MS ? 1 : 0;
-        if(st != en_stage) {
-            en_stage = st;
-            changed = 1;
-        }
-        if(el >= total) {
-            fid_enroll_finish();
-            changed = 1;
+        if(en_real) {
+            int pct = (int)(el * 100 / FID_REAL_ENROLL_MS);
+            if(pct < 0) pct = 0;
+            if(pct > 92) pct = 92;
+            int st = pct >= 50 ? 1 : 0;
+            if(pct != en_progress) {
+                en_progress = pct;
+                changed = 1;
+            }
+            if(st != en_stage) {
+                en_stage = st;
+                changed = 1;
+            }
+            if(fid_job.active && fid_job.mode == FJ_ENROLL) {
+                if(fid_job_poll()) {
+                    int ok = fid_job.status == 0 && fid_job.tmp[0] &&
+                             access(fid_job.tmp, R_OK) == 0;
+                    fid_enroll_finish_real(ok);
+                    changed = 1;
+                } else if(fid_job_timed_out(now)) {
+                    fid_enroll_finish_real(0);
+                    changed = 1;
+                }
+            } else if(en_mode) {
+                fid_enroll_finish_real(0);
+                changed = 1;
+            }
+        } else {
+            int total = FID_ENROLL_MS * 2;
+            int pct = (int)(el * 100 / total);
+            if(pct < 0) pct = 0;
+            if(pct > 100) pct = 100;
+            if(pct != en_progress) {
+                en_progress = pct;
+                changed = 1;
+            }
+            int st = el >= FID_ENROLL_MS ? 1 : 0;
+            if(st != en_stage) {
+                en_stage = st;
+                changed = 1;
+            }
+            if(el >= total) {
+                fid_enroll_finish();
+                changed = 1;
+            }
         }
     } else if(en_mode) {
-        en_mode = FE_NONE;
-        en_progress = 0;
-        en_stage = 0;
+        if(fid_job.mode == FJ_ENROLL) fid_job_cancel();
+        fid_enroll_reset_state();
     }
     return changed;
 }
 
 int vq_faceid_animating(void)
 {
-    if(lock_tracking && !lock_done) return 1;
-    if(gate_app >= 0 && !gate_fallback) return 1;
+    if(fid_job.active) return 1;
+    if(lock_tracking && !lock_done && !lock_failed && !lock_unavail) return 1;
+    if(gate_app >= 0 && !gate_fallback && !gate_failed && !gate_unavail) return 1;
+    if(shield_active && !shield_fallback && !shield_failed && !shield_unavail)
+        return 1;
     if(shell_screen == S_SETTINGS && vq_settings_sub == 23 && en_mode) return 1;
     return 0;
 }
@@ -722,6 +1369,32 @@ static void fid_header(vqe_node_t *root, const char *title)
     vq_text_in(t, 0, SDP(56), SW(), SDP(30), VQE_TEXT_CENTER);
 }
 
+static void fid_light_header(vqe_node_t *root, const char *title)
+{
+    vq_light_bg(root);
+    vq_status_bar_light(root);
+    int bd = SDP(30);
+    vqe_node_t *bk = vq_fill(root, SDP(16), SDP(44), bd, bd,
+                             C(0xFFFFFF), 255, bd / 2);
+    if(bk) {
+        bk->style.border = C(0xE2E2DE);
+        bk->style.border_opa = 255;
+        bk->style.border_w = 2;
+        bk->style.shadow_opa = 28;
+        bk->style.shadow_w = SDP(6);
+        bk->style.shadow_dy = SDP(1);
+    }
+    vq_icon(root, shell_icon_cp("back"), SDP(16) + (bd - SDP(14)) / 2,
+            SDP(44) + (bd - SDP(14)) / 2, SDP(14), C(0x1A1A1A));
+    {
+        vqe_node_t *hit = vq_nd(root);
+        vq_box(hit, SDP(8), SDP(36), SDP(46), SDP(46));
+        vqe_node_set_tap(hit, vq_action, (void *)(intptr_t)A_BACK);
+    }
+    vqe_node_t *t = vq_lab(root, title, SDP(17), C(0x171717), VQE_TEXT_CENTER);
+    vq_text_in(t, 0, SDP(56), SW(), SDP(30), VQE_TEXT_CENTER);
+}
+
 static void fid_pill_button(vqe_node_t *root, int x, int y, int w, int h,
                             const char *label, int primary)
 {
@@ -742,7 +1415,7 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
     int pin_set = vq_lock_pin_set();
     int alt_set = vq_faceid_alt_set();
 
-    int hh = SDP(128);
+    int hh = SDP(148);
     vq_fill(sl, x, y, cw, hh, card, 255, SDP(18));
     int isz = SDP(56), ix = x + SDP(20), iy = y + (hh - isz) / 2;
     vq_fill(sl, ix, iy, isz, isz, P->accent_soft, 255, isz / 2);
@@ -768,6 +1441,19 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
     vqe_node_t *sb = vq_lab(sl, sub, SDP(12), P->ink3, VQE_TEXT_LEFT);
     vq_text_in(sb, tx, y + SDP(76), cw - (tx - x) - SDP(16), SDP(20),
                VQE_TEXT_LEFT);
+    int prov_ready = fid_provider_ready(0, NULL, 0);
+    char prov[180];
+    if(vq_faceid_real_enrolled())
+        snprintf(prov, sizeof(prov), "Nhà cung cấp: %s",
+                 prov_ready ? "Camera thật (nhận diện khuôn mặt)"
+                            : "Face ID thật - driver camera chưa sẵn sàng");
+    else
+        snprintf(prov, sizeof(prov), "Nhà cung cấp: %s",
+                 prov_ready ? "Camera thật (sẵn sàng tạo Face ID)"
+                            : "Mô phỏng (chưa có driver camera)");
+    vqe_node_t *pl = vq_lab(sl, prov, SDP(11), P->ink3, VQE_TEXT_LEFT);
+    vq_text_in(pl, tx, y + SDP(98), cw - (tx - x) - SDP(16), SDP(18),
+               VQE_TEXT_LEFT);
     y += hh + SDP(10);
 
     vq_fill(sl, x, y, cw, rh, card, 255, SDP(18));
@@ -777,6 +1463,30 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
                         : "Quét khuôn mặt để đăng ký Face ID",
                NULL, 0, 0, 1, A_FACEID_ENROLL, 1);
     y += rh + SDP(12);
+
+    int rm_rows = (enrolled ? 1 : 0) + (pin_set ? 1 : 0);
+    if(rm_rows > 0) {
+        vq_fill(sl, x, y, cw, rm_rows * rh, card, 255, SDP(18));
+        int ry2 = y, done = 0;
+        if(enrolled) {
+            done++;
+            ry2 = vq_set_row(sl, x, ry2, cw, rh, "delete", 0xC62828,
+                             "Gỡ Face ID",
+                             "Xoá khuôn mặt, diện mạo thay thế và danh sách ứng dụng",
+                             NULL, 0, 0, 0, A_FACEID_REMOVE,
+                             done == rm_rows);
+        }
+        if(pin_set) {
+            done++;
+            ry2 = vq_set_row(sl, x, ry2, cw, rh, "delete", 0xC62828,
+                             "Gỡ mật mã",
+                             enrolled ? "Gỡ Face ID trước khi gỡ mật mã"
+                                      : "Xoá mã 4 chữ số bảo vệ máy",
+                             NULL, 0, 0, 0, A_FACEID_REMOVE_PIN,
+                             done == rm_rows);
+        }
+        y += rm_rows * rh + SDP(12);
+    }
 
     vq_set_head(sl, x, cw, y, "SỬ DỤNG FACE ID CHO");
     y += SDP(44);
@@ -908,7 +1618,7 @@ static vqe_node_t *fid_build_access(vqe_node_t *root)
 
     vq_set_head(sl, x, cw, y, "BẢO VỆ ỨNG DỤNG");
     y += SDP(44);
-    vq_fill(sl, x, y, cw, 3 * rh, card, 255, SDP(18));
+    vq_fill(sl, x, y, cw, 5 * rh, card, 255, SDP(18));
     ry = y;
     ry = vq_set_row(sl, x, ry, cw, rh, "security", 0x1E8E3E,
                     "Yêu cầu Face ID khi mở ứng dụng",
@@ -925,19 +1635,34 @@ static vqe_node_t *fid_build_access(vqe_node_t *root)
     ry = vq_set_row(sl, x, ry, cw, rh, "apps", 0xE37400,
                     "Ứng dụng đang dùng Face ID",
                     "Chọn ứng dụng cần bảo vệ", acount,
-                    0, 0, 1, A_FACEID_APPS, 1);
-    y += 3 * rh + SDP(16);
+                    0, 0, 1, A_FACEID_APPS, 0);
+    int shield_ok = enrolled && vq_lock_pin_set();
+    ry = vq_set_row(sl, x, ry, cw, rh, "security", 0x8A78D8,
+                    "Lá chắn bảo mật",
+                    "Che toàn bộ nội dung khi để máy không dùng", NULL,
+                    1, shield_ok && vq_shield_enabled(), 0,
+                    A_FACEID_SHIELD, 0);
+    int to = vq_shield_timeout_s();
+    ry = vq_set_row(sl, x, ry, cw, rh, "clock", 0x2A8FA8,
+                    "Tự che sau", "Thời gian không chạm trước khi che",
+                    to <= 30 ? "30 giây" : to <= 60 ? "1 phút" : "5 phút",
+                    0, 0, 1, A_SHIELD_TIMEOUT, 1);
+    y += 5 * rh + SDP(16);
 
+    vqe_node_t *note0 = vq_lab(sl,
+        "Lá chắn bảo mật phủ kín màn hình sau thời gian chờ.",
+        SDP(12), P->ink3, VQE_TEXT_LEFT);
+    vq_text_in(note0, x + SDP(8), y, cw - SDP(16), SDP(22), VQE_TEXT_LEFT);
     vqe_node_t *note1 = vq_lab(sl,
-        "Khi mở ứng dụng được bảo vệ, hệ thống sẽ quét Face ID.",
+        "Camera quét lại khuôn mặt đã thiết lập để mở; không khớp thì dùng mật mã.",
         SDP(12), P->ink3, VQE_TEXT_LEFT);
-    vq_text_in(note1, x + SDP(8), y, cw - SDP(16), SDP(22), VQE_TEXT_LEFT);
+    vq_text_in(note1, x + SDP(8), y + SDP(22), cw - SDP(16), SDP(22), VQE_TEXT_LEFT);
     vqe_node_t *note2 = vq_lab(sl,
-        "Nếu không nhận diện được, nhập mật mã để mở khóa.",
+        "Nội dung phía sau không bao giờ được vẽ khi lá chắn đang bật.",
         SDP(12), P->ink3, VQE_TEXT_LEFT);
-    vq_text_in(note2, x + SDP(8), y + SDP(22), cw - SDP(16), SDP(22),
+    vq_text_in(note2, x + SDP(8), y + SDP(44), cw - SDP(16), SDP(22),
                VQE_TEXT_LEFT);
-    y += SDP(56);
+    y += SDP(78);
     vq_fill(sl, 0, y, SW(), SDP(20), C(0), 0, 0);
     settings_view = sl;
     vq_toast(root);
@@ -1011,7 +1736,8 @@ static vqe_node_t *fid_build_enroll(vqe_node_t *root)
     }
     fid_text_center(root, x + SDP(16), y + SDP(330), cw - SDP(32),
                     SDP(12), P->ink3,
-                    "Quá trình quét khuôn mặt tự động hoàn tất");
+                    en_real ? "Camera thật · quét khuôn mặt + kiểm tra chuyển động"
+                            : "Mô phỏng · chưa có driver camera Face ID");
     vq_toast(root);
     return root;
 }
@@ -1029,8 +1755,7 @@ static void fid_build_pinpad(vqe_node_t *root)
                        : pin_stage == PS_CONFIRM ? "Xác nhận mật mã"
                        : (pin_after == PA_CHANGE_PIN && pin_change_was_set
                           ? "Mật mã mới" : "Tạo mật mã");
-    fid_header(root, title);
-    const shell_pal_t *P = pal();
+    fid_light_header(root, title);
     int landscape = SW() > SH();
     int cw = landscape ? SW() / 2 : SW();
     int cx = cw / 2;
@@ -1041,14 +1766,15 @@ static void fid_build_pinpad(vqe_node_t *root)
           ? "Nhập lại 4 chữ số vừa chọn"
           : (pin_after == PA_CHANGE_PIN ? "Chọn mã 4 chữ số dùng để mở khóa"
                                         : "Tạo mã 4 chữ số để khóa máy");
-    int ty = landscape ? SH() * 12 / 100 : SH() * 34 / 100;
-    fid_text_center(root, 0, ty, cw, SDP(14), P->ink2, sub);
+    int ty = landscape ? SH() * 16 / 100 : SDP(145);
+    fid_text_center(root, 0, ty, cw, SDP(14), C(0x6E6E6E), sub);
     if(pin_bad_msg) {
         const char *err = pin_bad_msg == 2 ? "Mật mã mới không khớp - nhập lại"
                                            : "Sai mật mã - thử lại";
-        fid_text_center(root, 0, ty + SDP(28), cw, SDP(12), P->danger, err);
+        fid_text_center(root, 0, ty + SDP(30), cw, SDP(12),
+                        C(0xD9433E), err);
     }
-    int dots_y = landscape ? SH() * 32 / 100 : SH() * 52 / 100;
+    int dots_y = landscape ? SH() * 38 / 100 : SDP(305);
     vq_pinpad_dots(root, cx, dots_y, pin_len, pin_bad_msg != 0);
     vq_pinpad_draw(root);
     vq_toast(root);
@@ -1068,28 +1794,27 @@ void vq_build_faceid_gate(vqe_node_t *root)
     int cw = landscape ? SW() / 2 : SW();
     int cx = cw / 2;
 
-    fid_header(root, gate_fallback ? "Mật mã" : "Face ID");
     if(gate_fallback) {
+        fid_light_header(root, "Mật mã");
         int mw = SDP(92), mh = SDP(30);
         int mx = SW() - SDP(16) - mw, my = SDP(44);
-        vq_fill(root, mx, my, mw, mh, P->accent, 255, mh / 2);
+        vq_fill(root, mx, my, mw, mh, C(0x2E9B4B), 255, mh / 2);
         fid_text_center(root, mx, my + (mh - SDP(12)) / 2, mw, SDP(12),
-                        P->on_accent, "Face ID");
+                        C(0xFFFFFF), "Face ID");
         char line[160];
         snprintf(line, sizeof(line), "Nhập mật mã để mở %s", a->name);
-        fid_text_center(root, 0, landscape ? SH() * 14 / 100
-                                           : SH() * 36 / 100,
-                        cw, SDP(14), P->ink2, line);
+        int text_y = landscape ? SH() * 16 / 100 : SDP(145);
+        fid_text_center(root, 0, text_y, cw, SDP(14), C(0x6E6E6E), line);
         if(gate_pin_bad)
-            fid_text_center(root, 0, (landscape ? SH() * 26 / 100
-                                                 : SH() * 45 / 100),
-                            cw, SDP(12), P->danger, "Sai mật mã - thử lại");
-        int dots_y = landscape ? SH() * 32 / 100 : SH() * 50 / 100;
+            fid_text_center(root, 0, text_y + SDP(30), cw, SDP(12),
+                            C(0xD9433E), "Sai mật mã - thử lại");
+        int dots_y = landscape ? SH() * 38 / 100 : SDP(305);
         vq_pinpad_dots(root, cx, dots_y, gate_pin_len, gate_pin_bad != 0);
         vq_pinpad_draw(root);
         vq_toast(root);
         return;
     }
+    fid_header(root, "Face ID");
 
     int cardw = SDP(300);
     if(cardw > SW() - SDP(40)) cardw = SW() - SDP(40);
@@ -1109,8 +1834,13 @@ void vq_build_faceid_gate(vqe_node_t *root)
     snprintf(line, sizeof(line), "Xác thực để mở %s", a->name);
     fid_text_center(root, cardx + SDP(16), y + SDP(136), cardw - SDP(32),
                     SDP(16), P->ink, line);
+    const char *gmsg = gate_unavail
+        ? "Face ID không sẵn sàng - dùng mật mã"
+        : gate_failed ? "Không nhận diện được - chạm để thử lại"
+                      : "Face ID đang quét khuôn mặt...";
     fid_text_center(root, cardx + SDP(16), y + SDP(168), cardw - SDP(32),
-                    SDP(13), P->ink2, "Face ID đang quét khuôn mặt...");
+                    SDP(13), (gate_unavail || gate_failed) ? P->danger : P->ink2,
+                    gmsg);
     int bw = cardw - SDP(64), bx = cardx + SDP(32), by = y + SDP(214);
     int bh = SDP(6);
     vq_fill(root, bx, by, bw, bh, P->card_hi, 255, bh / 2);
@@ -1137,49 +1867,73 @@ void vq_build_faceid_gate(vqe_node_t *root)
     vq_toast(root);
 }
 
-/* ---------- lock-screen drawing ---------- */
-void vq_faceid_lock_layer(vqe_node_t *root)
+/* ---------- security shield overlay ---------- */
+void vq_build_shield(vqe_node_t *root)
 {
     const shell_pal_t *P = pal();
     int landscape = SW() > SH();
     int cw = landscape ? SW() / 2 : SW();
     int cx = cw / 2;
-    int bad = vq_lock_pin_bad();
 
-    int tile = landscape ? SDP(34) : SDP(56);
-    int ty = landscape ? SH() * 50 / 100 : SH() * 32 / 100;
-    int tile_x = cx - tile / 2;
-    int bar_by = landscape ? SH() * 70 / 100 : SH() * 47 / 100;
-    int bar_bh = SDP(4);
-    if(bar_bh < 2) bar_bh = 2;
-    /* Dark glass panel keeps the Face ID text readable on bright wallpapers. */
-    int pw = SDP(248);
-    if(pw > cw - SDP(24)) pw = cw - SDP(24);
-    int px0 = cx - pw / 2;
-    int py0 = ty - SDP(12);
-    int py1 = bar_by + bar_bh + SDP(16);
-    if(py1 > py0) vq_fill(root, px0, py0, pw, py1 - py0,
-                          C(0x000000), 115, SDP(24));
-    vq_fill(root, tile_x, ty, tile, tile, P->accent_soft, 255, tile / 2);
-    int glyph = tile * 48 / 100;
-    vq_icon(root, shell_icon_cp("face"), tile_x + (tile - glyph) / 2,
-            ty + (tile - glyph) / 2, glyph, P->accent);
+    if(shield_fallback) {
+        vq_light_bg(root);
+        vq_status_bar_light(root);
+        vqe_node_t *t = vq_lab(root, "Mật mã", SDP(17), C(0x171717),
+                               VQE_TEXT_CENTER);
+        vq_text_in(t, 0, SDP(56), SW(), SDP(30), VQE_TEXT_CENTER);
+        int mw = SDP(92), mh = SDP(30);
+        int mx = SW() - SDP(16) - mw, my = SDP(44);
+        vq_fill(root, mx, my, mw, mh, C(0x2E9B4B), 255, mh / 2);
+        fid_text_center(root, mx, my + (mh - SDP(12)) / 2, mw, SDP(12),
+                        C(0xFFFFFF), "Face ID");
+        int text_y = landscape ? SH() * 16 / 100 : SDP(145);
+        fid_text_center(root, 0, text_y, cw, SDP(14), C(0x6E6E6E),
+                        "Nhập mật mã để xem tiếp");
+        if(shield_pin_bad)
+            fid_text_center(root, 0, text_y + SDP(30), cw, SDP(12),
+                            C(0xD9433E), "Sai mật mã - thử lại");
+        int dots_y = landscape ? SH() * 38 / 100 : SDP(305);
+        vq_pinpad_dots(root, cx, dots_y, shield_pin_len, shield_pin_bad != 0);
+        vq_pinpad_draw(root);
+        vq_toast(root);
+        return;
+    }
 
-    int label_y = landscape ? SH() * 60 / 100 : SH() * 40 / 100;
-    fid_text_center(root, 0, label_y, cw, SDP(landscape ? 14 : 16),
-                    P->ink, "Face ID");
-    int status_y = landscape ? SH() * 65 / 100 : SH() * 43 / 100;
-    const char *status = bad ? "Sai mật mã - thử lại"
-                       : lock_done ? "Đã nhận diện khuôn mặt"
-                       : "Đang quét khuôn mặt...";
-    fid_text_center(root, 0, status_y, cw, SDP(12),
-                    bad ? P->danger : P->ink2, status);
+    /* Opaque cover: the screen underneath is never drawn while shielded. */
+    vq_fill(root, 0, 0, SW(), SH(),
+            shell_theme_dark ? C(0x000000) : P->sheet, 255, 0);
+    vq_status_bar(root, 1);
 
-    int bw = SDP(150), bh = bar_bh;
-    int bx = cx - bw / 2;
-    int by = bar_by;
+    int cardw = SDP(300);
+    if(cardw > SW() - SDP(40)) cardw = SW() - SDP(40);
+    int cardx = (SW() - cardw) / 2;
+    int cardh = SDP(330);
+    int y = SH() * 22 / 100;
+    if(y + cardh > SH() - SDP(150)) y = SH() - SDP(150) - cardh;
+    if(y < SDP(110)) y = SDP(110);
+    vq_fill(root, cardx, y, cardw, cardh, P->card, 255, SDP(22));
+
+    int cs = SDP(96), scx = SW() / 2 - cs / 2, scy = y + SDP(24);
+    vq_fill(root, scx, scy, cs, cs, P->accent_soft, 255, cs / 2);
+    vq_icon(root, shell_icon_cp("face"), scx + (cs - SDP(44)) / 2,
+            scy + (cs - SDP(44)) / 2, SDP(44), P->accent);
+
+    fid_text_center(root, cardx + SDP(16), y + SDP(132), cardw - SDP(32),
+                    SDP(17), P->ink, "Nội dung được bảo vệ");
+    fid_text_center(root, cardx + SDP(16), y + SDP(164), cardw - SDP(32),
+                    SDP(13), P->ink2, "Xác thực khuôn mặt để xem tiếp");
+    const char *msg = shield_unavail
+        ? "Face ID không sẵn sàng - dùng mật mã"
+        : shield_failed ? "Không nhận diện được - chạm để thử lại"
+                        : "Đang quét khuôn mặt...";
+    fid_text_center(root, cardx + SDP(16), y + SDP(196), cardw - SDP(32),
+                    SDP(13),
+                    (shield_unavail || shield_failed) ? P->danger : P->ink2,
+                    msg);
+    int bw = cardw - SDP(64), bx = cardx + SDP(32), by = y + SDP(240);
+    int bh = SDP(6);
     vq_fill(root, bx, by, bw, bh, P->card_hi, 255, bh / 2);
-    int pct = lock_done ? 100 : lock_progress;
+    int pct = shield_progress;
     if(pct < 0) pct = 0;
     if(pct > 100) pct = 100;
     int fw = bw * pct / 100;
@@ -1187,8 +1941,65 @@ void vq_faceid_lock_layer(vqe_node_t *root)
         if(fw < bh) fw = bh;
         vq_fill(root, bx, by, fw, bh, P->accent, 255, bh / 2);
     }
+    char ptxt[24];
+    snprintf(ptxt, sizeof(ptxt), "%d%%", pct);
+    fid_text_center(root, cardx + SDP(16), y + SDP(258), cardw - SDP(32),
+                    SDP(12), P->ink3, ptxt);
+    fid_text_center(root, cardx + SDP(16), y + SDP(286), cardw - SDP(32),
+                    SDP(12), P->ink3, "Chạm để quét lại");
 
-    int dots_y = landscape ? SH() * 78 / 100 : SH() * 52 / 100;
+    int lx, rx, btn_y, btn_w, btn_h;
+    shield_btn_geo(&lx, &rx, &btn_y, &btn_w, &btn_h);
+    fid_pill_button(root, lx, btn_y, btn_w, btn_h, "Khoá máy", 0);
+    fid_pill_button(root, rx, btn_y, btn_w, btn_h, "Dùng mật mã", 1);
+    vq_toast(root);
+}
+
+/* ---------- lock-screen drawing (light keypad page) ---------- */
+void vq_faceid_lock_layer(vqe_node_t *root)
+{
+    int landscape = SW() > SH();
+    int cw = landscape ? SW() / 2 : SW();
+    int cx = cw / 2;
+    int bad = vq_lock_pin_bad();
+
+    int tile = landscape ? SDP(38) : SDP(48);
+    int ty = landscape ? SH() * 18 / 100 : SH() * 22 / 100;
+    int tile_x = cx - tile / 2;
+    vq_fill(root, tile_x, ty, tile, tile, C(0xDCEBFF), 255, tile / 2);
+    int glyph = tile * 48 / 100;
+    vq_icon(root, shell_icon_cp("face"), tile_x + (tile - glyph) / 2,
+            ty + (tile - glyph) / 2, glyph, C(0x2563EB));
+
+    int label_y = landscape ? SH() * 40 / 100 : SH() * 30 / 100;
+    fid_text_center(root, 0, label_y, cw, SDP(landscape ? 14 : 17),
+                    C(0x171717), "Face ID");
+    int status_y = landscape ? SH() * 46 / 100 : SH() * 34 / 100;
+    const char *status = bad ? "Sai mật mã - thử lại"
+                       : lock_unavail ? "Face ID không sẵn sàng - nhập mật mã"
+                       : lock_failed ? "Không nhận diện được - chạm để thử lại"
+                       : lock_done ? "Đã nhận diện khuôn mặt"
+                       : "Đang quét khuôn mặt...";
+    fid_text_center(root, 0, status_y, cw, SDP(12),
+                    (bad || lock_unavail || lock_failed) ? C(0xD9433E)
+                                                         : C(0x6E6E6E),
+                    status);
+
+    int bar_bh = SDP(4);
+    if(bar_bh < 2) bar_bh = 2;
+    int bw = SDP(150), bx = cx - bw / 2;
+    int by = landscape ? SH() * 54 / 100 : SH() * 38 / 100;
+    vq_fill(root, bx, by, bw, bar_bh, C(0xE2E2DE), 255, bar_bh / 2);
+    int pct = lock_done ? 100 : lock_progress;
+    if(pct < 0) pct = 0;
+    if(pct > 100) pct = 100;
+    int fw = bw * pct / 100;
+    if(fw > 0) {
+        if(fw < bar_bh) fw = bar_bh;
+        vq_fill(root, bx, by, fw, bar_bh, C(0x2E9B4B), 255, bar_bh / 2);
+    }
+
+    int dots_y = landscape ? SH() * 68 / 100 : SH() * 44 / 100;
     vq_pinpad_dots(root, cx, dots_y, vq_lock_pin_len(), bad);
     vq_pinpad_draw(root);
 }
@@ -1211,9 +2022,8 @@ int vq_faceid_settings_parent(int sub)
     if(sub >= 20 && sub <= 25) {
         if(sub == 20) return 0;
         if(sub == 23) {
-            en_mode = FE_NONE;
-            en_progress = 0;
-            en_stage = 0;
+            if(fid_job.mode == FJ_ENROLL) fid_job_cancel();
+            fid_enroll_reset_state();
         }
         if(sub == 25) {
             pin_stage = PS_NONE;
@@ -1270,6 +2080,35 @@ void vq_faceid_action_change_pin(void)
         fid_pin_start(PS_VERIFY, PA_CHANGE_PIN);
     else
         fid_pin_start(PS_NEW, PA_CHANGE_PIN);
+}
+
+void vq_faceid_action_remove(void)
+{
+    if(!vq_faceid_enrolled()) {
+        shell_toast("Chưa có Face ID để gỡ");
+        shell_dirty = 1;
+        return;
+    }
+    if(!vq_lock_pin_set()) {
+        fid_remove_faceid();
+        return;
+    }
+    fid_pin_start(PS_VERIFY, PA_REMOVE_FACE);
+}
+
+void vq_faceid_action_remove_pin(void)
+{
+    if(!vq_lock_pin_set()) {
+        shell_toast("Chưa đặt mật mã");
+        shell_dirty = 1;
+        return;
+    }
+    if(vq_faceid_enrolled() || vq_faceid_alt_set()) {
+        shell_toast("Hãy gỡ Face ID trước khi gỡ mật mã");
+        shell_dirty = 1;
+        return;
+    }
+    fid_pin_start(PS_VERIFY, PA_REMOVE_PIN);
 }
 
 void vq_faceid_action_apps(void)
@@ -1344,12 +2183,14 @@ void vq_faceid_host_preview(const char *what)
 {
     if(!what) return;
     if(!strcmp(what, "faceid-enroll")) {
+        en_real = 0;
         en_mode = FE_CREATE;
         en_progress = 45;
         en_stage = 0;
         en_t0 = fid_now() - (FID_ENROLL_MS * 2 * 45 / 100);
         vq_settings_sub = 23;
     } else if(!strcmp(what, "faceid-alt")) {
+        en_real = 0;
         en_mode = FE_ALT;
         en_progress = 68;
         en_stage = 1;
@@ -1370,6 +2211,8 @@ void vq_faceid_host_preview(const char *what)
         gate_app = app_find("files");
         if(gate_app < 0 && napps > 0) gate_app = 0;
         gate_fallback = !strcmp(what, "faceid-gate-pin");
+        gate_failed = 0;
+        gate_unavail = 0;
         gate_progress = 38;
         gate_pin_len = gate_fallback ? 2 : 0;
         gate_pin[0] = '1';
@@ -1377,6 +2220,18 @@ void vq_faceid_host_preview(const char *what)
         gate_pin[2] = 0;
         gate_pin_bad = 0;
         gate_t0 = fid_now() - (FID_SCAN_MS * 38 / 100);
+    } else if(!strcmp(what, "shield") || !strcmp(what, "shield-pin")) {
+        shield_active = 1;
+        shield_fallback = !strcmp(what, "shield-pin");
+        shield_progress = shield_fallback ? 0 : 38;
+        shield_failed = 0;
+        shield_unavail = 0;
+        shield_pin_len = shield_fallback ? 2 : 0;
+        shield_pin[0] = '1';
+        shield_pin[1] = '2';
+        shield_pin[2] = 0;
+        shield_pin_bad = 0;
+        shield_t0 = fid_now() - (FID_SCAN_MS * 38 / 100);
     }
 }
 
@@ -1387,6 +2242,7 @@ int vq_faceid_host_test(void)
     char tmp[] = "/tmp/faceid-host-XXXXXX";
     if(!mkdtemp(tmp)) return 9;
     setenv("NOVA_FACEID_DIR", tmp, 1);
+    setenv("NOVA_FACEID_BIN", "/nonexistent/nova-faceid", 1);
     FCHK(!vq_faceid_enrolled());
     FCHK(!vq_faceid_alt_set());
     FCHK(!vq_faceid_lock_active());
@@ -1475,10 +2331,168 @@ int vq_faceid_host_test(void)
     FCHK(vq_faceid_settings_parent(20) == 0);
     FCHK(vq_faceid_settings_parent(4) == 1);
 
+    /* ---- real camera provider (mock nova-faceid binary) ---- */
+    char rtmp[] = "/tmp/faceid-real-XXXXXX";
+    if(!mkdtemp(rtmp)) fails++;
+    char script[520], failflag[520];
+    snprintf(script, sizeof(script), "%s/mock-faceid.sh", rtmp);
+    snprintf(failflag, sizeof(failflag), "%s/fail", rtmp);
+    FILE *sf = fopen(script, "w");
+    if(sf) {
+        fputs("#!/bin/sh\n"
+              "cmd=\"$1\"; shift\n"
+              "case \"$cmd\" in\n"
+              "  status) echo \"READY backend=mock\"; exit 0;;\n"
+              "  enroll)\n"
+              "    out=\"\"\n"
+              "    while [ $# -gt 0 ]; do\n"
+              "      if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\n"
+              "    done\n"
+              "    if [ -f \"$NOVA_FACEID_MOCK_FAIL\" ]; then exit 1; fi\n"
+              "    printf 'NOVAFACE\\001\\024\\370\\002\\000\\000\\000\\000' > \"$out\"\n"
+              "    head -c 400 /dev/zero >> \"$out\"\n"
+              "    exit 0;;\n"
+              "  verify)\n"
+              "    if [ -f \"$NOVA_FACEID_MOCK_FAIL\" ]; then exit 1; fi\n"
+              "    exit 0;;\n"
+              "esac\n"
+              "exit 2\n", sf);
+        fclose(sf);
+        chmod(script, 0755);
+    } else fails++;
+    setenv("NOVA_FACEID_DIR", rtmp, 1);
+    setenv("NOVA_FACEID_BIN", script, 1);
+    setenv("NOVA_FACEID_MOCK_FAIL", failflag, 1);
+    vq_pin_set_new("1234");
+    FCHK(fid_provider_ready(1, NULL, 0));
+    fid_enroll_begin(FE_CREATE);
+    for(int i = 0; i < 400 && en_mode; i++) {
+        vq_faceid_tick(fid_now());
+        usleep(5000);
+    }
+    FCHK(vq_faceid_enrolled() && vq_faceid_real_enrolled() &&
+         en_mode == FE_NONE && vq_settings_sub == 20);
+    fid_enroll_begin(FE_ALT);
+    for(int i = 0; i < 400 && en_mode; i++) {
+        vq_faceid_tick(fid_now());
+        usleep(5000);
+    }
+    FCHK(vq_faceid_alt_set() && fid_template_real_name("faceid_alt_template"));
+
+    shell_screen = S_LOCK;
+    lock_tracking = 0; lock_ready = 0; lock_done = 0;
+    lock_failed = 0; lock_unavail = 0;
+    int unlocked = 0;
+    for(int i = 0; i < 500 && !unlocked; i++) {
+        vq_faceid_tick(fid_now());
+        if(vq_faceid_take_unlock()) unlocked = 1;
+        usleep(5000);
+    }
+    FCHK(unlocked);
+    shell_screen = S_HOME;
+    vq_faceid_tick(fid_now());
+
+    int ai2 = app_find("files");
+    if(ai2 < 0 && napps > 0) ai2 = 0;
+    if(ai2 >= 0) {
+        while(fid_app_has(apps[ai2].id)) vq_faceid_app_action(ai2);
+        vq_faceid_app_action(ai2);
+        FILE *ff = fopen(failflag, "w");
+        if(ff) fclose(ff);
+        vq_faceid_gate_open(ai2);
+        for(int i = 0; i < 500 && !gate_failed && vq_faceid_gate_active(); i++) {
+            vq_faceid_tick(fid_now());
+            usleep(5000);
+        }
+        FCHK(vq_faceid_gate_active() && gate_failed && pending_launch < 0);
+        unlink(failflag);
+        vq_faceid_gate_tap(SW() / 2, SH() / 2);
+        for(int i = 0; i < 500 && vq_faceid_gate_active(); i++) {
+            vq_faceid_tick(fid_now());
+            usleep(5000);
+        }
+        FCHK(!vq_faceid_gate_active() && pending_launch == ai2);
+        pending_launch = -1;
+    }
+
+    /* Security shield: settings, real-provider scan and PIN fallback. */
+    fid_write_int("faceid_shield", 1);
+    FCHK(vq_shield_enabled());
+    FCHK(vq_shield_armed());
+    vq_shield_timeout_cycle();          /* 30 -> 60 */
+    FCHK(vq_shield_timeout_s() == 60);
+    vq_shield_timeout_cycle();          /* 60 -> 300 */
+    vq_shield_timeout_cycle();          /* 300 -> 30 */
+    FCHK(vq_shield_timeout_s() == 30);
+    FCHK(vq_shield_should_raise(31000));
+    vq_shield_raise();
+    FCHK(vq_shield_active());
+    for(int i = 0; i < 500 && vq_shield_active(); i++) {
+        vq_faceid_tick(fid_now());
+        usleep(5000);
+    }
+    FCHK(!vq_shield_active());
+    FCHK(!vq_shield_should_raise(31000));   /* hold after unlock */
+    vq_shield_raise();
+    FCHK(vq_shield_active());
+    shield_fallback = 1;
+    int kx, ky, kbw, kbh, kgx, kgy;
+    vq_keypad_geo(&kx, &ky, &kbw, &kbh, &kgx, &kgy);
+    for(int k = 0; k < 4; k++) {
+        int cx = kx + (k % 3) * (kbw + kgx) + kbw / 2;
+        int cy = ky + (k / 3) * (kbh + kgy) + kbh / 2;
+        vq_shield_tap(cx, cy);          /* digits 1,2,3,4 */
+    }
+    FCHK(!vq_shield_active());
+    fid_write_int("faceid_shield", 0);
+
+    setenv("NOVA_FACEID_BIN", "/nonexistent/nova-faceid", 1);
+    FCHK(!fid_provider_ready(1, NULL, 0));
+    shell_screen = S_LOCK;
+    lock_tracking = 0; lock_ready = 0; lock_done = 0;
+    lock_failed = 0; lock_unavail = 0;
+    for(int i = 0; i < 20; i++) {
+        vq_faceid_tick(fid_now());
+        usleep(2000);
+    }
+    FCHK(lock_unavail || lock_failed);
+    FCHK(vq_faceid_take_unlock() == 0);
+    shell_screen = S_HOME;
+    vq_faceid_tick(fid_now());
+    unsetenv("NOVA_FACEID_MOCK_FAIL");
+
+    /* Remove Face ID / passcode flows. */
+    shell_screen = S_SETTINGS;
+    vq_settings_sub = 20;
+    pin_stage = PS_NONE;
+    vq_faceid_action_remove_pin();
+    FCHK(pin_stage == PS_NONE && vq_lock_pin_set());  /* blocked first */
+    vq_faceid_action_remove();
+    FCHK(vq_settings_sub == 25 && pin_stage == PS_VERIFY &&
+         pin_after == PA_REMOVE_FACE);
+    snprintf(pin_buf, sizeof(pin_buf), "1234");
+    pin_len = 4;
+    fid_pin_submit();
+    FCHK(!vq_faceid_enrolled() && !vq_faceid_alt_set() &&
+         !vq_faceid_real_enrolled());
+    FCHK(!vq_faceid_lock_active());
+    FCHK(vq_lock_pin_set());
+    if(ai2 >= 0) FCHK(!fid_app_has(apps[ai2].id));
+
+    vq_faceid_action_remove_pin();
+    FCHK(vq_settings_sub == 25 && pin_stage == PS_VERIFY &&
+         pin_after == PA_REMOVE_PIN);
+    snprintf(pin_buf, sizeof(pin_buf), "1234");
+    pin_len = 4;
+    fid_pin_submit();
+    FCHK(!vq_lock_pin_set());
+    setenv("NOVA_FACEID_DIR", tmp, 1);
+
     char cmd[600];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", tmp, rtmp);
     if(system(cmd) != 0) fails++;
     unsetenv("NOVA_FACEID_DIR");
+    unsetenv("NOVA_FACEID_BIN");
     fprintf(fails ? stderr : stdout, "FACEID_HOST_TEST_%s fails=%d\n",
             fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

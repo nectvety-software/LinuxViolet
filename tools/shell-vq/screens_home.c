@@ -1,5 +1,6 @@
 #include "shell_vq.h"
 #include "screens.h"
+#include "nova-status.h"
 
 #include <math.h>
 #include <dirent.h>
@@ -69,12 +70,48 @@ static vqe_node_t *wall_dim(vqe_node_t *root, int opa)
 vqe_node_t *vq_build_lock(vqe_node_t *root)
 {
     const shell_pal_t *P = pal();
-    wall(root);
-    vq_status_bar_lock(root);
-
     int side = SW() < SH() ? SW() : SH();
     int u = side / 360;
     if(u < 1) u = 1;
+
+    /* PIN/Face ID lock uses the light keypad template; no PIN keeps the
+     * wallpaper lock with flashlight/camera shortcuts. */
+    if(vq_lock_pin_set()) {
+        vq_light_bg(root);
+        vq_status_bar_lock_light(root);
+        char t[16], d[64];
+        shell_clock_str(t, sizeof(t));
+        shell_date_str(d, sizeof(d));
+        int top = nv_status_height() + 10 * u;
+        vqe_node_t *clk = vq_lab(root, t, 72 * u, C(0x161616), VQE_TEXT_LEFT);
+        vq_text_in(clk, 24 * u, top, SW() - 48 * u, 84 * u, VQE_TEXT_LEFT);
+        vqe_node_t *date = vq_lab(root, d, 14 * u, C(0x6E6E6E), VQE_TEXT_LEFT);
+        vq_text_in(date, 24 * u, top + 84 * u, SW() - 48 * u, 22 * u,
+                   VQE_TEXT_LEFT);
+        if(nv_read_int("/opt/state/dual_clock", 0)) {
+            time_t nowt = time(NULL);
+            struct tm g;
+            gmtime_r(&nowt, &g);
+            char t2[32];
+            snprintf(t2, sizeof(t2), "%02d:%02d UTC", g.tm_hour, g.tm_min);
+            vqe_node_t *c2 = vq_lab(root, t2, 12 * u, C(0x868686), VQE_TEXT_LEFT);
+            vq_text_in(c2, 24 * u, top + 108 * u, SW() - 48 * u, 20 * u,
+                       VQE_TEXT_LEFT);
+        }
+        if(vq_faceid_lock_active())
+            vq_faceid_lock_layer(root);
+        else
+            vq_pin_lock_layer(root);
+        int lbar_w = vq_hw(134), lbar_h = vq_hh(5);
+        if(lbar_h < 3) lbar_h = 3;
+        vq_fill(root, SW() / 2 - lbar_w / 2, SH() - vq_hh(8) - lbar_h,
+                lbar_w, lbar_h, C(0x1A1A1A), 180, lbar_h / 2);
+        vq_toast(root);
+        return root;
+    }
+
+    wall(root);
+    vq_status_bar_lock(root);
 
     char t[16], d[64];
     shell_clock_str(t, sizeof(t));
@@ -107,12 +144,6 @@ vqe_node_t *vq_build_lock(vqe_node_t *root)
     int lx = 20 * u;
     int rx = SW() - 20 * u - sz;
 
-    if(vq_lock_pin_set()) {
-        if(vq_faceid_lock_active())
-            vq_faceid_lock_layer(root);
-        else
-            vq_pin_lock_layer(root);
-    } else {
     vq_fill(root, lx, sy, sz, sz, chip, chip_opa, sz / 2);
     vq_icon(root, shell_icon_cp("flashlight"), lx + (sz - 28 * u) / 2,
             sy + (sz - 28 * u) / 2, 28 * u,
@@ -133,7 +164,6 @@ vqe_node_t *vq_build_lock(vqe_node_t *root)
     vqe_node_t *hint = vq_lab(root, "Vuốt lên để mở khóa", 13 * u, P->ink2,
                               VQE_TEXT_CENTER);
     vq_text_in(hint, 0, SH() - 146 * u, SW(), 20 * u, VQE_TEXT_CENTER);
-    }
 
     int lbar_w = vq_hw(134), lbar_h = vq_hh(5);
     if(lbar_h < 3) lbar_h = 3;
@@ -1127,6 +1157,226 @@ static void draw_folder_widget(vqe_node_t *root, int x, int y, int w, int h,
     wid_tap(root, x, y, w, h, A_FOLDERW_BASE + fi);
 }
 
+/* ---------- launcher boot connectivity notification ----------
+ * Shown once on Home after boot (until closed): SIM/mobile, Wi-Fi and
+ * Bluetooth state from the real sysfs/QRTR/interface state, updated live
+ * while the card is visible (e.g. Wi-Fi moving to "Đã kết nối" after WLFW).
+ */
+static int conn_notif_closed;
+static int64_t conn_notif_probe_ms;
+static char conn_sim[96] = "", conn_wifi[96] = "", conn_bt[96] = "";
+static int conn_sim_k = 2, conn_wifi_k = 2, conn_bt_k = 2;
+static char conn_ssid[48];
+static int64_t conn_ssid_ms;
+
+static int conn_probe_now(int force)
+{
+    int64_t now = home_now_ms();
+    if(!force && conn_notif_probe_ms && now - conn_notif_probe_ms < 1000)
+        return 0;
+    conn_notif_probe_ms = now;
+    char ns[96], nw[96], nb[96];
+    int ks, kw, kb;
+
+    if(access("/dev/subsys_modem", F_OK) != 0) {
+        ks = 3;
+        snprintf(ns, sizeof(ns), "Chưa nạp modem");
+    } else {
+        int uim = 0;
+        FILE *f = fopen("/tmp/qrtr-ns.log", "r");
+        if(f) {
+            char line[160];
+            while(fgets(line, sizeof(line), f)) {
+                if(strstr(line, "server svc=11 ") || strstr(line, "svc=11 inst=")) {
+                    uim = 1;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        ks = 2;
+        if(uim)
+            snprintf(ns, sizeof(ns), "Modem + UIM OK · chưa có QMI");
+        else
+            snprintf(ns, sizeof(ns), "Modem PIL OK · chưa có QMI");
+    }
+
+    char st[24] = "";
+    if(access("/sys/class/net/wlan0", F_OK) != 0) {
+        conn_ssid[0] = 0;
+        if(access("/dev/wlan", F_OK) == 0 ||
+           access("/sys/module/wlan", F_OK) == 0) {
+            kw = 2;
+            snprintf(nw, sizeof(nw), "Đang khởi động (WLFW/BDF)");
+        } else {
+            kw = 3;
+            snprintf(nw, sizeof(nw), "Không có thiết bị Wi-Fi");
+        }
+    } else {
+        nv_read_str("/sys/class/net/wlan0/operstate", st, sizeof(st));
+        if(strncmp(st, "up", 2) != 0) {
+            conn_ssid[0] = 0;
+            kw = 2;
+            snprintf(nw, sizeof(nw), "Đang kết nối...");
+        } else {
+            if(!conn_ssid[0] || now - conn_ssid_ms > 2000) {
+                conn_ssid_ms = now;
+                char ssid[48] = "";
+                FILE *p = popen("/sbin/wpa_cli -i wlan0 status 2>/dev/null", "r");
+                if(p) {
+                    char line[160];
+                    while(fgets(line, sizeof(line), p)) {
+                        if(!strncmp(line, "ssid=", 5)) {
+                            char *v = line + 5;
+                            v[strcspn(v, "\r\n")] = 0;
+                            snprintf(ssid, sizeof(ssid), "%s", v);
+                            break;
+                        }
+                    }
+                    pclose(p);
+                }
+                if(ssid[0])
+                    snprintf(conn_ssid, sizeof(conn_ssid), "%s", ssid);
+            }
+            if(conn_ssid[0]) {
+                kw = 1;
+                snprintf(nw, sizeof(nw), "Đã kết nối: %s", conn_ssid);
+            } else {
+                kw = 2;
+                snprintf(nw, sizeof(nw), "Đã lên wlan0 · đang lấy địa chỉ");
+            }
+        }
+    }
+
+    if(access("/sys/class/bluetooth/hci0", F_OK) != 0) {
+        kb = 3;
+        snprintf(nb, sizeof(nb), "Không có bộ điều khiển");
+    } else {
+        char addr[32] = "";
+        nv_read_str("/sys/class/bluetooth/hci0/address", addr, sizeof(addr));
+        if(!addr[0]) {
+            kb = 2;
+            snprintf(nb, sizeof(nb), "hci0 chưa bind bộ điều khiển");
+        } else if(shell_bt_on()) {
+            kb = 1;
+            snprintf(nb, sizeof(nb), "Đã bật · %.17s", addr);
+        } else {
+            kb = 0;
+            snprintf(nb, sizeof(nb), "Đang tắt");
+        }
+    }
+
+    int changed = strcmp(ns, conn_sim) || strcmp(nw, conn_wifi) ||
+                  strcmp(nb, conn_bt) || ks != conn_sim_k ||
+                  kw != conn_wifi_k || kb != conn_bt_k;
+    if(changed) {
+        snprintf(conn_sim, sizeof(conn_sim), "%s", ns);
+        snprintf(conn_wifi, sizeof(conn_wifi), "%s", nw);
+        snprintf(conn_bt, sizeof(conn_bt), "%s", nb);
+        conn_sim_k = ks;
+        conn_wifi_k = kw;
+        conn_bt_k = kb;
+    }
+    return changed;
+}
+
+int vq_conn_notif_poll(void)
+{
+    if(conn_notif_closed || shell_screen != S_HOME)
+        return 0;
+    return conn_probe_now(0);
+}
+
+static void conn_notif_noop(vqe_node_t *n, void *u) { (void)n; (void)u; }
+
+static void conn_notif_close_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    conn_notif_closed = 1;
+    shell_dirty = 1;
+}
+
+static uint32_t conn_kind_color(int k)
+{
+    switch(k) {
+    case 1: return 0x34C759u;   /* OK / connected */
+    case 2: return 0xFFB020u;   /* starting / limited */
+    case 3: return 0xFF5A52u;   /* missing / failed */
+    default: return 0x8E8E93u;  /* off */
+    }
+}
+
+static void conn_notif_row(vqe_node_t *root, int x, int y, int w, int rh,
+                           const char *label, const char *value, int kind,
+                           int last, uint32_t ink, uint32_t mut, uint32_t line)
+{
+    int d = SDP(8);
+    vq_fill(root, x + SDP(18) - d / 2, y + rh / 2 - d / 2, d, d,
+            C(conn_kind_color(kind)), 255, d / 2);
+    vqe_node_t *l = vq_lab(root, label, SDP(11), C(mut), VQE_TEXT_LEFT);
+    if(l) vq_text_in(l, x + SDP(32), y, SDP(84), rh, VQE_TEXT_LEFT);
+    char buf[96];
+    vq_short_label(value, buf, sizeof(buf), 32);
+    vqe_node_t *v = vq_lab(root, buf, SDP(11), C(ink), VQE_TEXT_LEFT);
+    if(v) vq_text_in(v, x + SDP(120), y, w - SDP(134), rh, VQE_TEXT_LEFT);
+    if(!last)
+        vq_fill(root, x + SDP(32), y + rh - 1, w - SDP(48), 1, C(line), 55, 0);
+}
+
+static void conn_notif_draw(vqe_node_t *root)
+{
+    if(conn_notif_closed)
+        return;
+    conn_probe_now(1);
+    int dark = shell_theme_dark;
+    uint32_t ink = dark ? 0xF4F6FAu : 0x15171Cu;
+    uint32_t mut = dark ? 0xA9B3C3u : 0x6B7280u;
+    uint32_t line = dark ? 0x3A4150u : 0xE2E6ECu;
+    uint32_t card_col = dark ? 0x1B1D23u : 0xFFFFFFu;
+    int x = SDP(12), w = SW() - 2 * x;
+    int top = nv_status_height() + SDP(8);
+    int rh = SDP(32);
+    int h = SDP(56) + 3 * rh + SDP(8);
+    vqe_node_t *card = vq_fill(root, x, top, w, h, C(card_col), 246, SDP(22));
+    if(card) {
+        card->style.border = C(dark ? 0x3A3F4Bu : 0xE0E4EBu);
+        card->style.border_opa = 220;
+        card->style.border_w = 2;
+        card->style.shadow_opa = 70;
+        card->style.shadow_w = SDP(12);
+        card->style.shadow_dy = SDP(4);
+        vqe_node_set_tap(card, conn_notif_noop, NULL);
+    }
+    int isz = SDP(36);
+    int ix = x + SDP(12), iy = top + SDP(10);
+    vq_fill(root, ix, iy, isz, isz, C(0x2E9B4Bu), 255, isz / 2);
+    vq_icon(root, shell_icon_cp("phone"), ix + (isz - SDP(18)) / 2,
+            iy + (isz - SDP(18)) / 2, SDP(18), C(0xFFFFFFu));
+    vqe_node_t *t = vq_lab(root, "Kết nối di động", SDP(14), C(ink),
+                           VQE_TEXT_LEFT);
+    if(t) vq_text_in(t, x + SDP(58), top + SDP(9), w - SDP(110),
+                     SDP(24), VQE_TEXT_LEFT);
+    vqe_node_t *sub = vq_lab(root, "Trạng thái SIM, Wi-Fi, Bluetooth",
+                             SDP(10), C(mut), VQE_TEXT_LEFT);
+    if(sub) vq_text_in(sub, x + SDP(58), top + SDP(30), w - SDP(110),
+                       SDP(18), VQE_TEXT_LEFT);
+    {
+        int cb = SDP(34);
+        vqe_node_t *hit = vq_nd(root);
+        vq_box(hit, x + w - SDP(42), top + SDP(7), cb, cb);
+        vqe_node_set_tap(hit, conn_notif_close_tap, NULL);
+        vq_icon(root, 0xE5CD, x + w - SDP(42) + (cb - SDP(16)) / 2,
+                top + SDP(7) + (cb - SDP(16)) / 2, SDP(16), C(mut));
+    }
+    int ry = top + SDP(54);
+    conn_notif_row(root, x, ry, w, rh, "Di động", conn_sim, conn_sim_k, 0,
+                   ink, mut, line);
+    conn_notif_row(root, x, ry + rh, w, rh, "Wi-Fi", conn_wifi, conn_wifi_k, 0,
+                   ink, mut, line);
+    conn_notif_row(root, x, ry + 2 * rh, w, rh, "Bluetooth", conn_bt,
+                   conn_bt_k, 1, ink, mut, line);
+}
+
 vqe_node_t *vq_build_home(vqe_node_t *root)
 {
     const shell_pal_t *P = pal();
@@ -1350,6 +1600,7 @@ vqe_node_t *vq_build_home(vqe_node_t *root)
                     cy + (sz - gsz) / 2, gsz, C(0xFFFFFF));
     }
 
+    conn_notif_draw(root);
     vq_toast(root);
     return root;
 }

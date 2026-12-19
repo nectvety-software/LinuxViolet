@@ -1,0 +1,5 @@
+#!/bin/sh
+# Real camera Face ID provider: delegates to nova-camera's --faceid mode.
+# Backend selection: UVC camera via V4L2, or internal front-camera capture
+# command configured in /opt/state/faceid_capture_cmd when the driver is ready.
+exec /usr/bin/nova-camera --faceid "$@"

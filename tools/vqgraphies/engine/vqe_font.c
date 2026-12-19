@@ -33,6 +33,8 @@ typedef struct {
 struct vqe_font {
     char              path[192];
     int32_t           px;
+    uint8_t           weight;      /* 0 regular, 1 medium, 2 bold */
+    uint8_t           italic;
     unsigned char *   data;
     stbtt_fontinfo    info;
     float             scale;
@@ -112,6 +114,14 @@ static void bake_glyph(vqe_font_t * f, uint32_t cp, glyph_t * g)
     int advance = 0, lsb = 0;
     stbtt_GetCodepointHMetrics(&f->info, (int)cp, &advance, &lsb);
     g->advance = (int32_t)(advance * f->scale + 0.5f);
+    /* Synthetic weight widens the cell like a real bold face; italic adds
+     * the shear overhang so the next glyph does not collide. */
+    if(f->weight == 1)
+        g->advance += (f->px + 12) / 24;
+    else if(f->weight >= 2)
+        g->advance += (f->px + 6) / 12;
+    if(f->italic)
+        g->advance += (f->px + 8) / 16;
 
     int w = 0, h = 0, xoff = 0, yoff = 0;
     unsigned char * bmp = stbtt_GetCodepointBitmap(&f->info, f->scale,
@@ -148,10 +158,19 @@ static void add_glyph(vqe_font_t * f, uint32_t cp)
 
 vqe_font_t * vqe_font_open(const char * ttf_path, int32_t px)
 {
+    return vqe_font_open_style(ttf_path, px, 0, 0);
+}
+
+vqe_font_t * vqe_font_open_style(const char * ttf_path, int32_t px,
+                                uint8_t weight, uint8_t italic)
+{
     if(!ttf_path || px <= 0) return NULL;
+    if(weight > 2) weight = 2;
+    italic = italic ? 1 : 0;
 
     for(vqe_font_t * f = s_fonts; f; f = f->next) {
-        if(f->px == px && strcmp(f->path, ttf_path) == 0) return f;
+        if(f->px == px && f->weight == weight && f->italic == italic &&
+           strcmp(f->path, ttf_path) == 0) return f;
     }
 
     if(px > 256) px = 256;
@@ -161,6 +180,8 @@ vqe_font_t * vqe_font_open(const char * ttf_path, int32_t px)
 
     snprintf(f->path, sizeof(f->path), "%s", ttf_path);
     f->px = px;
+    f->weight = weight;
+    f->italic = italic;
 
     size_t size = 0;
     f->data = read_file(ttf_path, &size);
@@ -385,11 +406,21 @@ void vqe__font_blit(vqe_canvas_t * c, vqe_font_t * font, uint32_t cp,
     }
     if(!g || !g->bitmap || g->w <= 0 || g->h <= 0) return;
 
+    /* Synthetic weight adds horizontal ink copies; italic shears each row
+     * so the top of the glyph leans right. Both are baked here because the
+     * engine owns the final pixel blend. */
+    int shear = font->italic ? (font->px * 22 + 50) / 100 : 0;
+    int denom = g->h > 1 ? g->h - 1 : 1;
     for(int32_t row = 0; row < g->h; row++) {
+        int32_t sx = shear ? (g->h - 1 - row) * shear / denom : 0;
         for(int32_t col = 0; col < g->w; col++) {
             uint8_t a = g->bitmap[(size_t)row * (size_t)g->w + (size_t)col];
-            if(a) vqe__put_px(c, pen_x + g->xoff + col,
-                              baseline_y + g->yoff + row, colour, a);
+            if(!a) continue;
+            int32_t px = pen_x + g->xoff + col + sx;
+            int32_t py = baseline_y + g->yoff + row;
+            vqe__put_px(c, px, py, colour, a);
+            if(font->weight > 0) vqe__put_px(c, px + 1, py, colour, a);
+            if(font->weight > 1) vqe__put_px(c, px + 2, py, colour, a);
         }
     }
 }

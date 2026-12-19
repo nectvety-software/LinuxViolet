@@ -1,0 +1,31 @@
+[package]
+name = "drv-hal"
+description = "Board integration: assembles every violet driver behind one HAL surface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }
+drv-fw = { workspace = true }
+drv-display = { workspace = true }
+drv-touch = { workspace = true }
+drv-gpu = { workspace = true }
+drv-cpufreq = { workspace = true }
+drv-power = { workspace = true }
+drv-usb = { workspace = true }
+drv-storage = { workspace = true }
+drv-sensors = { workspace = true }
+drv-wireless = { workspace = true }
+drv-audio = { workspace = true }
+drv-camera = { workspace = true }
+drv-gnss = { workspace = true }
+drv-telephony = { workspace = true }
+drv-fingerprint = { workspace = true }
+drv-ir = { workspace = true }

@@ -15,7 +15,7 @@
 
 #include "vqe.h"
 
-enum { S_LOCK, S_HOME, S_APPS, S_CONTROL, S_RECENTS, S_SETTINGS, S_OOBE, S_APPINFO, S_FOLDER, S_POWER };
+enum { S_LOCK, S_HOME, S_APPS, S_CONTROL, S_RECENTS, S_SETTINGS, S_OOBE, S_APPINFO, S_FOLDER, S_POWER, S_PHONE };
 
 #define MAX_APPS   64
 #define MAX_RECENT 8
@@ -103,6 +103,16 @@ vqe_font_t *shell_icon_font(int px);
 extern int shell_font_scale;
 int  shell_font_scale_percent(void);
 void shell_set_font_scale(int pct);
+
+/* Display zoom percent (/opt/state/display_scale, 85..130, default 100).
+ * SDP() scales every shell layout and control by it, so a larger mode shows
+ * bigger text and controls while the default fits more content. */
+extern int shell_display_scale;
+int  shell_display_scale_percent(void);
+void shell_set_display_scale(int pct);
+
+/* Fills per-channel LUTs for True Tone; returns warmth 0..64 (0 = no tint). */
+int shell_true_tone_lut(uint8_t r[256], uint8_t g[256], uint8_t b[256]);
 
 uint32_t shell_icon_cp(const char *name);
 uint32_t shell_icon_cp_for_app(const char *app_name);

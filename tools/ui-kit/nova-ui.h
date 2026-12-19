@@ -135,6 +135,33 @@ void nv_text_right(int xr, int y, int s, uint32_t rgb, const char *str);
 int  nv_font_scale_percent(void);
 void nv_font_scale_set(int pct);
 
+/* Font customization (Settings > Display > Customize): family index,
+ * weight (0 regular, 1 medium, 2 bold) and italic flag persist in
+ * /opt/state/font_{family,weight,italic}. nv_text() and the VQE shell both
+ * read them; family paths resolve through NOVA_FONT_DIR / NOVA_FONT_FILE
+ * on host previews and /usr/share/fonts on the device. The style is
+ * synthetic (extra ink for weight, a shear for italic) so one TTF covers
+ * every choice. */
+int  nv_font_family_count(void);
+const char *nv_font_family_label(int i);
+const char *nv_font_family_path(int i);
+int  nv_font_family_index(void);
+void nv_font_family_set(int i);
+int  nv_font_weight(void);
+void nv_font_weight_set(int w);
+int  nv_font_italic(void);
+void nv_font_italic_set(int on);
+void nv_font_reset(void);
+
+/* True Tone: warm the display in low ambient light so white looks the same
+ * in a dark room, a lit room and daylight. The toggle lives in
+ * /opt/state/true_tone; ambient lux comes from an IIO illuminance channel or
+ * /opt/state/ambient_lux (written by a sensor daemon or host preview).
+ * nv_ambient_lux() returns -1 when no sensor is available. */
+int  nv_true_tone_enabled(void);
+void nv_true_tone_set(int on);
+int  nv_ambient_lux(void);
+
 /* Google Material Icons glyph, centred in a size x size box.  `cp` is the
  * icon's codepoint (e.g. 0xE043 shuffle).  Loaded from
  * /usr/share/fonts/MaterialIcons.ttf; a no-op when the font is absent. */

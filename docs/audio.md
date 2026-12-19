@@ -96,7 +96,7 @@ mixer (`tinymix`).
   `RX_CDC_DMA_RX_0 Audio Mixer MultiMedia1 = 1` +
   `PRI_MI2S_RX Audio Mixer MultiMedia1 = 1` (đường MI2S của amp loa TAS2563).
   Bằng chứng: `speaker-test -D hw:0,0` trả rc=0, `/proc/asound/card0/pcm0p/sub0/status`
-  → `state: RUNNING`; Chromium (YouTube) cũng mở đúng PCM này
+  → `state: RUNNING`; các app media/trình duyệt cũng mở đúng PCM này
   (`owner_pid` = tiến trình audio service).
 - **Volume hệ thống**: `/usr/bin/volume-set N` (persist `/opt/state/volume`)
   áp đồng thời softvol master của PCM mặc định (`/etc/asound.conf`,
@@ -202,14 +202,10 @@ ADSP firmware (`adsp.*`) được copy từ dump stock như mô tả ở `wifi.m
   Nhờ vậy trình duyệt, media player và đường thoại/VoIP dùng chung thiết
   bị thay vì tranh nhau `hw:0,0` độc quyền (một client giữ máy là các
   client khác mất tiếng).
-- Chromium chạy trong chroot `/opt/chromeroot` không nhìn thấy
-  `/etc/asound.conf` của host nên trước đây mở thẳng `hw:0,0`, bỏ qua
-  SoftMaster (phím âm lượng hệ thống không chỉnh được tiếng trình duyệt).
-  `chromium_cmd()` (browser-engine) nay chép `/etc/asound.conf` vào chroot
-  mỗi lần khởi động và thêm `--alsa-output-device=default` +
-  `--autoplay-policy=no-user-gesture-required`. Toàn bộ app dùng chung
-  thanh âm lượng hệ thống (`nv_volume_*` + `/usr/bin/volume-set`, đã gồm
-  gain thoại/VoIP) kể cả khi đang gọi.
+- (Lịch sử) Chromium trong chroot `/opt/chromeroot` cũ đã được gỡ khỏi OS
+  (2026-12-19); mọi app hiện tại đều dùng `/etc/asound.conf` của host. Toàn
+  bộ app dùng chung thanh âm lượng hệ thống (`nv_volume_*` +
+  `/usr/bin/volume-set`, đã gồm gain thoại/VoIP) kể cả khi đang gọi.
 
 ## 8. Điều khiển riêng chuông/báo thức (`.vqe` `org.novalinux.alert`) (2026-12-18)
 

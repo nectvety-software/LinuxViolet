@@ -27,6 +27,7 @@
 #include "nova-ui.h"
 #include "nova-status.h"
 #include "nova-kb.h"
+#include "nova-kb-voice.h"
 
 #include "ai_agent.h"
 #include "ai_tools.h"
@@ -66,6 +67,8 @@ static int kb_open, kb_page, kb_shift, kb_vi;
 static int kb_clip_open, kb_clip_offset;
 static struct kb_geo kb_g;
 static struct kb_telex tl;
+static char kb_voice_status[180];
+static int kb_voice_last = -1;
 
 /* scroll state: scroll_up = px scrolled up from the newest message */
 static int scroll_up;
@@ -1054,6 +1057,17 @@ static void draw_kb_panel(void)
 	}
 	kb_draw_toolbar(&kb_g, NULL);
 	kb_draw(&kb_g, kb_page, kb_shift, kb_vi ? 1 : 0, NULL);
+	if (kb_voice_status[0]) {
+		int ph = dp(34);
+		int py = kb_g.y - ph - dp(6);
+		if (py < sbh + dp(4))
+			py = sbh + dp(4);
+		nv_rrect(margin, py, W() - 2 * margin, ph, dp(12), NV_PANEL2);
+		char st[180];
+		trunc_to(st, sizeof(st), 2, W() - 2 * margin - dp(24),
+			 kb_voice_status);
+		tcenter(W() / 2, py, ph, 2, NV_TEXT, st);
+	}
 }
 
 static void draw(void)
@@ -1258,6 +1272,14 @@ static int kb_tap(int x, int y)
 		if (tool == 5) {
 			kb_clip_open = 1;
 			kb_clip_offset = 0;
+		} else if (tool == 6) {
+			int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
+			if (vr < 0)
+				snprintf(kb_voice_status, sizeof(kb_voice_status),
+					 "Thiếu nova-kb-voice hoặc không mở được mic");
+			else if (vr == 1)
+				snprintf(kb_voice_status, sizeof(kb_voice_status),
+					 "Đang nghe… chạm mic để dừng");
 		}
 		return 1;
 	}
@@ -1770,6 +1792,36 @@ static unsigned long long full_sig(void)
 	return state_sig() ^ (voice_sig() * 0x9e3779b1ULL);
 }
 
+static int kb_voice_poll_ui(void)
+{
+	int changed = 0;
+	char msg[180];
+	int vs = kb_voice_ui_state(msg, sizeof(msg));
+	if (vs != kb_voice_last) {
+		kb_voice_last = vs;
+		changed = 1;
+		if (vs == KB_VOICE_LISTENING ||
+		    vs == KB_VOICE_TRANSCRIBING)
+			snprintf(kb_voice_status, sizeof(kb_voice_status),
+				 "%s", msg[0] ? msg : "Đang nghe…");
+		else if (vs == KB_VOICE_IDLE)
+			kb_voice_status[0] = 0;
+	}
+	char text[512], err[160];
+	int vr = kb_voice_poll(text, sizeof(text), err, sizeof(err));
+	if (vr == 1) {
+		kb_telex_end(&tl);
+		input_insert_text(text);
+		kb_voice_status[0] = 0;
+		changed = 1;
+	} else if (vr < 0) {
+		snprintf(kb_voice_status, sizeof(kb_voice_status), "%s",
+			 err[0] ? err : "Không nhận dạng được giọng nói.");
+		changed = 1;
+	}
+	return changed;
+}
+
 int main(void)
 {
 	signal(SIGPIPE, SIG_IGN);
@@ -1839,6 +1891,11 @@ int main(void)
 				break;
 			debug_frame();
 			voice_tick();
+			if (kb_voice_poll_ui()) {
+				draw();
+				drawn_sig = full_sig();
+				last_draw_ms = now_ms();
+			}
 			long long now = now_ms();
 			snapshot();
 			unsigned long long sig = full_sig();

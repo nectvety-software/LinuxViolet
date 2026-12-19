@@ -1,0 +1,15 @@
+[package]
+name = "drv-display"
+description = "Display stack: MIPI DSI host, NT36672A panel, PM6150L WLED backlight and LCDB bias"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }

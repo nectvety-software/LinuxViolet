@@ -6,6 +6,7 @@
 #include "nova-ui.h"
 #include "nova-kb.h"
 #include "nova-clipboard.h"
+#include "nova-kb-voice.h"
 
 static int W(void) { return nv_fb()->w; }
 static int H(void) { return nv_fb()->h; }
@@ -111,6 +112,25 @@ static void key_label(int x, int y, int w, int h, int s, uint32_t rgb,
 	nv_text(x + (w - nv_textw(s, t)) / 2, y + (h - 16 * s) / 2, s, rgb, t);
 }
 
+/* Largest text scale that fits a label in a key of width w pixels. */
+static int key_fit_scale(const char *text, int w, int max_s)
+{
+	int s = max_s;
+	while (s > 1 && nv_textw(s, text) > w - 12)
+		s--;
+	return s;
+}
+
+/* Material Icons glyph when the app has no icon atlas. */
+static void key_icon_fallback(int x, int y, int w, int h, unsigned cp,
+			      uint32_t fg)
+{
+	int isz = h * 44 / 100;
+	if (isz < 20)
+		isz = 20;
+	nv_icon(x + w / 2, y + h / 2, isz, fg, cp);
+}
+
 void kb_draw_toolbar(const struct kb_geo *g, kb_icon_fn icon)
 {
 	if (!g->tool_h)
@@ -122,16 +142,30 @@ void kb_draw_toolbar(const struct kb_geo *g, kb_icon_fn icon)
 	};
 	int u = ui_unit();
 	int slot = (W() - 2 * g->kbm) / 7;
-	int td = 28 * u;
+	int td = 30 * u;
+	int vstate = kb_voice_ui_state(NULL, 0);
 	for (int i = 0; i < 7; i++) {
 		int cx = g->kbm + slot / 2 + i * slot;
 		int cy = g->tool_y + g->tool_h / 2;
-		nv_rrect(cx - td / 2, cy - td / 2, td, td, td / 2, NV_PANEL);
-		if (icon)
+		int mic_on = i == 6 && (vstate == KB_VOICE_LISTENING ||
+					vstate == KB_VOICE_TRANSCRIBING);
+		uint32_t bg = mic_on
+			? (vstate == KB_VOICE_LISTENING ? NV_DANGER : NV_ACCENT_SOFT)
+			: NV_PANEL;
+		uint32_t fg = mic_on
+			? (vstate == KB_VOICE_LISTENING ? NV_ON_ACCENT : NV_ACCENT)
+			: NV_DIM;
+		nv_rrect(cx - td / 2, cy - td / 2, td, td, td / 2, bg);
+		if (mic_on) {
+			/* Stop while recording, equalizer bars while transcribing. */
+			nv_icon(cx, cy, td * 2 / 3, fg,
+				vstate == KB_VOICE_LISTENING ? 0xE047 : 0xE1B8);
+		} else if (icon) {
 			icon(cx - td / 2, cy - td / 2, td, td, tools[i],
-			     NV_DIM, NV_PANEL);
-		else
-			nv_icon(cx, cy, td * 2 / 3, NV_DIM, cps[i]);
+			     fg, bg);
+		} else {
+			nv_icon(cx, cy, td * 2 / 3, fg, cps[i]);
+		}
 	}
 }
 
@@ -170,34 +204,40 @@ void kb_draw(const struct kb_geo *g, int page, int shift, int vi,
 				if (lb[0] >= 'a' && lb[0] <= 'z' && shift)
 					lb[0] -= 32;
 				if (k->shift) {
-					nv_text(x + (w - nv_textw(1, k->shift)) / 2,
-						y + 6, 1, NV_DIM, k->shift);
-					key_label(x, y + 20, w, h - 20, 3, fg, lb);
+					/* Bigger letter + readable secondary digit. */
+					nv_text(x + (w - nv_textw(2, k->shift)) / 2,
+						y + 5, 2, NV_DIM, k->shift);
+					key_label(x, y + 16, w, h - 20, 4, fg, lb);
 				} else {
-					key_label(x, y, w, h, 3, fg, lb);
+					/* Number page keys have no superscript. */
+					key_label(x, y, w, h, 5, fg, lb);
 				}
 			} else if (k->code == K_PAGE) {
-				key_label(x, y, w, h, 2, fg, k->label);
+				key_label(x, y, w, h,
+					  key_fit_scale(k->label, w, 4), fg,
+					  k->label);
 			} else if (k->code == K_LANG) {
-				key_label(x, y, w, h, 2, fg, vi ? "VI" : "EN");
+				const char *lang = vi ? "VI" : "EN";
+				key_label(x, y, w, h,
+					  key_fit_scale(lang, w, 4), fg, lang);
 			} else if (k->code == K_SPACE) {
-				if (!icon || !icon(x, y, w, h, "mic", NV_FAINT, bg))
-					nv_fill(x + w / 2 - 12, y + h / 2 - 1,
-						24, 2, NV_FAINT);
+				nv_fill(x + w / 2 - 30, y + h / 2 - 3,
+					60, 6, NV_DIM);
 			} else if (k->code == K_SHIFT) {
 				if (!icon || !icon(x, y, w, h, "shift", fg, bg))
-					key_label(x, y, w, h, 1, fg, "SHIFT");
+					key_icon_fallback(x, y, w, h, 0xE5D8, fg);
 			} else if (k->code == K_BACK) {
 				if (!icon || !icon(x, y, w, h, "backspace", fg, bg))
-					key_label(x, y, w, h, 2, fg, "DEL");
+					key_icon_fallback(x, y, w, h, 0xE14A, fg);
 			} else if (k->code == K_ENTER) {
 				if (!icon || !icon(x, y, w, h, "enter", fg, bg))
-					key_label(x, y, w, h, 2, fg, "GO");
+					key_icon_fallback(x, y, w, h, 0xE5CA, fg);
 			} else if (k->code == K_EMOJI) {
 				if (!icon || !icon(x, y, w, h, "gallery", fg, bg))
-					key_label(x, y, w, h, 1, fg, "EMO");
+					key_icon_fallback(x, y, w, h, 0xE413, fg);
 			} else if (k->code == K_GLOBE) {
-				key_label(x, y, w, h, 1, fg, "EN");
+				if (!icon || !icon(x, y, w, h, "globe", fg, bg))
+					key_icon_fallback(x, y, w, h, 0xE894, fg);
 			}
 		}
 }

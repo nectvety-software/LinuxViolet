@@ -123,8 +123,8 @@ sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" "$RF/etc/motd" "$RF/etc/nova-u
 chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/audio-route" "$RF/usr/bin/bt-audio" \
     "$RF/usr/bin/nova-audio-route" "$RF/usr/bin/whisper-cli" \
     "$RF/usr/bin/usb-mode" "$RF/usr/bin/qeaf-preload"
-chmod 0755 "$RF/usr/bin/nova-youtube"
-chmod 0755 "$RF/usr/bin/nova-video" "$RF/usr/bin/nova-livewall"
+chmod 0755 "$RF/usr/bin/nova-video" "$RF/usr/bin/nova-livewall" \
+    "$RF/usr/bin/nova-faceid"
 
 # OS UI component libraries in VQE format: statusbar, keyboard, clipboard,
 # gesture and UI core.  Every system app, shell, Rust front-end and the QEAF
@@ -188,7 +188,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 # tools/media-rs (native local playback; web media stays JS/HTML5 in
 # the browser). Music: static gnu binary. Video: musl-dynamic binary
 # (/usr/bin/nova-video-bin) because it dlopens the FFmpeg libraries in
-# /opt/chromeroot; /usr/bin/nova-video is the overlay wrapper script
+# /opt/ffmpeg/lib; /usr/bin/nova-video is the overlay wrapper script
 # that sets LD_LIBRARY_PATH and execs it.
 #
 # Host prerequisites (auto-fetched when missing):
@@ -242,19 +242,28 @@ install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-musl/release/nova-video" 
 install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-musl/release/nova-livewall" \
     "$RF/usr/bin/nova-livewall-bin"
 
+# Rust driver/firmware bridge (tools/drives-rs): HAL census, firmware parser,
+# protocol codecs and qeaf_drives_api(), static aarch64 musl (rust-lld).
+DRIVERSRS=/mnt/d/os-system/LinuxViolet/tools/drives-rs
+( cd "$DRIVERSRS" && cargo build --release --target aarch64-unknown-linux-musl -p drv-os --bin nova-drives )
+install -m 0755 "$DRIVERSRS/target/aarch64-unknown-linux-musl/release/nova-drives" \
+    "$RF/usr/bin/nova-drives"
+
 # VQE shell: the only launcher UI (VQGraphies engine, no LVGL).
 mkdir -p "$RF/usr/share/fonts" "$RF/usr/share/doc/nova"
 cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/Roboto-wd75.ttf \
     "$RF/usr/share/fonts/Roboto.ttf"
 cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-Regular.ttf \
     "$RF/usr/share/fonts/MaterialIcons.ttf"
+cp -a /mnt/d/os-system/LinuxViolet/tools/bootui/fonts/DejaVuSansMono.ttf \
+    "$RF/usr/share/fonts/DejaVuSansMono.ttf"
+# Font families offered by Settings > Display > Customize. Montserrat from
+# the VQGraphies engine fonts has Vietnamese precomposed glyphs (969 cmap
+# entries); Ubuntu comes from the boot UI.
+cp -a /mnt/d/os-system/LinuxViolet/tools/vqgraphies/engine/fonts/Montserrat-Medium.ttf \
+    "$RF/usr/share/fonts/Montserrat-Medium.ttf"
 cp -a /mnt/d/os-system/LinuxViolet/tools/bootui/fonts/Ubuntu.ttf \
     "$RF/usr/share/fonts/Ubuntu.ttf"
-# The bundled Montserrat is a Latin subset without Vietnamese precomposed
-# glyphs, which shows as tofu in the VQE shell labels. Keep the file name the
-# QEAF components expect but ship the Vietnamese-capable Roboto.
-cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/Roboto-wd75.ttf \
-    "$RF/usr/share/fonts/Montserrat-Medium.ttf"
 mkdir -p "$RF/usr/share/wallpapers"
 cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/wallpapers/nova.jpg \
     "$RF/usr/share/wallpapers/nova.jpg"
@@ -263,12 +272,12 @@ cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/OFL.txt \
 [ -f /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-LICENSE.txt ] && \
     cp -a /mnt/d/os-system/LinuxViolet/tools/ui-kit/fonts/MaterialIcons-LICENSE.txt \
         "$RF/usr/share/doc/nova/font-MaterialIcons-LICENSE.txt"
-cp -a /mnt/d/os-system/LinuxViolet/tools/bootui/fonts/Ubuntu-LICENSE.txt \
-    "$RF/usr/share/doc/nova/font-Ubuntu-LICENSE.txt"
-# Boot screen drawn before the VQE shell: Ubuntu wordmark, small log and
-# mobile/Wi-Fi/firmware status tiles.
+cp -a /mnt/d/os-system/LinuxViolet/tools/bootui/fonts/DejaVu-LICENSE.txt \
+    "$RF/usr/share/doc/nova/font-DejaVu-LICENSE.txt"
+# Boot terminal drawn before the VQE shell: monospace black console with the
+# boot log and driver compatibility checks.
 aarch64-linux-gnu-gcc-12 -static -O2 -s \
-    -DNOVA_BOOT_FONT='"/usr/share/fonts/Ubuntu.ttf"' \
+    -DNOVA_BOOT_FONT='"/usr/share/fonts/DejaVuSansMono.ttf"' \
     -DNOVA_BOOT_FALLBACK_FONT='"/usr/share/fonts/Roboto.ttf"' \
     -o "$RF/usr/bin/nova-boot" \
     /mnt/d/os-system/LinuxViolet/tools/bootui/nova-boot.c -lm
@@ -279,6 +288,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I/mnt/d/os-system/LinuxViolet/tools/shell-vq \
     -I"$VQE_UI_INC" -I/mnt/d/os-system/LinuxViolet/tools/launcher/icons \
     -I/mnt/d/os-system/LinuxViolet/tools \
+    -I/mnt/d/os-system/LinuxViolet/tools/qeaf/include \
     -DNOVA_UI_NO_TTF \
     -DNOVA_FONT_FILE='"/usr/share/fonts/Roboto.ttf"' \
     -DNOVA_ICON_FONT_FILE='"/usr/share/fonts/MaterialIcons.ttf"' \
@@ -290,6 +300,9 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_wifi.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_oobe.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_faceid.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/keypad_ui.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_phone.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/feedback_vq.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/folders.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_core.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_icons.c \
@@ -329,8 +342,9 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/bt/hal/bt_diag.c \
     /mnt/d/os-system/LinuxViolet/tools/bt/hal/qeaf_bt_hal.c
 
-# web browser app (Qeafbrowser engine port + nova-ui front-end + QuickJS)
-# Kept as the C fallback; the Rust browser below is installed as nova-browser.
+# web browser fallback (Qeafbrowser engine port + nova-ui front-end +
+# QuickJS, no Chromium). Installed as nova-browser-c; the default
+# NovaBrowser is the Gecko-based app under /opt/apps/novabrowser.
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I"$VQE_UI_INC" \
     -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
@@ -345,24 +359,17 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libunicode.c \
     $VQE_UI_LIBS -lm
 
-# Rust browser (tools/browser-rs) is the default nova-browser. It renders
-# through the Chromium chroot on /opt/chromeroot; nova-browser-c stays as a
-# dependency-free fallback.
-( cd /mnt/d/os-system/LinuxViolet/tools/browser-rs && \
-  NOVA_VQE_UI_ROOT="$VQE_ROOT" \
-  cargo build --release --target aarch64-unknown-linux-gnu )
-install -m 0755 \
-    /mnt/d/os-system/LinuxViolet/tools/browser-rs/target/aarch64-unknown-linux-gnu/release/nova-browser \
-    "$RF/usr/bin/nova-browser"
-
 # USB camera app (UVC): preview, JPEG photos, MJPEG/YUY2 AVI recording
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I"$VQE_UI_INC" \
     -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
     -I/mnt/d/os-system/LinuxViolet/tools/camera \
+    -I/mnt/d/os-system/LinuxViolet/tools/faceid \
     -o "$RF/usr/bin/nova-camera" \
     /mnt/d/os-system/LinuxViolet/tools/camera/main.c \
     /mnt/d/os-system/LinuxViolet/tools/camera/cam.c \
+    /mnt/d/os-system/LinuxViolet/tools/faceid/faceid.c \
+    /mnt/d/os-system/LinuxViolet/tools/faceid/faceid_cli.c \
     $VQE_UI_LIBS -lm
 
 # Files / Gallery / Music / Calendar / Weather apps (UI kit front-ends, standalone binaries)
@@ -426,6 +433,15 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/nova-hw" \
     /mnt/d/os-system/LinuxViolet/tools/hw/nova-hw.c $VQE_UI_LIBS -lm
 
+# Keyboard voice dictation worker: microphone -> nova-audio-route mic ->
+# arecord -> whisper-cli; the shared keyboard mic button (nova-kb-voice.h)
+# starts it detached and inserts the recognized text into the focused field.
+# Static musl keeps the helper ~46 KB (a glibc-static build is ~600 KB and
+# would eat the initramfs headroom); /root/zig is fetched earlier in this script.
+/root/zig/zig cc -target aarch64-linux-musl -Os -s -static \
+    -o "$RF/usr/bin/nova-kb-voice" \
+    /mnt/d/os-system/LinuxViolet/tools/keyboard-voice/main.c -lm
+
 # Wi-Fi userland: QRTR stack, WLFW BDF/cal client, wpa_supplicant + iw
 for b in qrtr-ns rmtfs tqftpserv pd-mapper wlfwprobe; do
     install -m 0755 "/mnt/d/os-system/LinuxViolet/out/$b" "$RF/usr/bin/$b"
@@ -449,12 +465,13 @@ printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/nova-video-bin usr/bin/nova-livewall usr/bin/nova-livewall-bin usr/bin/zip \
          usr/bin/qeaf-run usr/bin/qeaf-verify usr/bin/qeaf-install \
-         usr/bin/mtp-responder usr/bin/nova-browser usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
+         usr/bin/mtp-responder usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
          usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music usr/bin/nova-wallpaper \
          usr/bin/nova-calendar usr/bin/nova-weather usr/bin/nova-iot \
          usr/bin/nova-ai usr/bin/nova-mcp usr/bin/nova-audio-route \
+         usr/bin/nova-kb-voice \
          usr/bin/whisper-cli usr/bin/espeak-ng \
-         usr/bin/nova-hw \
+         usr/bin/nova-hw usr/bin/nova-drives usr/bin/nova-faceid \
          usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
          usr/bin/dbus-daemon usr/bin/dbus-uuidgen \
@@ -466,8 +483,8 @@ for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/wlfwprobe sbin/wpa_supplicant usr/sbin/iw; do
     [ -x "$RF/$t" ] || { echo "missing: $t"; exit 1; }
 done
-for f in usr/share/fonts/Roboto.ttf usr/share/fonts/Ubuntu.ttf \
-         usr/share/fonts/Montserrat-Medium.ttf \
+for f in usr/share/fonts/Roboto.ttf usr/share/fonts/DejaVuSansMono.ttf \
+         usr/share/fonts/Montserrat-Medium.ttf usr/share/fonts/Ubuntu.ttf \
          usr/share/wallpapers/nova.jpg \
          usr/share/qeaf/preload/vqeaf-store.qeapp \
          usr/share/vqe/novalinux-osui-0.1.0.vqe \

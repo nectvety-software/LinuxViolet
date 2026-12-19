@@ -11,7 +11,7 @@ $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
     "$ROOT/tools/ui-kit/nova-gesture.c" "$ROOT/tools/ui-kit/nova-home-indicator.c" -lm
 $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
     -I"$ROOT/tools/browser/vendor" \
-    -o "$OUT/nova-browser" \
+    -o "$OUT/nova-browser-c" \
     "$ROOT/tools/browser/main.c" "$ROOT/tools/browser/wml.c" \
     "$ROOT/tools/browser/js.c" \
     "$ROOT/tools/browser/vendor/quickjs.c" "$ROOT/tools/browser/vendor/dtoa.c" \
@@ -20,9 +20,10 @@ $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
     "$ROOT/tools/ui-kit/nova-status.c" \
     "$ROOT/tools/ui-kit/nova-kb.c" "$ROOT/tools/ui-kit/nova-clipboard.c" -lm
 $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
-    -I"$ROOT/tools/camera" \
+    -I"$ROOT/tools/camera" -I"$ROOT/tools/faceid" \
     -o "$OUT/nova-camera" \
     "$ROOT/tools/camera/main.c" "$ROOT/tools/camera/cam.c" \
+    "$ROOT/tools/faceid/faceid.c" "$ROOT/tools/faceid/faceid_cli.c" \
     "$ROOT/tools/ui-kit/nova-ui.c "$ROOT/tools/ui-kit/nova-volume.c"" "$ROOT/tools/ui-kit/nova-gesture.c" "$ROOT/tools/ui-kit/nova-home-indicator.c" \
     "$ROOT/tools/ui-kit/nova-status.c" -lm
 # Files / Gallery / Music (same UI kit, standalone apps)
@@ -80,6 +81,8 @@ $CC -static -Os -s -std=gnu99 \
     "$ROOT/tools/shell-vq/screens_wifi.c" \
     "$ROOT/tools/shell-vq/screens_oobe.c" \
     "$ROOT/tools/shell-vq/screens_faceid.c" \
+    "$ROOT/tools/shell-vq/keypad_ui.c" \
+    "$ROOT/tools/shell-vq/screens_phone.c" \
     "$ROOT/tools/shell-vq/folders.c" \
     "$ROOT/tools/shell/shell_core.c" "$ROOT/tools/shell/shell_icons.c" \
     "$VQGDIR"/src/*.c \

@@ -1,0 +1,15 @@
+[package]
+name = "drv-cpufreq"
+description = "Kryo 460 CPU frequency scaling through the OSM clock controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }

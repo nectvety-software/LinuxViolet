@@ -52,6 +52,12 @@ void nv_present(void)
     }
     const char *shot = getenv("NOVA_SHOT");
     if(!shot) return;
+    const char *skip_s = getenv("NOVA_SHOT_SKIP");
+    if(skip_s && *skip_s) {
+        static int presents;
+        int skip = atoi(skip_s);
+        if(presents++ < skip) return;
+    }
 
     FILE *f = fopen(shot, "wb");
     if(!f) return;
@@ -136,6 +142,113 @@ int nv_read_str(const char *path, char *buf, int len)
     char *nl = strchr(buf, '\n');
     if(nl) *nl = 0;
     return (int)strlen(buf);
+}
+
+/* ---------- font customization (mirror of nova-ui.c) ---------- */
+#define HOST_FONT_FAMILY_FILE "/opt/state/font_family"
+#define HOST_FONT_WEIGHT_FILE "/opt/state/font_weight"
+#define HOST_FONT_ITALIC_FILE "/opt/state/font_italic"
+
+static const struct { const char *label, *file; } host_families[] = {
+    { "Roboto", "Roboto.ttf" },
+    { "Montserrat", "Montserrat-Medium.ttf" },
+    { "Ubuntu", "Ubuntu.ttf" },
+    { "DejaVu Mono", "DejaVuSansMono.ttf" },
+};
+#define HOST_NFAMILIES ((int)(sizeof(host_families) / sizeof(host_families[0])))
+
+int nv_font_family_count(void) { return HOST_NFAMILIES; }
+
+const char *nv_font_family_label(int i)
+{
+    if(i < 0 || i >= HOST_NFAMILIES) i = 0;
+    return host_families[i].label;
+}
+
+const char *nv_font_family_path(int i)
+{
+    static char buf[256];
+    if(i < 0 || i >= HOST_NFAMILIES) i = 0;
+    const char *env = getenv("NOVA_FONT_FAMILY");
+    if(env && *env) i = atoi(env) % HOST_NFAMILIES;
+    const char *dir = getenv("NOVA_FONT_DIR");
+    if(dir && *dir) {
+        snprintf(buf, sizeof(buf), "%s/%s", dir, host_families[i].file);
+        if(access(buf, R_OK) == 0) return buf;
+    }
+    if(i == 0) {
+        const char *p = getenv("NOVA_FONT_FILE");
+        if(p && *p) return p;
+    }
+    snprintf(buf, sizeof(buf), "/usr/share/fonts/%s", host_families[i].file);
+    return buf;
+}
+
+int nv_font_family_index(void)
+{
+    const char *env = getenv("NOVA_FONT_FAMILY");
+    if(env && *env) return atoi(env) % HOST_NFAMILIES;
+    return nv_read_int(HOST_FONT_FAMILY_FILE, 0) % HOST_NFAMILIES;
+}
+
+void nv_font_family_set(int i)
+{
+    FILE *f = fopen(HOST_FONT_FAMILY_FILE, "w");
+    if(f) { fprintf(f, "%d\n", i); fclose(f); }
+}
+
+int nv_font_weight(void)
+{
+    const char *env = getenv("NOVA_FONT_WEIGHT");
+    int w = env && *env ? atoi(env) : nv_read_int(HOST_FONT_WEIGHT_FILE, 0);
+    return w < 0 ? 0 : w > 2 ? 2 : w;
+}
+
+void nv_font_weight_set(int w)
+{
+    FILE *f = fopen(HOST_FONT_WEIGHT_FILE, "w");
+    if(f) { fprintf(f, "%d\n", w); fclose(f); }
+}
+
+int nv_font_italic(void)
+{
+    const char *env = getenv("NOVA_FONT_ITALIC");
+    int on = env && *env ? atoi(env) : nv_read_int(HOST_FONT_ITALIC_FILE, 0);
+    return on ? 1 : 0;
+}
+
+void nv_font_italic_set(int on)
+{
+    FILE *f = fopen(HOST_FONT_ITALIC_FILE, "w");
+    if(f) { fprintf(f, "%d\n", on ? 1 : 0); fclose(f); }
+}
+
+void nv_font_reset(void)
+{
+    unlink(HOST_FONT_FAMILY_FILE);
+    unlink(HOST_FONT_WEIGHT_FILE);
+    unlink(HOST_FONT_ITALIC_FILE);
+}
+
+/* True Tone: host preview reads env overrides first, then the state files. */
+int nv_true_tone_enabled(void)
+{
+    const char *e = getenv("NOVA_TRUE_TONE");
+    if(e && *e) return atoi(e) ? 1 : 0;
+    return nv_read_int("/opt/state/true_tone", 0) ? 1 : 0;
+}
+
+void nv_true_tone_set(int on)
+{
+    FILE *f = fopen("/opt/state/true_tone", "w");
+    if(f) { fprintf(f, "%d\n", on ? 1 : 0); fclose(f); }
+}
+
+int nv_ambient_lux(void)
+{
+    const char *e = getenv("NOVA_AMBIENT_LUX");
+    if(e && *e) return atoi(e);
+    return nv_read_int("/opt/state/ambient_lux", -1);
 }
 
 void nv_set_rotation(int deg) { rotation_deg = deg % 360; }

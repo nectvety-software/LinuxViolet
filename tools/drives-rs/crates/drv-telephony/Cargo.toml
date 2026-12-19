@@ -1,0 +1,16 @@
+[package]
+name = "drv-telephony"
+description = "Modem: MSS bring-up, QMI transport, voice calls, SMS PDU codec, mobile data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }
+drv-fw = { workspace = true }

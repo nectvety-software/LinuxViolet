@@ -85,7 +85,7 @@ Nguyên tắc API:
 | `rootfs-overlay/init` | `nova-init` + service manager | Giữ init shell làm fallback trong giai đoạn chuyển |
 | `tools/browser` | System app Browser | Giữ nguyên engine; thêm API mở URL/lưu file qua framework |
 | `tools/camera` | System app Camera (UVC) | Giữ; thêm quyền camera |
-| `tools/qeaf` | `libqeaf-runtime` + Application Loader | Giữ ABI v2–v9 (v6 prefix bất biến, v9 socket `net.internet`); bọc lifecycle/quyền qua service |
+| `tools/qeaf` | `libqeaf-runtime` + Application Loader | Giữ ABI v2–v10 (v6 prefix bất biến, v9 socket `net.internet`, v10 system overlay `ui.overlay`); bọc lifecycle/quyền qua service |
 | `wifi-up.sh`, `wifi-join` | `nova-networkd` | Chuyển logic ra daemon, không đổi chuỗi bring-up |
 | `btattach`, BlueZ/BlueALSA | `nova-bluetoothd` | Giữ BlueZ làm backend giai đoạn đầu |
 | `flash-image` (recovery) | Nova Recovery/OTA | Giữ công cụ đã có xác minh SHA-256 |

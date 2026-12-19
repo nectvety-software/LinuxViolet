@@ -55,11 +55,15 @@ trong lúc build).
 `rootfs-overlay/init` (PID 1) thực hiện:
 
 1. Mount `proc`, `sysfs`, `devtmpfs`, `devpts`, tmpfs cho `/tmp` và `/run`.
-   Sau đó chạy nền `/usr/bin/nova-boot` để vẽ màn hình khởi động (logo chữ lớn
-   font Ubuntu, log nhỏ, 3 khối trạng thái Di động/Wi-Fi/Driver–Firmware; xem
+   Sau đó chạy nền `/usr/bin/nova-boot` để vẽ **terminal khởi động nền đen**
+   (font monospace DejaVu Sans Mono, log có marker `[ OK ]`/`[WARN]`/`[FAIL]`,
+   footer trạng thái kết nối; double buffer + page flip chống nhấp nháy; xem
    [boot-screen.md](boot-screen.md)). `/init` ghi `/run/boot-log` +
-   `/run/boot-st.{mobile,wifi,fw}` trong lúc bring-up và tạo `/run/boot-ready`
-   ngay trước khi mở VQE shell để `nova-boot` thoát và nhả DRM.
+   `/run/boot-st.{mobile,wifi,fw}` trong lúc bring-up, chạy
+   `/usr/bin/nova-drives hal` để log 27 feature driver/firmware tương thích,
+   rồi tạo `/run/boot-ready` ngay trước khi mở VQE shell để `nova-boot` thoát
+   và nhả DRM. Shell vào OOBE nếu chưa hoàn tất, màn hình khóa bảo mật nếu có
+   PIN/Face ID, ngược lại vào thẳng màn hình chính.
 2. Hostname `violet-linux`, `/etc/resolv.conf` → `1.1.1.1`.
 3. USB gadget `g1` qua configfs: **RNDIS** (`rndis.usb0`) + **ACM**
    (`acm.usb0`), VID:PID `1d6b:0104`. Đây là chế độ **tether** mặc định; sau
@@ -107,11 +111,12 @@ trong lúc build).
 ### 4.1 VQEAF Store — ứng dụng mặc định của hệ thống
 
 - Gói arm64 `vqeaf-store.qeapp` (`org.vqeaf.store` 1.0.0, ABI v9, quyền
-  `ui.display`, `input.receive`, `net.internet`) nằm sẵn trong ảnh tại
-  `/usr/share/qeaf/preload/vqeaf-store.qeapp` (trong repo:
+  `ui.display`, `input.receive`, `net.internet`, `storage.read`) nằm sẵn
+  trong ảnh tại `/usr/share/qeaf/preload/vqeaf-store.qeapp` (trong repo:
   `rootfs-overlay/usr/share/qeaf/preload/`). Đây là bản release từ
   `D:/desktop-webapps/VQEAFEngine/examples/VQEAFStore/build/releases/vqeaf-store.qeapp`
-  (ký HMAC-SHA256 bằng khoá dev của OS; sha256
+  (ký HMAC-SHA256 bằng khoá dev của OS; bản 2026-12-19 sha256
+  `caa43904d584f0f8f3efbfcc56e30fd6728d8f0a42ee38f4d0f7b34c545b7638`, `1.037.570` B; bản trước đó
   `6f0fd790bc3668e89595b4689227c30ea5a048b745433412332d841bbe0656a3`). Khi
   cập nhật app: build lại bản arm64 rồi chép đè file này.
 - `rootfs-overlay/init` chạy `/usr/bin/qeaf-preload` sau khi mount `/opt` và
@@ -147,12 +152,29 @@ trong lúc build).
     đã sửa từ bản cài tay cũ (`installer=files`, thiếu `system=1`) thành
     `installer=preload`, `system=1` bằng `qeaf-preload` mới; `package_sha256`
     và `native/arm64/app.qen` (`a5dccebc…`) khớp gói trong ảnh.
-- Dịch vụ cửa hàng (`examples/VQEAFStore/tools/catalog_server.py`) là Python
-  3 và **không có** trong ảnh Alpine (không thêm python3 vào initramfs). App
-  vẫn mở và duyệt danh mục nhúng sẵn (offline); cài/gỡ thật và đồng bộ danh
-  mục trực tuyến cần dịch vụ chạy trên thiết bị ở `127.0.0.1:8099` (hoặc một
-  dịch vụ native tương lai). Khi vắng dịch vụ app hiển thị trạng thái
-  "Không kết nối được dịch vụ cửa hàng (mã …)".
+- Dịch vụ cửa hàng (`examples/VQEAFStore/tools/catalog_server.py`, Python 3)
+  **không có** trong ảnh Alpine (không thêm python3 vào initramfs). App vẫn
+  mở và duyệt danh mục nhúng sẵn (offline). Bản app 2026-12-19 đọc địa chỉ
+  dịch vụ từ `assets/store.conf` / `data/store.json` (mặc định
+  `127.0.0.1:8099`), gọi `GET /health` timeout 2,5 s và hiển thị banner/màn
+  hình **Dịch vụ cửa hàng** (chạm avatar) với địa chỉ, mã lỗi
+  `refused`/`timeout`/`bad-response`/`config`, gợi ý sửa và nút **Thử lại**.
+  Cài/gỡ thật cần dịch vụ chạy trên thiết bị ở `127.0.0.1:8099` (dịch vụ
+  native tương lai) hoặc trỏ tới PC cùng Wi-Fi: chạy
+  `python tools/catalog_server.py --host 0.0.0.0` trên PC, mở firewall TCP
+  8099, đặt IP LAN của PC trong
+  `/opt/apps/org.vqeaf.store/data/store.json`
+  (`{"host":"192.168.x.x","port":8099}`) hoặc `assets/store.conf`, rồi bấm
+  **Thử lại**. Chi tiết lệnh/health check/mã lỗi:
+  `examples/VQEAFStore/README.md` trong VQEAFEngine.
+- Bản 2026-12-19 của gói Store đã được chép vào
+  `rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.qeapp` (sha256
+  `caa43904d584f0f8f3efbfcc56e30fd6728d8f0a42ee38f4d0f7b34c545b7638`,
+  `1.037.570` B) nhưng **chưa build lại rootfs/boot và chưa flash** vào thiết
+  bị; cần chạy `build/make_rootfs.sh` + `build/build_boot.sh` rồi flash qua
+  recovery để máy nhận bản mới. Runtime `qeaf-run` cũng có thay đổi build-time
+  (nhường CPU định kỳ trong vòng `QEAF_TEST_TICKS`, env host
+  `VQEAF_STORE_ADDR`; không thêm hàm ABI).
 - Kiểm tra nhanh trên thiết bị (SSH):
   `cat /opt/state/preload.log`, `ls /opt/apps/org.vqeaf.store`,
   `cat /opt/apps/org.vqeaf.store/.qeaf-install`.

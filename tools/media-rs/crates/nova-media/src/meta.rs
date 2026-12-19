@@ -1,7 +1,7 @@
 //! ID3v2 metadata reader for local audio files (title/artist/album and
 //! embedded cover art bytes). Port of the metadata half of the C music
 //! player UI. Cover *decoding* is left to the caller (the UI feeds the
-//! bytes to stb_image through browser-ui).
+//! bytes to stb_image through nova-ui-rs).
 
 use std::fs::File;
 use std::io::Read;

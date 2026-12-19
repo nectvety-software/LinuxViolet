@@ -57,6 +57,7 @@ static const struct {
     { "security",  0xE32A },   /* security */
     { "face",      0xE87C },   /* face */
     { "wallpaper", 0xE1BC },   /* wallpaper */
+    { "delete",    0xE872 },   /* delete */
     { "keyboard",  0xE312 },   /* keyboard */
     { "home",      0xE88A },   /* home */
     { "chat",      0xE0B7 },   /* chat */
@@ -71,6 +72,8 @@ static const struct {
     { "vibration", 0xE62D },   /* vibration */
     { "info",      0xE88E },   /* info */
     { "clipboard", 0xE14F },   /* content_paste */
+    { "mic",       0xE029 },   /* microphone (keyboard voice input) */
+    { "stop",      0xE047 },   /* stop (recording) */
     { "play",      0xE037 },   /* play_arrow */
     { "pause",     0xE034 },   /* pause */
     { "prev",      0xE045 },   /* skip_previous */
@@ -103,7 +106,6 @@ uint32_t shell_icon_cp_for_app(const char *name)
         { "gallery", "gallery" }, { "photo", "gallery" },
         { "image", "image" }, { "picture", "image" },
         { "video", "video" }, { "movie", "video" }, { "film", "video" },
-        { "youtube", "video" },
         { "player", "music" }, { "music", "music" }, { "audio", "music" },
         { "sound", "music" }, { "headphone", "music" }, { "podcast", "music" },
         { "terminal", "terminal" }, { "console", "terminal" },

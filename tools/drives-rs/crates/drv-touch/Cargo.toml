@@ -1,0 +1,15 @@
+[package]
+name = "drv-touch"
+description = "Novatek NT36672A TDDI touchscreen on QUP i2c1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+drv-core = { workspace = true }
+drv-soc = { workspace = true }

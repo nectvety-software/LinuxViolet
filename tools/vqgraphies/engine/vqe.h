@@ -338,6 +338,10 @@ vqe_node_t * vqe_node_hit(vqe_node_t * root, int32_t x, int32_t y);
 
 /** Load a TrueType font at a pixel size. Cached by path and size. */
 vqe_font_t * vqe_font_open(const char * ttf_path, int32_t px);
+/** Same, with synthetic weight (0 regular, 1 medium, 2 bold) and italic
+ *  shear. Cached by path, size and style. */
+vqe_font_t * vqe_font_open_style(const char * ttf_path, int32_t px,
+                                uint8_t weight, uint8_t italic);
 void         vqe_font_close_all(void);
 
 int32_t vqe_font_height(vqe_font_t * font);
