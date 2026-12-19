@@ -16,6 +16,71 @@ fn tail(path: &str, count: usize) -> Vec<String> {
     lines[start..].iter().map(|s| s.to_string()).collect()
 }
 
+/// The init log moved out of /run (a tmpfs mounted after the logger opened
+/// its file would hide it); accept both locations.
+fn log_path() -> &'static str {
+    for p in ["/var/log/nova-init.log", "/run/nova-init.log"] {
+        if std::path::Path::new(p).exists() {
+            return p;
+        }
+    }
+    "/var/log/nova-init.log"
+}
+
+fn ps(out: &mut impl Write) {
+    let mut rows = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.filter_map(Result::ok) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(pid) = name.parse::<u32>() else { continue };
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let state = nova_process::state(pid).unwrap_or('?');
+            rows.push((pid, state, comm));
+        }
+    }
+    rows.sort();
+    for (pid, state, comm) in rows {
+        let _ = writeln!(out, "{pid:>6} {state} {comm}");
+    }
+}
+
+fn ls(path: &str, out: &mut impl Write) {
+    match std::fs::read_dir(path) {
+        Ok(rd) => {
+            let mut names: Vec<_> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            for n in names {
+                let _ = writeln!(out, "{n}");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "{path}: {e}");
+        }
+    }
+}
+
+fn cat(path: &str, max: usize, out: &mut impl Write) {
+    match std::fs::read(path) {
+        Ok(mut data) => {
+            if data.len() > max {
+                data.truncate(max);
+            }
+            for line in String::from_utf8_lossy(&data).lines() {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "{path}: {e}");
+        }
+    }
+}
+
 fn uptime_s() -> f64 {
     std::fs::read_to_string("/proc/uptime")
         .ok()
@@ -67,7 +132,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | log [n] | mounts | poweroff | reboot | exit"
+                    "help | status | ps | log [n] | mounts | ls [path] | cat <path> [max] | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -80,16 +145,27 @@ fn main() {
                         .unwrap_or_default()
                         .trim()
                 );
-                for line in tail("/run/nova-init.log", 6) {
+                for line in tail(log_path(), 6) {
                     let _ = writeln!(out, "  {line}");
                 }
             }
+            "ps" => ps(&mut out),
             "log" => {
                 let n = it.next().and_then(|s| s.parse().ok()).unwrap_or(12);
-                for line in tail("/run/nova-init.log", n) {
+                for line in tail(log_path(), n) {
                     let _ = writeln!(out, "{line}");
                 }
             }
+            "ls" => ls(it.next().unwrap_or("/"), &mut out),
+            "cat" => match it.next() {
+                Some(path) => {
+                    let max = it.next().and_then(|s| s.parse().ok()).unwrap_or(4096);
+                    cat(path, max, &mut out);
+                }
+                None => {
+                    let _ = writeln!(out, "usage: cat <path> [max]");
+                }
+            },
             "mounts" => {
                 for m in mountinfo().unwrap_or_default().iter().take(24) {
                     let _ = writeln!(out, "{} {} {}", m.mount_point, m.fs_type, m.source);

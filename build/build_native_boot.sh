@@ -9,7 +9,7 @@ OUT=${NATIVE_BOOT_OUT:-$ROOT/out/boot-nova-native.img}
 KERNEL=${NATIVE_KERNEL:-/root/build/violet-kernel/arch/arm64/boot/Image.gz}
 TEMPLATE=${NATIVE_BOOT_TEMPLATE:-/root/build/violet-ota/boot.img}
 DTB=${NATIVE_DTB:-/root/build/violet-ota/dtb.img}
-CMD=${NATIVE_CMDLINE:-"console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000 androidboot.hardware=qcom androidboot.console=ttyMSM0 service_locator.enable=1 lpm_levels.sleep_disabled=1 loop.max_part=7 androidboot.fstab_suffix=emmc console=ttyGS0"}
+CMD=${NATIVE_CMDLINE:-"console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000 androidboot.hardware=qcom androidboot.console=ttyMSM0 service_locator.enable=1 lpm_levels.sleep_disabled=1 loop.max_part=7 androidboot.fstab_suffix=emmc"}
 
 for f in "$INITRD" "$KERNEL" "$TEMPLATE" "$DTB"; do
     [ -f "$f" ] || { echo "missing input: $f" >&2; exit 1; }

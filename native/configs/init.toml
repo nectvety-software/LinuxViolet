@@ -2,7 +2,7 @@
 # The current Alpine /init is untouched; this file is only read by nova-init.
 
 [init]
-log = "/run/nova-init.log"
+log = "/var/log/nova-init.log"
 hostname = "violet-linux"
 mount = true
 shutdown_timeout_ms = 3000

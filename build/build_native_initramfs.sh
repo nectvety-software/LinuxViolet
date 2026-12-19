@@ -25,7 +25,7 @@ command -v xz >/dev/null || { echo "missing xz" >&2; exit 1; }
 rm -rf "$STAGE"
 mkdir -p "$STAGE"/proc "$STAGE"/sys "$STAGE"/dev "$STAGE"/tmp "$STAGE"/run \
          "$STAGE"/etc/nova/services "$STAGE"/etc/nova/nvpkg-keys \
-         "$STAGE"/usr/bin "$STAGE"/usr/share/nova "$STAGE"/opt "$STAGE"/var
+         "$STAGE"/usr/bin "$STAGE"/usr/share/nova "$STAGE"/opt "$STAGE"/var/log
 chmod 1777 "$STAGE/tmp"
 
 for b in "${BINS[@]}"; do
@@ -37,7 +37,7 @@ install -m 0755 "$BINDIR/nova-init" "$STAGE/init"
 cat > "$STAGE/etc/nova/init.toml" <<'EOF'
 # Nova Native initramfs (phase F). No Alpine components.
 [init]
-log = "/run/nova-init.log"
+log = "/var/log/nova-init.log"
 hostname = "violet-linux"
 mount = true
 shutdown_timeout_ms = 3000
