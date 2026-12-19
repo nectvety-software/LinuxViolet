@@ -1,0 +1,14 @@
+# Sample /etc/nova/init.toml for the Nova Native initramfs (phase C).
+# The current Alpine /init is untouched; this file is only read by nova-init.
+
+[init]
+log = "/run/nova-init.log"
+hostname = "violet-linux"
+mount = true
+shutdown_timeout_ms = 3000
+recovery = "/usr/bin/nova-shell"
+
+[service.nova-shell]
+exec = "/usr/bin/nova-shell"
+restart = "always"
+critical = false

@@ -7,6 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+libc = { workspace = true }
 nova-config = { workspace = true }
 nova-logging = { workspace = true }
 nova-mount = { workspace = true }

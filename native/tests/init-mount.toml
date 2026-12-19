@@ -1,0 +1,6 @@
+# Mount-path config: run inside a mount namespace so /tmp is a private
+# tmpfs. Used by the phase C namespace test; no services.
+[init]
+log = "/mnt/d/os-system/LinuxViolet/tmp/nova-init-mount.log"
+mount = true
+shutdown_timeout_ms = 200

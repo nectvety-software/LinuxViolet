@@ -23,6 +23,7 @@ license = "MIT"
 authors = ["NovaLinux"]
 
 [workspace.dependencies]
+libc = "0.2"
 nova-config = { path = "crates/nova-config" }
 nova-device = { path = "crates/nova-device" }
 nova-logging = { path = "crates/nova-logging" }

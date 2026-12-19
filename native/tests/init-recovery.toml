@@ -1,0 +1,12 @@
+# Recovery path: a critical service fails, /bin/true stands in for the
+# recovery UI, then nova-init shuts down with code 1.
+[init]
+log = "/tmp/nova-init-recovery.log"
+mount = false
+shutdown_timeout_ms = 300
+recovery = "/bin/true"
+
+[service.bad]
+exec = "/bin/false"
+restart = "never"
+critical = true
