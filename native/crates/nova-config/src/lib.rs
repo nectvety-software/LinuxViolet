@@ -14,6 +14,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     values: BTreeMap<String, String>,
+    arrays: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -48,9 +49,29 @@ fn unquote(value: &str) -> String {
     }
 }
 
+/// Parses `["a", "b"]` (also bare `[a, b]`). Empty `[]` is an empty array.
+fn parse_array(value: &str) -> Option<Vec<String>> {
+    let v = value.trim();
+    if !v.starts_with('[') || !v.ends_with(']') {
+        return None;
+    }
+    let inner = &v[1..v.len() - 1];
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        inner
+            .split(',')
+            .map(|s| unquote(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let mut values = BTreeMap::new();
+        let mut arrays = BTreeMap::new();
         let mut section = String::new();
         for (n, raw) in text.lines().enumerate() {
             let line = raw.trim();
@@ -85,9 +106,13 @@ impl Config {
             } else {
                 format!("{section}.{key}")
             };
-            values.insert(full, unquote(value));
+            if let Some(items) = parse_array(value) {
+                arrays.insert(full, items);
+            } else {
+                values.insert(full, unquote(value));
+            }
         }
-        Ok(Config { values })
+        Ok(Config { values, arrays })
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
@@ -120,8 +145,20 @@ impl Config {
         }
     }
 
+    pub fn get_array(&self, section: &str, key: &str) -> Option<&[String]> {
+        let full = if section.is_empty() {
+            key.to_string()
+        } else {
+            format!("{section}.{key}")
+        };
+        self.arrays.get(&full).map(Vec::as_slice)
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.values.keys().map(String::as_str)
+        self.values
+            .keys()
+            .chain(self.arrays.keys())
+            .map(String::as_str)
     }
 }
 
@@ -166,5 +203,16 @@ level = "info"
         let keys: Vec<_> = c.keys().collect();
         assert!(keys.contains(&"service.name"));
         assert!(keys.contains(&"logging.level"));
+    }
+
+    #[test]
+    fn parses_arrays() {
+        let c = Config::parse("[pkg]\ndepends = [\"a\", \"b\"]\nempty = []\n").unwrap();
+        assert_eq!(
+            c.get_array("pkg", "depends").unwrap(),
+            &["a".to_string(), "b".to_string()]
+        );
+        assert!(c.get_array("pkg", "empty").unwrap().is_empty());
+        assert_eq!(c.get("pkg", "depends"), None);
     }
 }

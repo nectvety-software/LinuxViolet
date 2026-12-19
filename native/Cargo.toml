@@ -29,6 +29,7 @@ nova-device = { path = "crates/nova-device" }
 nova-ipc = { path = "crates/nova-ipc" }
 nova-logging = { path = "crates/nova-logging" }
 nova-mount = { path = "crates/nova-mount" }
+nova-package = { path = "crates/nova-package" }
 nova-process = { path = "crates/nova-process" }
 
 [profile.release]

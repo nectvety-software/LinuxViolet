@@ -56,6 +56,9 @@ dependencies = [
 [[package]]
 name = "nova-package"
 version = "0.1.0"
+dependencies = [
+ "nova-config",
+]
 
 [[package]]
 name = "nova-process"
@@ -64,6 +67,9 @@ version = "0.1.0"
 [[package]]
 name = "nova-recovery"
 version = "0.1.0"
+dependencies = [
+ "nova-package",
+]
 
 [[package]]
 name = "nova-security"
