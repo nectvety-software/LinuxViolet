@@ -102,6 +102,35 @@ boot-nova-native.img         19.931.136 B  sha256 3d1f447117a298136f36f8b3e3d070
 embedded ramdisk sha256     f9082b9e0cdd00ca42bb790352a2b81730af4ac77ecd5f1db22b0ab87aaf89fa
 ```
 
+## 4.2 Boot rehearsal và boot thử thiết bị (giai đoạn G)
+
+Rehearsal trên host (không đụng thiết bị): chạy `/init` đã stage như **PID 1 của
+PID+mount namespace**, mount API fs (bỏ qua mục đã có), khởi động
+`nova-serviced`, rồi dừng sau 1,5 giây bằng SIGTERM:
+
+```sh
+bash native/tests/boot_rehearsal.sh
+# -> NOVA_BOOT_REHEARSAL_PASS
+```
+
+Boot thử trên máy thật **chỉ sau khi người dùng xác nhận rõ ràng**. Bản sao
+lưu rollback đã lấy từ thiết bị (chỉ đọc):
+
+```
+D:\backups\violet-pre-nova-native-20261219-141354\
+├── boot-p76.img        sha256 231eee0504a98c167248f3afdd9754641fa7d0e3526d6543d1d81480fcd4440c
+├── recovery-p77.img    sha256 92632b81f2b56d455dc37946eb133c4f34a8e669f0f7ef609ea0df0acda10744
+├── misc-p50.img        sha256 9c2c7c8e810d97d5fa4206b867cfc8c30118eb3f01c63ca76a2a593267a74aae
+├── SHA256SUMS.txt
+└── device-info.txt
+```
+
+Quy trình boot thử (nhánh thử nghiệm): flash `out/boot-nova-native.img` vào
+`boot` (p76), reboot, đọc serial console; rollback bằng recovery (p77 vẫn
+nguyên) hoặc fastboot với `boot-p76.img`. Initramfs thử nghiệm hiện **chưa
+có UI/shell/network**, nên màn hình sẽ trống - chỉ serial log chứng minh
+init chạy. Không flash nếu chưa có xác nhận của người dùng.
+
 ## 5. Chạy trên thiết bị (khi có giai đoạn C)
 
 - Chưa có bước nào trong giai đoạn B chạm vào máy thật.

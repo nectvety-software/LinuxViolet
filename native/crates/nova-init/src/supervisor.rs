@@ -169,6 +169,7 @@ pub struct Supervisor {
     recovery_child: Option<Child>,
     recovery_done: bool,
     shutdown_timeout: Duration,
+    stopping: bool,
 }
 
 impl Supervisor {
@@ -198,6 +199,7 @@ impl Supervisor {
             recovery_child: None,
             recovery_done: false,
             shutdown_timeout,
+            stopping: false,
         })
     }
 
@@ -303,6 +305,12 @@ impl Supervisor {
         if ran_long {
             self.services[i].restarts = 0;
         }
+        self.services[i].pid = 0;
+        if self.stopping {
+            // No restart policy applies while the supervisor is going down.
+            self.services[i].state = State::Stopped;
+            return;
+        }
         let policy = self.services[i].spec.restart;
         let restart = match policy {
             RestartPolicy::Never => false,
@@ -367,6 +375,7 @@ impl Supervisor {
     }
 
     fn stop_all(&mut self) {
+        self.stopping = true;
         self.logger.info(&format!("stopping {} service(s)", self.running()));
         for s in &self.services {
             if matches!(s.state, State::Running) && s.pid > 0 {
