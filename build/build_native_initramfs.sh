@@ -11,7 +11,7 @@ BINDIR=$ROOT/out/native/$PROFILE
 STAGE=${NATIVE_STAGE:-/tmp/nova-native-rootfs}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native.cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-pkg nova-recovery)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-pkg nova-recovery)
 
 for b in "${BINS[@]}"; do
     [ -x "$BINDIR/$b" ] || {
@@ -56,6 +56,11 @@ exec = "/usr/bin/nova-console"
 args = "/dev/ttyGS0"
 after = "serviced"
 restart = "on-failure"
+
+[service.ui]
+exec = "/usr/bin/nova-ui"
+after = "serviced"
+restart = "always"
 EOF
 
 # Device nodes the kernel/init need before devtmpfs exists.

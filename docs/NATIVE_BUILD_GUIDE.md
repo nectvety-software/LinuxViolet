@@ -80,14 +80,18 @@ bash build/build_native_initramfs.sh   # -> out/native/initramfs-nova-native.cpi
 bash build/build_native_boot.sh        # -> out/boot-nova-native.img (có verify offline)
 ```
 
-- Initramfs gồm 6 binary Rust static musl (`nova-init`, `nova-serviced`,
-  `nova-service-cli`, `nova-console`, `nova-pkg`, `nova-recovery`), `/init` →
-  `nova-init`, `/etc/nova/init.toml`, các thư mục chuẩn và device node
-  `console/null/zero`. **Không** có minirootfs, `apk`, BusyBox hay file Alpine.
+- Initramfs gồm 7 binary Rust static musl (`nova-init`, `nova-serviced`,
+  `nova-service-cli`, `nova-console`, `nova-ui`, `nova-pkg`, `nova-recovery`),
+  `/init` → `nova-init`, `/etc/nova/init.toml`, các thư mục chuẩn và device
+  node `console/null/zero`. **Không** có minirootfs, `apk`, BusyBox hay file
+  Alpine.
 - `nova-init` dựng USB gadget ACM qua configfs và chạy `nova-console` trên
   `/dev/ttyGS0` (COM port trên PC): lệnh `help/status/log/mounts/poweroff/
   reboot/exit`. Đồng thời vẽ dải màu trạng thái lên `/dev/fb0` (xanh = chạy,
   vàng = có mount lỗi) để boot thử có phản hồi trực quan.
+- `nova-ui` là launcher tối giản trên `/dev/fb0` (Services / Log / Reboot /
+  Power off) đọc cảm ứng trực tiếp qua evdev; preview trên host bằng
+  `nova-ui --preview out.ppm [--screen services|log]`.
 - musl duy nhất là libc đi kèm Rust target `aarch64-unknown-linux-musl`
   (self-contained); manifest initramfs ghi phiên bản rustc/cargo, git và
   sha256 của `libc.a` + từng binary.
@@ -101,9 +105,9 @@ bash build/build_native_boot.sh        # -> out/boot-nova-native.img (có verify
 Artifact của lần chạy ghi nhận:
 
 ```
-initramfs-nova-native.cpio.lzma  409.644 B  sha256 b12cfe905b8d51dc9fc2248b2cf429bdfdc3f60843518f810034f5692194074c
-boot-nova-native.img         19.980.288 B  sha256 fc02e2dd53c6192d1ceeb936e8511a9e85f9b7d23d8bf82867fda0e052978801
-embedded ramdisk sha256     b12cfe905b8d51dc9fc2248b2cf429bdfdc3f60843518f810034f5692194074c
+initramfs-nova-native.cpio.lzma  436.631 B  sha256 c69a4efa87bd384bbfceb452ba5e0559cdc27acfe0bc3cd0fc8efd7251940d8d
+boot-nova-native.img         20.004.864 B  sha256 7f8e44dff1e95efc6f41687257f770faa5bc5062010b20eb33199d19978eb0e7
+embedded ramdisk sha256     c69a4efa87bd384bbfceb452ba5e0559cdc27acfe0bc3cd0fc8efd7251940d8d
 ```
 
 (Hash đổi mỗi lần build; manifest cạnh artifact ghi bản mới nhất.)

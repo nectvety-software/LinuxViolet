@@ -22,3 +22,8 @@ exec = "/usr/bin/nova-console"
 args = "/dev/ttyGS0"
 after = "serviced"
 restart = "on-failure"
+
+[service.ui]
+exec = "/usr/bin/nova-ui"
+after = "serviced"
+restart = "always"
