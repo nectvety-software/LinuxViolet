@@ -63,6 +63,10 @@ after = "serviced"
 restart = "always"
 EOF
 
+# The kernel runs /init with no arguments: this marker is the initramfs'
+# explicit opt-in to PID 1 mode (a dev namespace still needs --allow-pid1).
+touch "$STAGE/etc/nova/allow-pid1"
+
 # Device nodes the kernel/init need before devtmpfs exists.
 mknod -m 600 "$STAGE/dev/console" c 5 1
 mknod -m 666 "$STAGE/dev/null" c 1 3

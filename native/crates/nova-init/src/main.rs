@@ -254,7 +254,10 @@ fn main() {
         std::process::exit(check(&o.config));
     }
     let pid1 = nova_process::is_pid1();
-    if pid1 && !o.allow_pid1 {
+    let pid1_ok = o.allow_pid1
+        || std::path::Path::new("/etc/nova/allow-pid1").exists()
+        || std::env::var("NOVA_INIT_ALLOW_PID1").ok().as_deref() == Some("1");
+    if pid1 && !pid1_ok {
         eprintln!("nova-init: refusing to take over PID 1 without --allow-pid1");
         eprintln!("(the current Alpine /init stays in place; see docs/NOVA_INIT.md)");
         std::process::exit(2);

@@ -17,7 +17,9 @@ nova-init --allow-pid1 [--mount]    # PID 1 thật (chỉ trong initramfs thử 
   không reboot. Dùng cho host test và namespace test.
 - Không phải PID 1 mà không có `--test` → từ chối (exit 2).
 - Là PID 1 mà không có `--allow-pid1` → từ chối (exit 2); `/init` hiện tại
-  không bị đụng tới.
+  không bị đụng tới. Initramfs native có marker `/etc/nova/allow-pid1` (và
+  hỗ trợ env `NOVA_INIT_ALLOW_PID1=1`) để kernel gọi `/init` không tham số
+  vẫn chạy được; môi trường phát triển vẫn cần cờ tường minh.
 - `--check` chỉ đọc `/proc`, `/sys`, `/dev`, file cấu hình và in thứ tự
   service dự kiến.
 
