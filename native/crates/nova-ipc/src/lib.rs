@@ -16,6 +16,10 @@ pub enum Message {
     ServiceState { name: String, state: String },
     /// Request to stop the whole userspace.
     Shutdown,
+    /// Control request from the CLI to nova-serviced.
+    Command(String),
+    /// Control answer from nova-serviced.
+    Reply(String),
 }
 
 impl Message {
@@ -24,6 +28,8 @@ impl Message {
             Message::Log(_) => 1,
             Message::ServiceState { .. } => 2,
             Message::Shutdown => 3,
+            Message::Command(_) => 4,
+            Message::Reply(_) => 5,
         }
     }
 
@@ -34,6 +40,7 @@ impl Message {
                 format!("{name}\n{state}").into_bytes()
             }
             Message::Shutdown => Vec::new(),
+            Message::Command(s) | Message::Reply(s) => s.as_bytes().to_vec(),
         }
     }
 
@@ -49,6 +56,10 @@ impl Message {
                 })
             }
             3 => Some(Message::Shutdown),
+            4 => Some(Message::Command(
+                String::from_utf8(payload.to_vec()).ok()?,
+            )),
+            5 => Some(Message::Reply(String::from_utf8(payload.to_vec()).ok()?)),
             _ => None,
         }
     }
@@ -95,6 +106,8 @@ mod tests {
             state: "running".into(),
         });
         roundtrip(Message::Shutdown);
+        roundtrip(Message::Command("start nova-shell".into()));
+        roundtrip(Message::Reply("ok".into()));
     }
 
     #[test]

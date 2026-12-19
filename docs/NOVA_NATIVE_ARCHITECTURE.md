@@ -105,7 +105,7 @@ rootfs/
 | A | Kiểm toán Alpine | XONG (`docs/ALPINE_INDEPENDENCE_AUDIT.md`) |
 | B | Workspace Rust + build thử | XONG |
 | C | `nova-init` thay PID 1 trong initramfs thử | XONG phần lõi (namespace test); chưa thay PID 1 trên máy |
-| D | Service/mount/device/network/storage | CHƯA |
+| D | Service/mount/device/network/storage | XONG nền tảng: service manager + syscall layer; DHCP/Wi-Fi Rust còn lại |
 | E | Package manager + recovery | CHƯA |
 | F | Initramfs không Alpine | CHƯA |
 | G | Test tích hợp, boot thật, rollback | CHƯA |

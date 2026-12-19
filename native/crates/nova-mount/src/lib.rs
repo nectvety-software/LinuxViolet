@@ -5,6 +5,7 @@
 //! calls arrive with `nova-init` in phase C so they share one audited
 //! syscall layer.
 
+use std::ffi::CString;
 use std::fs;
 use std::io;
 
@@ -58,6 +59,67 @@ pub fn is_mounted(path: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// `mount(2)` wrapper. The kernel copies the strings, so they may be
+/// temporary; `data` is filesystem-specific (e.g. `"umask=000"` for vfat).
+pub fn mount(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: u64,
+    data: Option<&str>,
+) -> io::Result<()> {
+    let src = CString::new(source).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let tgt = CString::new(target).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let fs = CString::new(fstype).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let dat = data
+        .map(CString::new)
+        .transpose()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let data_ptr = dat
+        .as_ref()
+        .map(|d| d.as_ptr() as *const libc::c_void)
+        .unwrap_or(std::ptr::null());
+    // SAFETY: NUL-terminated strings outlive the call; the kernel copies them.
+    let rc = unsafe {
+        libc::mount(
+            src.as_ptr(),
+            tgt.as_ptr(),
+            fs.as_ptr(),
+            flags as libc::c_ulong,
+            data_ptr,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `umount2(2)`. `lazy` detaches even when files are still open.
+pub fn umount(target: &str, lazy: bool) -> io::Result<()> {
+    let tgt = CString::new(target).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let flags = if lazy { libc::MNT_DETACH } else { 0 };
+    // SAFETY: valid C string, no other pointers.
+    let rc = unsafe { libc::umount2(tgt.as_ptr(), flags) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Mounts `fstype` at `target` unless it is already mounted. Returns true
+/// when it mounted something new.
+pub fn ensure_mounted(target: &str, fstype: &str) -> io::Result<bool> {
+    if is_mounted(target) {
+        return Ok(false);
+    }
+    fs::create_dir_all(target)?;
+    mount("none", target, fstype, 0, None)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +128,14 @@ mod tests {
     fn root_is_mounted() {
         assert!(is_mounted("/"));
         assert!(!mountinfo().unwrap().is_empty());
+        assert_eq!(ensure_mounted("/", "rootfs").unwrap(), false);
+    }
+
+    #[test]
+    fn mount_errors_are_reported_not_fatal() {
+        let e = mount("none", "/definitely/not/here", "tmpfs", 0, None).unwrap_err();
+        assert!(e.raw_os_error().is_some());
+        assert!(umount("/definitely/not/mounted", false).is_err());
     }
 
     #[test]

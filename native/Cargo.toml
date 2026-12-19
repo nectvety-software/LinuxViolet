@@ -26,6 +26,7 @@ authors = ["NovaLinux"]
 libc = "0.2"
 nova-config = { path = "crates/nova-config" }
 nova-device = { path = "crates/nova-device" }
+nova-ipc = { path = "crates/nova-ipc" }
 nova-logging = { path = "crates/nova-logging" }
 nova-mount = { path = "crates/nova-mount" }
 nova-process = { path = "crates/nova-process" }

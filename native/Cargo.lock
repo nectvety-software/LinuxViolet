@@ -15,6 +15,9 @@ version = "0.1.0"
 [[package]]
 name = "nova-device"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "nova-init"
@@ -38,11 +41,15 @@ version = "0.1.0"
 [[package]]
 name = "nova-mount"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "nova-network"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nova-device",
 ]
 
@@ -66,12 +73,16 @@ version = "0.1.0"
 name = "nova-service"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nova-config",
+ "nova-ipc",
+ "nova-logging",
 ]
 
 [[package]]
 name = "nova-storage"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nova-mount",
 ]
