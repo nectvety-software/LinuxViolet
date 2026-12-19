@@ -1,0 +1,127 @@
+//! `nova-console` - minimal serial console for the native initramfs.
+//!
+//! Opens a TTY (default /dev/ttyGS0, the USB ACM gadget) and offers a few
+//! rescue commands without needing a shell: inspect status/mounts/logs and
+//! power off or reboot. Runs as a normal service under `nova-init`.
+
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+
+use nova_mount::mountinfo;
+
+fn tail(path: &str, count: usize) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].iter().map(|s| s.to_string()).collect()
+}
+
+fn uptime_s() -> f64 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse().ok()))
+        .unwrap_or(0.0)
+}
+
+fn power(action: libc::c_int, out: &mut impl Write) {
+    // SAFETY: sync takes no arguments; reboot(2) is the documented shutdown
+    // path for PID 1 or a root process with CAP_SYS_BOOT.
+    unsafe {
+        libc::sync();
+        libc::reboot(action);
+    }
+    let _ = writeln!(
+        out,
+        "không thể {}: {}",
+        if action == libc::RB_POWER_OFF { "tắt máy" } else { "khởi động lại" },
+        std::io::Error::last_os_error()
+    );
+}
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap_or_else(|| "/dev/ttyGS0".into());
+    let tty = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("nova-console: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut out = match tty.try_clone() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("nova-console: {e}");
+            std::process::exit(1);
+        }
+    };
+    let _ = writeln!(out, "\nNovaLinux native console");
+    let _ = writeln!(out, "gõ 'help' để xem lệnh, 'exit' để thoát");
+    let _ = write!(out, "nova> ");
+    let _ = out.flush();
+    let reader = BufReader::new(tty);
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let mut it = line.split_whitespace();
+        match it.next().unwrap_or("") {
+            "" => {}
+            "help" => {
+                let _ = writeln!(
+                    out,
+                    "help | status | log [n] | mounts | poweroff | reboot | exit"
+                );
+            }
+            "status" => {
+                let _ = writeln!(
+                    out,
+                    "pid={} uptime={:.1}s kernel={}",
+                    std::process::id(),
+                    uptime_s(),
+                    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                        .unwrap_or_default()
+                        .trim()
+                );
+                for line in tail("/run/nova-init.log", 6) {
+                    let _ = writeln!(out, "  {line}");
+                }
+            }
+            "log" => {
+                let n = it.next().and_then(|s| s.parse().ok()).unwrap_or(12);
+                for line in tail("/run/nova-init.log", n) {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+            "mounts" => {
+                for m in mountinfo().unwrap_or_default().iter().take(24) {
+                    let _ = writeln!(out, "{} {} {}", m.mount_point, m.fs_type, m.source);
+                }
+            }
+            "poweroff" => {
+                power(libc::RB_POWER_OFF, &mut out);
+            }
+            "reboot" => {
+                power(libc::RB_AUTOBOOT, &mut out);
+            }
+            "exit" | "quit" => break,
+            other => {
+                let _ = writeln!(out, "không rõ lệnh: {other} (help)");
+            }
+        }
+        let _ = write!(out, "nova> ");
+        let _ = out.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_keeps_the_last_lines() {
+        let path = std::env::temp_dir().join(format!("nova-tail-{}.log", std::process::id()));
+        std::fs::write(&path, "a\nb\nc\nd\n").unwrap();
+        assert_eq!(tail(path.to_str().unwrap(), 2), vec!["c", "d"]);
+        assert_eq!(tail(path.to_str().unwrap(), 10), vec!["a", "b", "c", "d"]);
+        assert!(tail("/definitely/not/here", 3).is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+}

@@ -33,6 +33,8 @@ hostname = "violet-linux"     # tuỳ chọn
 mount = true                  # mặc định true khi là PID 1
 shutdown_timeout_ms = 3000    # chờ SIGTERM trước khi SIGKILL
 recovery = "/usr/bin/nova-shell"  # tuỳ chọn: chạy khi service critical chết
+splash = true                 # vẽ dải trạng thái lên /dev/fb0
+usb_console = true            # dựng USB ACM gadget cho nova-console
 
 [service.nova-shell]
 exec = "/usr/bin/nova-shell"

@@ -13,9 +13,11 @@
 //!                                      exit after --exit-after MS
 //!   nova-init --allow-pid1 ...         real PID 1 (mounts, power off on exit)
 
+mod fb;
 mod mount;
 mod signals;
 mod supervisor;
+mod usb;
 
 use std::time::Duration;
 
@@ -176,10 +178,11 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
     let want_mount = !o.no_mount
         && cfg.get_bool("init", "mount").unwrap_or(pid1)
         && (pid1 || o.force_mount);
+    let mut mount_failed = 0;
     if want_mount {
-        let failed = mount::api_filesystems(&logger);
-        if failed > 0 {
-            logger.warn(&format!("{failed} API filesystem mount(s) failed"));
+        mount_failed = mount::api_filesystems(&logger);
+        if mount_failed > 0 {
+            logger.warn(&format!("{mount_failed} API filesystem mount(s) failed"));
         }
     } else {
         logger.info("API filesystem mounts skipped");
@@ -188,6 +191,22 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
     if let Some(host) = cfg.get("init", "hostname") {
         if !host.is_empty() {
             set_hostname(host, &logger);
+        }
+    }
+
+    if cfg.get_bool("init", "splash").unwrap_or(false) {
+        fb::splash(
+            if mount_failed > 0 {
+                fb::Status::Degraded
+            } else {
+                fb::Status::Running
+            },
+            &logger,
+        );
+    }
+    if cfg.get_bool("init", "usb_console").unwrap_or(false) {
+        if let Err(e) = usb::acm_console(&logger) {
+            logger.warn(&format!("usb console: {e}"));
         }
     }
 

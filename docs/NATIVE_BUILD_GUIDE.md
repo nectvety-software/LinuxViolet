@@ -80,10 +80,14 @@ bash build/build_native_initramfs.sh   # -> out/native/initramfs-nova-native.cpi
 bash build/build_native_boot.sh        # -> out/boot-nova-native.img (có verify offline)
 ```
 
-- Initramfs gồm 5 binary Rust static musl (`nova-init`, `nova-serviced`,
-  `nova-service-cli`, `nova-pkg`, `nova-recovery`), `/init` →
+- Initramfs gồm 6 binary Rust static musl (`nova-init`, `nova-serviced`,
+  `nova-service-cli`, `nova-console`, `nova-pkg`, `nova-recovery`), `/init` →
   `nova-init`, `/etc/nova/init.toml`, các thư mục chuẩn và device node
   `console/null/zero`. **Không** có minirootfs, `apk`, BusyBox hay file Alpine.
+- `nova-init` dựng USB gadget ACM qua configfs và chạy `nova-console` trên
+  `/dev/ttyGS0` (COM port trên PC): lệnh `help/status/log/mounts/poweroff/
+  reboot/exit`. Đồng thời vẽ dải màu trạng thái lên `/dev/fb0` (xanh = chạy,
+  vàng = có mount lỗi) để boot thử có phản hồi trực quan.
 - musl duy nhất là libc đi kèm Rust target `aarch64-unknown-linux-musl`
   (self-contained); manifest initramfs ghi phiên bản rustc/cargo, git và
   sha256 của `libc.a` + từng binary.
@@ -97,10 +101,12 @@ bash build/build_native_boot.sh        # -> out/boot-nova-native.img (có verify
 Artifact của lần chạy ghi nhận:
 
 ```
-initramfs-nova-native.cpio.lzma  361.395 B  sha256 f9082b9e0cdd00ca42bb790352a2b81730af4ac77ecd5f1db22b0ab87aaf89fa
-boot-nova-native.img         19.931.136 B  sha256 3d1f447117a298136f36f8b3e3d070b68a11a4531c9dbb57aa8301b9a8b55ca4
-embedded ramdisk sha256     f9082b9e0cdd00ca42bb790352a2b81730af4ac77ecd5f1db22b0ab87aaf89fa
+initramfs-nova-native.cpio.lzma  409.644 B  sha256 b12cfe905b8d51dc9fc2248b2cf429bdfdc3f60843518f810034f5692194074c
+boot-nova-native.img         19.980.288 B  sha256 fc02e2dd53c6192d1ceeb936e8511a9e85f9b7d23d8bf82867fda0e052978801
+embedded ramdisk sha256     b12cfe905b8d51dc9fc2248b2cf429bdfdc3f60843518f810034f5692194074c
 ```
+
+(Hash đổi mỗi lần build; manifest cạnh artifact ghi bản mới nhất.)
 
 ## 4.2 Boot rehearsal và boot thử thiết bị (giai đoạn G)
 

@@ -11,7 +11,7 @@ BINDIR=$ROOT/out/native/$PROFILE
 STAGE=${NATIVE_STAGE:-/tmp/nova-native-rootfs}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native.cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
-BINS=(nova-init nova-serviced nova-service-cli nova-pkg nova-recovery)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-pkg nova-recovery)
 
 for b in "${BINS[@]}"; do
     [ -x "$BINDIR/$b" ] || {
@@ -42,12 +42,20 @@ hostname = "violet-linux"
 mount = true
 shutdown_timeout_ms = 3000
 recovery = ""
+splash = true
+usb_console = true
 
 [service.serviced]
 exec = "/usr/bin/nova-serviced"
 args = "--config /etc/nova/services --socket /run/nova/service.sock --log /run/nova-serviced.log"
 restart = "always"
 critical = false
+
+[service.console]
+exec = "/usr/bin/nova-console"
+args = "/dev/ttyGS0"
+after = "serviced"
+restart = "on-failure"
 EOF
 
 # Device nodes the kernel/init need before devtmpfs exists.
