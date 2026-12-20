@@ -381,9 +381,12 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
             .join(", ");
         b.info(&format!("services: {names}"));
         b.log_screen_animated(
+            cfg.get_i64("init", "boot_log_char_ms")
+                .unwrap_or(1)
+                .clamp(0, 100) as u64,
             cfg.get_i64("init", "boot_log_line_ms")
-                .unwrap_or(40)
-                .clamp(0, 500) as u64,
+                .unwrap_or(25)
+                .clamp(0, 1000) as u64,
         );
         bootlog::BootLog::hold(
             cfg.get_i64("init", "boot_log_ms")

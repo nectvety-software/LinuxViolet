@@ -141,22 +141,34 @@ impl BootLog {
         let _ = y;
     }
 
-    /// Draws the log screen line by line, presenting after each line so the
-    /// panel shows the boot log progressing like the old terminal.
-    pub fn log_screen_animated(&mut self, line_ms: u64) {
+    /// Types the log out character by character (terminal feel), presenting
+    /// only the cell just drawn. `char_ms` is the typing pace per character
+    /// and `line_ms` the pause between lines.
+    pub fn log_screen_animated(&mut self, char_ms: u64, line_ms: u64) {
         self.header();
         self.present();
         let mut y = 118;
         for (line, color) in self.lines.clone() {
-            let marker_len = 6.min(line.len());
-            let (tag, rest) = line.split_at(marker_len);
-            self.canvas.text(24, y, 2, color, tag);
-            if !rest.is_empty() {
-                let text_color = if color == DIM { DIM } else { INK };
-                self.canvas
-                    .text(24 + Canvas::text_width(2, tag), y, 2, text_color, rest);
+            let marker_len = 6.min(line.chars().count());
+            let mut x = 24;
+            for (i, ch) in line.chars().enumerate() {
+                let c = if i < marker_len {
+                    color
+                } else if color == DIM {
+                    DIM
+                } else {
+                    INK
+                };
+                self.canvas.glyph(x, y, 2, c, ch);
+                self.present_rect(x, y, 16, 24);
+                if char_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(char_ms));
+                }
+                x += 16;
+                if x > W as i32 - 40 {
+                    break;
+                }
             }
-            self.present_rect(24, y, W as i32 - 48, 24);
             if line_ms > 0 {
                 std::thread::sleep(Duration::from_millis(line_ms));
             }

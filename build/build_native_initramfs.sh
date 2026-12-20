@@ -98,6 +98,7 @@ usb_console = true
 usb_mode = "tether"
 boot_log = true
 boot_logo_ms = 0
+boot_log_char_ms = 1
 boot_log_line_ms = 25
 boot_log_ms = 1200
 hardware = true
@@ -170,6 +171,9 @@ if [ "$GUI" = "1" ]; then
     cp "$ROOT/tools/ui-kit/fonts/Roboto-wd75.ttf" "$STAGE/usr/share/fonts/Roboto.ttf"
     cp "$ROOT/tools/ui-kit/fonts/MaterialIcons-Regular.ttf" \
        "$STAGE/usr/share/fonts/MaterialIcons.ttf"
+    # QEAF widgets (context menus, dialogs, notifications) ask for Montserrat.
+    cp "$ROOT/tools/vqgraphies/engine/fonts/Montserrat-Medium.ttf" \
+       "$STAGE/usr/share/fonts/Montserrat-Medium.ttf"
     cp "$ROOT/rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.qeapp" \
        "$STAGE/usr/share/qeaf/preload/vqeaf-store.qeapp"
     printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$STAGE/etc/nova-ui.conf"
