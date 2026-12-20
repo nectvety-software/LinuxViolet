@@ -256,3 +256,18 @@ chỉ dùng với fake bus trong test hoặc kernel bare-metal tương lai.
 - Một số feature chỉ có model/protocol (IR, GNSS, telephony, fingerprint);
   trạng thái kernel thật được phản ánh trung thực qua `hal` (`DEFERRED`/
   `FAILED`/`DEGRADED`).
+
+## 7. Đồng bộ với nguồn `REDMI-NOTE-7-PRO/drives`
+
+Kiểm tra ngày 2026-12-20: cả 19 crate đều có mặt với đủ file; nội dung giống
+nhau trừ 3 file mà bản trong `tools/drives-rs` **mới hơn**:
+
+- `drv-fw/src/elf.rs`: thêm `program_header_metadata()` để đọc ảnh Qualcomm
+  MDT chia segment (payload nằm ở các file `.bNN` bên cạnh).
+- `drv-fw/src/mdt.rs`: dùng metadata API đó cho segment kind/vaddr/file.
+- `drv-storage/src/lib.rs`: giải mã CID eMMC theo JEDEC (EXT_CSD rev ≥ 5) và
+  thêm test với CID thật của violet.
+
+Không có mã nào trong nguồn REDMI cần port thêm. Các tính năng phần cứng
+chưa chạy là do thiếu driver kernel được bật hoặc thiếu dịch vụ userspace -
+xem `COMPATIBILITY_MATRIX.md` và `nova-drives hal`.
