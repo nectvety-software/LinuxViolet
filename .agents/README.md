@@ -13,6 +13,9 @@ NovaLinux/LinuxViolet.
   **quy tắc bắt buộc** cho mọi việc trên Nova Native Userspace: không thêm
   Alpine (minirootfs/apk/BusyBox/musl từ APK), daemon ngoài phải build từ
   source upstream với musl/zig của dự án, giữ ABI QEAF và khả năng boot cũ.
+- [`prompts/nova-drivers-firmware.md`](prompts/nova-drivers-firmware.md) —
+  prompt cập nhật driver/firmware cho OS mới: ánh xạ feature phần cứng sang
+  giao diện kernel, nguồn driver/firmware, quy trình test và tiêu chí nghiệm thu.
 - [`prompts/font-no-pixel-prompt.md`](prompts/font-no-pixel-prompt.md) —
   **quy tắc font mới (2026-12-20):** mặc định dùng font outline/TrueType cho
   giao diện ứng dụng; **không dùng font pixel/bitmap/8×8/8×16 khi thiết kế**
