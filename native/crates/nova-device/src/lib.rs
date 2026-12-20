@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+pub mod audio;
 pub mod fm;
 pub mod ir;
 pub mod led;
