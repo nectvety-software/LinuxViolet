@@ -70,6 +70,15 @@ if [ -x "$STAGE/usr/bin/nova-sh-utils" ]; then
     ln -sf nova-sh-utils "$STAGE/usr/bin/dirname"
     ln -sf nova-sh-utils "$STAGE/usr/bin/basename"
 fi
+
+# Speaker amplifier calibration firmware (TAS2563). The kernel driver asks for
+# it at probe; without it the amp stays silent (seen as a firmware timeout).
+mkdir -p "$STAGE/lib/firmware"
+for fw in tas2563_uCDSP.bin; do
+    if [ -f "$ROOT/rootfs-overlay/lib/firmware/$fw" ]; then
+        cp "$ROOT/rootfs-overlay/lib/firmware/$fw" "$STAGE/lib/firmware/$fw"
+    fi
+done
 # The kernel execs /init before anything else.
 install -m 0755 "$BINDIR/nova-init" "$STAGE/init"
 
