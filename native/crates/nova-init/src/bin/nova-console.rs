@@ -5,7 +5,7 @@
 //! power off or reboot. Runs as a normal service under `nova-init`.
 
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use nova_mount::mountinfo;
 
@@ -136,6 +136,39 @@ fn arm_recovery() -> std::io::Result<()> {
 
 /// Best effort fastboot entry: Linux reboot with the "bootloader" reason is
 /// what Android's `reboot bootloader` uses; Qualcomm ABL usually honours it.
+/// Writes an image to the boot or recovery partition and verifies the
+/// read-back. Other partitions (especially userdata/misc) are refused.
+fn flash_partition(file: &str, name: &str) -> Result<String, String> {
+    if !matches!(name, "boot" | "recovery") {
+        return Err(format!("chỉ cho phép boot/recovery, không phải {name}"));
+    }
+    let part = nova_device::find_partition("/dev/mmcblk0", name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("không thấy phân vùng {name}"))?;
+    let dev = part.device("/dev/mmcblk0");
+    let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    if data.is_empty() {
+        return Err("ảnh rỗng".into());
+    }
+    let capacity = part.sectors() * 512;
+    if data.len() as u64 > capacity {
+        return Err(format!("ảnh {} B lớn hơn phân vùng {} B", data.len(), capacity));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&dev)
+        .map_err(|e| format!("{dev}: {e}"))?;
+    f.write_all(&data).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    let mut back = vec![0u8; data.len()];
+    let mut rf = std::fs::File::open(&dev).map_err(|e| e.to_string())?;
+    rf.read_exact(&mut back).map_err(|e| e.to_string())?;
+    if back != data {
+        return Err("read-back không khớp".into());
+    }
+    Ok(format!("đã ghi + verify {} B vào {dev} ({name})", data.len()))
+}
+
 fn arm_bootloader(out: &mut impl Write) {
     // SAFETY: raw reboot(2) with the documented magic numbers and a static
     // NUL-terminated reason string.
@@ -213,7 +246,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | hw | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | recovery | fastboot | poweroff | reboot | exit"
+                    "help | status | ps | hw | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -266,6 +299,21 @@ fn main() {
                 }
                 Err(e) => {
                     let _ = writeln!(out, "không ghi được BCB: {e}");
+                }
+            },
+            "flash" => match (it.next(), it.next(), it.next()) {
+                (Some(file), Some(part), Some("--yes")) => {
+                    match flash_partition(&file, &part) {
+                        Ok(msg) => {
+                            let _ = writeln!(out, "{msg}");
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "flash lỗi: {e}");
+                        }
+                    }
+                }
+                _ => {
+                    let _ = writeln!(out, "usage: flash <image> <boot|recovery> --yes");
                 }
             },
             "fastboot" => arm_bootloader(&mut out),

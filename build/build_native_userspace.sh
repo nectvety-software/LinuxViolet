@@ -11,7 +11,7 @@ NATIVE=$ROOT/native
 OUT=${NATIVE_OUT:-$ROOT/out/native}
 TARGET=${NATIVE_TARGET:-aarch64-unknown-linux-musl}
 PROFILE=${NATIVE_PROFILE:-release}
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-app nova-pkg nova-recovery)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-app nova-pkg nova-recovery)
 
 need() {
     command -v "$1" >/dev/null 2>&1 || {

@@ -17,6 +17,7 @@ STAGE=${NATIVE_STAGE:-/tmp/nova-native-rootfs}
 GUI=${NATIVE_GUI:-0}
 SSH=${NATIVE_SSH:-0}
 HW=${NATIVE_HW:-0}
+WIFI=${NATIVE_WIFI:-0}
 SSH_DIR=$ROOT/out/native/ssh
 DRV_DIR=$ROOT/out/native/drivers
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
@@ -188,7 +189,7 @@ if [ "$SSH" = "1" ]; then
 
 [service.ssh]
 exec = "/usr/sbin/dropbear"
-args = "-R -p 22 -E -F"
+args = "-R -p 22 -F"
 after = "netd"
 restart = "on-failure"
 EOF
@@ -203,6 +204,10 @@ exec = "/usr/bin/nova-drives"
 args = "hal"
 restart = "never"
 EOF
+fi
+
+if [ "$WIFI" = "1" ]; then
+    NATIVE_STAGE="$STAGE" bash "$ROOT/build/stage_native_wifi.sh"
 fi
 
 # Offline structure checks before packing.
