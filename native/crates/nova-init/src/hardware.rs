@@ -101,10 +101,33 @@ fn bluetooth_firmware(disk: &str) -> Result<usize, String> {
     Ok(links)
 }
 
+/// Legacy device names modem/rmtfs services expect (the old shell init
+/// created them from the fixed violet partition layout).
+fn legacy_device_links() {
+    let _ = std::fs::create_dir_all("/dev/disk/by-partlabel");
+    for (name, dev) in [
+        ("modemst1", "/dev/mmcblk0p64"),
+        ("modemst2", "/dev/mmcblk0p65"),
+        ("fsc", "/dev/mmcblk0p14"),
+        ("fsg", "/dev/mmcblk0p62"),
+    ] {
+        let dst = format!("/dev/disk/by-partlabel/{name}");
+        if Path::new(dev).exists() && std::fs::symlink_metadata(&dst).is_err() {
+            let _ = std::os::unix::fs::symlink(dev, &dst);
+        }
+    }
+    if Path::new("/dev/uio0").exists()
+        && std::fs::symlink_metadata("/dev/qcom_rmtfs_uio1").is_err()
+    {
+        let _ = std::os::unix::fs::symlink("/dev/uio0", "/dev/qcom_rmtfs_uio1");
+    }
+}
+
 /// Runs the hardware bring-up; every step is best-effort and reported.
 pub fn bringup(logger: &Logger, disk: &str) -> Vec<Line> {
     let mut out = Vec::new();
     let _ = std::fs::create_dir_all("/lib/firmware");
+    legacy_device_links();
 
     match mount_firmware_partition(disk, "modem", "/modem") {
         Ok(n) => out.push(line(Status::Ok, format!("modem firmware: {n} file(s) linked"))),
