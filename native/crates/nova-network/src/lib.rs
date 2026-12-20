@@ -13,6 +13,7 @@ use std::ffi::CString;
 use std::io;
 
 pub mod dhcp;
+pub mod wpa;
 
 pub use nova_device::{net_devices, operstate};
 

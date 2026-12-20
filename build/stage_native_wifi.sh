@@ -28,7 +28,9 @@ for b in "${QRTR_BINS[@]}"; do
     install -m 0755 "$ROOT/out/$b" "$STAGE/usr/bin/$b"
 done
 
-mkdir -p "$STAGE/etc" "$STAGE/var/run/wpa_supplicant"
+mkdir -p "$STAGE/etc" "$STAGE/var/run/wpa_supplicant" "$STAGE/sbin"
+# The shell's Wi-Fi page invokes /sbin/wpa_cli; keep the upstream binary.
+ln -sf ../usr/bin/wpa_cli "$STAGE/sbin/wpa_cli"
 if [ -f "$ROOT/rootfs-overlay/etc/wpa_supplicant.conf" ]; then
     cp "$ROOT/rootfs-overlay/etc/wpa_supplicant.conf" "$STAGE/etc/wpa_supplicant.conf"
 else

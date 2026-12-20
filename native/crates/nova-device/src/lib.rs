@@ -10,6 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub mod audio;
+pub mod bt;
 pub mod fm;
 pub mod ir;
 pub mod led;
