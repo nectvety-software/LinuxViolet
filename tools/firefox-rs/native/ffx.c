@@ -7,6 +7,7 @@
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
+#include <X11/extensions/Xfixes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,12 +45,15 @@ static int scr_w = 1080, scr_h = 2340;
 static uint32_t *pixbuf;
 static Atom atom_invoker;
 static Window ffwin;
+static Cursor blank_cursor;
 static long long now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
+
+void ffx_hide_cursor(void);
 
 int ffx_open(void)
 {
@@ -63,7 +67,28 @@ int ffx_open(void)
     gc = XCreateGC(d, root, 0, NULL);
     atom_invoker = XInternAtom(d, "_MB_IM_INVOKER_COMMAND", False);
     XSelectInput(d, root, SubstructureNotifyMask | StructureNotifyMask);
+    ffx_hide_cursor();
     return 1;
+}
+
+/* Ẩn con trỏ chuột ảo: chế độ điện thoại chỉ dùng cử chỉ chạm/vuốt, không
+ * hiện mũi tên chuột trên màn hình. XFixesHideCursor ẩn con trỏ toàn cục
+ * (kể cả khi trang tự đổi hình con trỏ); kèm con trỏ trong suốt 1x1 gán cho
+ * root làm dự phòng nếu thiếu XFixes. */
+void ffx_hide_cursor(void)
+{
+    if (!d)
+        return;
+    if (!blank_cursor) {
+        Pixmap pm = XCreatePixmap(d, root, 1, 1, 1);
+        XColor c;
+        memset(&c, 0, sizeof(c));
+        blank_cursor = XCreatePixmapCursor(d, pm, pm, &c, &c, 0, 0);
+        XFreePixmap(d, pm);
+        XDefineCursor(d, root, blank_cursor);
+    }
+    XFixesHideCursor(d, root);
+    XFlush(d);
 }
 
 int ffx_width(void) { return scr_w; }
@@ -90,6 +115,8 @@ int ffx_create(int which, int x, int y, int w, int h, const char *name,
     wx[which] = x; wy[which] = y; ww[which] = w; wh[which] = h;
     wmapped[which] = 0;
     XStoreName(d, win[which], name);
+    if (blank_cursor)
+        XDefineCursor(d, win[which], blank_cursor);
     XSync(d, False);
     return 1;
 }
@@ -290,6 +317,7 @@ int ffx_firefox_fit(int x, int y, int w, int h)
         if (!XGetWindowAttributes(d, ffwin, &a))
             return 0;
     }
+    ffx_hide_cursor();
     if (a.x != x || a.y != y || a.width != w || a.height != h) {
         XMoveResizeWindow(d, ffwin, x, y, w, h);
         XSync(d, False);

@@ -645,9 +645,39 @@ impl Marionette {
     fn reload(&mut self) -> bool {
         self.eval("gBrowser.selectedBrowser.reload(); return \"ok\";").is_some()
     }
+    fn eval_async(&mut self, script: &str) -> (Option<String>, String) {
+        let params = format!(
+            "{{\"script\":{},\"args\":[],\"scriptTimeout\":5000}}",
+            json_str(script)
+        );
+        let msg = format!("[0,{},\"WebDriver:ExecuteAsyncScript\",{}]", self.mid, params);
+        self.mid += 1;
+        let frame = format!("{}:{}", msg.len(), msg);
+        if self.s.write_all(frame.as_bytes()).is_err() {
+            return (None, "write_err".into());
+        }
+        let resp = match read_msg(&mut self.s) {
+            Some(r) => r,
+            None => return (None, "read_err".into()),
+        };
+        if resp.contains("\"error\":") {
+            return (None, resp);
+        }
+        let v = extract_value_string(&resp);
+        (v, resp)
+    }
 }
 
 const JS_STATE: &str = "var b=gBrowser.selectedBrowser; var tabs=Array.from(gBrowser.tabs).map(t=>((t.label||'')+String.fromCharCode(28)+(t.linkedBrowser&&t.linkedBrowser.currentURI?t.linkedBrowser.currentURI.spec:''))); var head=[gBrowser.tabs.length,gBrowser.tabContainer.selectedIndex,b.currentURI?b.currentURI.spec:'',b.contentTitle||'',gBrowser.canGoBack?1:0,gBrowser.canGoForward?1:0].join(String.fromCharCode(31)); return head+String.fromCharCode(30)+tabs.join(String.fromCharCode(29));";
+
+// Danh sách Dấu trang / Lịch sử: truy vấn Places (SQLite của Firefox) qua
+// Marionette ExecuteAsyncScript, trả "<title>\u001c<url>\u001d..." về Rust vẽ.
+const JS_LIST_BOOKMARKS: &str = "var cb=arguments[arguments.length-1]; var out=[]; try { var M=ChromeUtils.importESModule(\"resource://gre/modules/PlacesUtils.sys.mjs\"); var PU=M.PlacesUtils||M.default||M; PU.promiseDBConnection().then(function(db){ return db.execute(\"SELECT COALESCE(NULLIF(b.title,''), p.url) AS t, p.url AS u FROM moz_bookmarks b JOIN moz_places p ON b.fk=p.id WHERE b.type=1 AND p.url IS NOT NULL ORDER BY b.dateAdded DESC LIMIT 24\"); }).then(function(rows){ for (var i=0;i<rows.length;i++){ out.push(rows[i].getResultByName('t')+String.fromCharCode(28)+rows[i].getResultByName('u')); } cb(out.join(String.fromCharCode(29))); }, function(e){ cb('ERR:'+(e&&e.message?e.message:e)); }); } catch(e) { cb('EXC:'+(e&&e.message?e.message:e)); }";
+const JS_LIST_HISTORY: &str = "var cb=arguments[arguments.length-1]; var out=[]; try { var M=ChromeUtils.importESModule(\"resource://gre/modules/PlacesUtils.sys.mjs\"); var PU=M.PlacesUtils||M.default||M; PU.promiseDBConnection().then(function(db){ return db.execute(\"SELECT COALESCE(NULLIF(p.title,''), p.url) AS t, p.url AS u FROM moz_places p WHERE p.hidden=0 AND p.last_visit_date>0 ORDER BY p.last_visit_date DESC LIMIT 24\"); }).then(function(rows){ for (var i=0;i<rows.length;i++){ out.push(rows[i].getResultByName('t')+String.fromCharCode(28)+rows[i].getResultByName('u')); } cb(out.join(String.fromCharCode(29))); }, function(e){ cb('ERR:'+(e&&e.message?e.message:e)); }); } catch(e) { cb('EXC:'+(e&&e.message?e.message:e)); }";
+
+const LIST_Y0: i32 = TOP_Y + TOP_H + 24;
+const LIST_ROW_H: i32 = 136;
+const LIST_MAX_ROWS: usize = 14;
 
 struct State {
     tabs: Vec<Tab>,
@@ -694,13 +724,14 @@ fn parse_state(s: &str) -> Option<State> {
 
 // ---------------- app ----------------
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Screen {
     Home,
     Browser,
     Menu,
     Settings,
     Tabs,
+    List,
 }
 
 struct App {
@@ -742,6 +773,10 @@ struct App {
     menu_page: bool,
     pending_until: u64,
     voice_t: u64,
+    list_kind: u8,
+    list_title: String,
+    list_items: Vec<Tab>,
+    list_from: Screen,
 }
 
 fn now_ms() -> u64 {
@@ -796,6 +831,10 @@ impl App {
             menu_page: false,
             pending_until: 0,
             voice_t: 0,
+            list_kind: 0,
+            list_title: String::new(),
+            list_items: Vec::new(),
+            list_from: Screen::Home,
         }
     }
 
@@ -813,6 +852,7 @@ impl App {
     }
 
     fn toast(&mut self, msg: &str) {
+        self.log(&format!("toast [{}]", msg));
         self.kmsg = msg.to_string();
         self.kmsg_until = now_ms() + 2200;
         self.dirty = true;
@@ -1327,6 +1367,7 @@ impl App {
     }
 
     fn start_address_edit(&mut self, from: Screen) {
+        self.log(&format!("edit from={:?}", from));
         self.edit_from = from;
         self.edit_mode = true;
         self.page_input = false;
@@ -1350,6 +1391,7 @@ impl App {
             return;
         }
         let url = normalize_input(&s);
+        self.log(&format!("commit [{}] -> [{}]", s, url));
         self.open_url(&url);
     }
 
@@ -1369,6 +1411,7 @@ impl App {
                 self.menu_page = true;
             }
         }
+        self.log(&format!("open menu from={:?} page_preview={}", self.menu_from, self.menu_page));
         self.scr = Screen::Menu;
         self.edit_mode = false;
         self.hide_kbd();
@@ -1377,6 +1420,7 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        self.log(&format!("open settings from={:?}", self.menu_from));
         self.settings_from = self.menu_from;
         self.scr = Screen::Settings;
         self.sync_windows();
@@ -1403,6 +1447,7 @@ impl App {
         } else {
             self.preview_ok = false;
         }
+        self.log(&format!("open tabs from={:?} n={} preview={}", from, self.tabs.len(), self.preview_ok));
         self.scr = Screen::Tabs;
         self.edit_mode = false;
         self.hide_kbd();
@@ -1410,7 +1455,46 @@ impl App {
         self.dirty = true;
     }
 
+    fn open_list(&mut self, kind: u8) {
+        self.list_from = self.menu_from;
+        self.list_kind = kind;
+        self.list_title = if kind == 0 { "Dấu trang".into() } else { "Lịch sử".into() };
+        self.list_items.clear();
+        self.scr = Screen::List;
+        self.edit_mode = false;
+        self.page_input = false;
+        self.hide_kbd();
+        self.ensure_mar();
+        let script = if kind == 0 { JS_LIST_BOOKMARKS } else { JS_LIST_HISTORY };
+        let (res, dbg) = if let Some(ref mut m) = self.mar {
+            m.eval_async(script)
+        } else {
+            (None, String::new())
+        };
+        self.log(&format!(
+            "open list kind={} from={:?} raw_len={} resp=[{}]",
+            kind,
+            self.list_from,
+            res.as_ref().map(|s| s.len()).unwrap_or(0),
+            trunc(&dbg.replace('\n', " "), 1, 300)
+        ));
+        if let Some(s) = res {
+            for row in s.split('\u{1d}') {
+                let mut it = row.splitn(2, '\u{1c}');
+                let t = it.next().unwrap_or("").to_string();
+                let u = it.next().unwrap_or("").to_string();
+                if !u.is_empty() && !u.starts_with("place:") && !u.starts_with("javascript:") {
+                    self.list_items.push(Tab { title: t, url: u });
+                }
+            }
+        }
+        self.log(&format!("list items={}", self.list_items.len()));
+        self.sync_windows();
+        self.dirty = true;
+    }
+
     fn new_tab(&mut self) {
+        self.log(&format!("new tab from={:?} n={}", self.scr, self.tabs.len()));
         self.ensure_mar();
         if let Some(ref mut m) = self.mar {
             m.new_tab();
@@ -1433,6 +1517,7 @@ impl App {
     fn close_current_tab(&mut self) {
         self.ensure_mar();
         let multi = self.tabs.len() > 1;
+        self.log(&format!("close tab sel={} n={} multi={}", self.sel, self.tabs.len(), multi));
         if multi {
             if let Some(ref mut m) = self.mar {
                 m.close_tab(self.sel);
@@ -1449,6 +1534,7 @@ impl App {
     }
 
     fn go_home(&mut self) {
+        self.log("go home");
         self.scr = Screen::Home;
         self.edit_mode = false;
         self.page_input = false;
@@ -1478,6 +1564,7 @@ impl App {
             Screen::Menu => self.tap_menu(ax, ay),
             Screen::Settings => self.tap_settings(ax, ay),
             Screen::Tabs => self.tap_tabs(ax, ay),
+            Screen::List => self.tap_list(ax, ay),
         }
         self.dirty = true;
     }
@@ -1551,9 +1638,12 @@ impl App {
                     unsafe { ffx_clip_add_text(c.as_ptr()) };
                     self.toast("Đã sao chép địa chỉ");
                 } else if ax >= 940 {
-                    if let Some(ref mut m) = self.mar {
-                        m.reload();
-                    }
+                    let ok = if let Some(ref mut m) = self.mar {
+                        m.reload()
+                    } else {
+                        false
+                    };
+                    self.log(&format!("reload ok={}", ok));
                     self.toast("Đang tải lại…");
                 } else if !self.edit_mode {
                     self.start_address_edit(Screen::Browser);
@@ -1563,11 +1653,13 @@ impl App {
                     if let Some(ref mut m) = self.mar {
                         m.go_back();
                     }
+                    self.log("back");
                     self.last_poll = 0;
                 } else if ax < 432 {
                     if let Some(ref mut m) = self.mar {
                         m.go_forward();
                     }
+                    self.log("forward");
                     self.last_poll = 0;
                 } else if ax < 648 {
                     self.new_tab();
@@ -1583,26 +1675,27 @@ impl App {
     fn tap_menu(&mut self, ax: i32, ay: i32) {
         if ay < 1236 {
             let dest = self.menu_from;
+            self.log(&format!("menu close -> {:?}", dest));
             self.scr = dest;
             self.sync_windows();
             return;
         }
         if ax >= 950 && ax <= 1040 && ay >= 1290 && ay <= 1370 {
             let dest = self.menu_from;
+            self.log(&format!("menu close -> {:?}", dest));
             self.scr = dest;
             self.sync_windows();
             return;
         }
         if ay >= 1506 && ay <= 1682 && ax >= 48 && ax <= 1032 {
             let col = ((ax - 48) / 246).clamp(0, 3);
-            let urls = [
-                "about:bookmarks",
-                "about:history",
-                "about:downloads",
-                "about:logins",
-            ];
             self.log(&format!("menu shortcut col={}", col));
-            self.open_url(urls[col as usize]);
+            match col {
+                0 => self.open_list(0), // Dấu trang
+                1 => self.open_list(1), // Lịch sử
+                2 => self.open_url("about:downloads"),
+                _ => self.open_url("about:logins"),
+            }
             return;
         }
         if ay >= 1718 && ay <= 1888 && ax >= 48 && ax <= 1032 {
@@ -1625,6 +1718,7 @@ impl App {
             } else {
                 Screen::Home
             };
+            self.log(&format!("settings done -> {:?}", dest));
             self.scr = dest;
             self.sync_windows();
             return;
@@ -1696,6 +1790,29 @@ impl App {
         }
     }
 
+    fn tap_list(&mut self, ax: i32, ay: i32) {
+        if ay < TOP_Y + TOP_H {
+            if ax < 140 {
+                let dest = self.list_from;
+                self.log(&format!("list close -> {:?}", dest));
+                self.scr = dest;
+                self.sync_windows();
+            }
+            return;
+        }
+        if ay >= LIST_Y0 {
+            let idx = (ay - LIST_Y0) / LIST_ROW_H;
+            if idx >= 0
+                && (idx as usize) < self.list_items.len()
+                && (idx as usize) < LIST_MAX_ROWS
+            {
+                let u = self.list_items[idx as usize].url.clone();
+                self.log(&format!("list open idx={} url=[{}]", idx, u));
+                self.open_url(&u);
+            }
+        }
+    }
+
     // ---- drawing ----
 
     fn draw_all(&mut self) {
@@ -1735,6 +1852,10 @@ impl App {
             }
             Screen::Tabs => {
                 self.draw_tabs();
+                unsafe { ffx_put(2) };
+            }
+            Screen::List => {
+                self.draw_list();
                 unsafe { ffx_put(2) };
             }
             Screen::Browser => {
@@ -1959,6 +2080,35 @@ impl App {
         icon(540, by, 52, TEXT, I_ADD);
         rrect(980 - 54, by - 54, 108, 108, 54, 0xb69df8);
         icon(980, by, 48, 0x1c1b1f, I_CHECK);
+    }
+
+    fn draw_list(&self) {
+        fill(0, TOP_Y, SW, SH - STATUS_H - SAFE_BOTTOM, BG);
+        fill(0, TOP_Y, SW, TOP_H, BG_BAR);
+        icon(72, TOP_Y + 78, 50, TEXT, I_BACK);
+        text_bold(148, TOP_Y + 54, 3, TEXT, &self.list_title);
+        fill(0, TOP_Y + TOP_H, SW, 2, DIVIDER);
+        if self.list_items.is_empty() {
+            let msg = if self.list_kind == 0 {
+                "Chưa có dấu trang"
+            } else {
+                "Chưa có lịch sử duyệt web"
+            };
+            text_c(SW / 2, LIST_Y0 + 220, 2, MUTED, msg);
+            return;
+        }
+        let cp = if self.list_kind == 0 { I_STAR } else { I_HISTORY };
+        for (i, it) in self.list_items.iter().take(LIST_MAX_ROWS).enumerate() {
+            let ry = LIST_Y0 + i as i32 * LIST_ROW_H;
+            rrect(36, ry + 16, 104, 104, 30, CARD);
+            icon(88, ry + 68, 44, ACCENT, cp);
+            let t = trunc(&it.title, 2, 800);
+            text(164, ry + 30, 2, TEXT, &t);
+            let d = domain_of(&it.url);
+            let sub = trunc(&d, 1, 800);
+            text(164, ry + 78, 1, MUTED, &sub);
+            fill(164, ry + LIST_ROW_H - 1, 880, 2, DIVIDER);
+        }
     }
 
     fn draw_mini_home(&self, x: i32, y: i32, w: i32, h: i32) {

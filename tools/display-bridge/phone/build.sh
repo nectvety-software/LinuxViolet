@@ -14,5 +14,5 @@ $CC $CFLAGS -o "$OUT/nova-phone" \
 $CC $CFLAGS -o "$OUT/nova-touch" \
     "$OS/nova_touch.c" "$OS/nova-gesture.c" "$OS/nova-home-indicator.c" \
     "$OS/nova-scroll.c" \
-    -lX11 /usr/lib/libXtst.so.6 -lm
+    -lX11 /usr/lib/libXtst.so.6 -lXfixes -lm
 echo BUILD_OK

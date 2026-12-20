@@ -46,6 +46,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/extensions/Xfixes.h>
 
 #include "nova-gesture.h"
 #include "nova-scroll.h"
@@ -257,6 +258,20 @@ static void run_fling(int *emitted, int *notch_count)
     }
 }
 
+/* Ẩn con trỏ chuột ảo: điện thoại chỉ dùng cử chỉ, XTest chỉ là đường điều
+ * khiển nội bộ nên không cần mũi tên chuột hiện trên màn hình. */
+static void hide_cursor(Display *dpy, Window r)
+{
+    XFixesHideCursor(dpy, r);
+    Pixmap pm = XCreatePixmap(dpy, r, 1, 1, 1);
+    XColor c;
+    memset(&c, 0, sizeof(c));
+    Cursor cur = XCreatePixmapCursor(dpy, pm, pm, &c, &c, 0, 0);
+    XFreePixmap(dpy, pm);
+    XDefineCursor(dpy, r, cur);
+    XFlush(dpy);
+}
+
 int main(int argc, char **argv)
 {
     const char *dev = argc > 1 ? argv[1] : "/dev/input/event1";
@@ -293,6 +308,7 @@ int main(int argc, char **argv)
     root = RootWindow(d, scr);
     sw = DisplayWidth(d, scr);
     sh = DisplayHeight(d, scr);
+    hide_cursor(d, root);
 
     ng_set_screen(sw, sh);
     nv_scroll_config_default(&sc_cfg);

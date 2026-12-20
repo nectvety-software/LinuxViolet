@@ -5,3 +5,8 @@
 :root {
     scrollbar-width: none !important;
 }
+
+/* Điện thoại chỉ dùng cử chỉ: không bao giờ hiện con trỏ chuột trên trang. */
+* {
+    cursor: none !important;
+}

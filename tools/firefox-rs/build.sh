@@ -27,4 +27,4 @@ put "$HERE/target/aarch64-unknown-linux-musl/release/libfirefox_ui.a" "$BASE/rus
 put "$HERE/native/main.c" "$BASE/rust/main.c"
 put "$HERE/native/ffx.c" "$BASE/rust/ffx.c"
 
-remote "chroot $ROOT /bin/sh -c 'set -e; OS=$BASE/os; R=$BASE/rust; C=/usr/bin/clang; \$C -O2 -Wall -I\$OS -I\$OS/vendor -c \$R/ffx.c -o \$R/ffx.o; \$C -O2 -Wall -c \$R/main.c -o \$R/main.o; \$C -O2 -I\$OS -I\$OS/vendor -o $BASE/firefox-ui \$R/main.o \$R/ffx.o \$OS/nova_ui_x11.c \$OS/nova-kb.c \$OS/nova-clipboard.c \$OS/nova-status.c \$OS/nova-home-indicator.c \$R/libfirefox_ui.a -lX11 /usr/lib/libXtst.so.6 -lm' && ls -l $BASE/firefox-ui"
+remote "chroot $ROOT /bin/sh -c 'set -e; OS=$BASE/os; R=$BASE/rust; C=/usr/bin/clang; \$C -O2 -Wall -I\$OS -I\$OS/vendor -c \$R/ffx.c -o \$R/ffx.o; \$C -O2 -Wall -c \$R/main.c -o \$R/main.o; \$C -O2 -I\$OS -I\$OS/vendor -o $BASE/firefox-ui \$R/main.o \$R/ffx.o \$OS/nova_ui_x11.c \$OS/nova-kb.c \$OS/nova-clipboard.c \$OS/nova-status.c \$OS/nova-home-indicator.c \$R/libfirefox_ui.a -lX11 /usr/lib/libXtst.so.6 -lXfixes -lm' && ls -l $BASE/firefox-ui"
