@@ -34,6 +34,18 @@ Alpine cũ (không dùng cho native).
 | Vân tay | FPC/Goodix (partial) | - | HAL/userspace | MISSING |
 | Đài FM | drv radio | - | daemon FM | MISSING |
 
+## Ứng dụng hệ thống / QEAF
+
+- Shell VQGraphies và QEAF runtime chạy trên nền native.
+- `/bin/sh` = **dash 0.5.12** build từ upstream với musl/zig (không BusyBox), nên
+  `run.sh` của app QEAF chạy được.
+- Các app hệ thống **static** (Files, Gallery, Music, Camera, Browser C,
+  Wallpaper, Calendar, Weather, IoT, AI, MCP, Media, Music player, nova-hw,
+  camctl, mediactl) được đóng vào initramfs; app **động** (nova-video-bin,
+  nova-livewall-bin) bị bỏ qua vì cần thư viện Alpine - sẽ thay bằng build musl
+  của dự án.
+- Trạng thái: **PARTIAL** - đa số app mở được, còn app động và Wi-Fi.
+
 ## Đã có trong lần bring-up này
 
 - `hardware.rs` (nova-init): mount modem/bluetooth firmware (vfat ro, GPT Rust),

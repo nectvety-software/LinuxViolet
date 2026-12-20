@@ -67,6 +67,17 @@ done
 # The kernel execs /init before anything else.
 install -m 0755 "$BINDIR/nova-init" "$STAGE/init"
 
+# POSIX shell (dash, upstream) so QEAF run.sh launchers and background
+# commands work without BusyBox.
+DASH=$ROOT/out/native/shell/dash
+mkdir -p "$STAGE/bin"
+if [ -x "$DASH" ]; then
+    install -m 0755 "$DASH" "$STAGE/bin/dash"
+    ln -sf dash "$STAGE/bin/sh"
+else
+    echo "warning: dash missing (build/build_dash.sh); run.sh apps will not start" >&2
+fi
+
 cat > "$STAGE/etc/nova/init.toml" <<'EOF'
 # Nova Native initramfs. No Alpine components.
 [init]
@@ -132,6 +143,20 @@ mknod -m 666 "$STAGE/dev/zero" c 1 5
 if [ "$GUI" = "1" ]; then
     for b in "${GUI_BINS[@]}"; do
         install -m 0755 "$LEGACY_RF/usr/bin/$b" "$STAGE/usr/bin/$b"
+    done
+    # Static system apps from the same source tree, so their tiles open on the
+    # native system too. Dynamic ones are skipped (they would need Alpine libs).
+    SYSTEM_APPS=(nova-files nova-gallery nova-music nova-camera nova-browser-c
+                 nova-wallpaper nova-calendar nova-weather nova-iot nova-ai
+                 nova-mcp nova-media nova-music-player nova-hw camctl mediactl)
+    for b in "${SYSTEM_APPS[@]}"; do
+        f="$LEGACY_RF/usr/bin/$b"
+        [ -x "$f" ] || continue
+        if readelf -l "$f" 2>/dev/null | grep -q 'interpreter'; then
+            echo "skip dynamic app: $b" >&2
+            continue
+        fi
+        install -m 0755 "$f" "$STAGE/usr/bin/$b"
     done
     mkdir -p "$STAGE/usr/share/fonts" "$STAGE/usr/share/qeaf/preload" \
              "$STAGE/opt/state" "$STAGE/opt/apps"
