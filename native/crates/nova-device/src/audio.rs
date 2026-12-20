@@ -189,6 +189,147 @@ impl Pcm {
     }
 }
 
+/* ---------- mixer (SNDRV_CTL) ---------- */
+
+const SNDRV_CTL_IOCTL_ELEM_LIST: u32 = 0xc050_5510;
+const SNDRV_CTL_IOCTL_ELEM_INFO: u32 = 0xc110_5511;
+const SNDRV_CTL_IOCTL_ELEM_READ: u32 = 0xc4c8_5512;
+const SNDRV_CTL_IOCTL_ELEM_WRITE: u32 = 0xc4c8_5513;
+
+const CTL_LIST_SIZE: usize = 80;
+const CTL_LIST_USED: usize = 8;
+const CTL_LIST_COUNT: usize = 12;
+const CTL_LIST_PIDS: usize = 16;
+const CTL_ID_SIZE: usize = 64;
+const CTL_ID_NUMID: usize = 0;
+const CTL_ID_IFACE: usize = 4;
+const CTL_ID_NAME: usize = 16;
+const CTL_ID_NAME_LEN: usize = 44;
+const CTL_INFO_SIZE: usize = 272;
+const CTL_INFO_TYPE: usize = 64;
+const CTL_INFO_COUNT: usize = 72;
+const CTL_INFO_MIN: usize = 80;
+const CTL_INFO_MAX: usize = 88;
+const CTL_VALUE_SIZE: usize = 1224;
+const CTL_VALUE_INT0: usize = 72;
+const CTL_IFACE_MIXER: u32 = 2;
+pub const CTL_TYPE_BOOLEAN: u32 = 1;
+pub const CTL_TYPE_INTEGER: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixerControl {
+    pub numid: u32,
+    pub name: String,
+    pub type_: u32,
+    pub count: u32,
+    pub min: i32,
+    pub max: i32,
+}
+
+fn rd_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn rd_i32(buf: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn cstr(buf: &[u8]) -> String {
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Parses one snd_ctl_elem_info into a MixerControl.
+fn parse_info(id: &[u8], info: &[u8]) -> MixerControl {
+    MixerControl {
+        numid: rd_u32(id, CTL_ID_NUMID),
+        name: cstr(&id[CTL_ID_NAME..CTL_ID_NAME + CTL_ID_NAME_LEN]),
+        type_: rd_u32(info, CTL_INFO_TYPE),
+        count: rd_u32(info, CTL_INFO_COUNT),
+        min: rd_i32(info, CTL_INFO_MIN),
+        max: rd_i32(info, CTL_INFO_MAX),
+    }
+}
+
+pub struct Mixer {
+    file: File,
+}
+
+impl Mixer {
+    pub fn open(path: &str) -> io::Result<Self> {
+        let file = File::options().read(true).write(true).open(path)?;
+        Ok(Mixer { file })
+    }
+
+    pub fn open_default() -> io::Result<Self> {
+        Self::open("/dev/snd/controlC0")
+    }
+
+    pub fn controls(&self) -> io::Result<Vec<MixerControl>> {
+        let fd = self.file.as_raw_fd();
+        let mut list = [0u8; CTL_LIST_SIZE];
+        ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &mut list)?;
+        let count = rd_u32(&list, CTL_LIST_COUNT);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if count > 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many controls"));
+        }
+        let mut ids = vec![0u8; count as usize * CTL_ID_SIZE];
+        list[CTL_LIST_PIDS..CTL_LIST_PIDS + 8]
+            .copy_from_slice(&(ids.as_mut_ptr() as u64).to_le_bytes());
+        list[4..8].copy_from_slice(&count.to_le_bytes());
+        ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &mut list)?;
+        let used = rd_u32(&list, CTL_LIST_USED).min(count);
+        let mut out = Vec::new();
+        for i in 0..used as usize {
+            let id = &ids[i * CTL_ID_SIZE..(i + 1) * CTL_ID_SIZE];
+            let mut info = [0u8; CTL_INFO_SIZE];
+            info[..CTL_ID_SIZE].copy_from_slice(id);
+            if ioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info).is_err() {
+                continue;
+            }
+            out.push(parse_info(id, &info));
+        }
+        Ok(out)
+    }
+
+    pub fn find(&self, name: &str) -> io::Result<MixerControl> {
+        self.controls()?
+            .into_iter()
+            .find(|c| c.name == name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no mixer control {name}")))
+    }
+
+    fn read_value(&self, numid: u32) -> io::Result<[u8; CTL_VALUE_SIZE]> {
+        let mut value = [0u8; CTL_VALUE_SIZE];
+        value[CTL_ID_NUMID..CTL_ID_NUMID + 4].copy_from_slice(&numid.to_le_bytes());
+        value[CTL_ID_IFACE..CTL_ID_IFACE + 4].copy_from_slice(&CTL_IFACE_MIXER.to_le_bytes());
+        ioctl(self.file.as_raw_fd(), SNDRV_CTL_IOCTL_ELEM_READ, &mut value)?;
+        Ok(value)
+    }
+
+    pub fn get(&self, name: &str) -> io::Result<Vec<i32>> {
+        let ctl = self.find(name)?;
+        let value = self.read_value(ctl.numid)?;
+        Ok((0..ctl.count as usize)
+            .map(|i| rd_i32(&value, CTL_VALUE_INT0 + i * 4))
+            .collect())
+    }
+
+    pub fn set(&self, name: &str, values: &[i32]) -> io::Result<()> {
+        let ctl = self.find(name)?;
+        let mut value = self.read_value(ctl.numid)?;
+        for (i, v) in values.iter().enumerate().take(ctl.count as usize) {
+            let off = CTL_VALUE_INT0 + i * 4;
+            value[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        ioctl(self.file.as_raw_fd(), SNDRV_CTL_IOCTL_ELEM_WRITE, &mut value)?;
+        Ok(())
+    }
+}
+
 /* ---------- WAV ---------- */
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +462,43 @@ mod tests {
         assert_eq!(SNDRV_PCM_IOCTL_HW_REFINE, 0xc260_4110);
         assert_eq!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, 0x4018_4150);
         assert_eq!(SNDRV_PCM_IOCTL_READI_FRAMES, 0x8018_4151);
+        assert_eq!(SNDRV_CTL_IOCTL_ELEM_LIST, 0xc050_5510);
+        assert_eq!(SNDRV_CTL_IOCTL_ELEM_INFO, 0xc110_5511);
+        assert_eq!(SNDRV_CTL_IOCTL_ELEM_READ, 0xc4c8_5512);
+        assert_eq!(SNDRV_CTL_IOCTL_ELEM_WRITE, 0xc4c8_5513);
         assert_eq!(std::mem::size_of::<Xferi>(), 24);
+    }
+
+    #[test]
+    fn parses_mixer_info() {
+        let mut id = [0u8; CTL_ID_SIZE];
+        id[CTL_ID_NUMID..CTL_ID_NUMID + 4].copy_from_slice(&7u32.to_le_bytes());
+        id[CTL_ID_IFACE..CTL_ID_IFACE + 4].copy_from_slice(&CTL_IFACE_MIXER.to_le_bytes());
+        for (i, b) in b"Master".iter().enumerate() {
+            id[CTL_ID_NAME + i] = *b;
+        }
+        let mut info = [0u8; CTL_INFO_SIZE];
+        info[CTL_INFO_TYPE..CTL_INFO_TYPE + 4]
+            .copy_from_slice(&CTL_TYPE_INTEGER.to_le_bytes());
+        info[CTL_INFO_COUNT..CTL_INFO_COUNT + 4].copy_from_slice(&2u32.to_le_bytes());
+        info[CTL_INFO_MIN..CTL_INFO_MIN + 4].copy_from_slice(&0i32.to_le_bytes());
+        info[CTL_INFO_MAX..CTL_INFO_MAX + 4].copy_from_slice(&100i32.to_le_bytes());
+        assert_eq!(
+            parse_info(&id, &info),
+            MixerControl {
+                numid: 7,
+                name: "Master".into(),
+                type_: CTL_TYPE_INTEGER,
+                count: 2,
+                min: 0,
+                max: 100
+            }
+        );
+    }
+
+    #[test]
+    fn mixer_missing_device_is_a_clean_error() {
+        assert!(Mixer::open("/dev/definitely-not-ctl").is_err());
     }
 
     #[test]

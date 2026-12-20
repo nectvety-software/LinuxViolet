@@ -246,7 +246,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | hw | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
+                    "help | status | ps | hw | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | tail <path> [lines] | usbmode [charge|tether|debug] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -279,6 +279,17 @@ fn main() {
                 }
                 None => {
                     let _ = writeln!(out, "usage: cat <path> [max]");
+                }
+            },
+            "tail" => match it.next() {
+                Some(path) => {
+                    let n = it.next().and_then(|s| s.parse().ok()).unwrap_or(40);
+                    for l in tail(path, n) {
+                        let _ = writeln!(out, "{l}");
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "usage: tail <path> [lines]");
                 }
             },
             "mounts" => {
