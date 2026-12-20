@@ -198,13 +198,15 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         None
     };
     if let Some(b) = blog.as_mut() {
-        b.logo();
-        b.present();
-        bootlog::BootLog::hold(
-            cfg.get_i64("init", "boot_logo_ms")
-                .unwrap_or(800)
-                .clamp(0, 5000) as u64,
-        );
+        let logo_ms = cfg
+            .get_i64("init", "boot_logo_ms")
+            .unwrap_or(0)
+            .clamp(0, 5000) as u64;
+        if logo_ms > 0 {
+            b.logo();
+            b.present();
+            bootlog::BootLog::hold(logo_ms);
+        }
         if mount_failed > 0 {
             b.warn(&format!("{mount_failed} API filesystem mount(s) failed"));
         } else {
