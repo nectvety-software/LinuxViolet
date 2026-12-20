@@ -98,8 +98,8 @@ usb_console = true
 usb_mode = "tether"
 boot_log = true
 boot_logo_ms = 800
-boot_log_line_ms = 40
-boot_log_ms = 600
+boot_log_line_ms = 25
+boot_log_ms = 1200
 hardware = true
 
 [service.serviced]

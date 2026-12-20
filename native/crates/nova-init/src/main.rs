@@ -289,6 +289,55 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
                 b.info(&line);
             }
         }
+        // Driver/firmware census from the Rust HAL, like the old boot
+        // terminal's driver check lines.
+        if std::path::Path::new("/usr/bin/nova-drives").exists() {
+            match std::process::Command::new("/usr/bin/nova-drives")
+                .arg("hal")
+                .output()
+            {
+                Ok(o) if o.status.success() => {
+                    for l in String::from_utf8_lossy(&o.stdout).lines().take(30) {
+                        let f: Vec<&str> = l.split('\t').collect();
+                        if f.len() < 4 {
+                            continue;
+                        }
+                        match f[2] {
+                            "READY" => b.ok(&format!("{} {}", f[0], f[3])),
+                            "FAILED" => b.warn(&format!("{} FAILED {}", f[0], f[3])),
+                            s => b.info(&format!("{} {} {}", f[0], s, f[3])),
+                        }
+                    }
+                }
+                _ => b.info("hal: nova-drives không chạy được"),
+            }
+        }
+        // Firmware presence, like the old boot terminal's firmware check.
+        for (file, label) in [
+            ("adsp.mdt", "ADSP"),
+            ("modem.mdt", "modem"),
+            ("cdsp.mdt", "CDSP"),
+            ("wlanmdsp.mbn", "WLAN"),
+            ("bdwlan.bin", "WLAN BDF"),
+            ("tas2563_uCDSP.bin", "TAS2563"),
+            ("a612_zap.mdt", "ZAP"),
+            ("ipa_fws.mdt", "IPA"),
+            ("CAMERA_ICP.elf", "Camera ICP"),
+        ] {
+            if std::path::Path::new(&format!("/lib/firmware/{file}")).exists() {
+                b.ok(&format!("firmware {label}"));
+            } else {
+                b.warn(&format!("firmware {label} missing"));
+            }
+        }
+        let qca = std::fs::read_dir("/lib/firmware/qca")
+            .map(|d| d.filter_map(Result::ok).count())
+            .unwrap_or(0);
+        if qca > 0 {
+            b.ok(&format!("firmware Bluetooth QCA ({qca} file)"));
+        } else {
+            b.warn("firmware Bluetooth QCA missing");
+        }
     }
 
     signals::install().map_err(|e| format!("signal setup: {e}"))?;
@@ -313,7 +362,7 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         );
         bootlog::BootLog::hold(
             cfg.get_i64("init", "boot_log_ms")
-                .unwrap_or(600)
+                .unwrap_or(1200)
                 .clamp(0, 10000) as u64,
         );
         // The shell service takes over the panel next.

@@ -425,6 +425,35 @@ impl Fb {
         }
     }
 
+    /// Blits only a canvas rectangle (scaled). Used by the animated boot log
+    /// so each new line costs one small write instead of a full-screen one.
+    pub fn present_rect(&mut self, canvas: &Canvas, rx: i32, ry: i32, rw: i32, rh: i32) {
+        let (ox, oy, vw, vh) = self.view(canvas.w, canvas.h);
+        let cx0 = rx.max(0).min(canvas.w as i32) as i64;
+        let cx1 = (rx + rw).max(0).min(canvas.w as i32) as i64;
+        let cy0 = ry.max(0).min(canvas.h as i32) as i64;
+        let cy1 = (ry + rh).max(0).min(canvas.h as i32) as i64;
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        let dx0 = (cx0 * vw as i64 / canvas.w as i64) as i32 + ox;
+        let dx1 = (cx1 * vw as i64 / canvas.w as i64) as i32 + ox;
+        let dy0 = (cy0 * vh as i64 / canvas.h as i64) as i32 + oy;
+        let dy1 = (cy1 * vh as i64 / canvas.h as i64) as i32 + oy;
+        for dy in dy0..dy1 {
+            let sy = ((dy - oy) as i64 * canvas.h as i64 / vh as i64) as usize;
+            if sy >= canvas.h {
+                continue;
+            }
+            for dx in dx0..dx1 {
+                let sx = ((dx - ox) as i64 * canvas.w as i64 / vw as i64) as usize;
+                if sx < canvas.w {
+                    self.put(dx, dy, canvas.px[sy * canvas.w + sx]);
+                }
+            }
+        }
+    }
+
     fn put(&mut self, x: i32, y: i32, color: u16) {
         if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
             return;

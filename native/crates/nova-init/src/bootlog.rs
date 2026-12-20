@@ -55,6 +55,12 @@ impl BootLog {
         }
     }
 
+    pub fn present_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if let Some(fb) = self.fb.as_mut() {
+            fb.present_rect(&self.canvas, x, y, w, h);
+        }
+    }
+
     pub fn logo(&mut self) {
         let c = &mut self.canvas;
         c.clear(BG);
@@ -101,13 +107,11 @@ impl BootLog {
         let mut y = 118;
         for (line, color) in self.lines.clone() {
             self.canvas.text(24, y, 2, color, &line);
-            self.canvas.text(24, y + 28, 2, OK, "_");
-            self.present();
+            self.present_rect(24, y, W as i32 - 48, 24);
             if line_ms > 0 {
                 std::thread::sleep(Duration::from_millis(line_ms));
             }
-            self.canvas.fill_rect(24, y + 28, 16, 16, BG);
-            y += 28;
+            y += 24;
             if y > H as i32 - 120 {
                 break;
             }
@@ -115,7 +119,7 @@ impl BootLog {
         self.canvas.text(24, y, 2, OK, "_");
         self.canvas.fill_rect(24, H as i32 - 76, W as i32 - 48, 2, PANEL);
         self.canvas.text(24, H as i32 - 56, 2, DIM, "Starting services...");
-        self.present();
+        self.present_rect(24, y, W as i32 - 48, H as i32 - y - 40);
     }
 
     /// Releases DRM master and drops the display so the shell can own it.
