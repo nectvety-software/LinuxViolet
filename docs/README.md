@@ -39,6 +39,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [NOVA_PACKAGE_MANAGER.md](NOVA_PACKAGE_MANAGER.md) | `.nvpkg` + `nova-pkg`: format ustar, chữ ký HMAC-SHA256, keyring, package DB, install/remove/upgrade/rollback/verify, và công cụ `nova-recovery` an toàn (giai đoạn E) |
 | [USB_DEBUGGING.md](USB_DEBUGGING.md) | Chế độ USB (`charge/tether/debug`), gadget configfs, DHCP Rust trên RNDIS, SSH Dropbear tự build từ upstream với musl/zig, console quản trị và bảo mật |
 | [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md) | Đối chiếu 25 tính năng phần cứng Redmi Note 7 Pro (màn hình, cảm ứng, GPU, sạc/pin/USB, bộ nhớ, cảm biến, xoay, đèn pin, phím, BT, Wi-Fi, rung, âm thanh, camera, ngủ sâu, GPS, IR, tai nghe, gọi/SMS, CPU, vân tay, FM) trên Nova Native |
+| [FLASH_WORKFLOW.md](FLASH_WORKFLOW.md) | Quy trình build rootfs/boot image (legacy + native), vào recovery, nạp ảnh có sha256/read-back, tự động hoá qua MCP (`exec`, `flash_image`), tự cập nhật từ native và rollback |
 | [SECURITY_DESIGN.md](SECURITY_DESIGN.md) | Hiện trạng bảo mật và thiết kế đích (quyền, sandbox, chữ ký, OTA) |
 | [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | Lộ trình 7 milestone, điều kiện nghiệm thu và thứ tự công việc |
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |
