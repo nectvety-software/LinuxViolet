@@ -385,6 +385,15 @@ impl Fb {
         })
     }
 
+    pub fn drop_master(&self) {
+        if let Backend::Drm { file, .. } = &self.backend {
+            // SAFETY: DRM_IOCTL_DROP_MASTER takes no argument.
+            unsafe {
+                libc::ioctl(file.as_raw_fd(), 0x641f);
+            }
+        }
+    }
+
     pub fn size(&self) -> (usize, usize) {
         (self.w, self.h)
     }

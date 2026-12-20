@@ -13,6 +13,7 @@
 //!                                      exit after --exit-after MS
 //!   nova-init --allow-pid1 ...         real PID 1 (mounts, power off on exit)
 
+mod bootlog;
 mod fb;
 mod mount;
 mod signals;
@@ -188,17 +189,52 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         logger.info("API filesystem mounts skipped");
     }
 
+    /* Boot logo + terminal log, like the old nova-boot screen. */
+    let boot_log_on = cfg.get_bool("init", "boot_log").unwrap_or(false);
+    let mut blog = if boot_log_on {
+        Some(bootlog::BootLog::open(&logger))
+    } else {
+        None
+    };
+    if let Some(b) = blog.as_mut() {
+        b.logo();
+        b.present();
+        bootlog::BootLog::hold(
+            cfg.get_i64("init", "boot_logo_ms")
+                .unwrap_or(500)
+                .clamp(0, 5000) as u64,
+        );
+        if mount_failed > 0 {
+            b.warn(&format!("{mount_failed} API filesystem mount(s) failed"));
+        } else {
+            b.ok("mount /proc /sys /dev /dev/pts /run /tmp");
+        }
+    }
+
     if cfg.get_bool("init", "userdata").unwrap_or(false) {
         match nova_storage::mount_userdata() {
             Ok(Some(dev)) => {
                 logger.info(&format!("userdata mounted at /opt ({dev})"));
+                if let Some(b) = blog.as_mut() {
+                    b.ok(&format!("userdata /opt ({dev})"));
+                }
                 match logger.set_file("/opt/state/nova-init.log") {
                     Ok(()) => logger.info("boot log now persisted on /opt"),
                     Err(e) => logger.warn(&format!("cannot persist boot log: {e}")),
                 }
             }
-            Ok(None) => logger.info("userdata already mounted at /opt"),
-            Err(e) => logger.warn(&format!("userdata mount failed: {e}")),
+            Ok(None) => {
+                logger.info("userdata already mounted at /opt");
+                if let Some(b) = blog.as_mut() {
+                    b.info("userdata already mounted");
+                }
+            }
+            Err(e) => {
+                logger.warn(&format!("userdata mount failed: {e}"));
+                if let Some(b) = blog.as_mut() {
+                    b.warn(&format!("userdata: {e}"));
+                }
+            }
         }
     }
 
@@ -208,7 +244,7 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         }
     }
 
-    if cfg.get_bool("init", "splash").unwrap_or(false) {
+    if cfg.get_bool("init", "splash").unwrap_or(false) && !boot_log_on {
         fb::splash(
             if mount_failed > 0 {
                 fb::Status::Degraded
@@ -224,6 +260,22 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
             .and_then(nova_device::usb::UsbMode::parse)
             .unwrap_or(nova_device::usb::UsbMode::Tether);
         usb::apply_mode(mode, true, &logger);
+        if let Some(b) = blog.as_mut() {
+            b.ok(&format!(
+                "usb {} cable={}",
+                mode.as_str(),
+                if nova_device::usb::cable_present() { "yes" } else { "no" }
+            ));
+        }
+    }
+    if let Some(b) = blog.as_mut() {
+        for (ok, line) in bootlog::subsystem_lines() {
+            if ok {
+                b.ok(&line);
+            } else {
+                b.info(&line);
+            }
+        }
     }
 
     signals::install().map_err(|e| format!("signal setup: {e}"))?;
@@ -234,6 +286,24 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         "service order: {:?}",
         order.iter().map(|&i| specs[i].name.clone()).collect::<Vec<_>>()
     ));
+    if let Some(b) = blog.as_mut() {
+        let names = order
+            .iter()
+            .map(|&i| specs[i].name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        b.info(&format!("services: {names}"));
+        b.log_screen();
+        b.present();
+        bootlog::BootLog::hold(
+            cfg.get_i64("init", "boot_log_ms")
+                .unwrap_or(1200)
+                .clamp(0, 10000) as u64,
+        );
+        // The shell service takes over the panel next.
+        b.handoff();
+    }
+    drop(blog);
     let recovery = cfg
         .get("init", "recovery")
         .filter(|s| !s.is_empty())

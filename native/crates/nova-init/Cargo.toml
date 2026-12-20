@@ -14,3 +14,4 @@ nova-logging = { workspace = true }
 nova-mount = { workspace = true }
 nova-process = { workspace = true }
 nova-storage = { workspace = true }
+nova-ui = { path = "../nova-ui" }

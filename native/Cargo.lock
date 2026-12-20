@@ -30,6 +30,7 @@ dependencies = [
  "nova-mount",
  "nova-process",
  "nova-storage",
+ "nova-ui",
 ]
 
 [[package]]

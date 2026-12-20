@@ -70,6 +70,9 @@ recovery = ""
 splash = true
 usb_console = true
 usb_mode = "tether"
+boot_log = true
+boot_logo_ms = 500
+boot_log_ms = 1200
 
 [service.serviced]
 exec = "/usr/bin/nova-serviced"
