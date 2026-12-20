@@ -202,7 +202,7 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         b.present();
         bootlog::BootLog::hold(
             cfg.get_i64("init", "boot_logo_ms")
-                .unwrap_or(500)
+                .unwrap_or(800)
                 .clamp(0, 5000) as u64,
         );
         if mount_failed > 0 {
@@ -306,11 +306,14 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
             .collect::<Vec<_>>()
             .join(", ");
         b.info(&format!("services: {names}"));
-        b.log_screen();
-        b.present();
+        b.log_screen_animated(
+            cfg.get_i64("init", "boot_log_line_ms")
+                .unwrap_or(40)
+                .clamp(0, 500) as u64,
+        );
         bootlog::BootLog::hold(
             cfg.get_i64("init", "boot_log_ms")
-                .unwrap_or(1200)
+                .unwrap_or(600)
                 .clamp(0, 10000) as u64,
         );
         // The shell service takes over the panel next.

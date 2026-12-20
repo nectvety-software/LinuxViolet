@@ -79,6 +79,11 @@ ssh root@192.168.42.1 "head -c $(stat -c %s "$IMG") /dev/mmcblk0p76 | sha256sum"
 
 3. Dọn: `rm /tmp/new-boot.img`, xoá BCB nếu đã set, `reboot`.
 
+> **Quan trọng:** nếu vào recovery bằng BCB (`boot-recovery` trong `misc`), phải
+> zero 2 KB đầu của `misc` trước khi reboot, nếu không bootloader sẽ vào lại
+> recovery lần nữa:
+> `dd if=/dev/zero of=/dev/mmcblk0p50 bs=2048 count=1 conv=fsync && sync`.
+
 Phân vùng: `boot` = `mmcblk0p76`, `recovery` = `mmcblk0p77`,
 `userdata` = `mmcblk0p87`, `misc` = `mmcblk0p50` (đọc bằng `gptnames`).
 

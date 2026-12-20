@@ -82,24 +82,40 @@ impl BootLog {
         self.push(" .. ", DIM, text);
     }
 
-    pub fn log_screen(&mut self) {
-        let c = &mut self.canvas;
-        c.clear(BG);
-        c.text(24, 24, 3, ACCENT, "nova-init");
-        c.text(W as i32 - 24 - Canvas::text_width(2, "0.1.0"), 30, 2, DIM, "0.1.0");
-        c.text(24, 64, 2, DIM, "Nova Native Userspace - boot log");
-        c.fill_rect(24, 96, W as i32 - 48, 2, PANEL);
+    /// Draws the log screen line by line, presenting after each line so the
+    /// panel shows the boot log progressing like the old terminal.
+    pub fn log_screen_animated(&mut self, line_ms: u64) {
+        self.canvas.clear(BG);
+        self.canvas.text(24, 24, 3, ACCENT, "nova-init");
+        self.canvas.text(
+            W as i32 - 24 - Canvas::text_width(2, "0.1.0"),
+            30,
+            2,
+            DIM,
+            "0.1.0",
+        );
+        self.canvas
+            .text(24, 64, 2, DIM, "Nova Native Userspace - boot log");
+        self.canvas.fill_rect(24, 96, W as i32 - 48, 2, PANEL);
+        self.present();
         let mut y = 118;
-        for (line, color) in &self.lines {
-            c.text(24, y, 2, *color, line);
+        for (line, color) in self.lines.clone() {
+            self.canvas.text(24, y, 2, color, &line);
+            self.canvas.text(24, y + 28, 2, OK, "_");
+            self.present();
+            if line_ms > 0 {
+                std::thread::sleep(Duration::from_millis(line_ms));
+            }
+            self.canvas.fill_rect(24, y + 28, 16, 16, BG);
             y += 28;
             if y > H as i32 - 120 {
                 break;
             }
         }
-        c.text(24, y, 2, OK, "_");
-        c.fill_rect(24, H as i32 - 76, W as i32 - 48, 2, PANEL);
-        c.text(24, H as i32 - 56, 2, DIM, "Starting services...");
+        self.canvas.text(24, y, 2, OK, "_");
+        self.canvas.fill_rect(24, H as i32 - 76, W as i32 - 48, 2, PANEL);
+        self.canvas.text(24, H as i32 - 56, 2, DIM, "Starting services...");
+        self.present();
     }
 
     /// Releases DRM master and drops the display so the shell can own it.

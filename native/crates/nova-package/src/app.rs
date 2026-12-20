@@ -211,7 +211,7 @@ impl AppInstaller {
             files += 1;
         }
 
-        let run_sh = "#!/bin/sh\nexec /usr/bin/qeaf-run \"$(cd \"$(dirname \"$0\")\" && pwd)\"\n";
+        let run_sh = "#!/bin/sh\nexec /usr/bin/qeaf-run \"${0%/*}\"\n";
         fs::write(staging.join("run.sh"), run_sh).map_err(|e| e.to_string())?;
         fs::set_permissions(
             staging.join("run.sh"),

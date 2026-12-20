@@ -23,7 +23,7 @@ DRV_DIR=$ROOT/out/native/drivers
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-app nova-pkg nova-recovery)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-sh-utils nova-app nova-pkg nova-recovery)
 GUI_BINS=(nova-shell qeaf-run qeaf-verify)
 
 for b in "${BINS[@]}"; do
@@ -65,6 +65,11 @@ chmod 1777 "$STAGE/tmp"
 for b in "${BINS[@]}"; do
     install -m 0755 "$BINDIR/$b" "$STAGE/usr/bin/$b"
 done
+# App run.sh scripts use dirname/basename; provide them without BusyBox.
+if [ -x "$STAGE/usr/bin/nova-sh-utils" ]; then
+    ln -sf nova-sh-utils "$STAGE/usr/bin/dirname"
+    ln -sf nova-sh-utils "$STAGE/usr/bin/basename"
+fi
 # The kernel execs /init before anything else.
 install -m 0755 "$BINDIR/nova-init" "$STAGE/init"
 
@@ -92,8 +97,9 @@ splash = true
 usb_console = true
 usb_mode = "tether"
 boot_log = true
-boot_logo_ms = 500
-boot_log_ms = 1200
+boot_logo_ms = 800
+boot_log_line_ms = 40
+boot_log_ms = 600
 hardware = true
 
 [service.serviced]
