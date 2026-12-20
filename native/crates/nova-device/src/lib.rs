@@ -9,6 +9,9 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+pub mod fm;
+pub mod ir;
+pub mod led;
 pub mod usb;
 
 pub fn read_attr(path: impl AsRef<Path>) -> io::Result<String> {

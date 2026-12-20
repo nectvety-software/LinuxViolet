@@ -246,7 +246,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | hw | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
+                    "help | status | ps | hw | torch on|off | vibrate [ms] | fm <MHz|status> | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -286,6 +286,75 @@ fn main() {
                     let _ = writeln!(out, "{} {} {}", m.mount_point, m.fs_type, m.source);
                 }
             }
+            "torch" => match it.next() {
+                Some("on") => match nova_device::led::set_torch(true, None) {
+                    Ok(p) => {
+                        let _ = writeln!(out, "torch on -> {}", p.display());
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "torch: {e}");
+                    }
+                },
+                Some("off") => match nova_device::led::set_torch(false, None) {
+                    Ok(p) => {
+                        let _ = writeln!(out, "torch off -> {}", p.display());
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "torch: {e}");
+                    }
+                },
+                _ => {
+                    let _ = writeln!(out, "usage: torch on|off");
+                }
+            },
+            "vibrate" => {
+                let ms: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(120);
+                match nova_device::led::vibrate(ms) {
+                    Ok(()) => {
+                        let _ = writeln!(out, "vibrated {ms} ms");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "vibrate: {e}");
+                    }
+                }
+            }
+            "fm" => match it.next() {
+                Some("status") => match nova_device::fm::FmRadio::open("/dev/radio0") {
+                    Ok(r) => {
+                        let _ = writeln!(
+                            out,
+                            "{} {} kHz signal={:?}",
+                            r.card,
+                            r.get_khz().unwrap_or(0),
+                            r.status().ok()
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "fm: {e}");
+                    }
+                },
+                Some(mhz) => match mhz.parse::<f32>() {
+                    Ok(mhz) => match nova_device::fm::FmRadio::open("/dev/radio0") {
+                        Ok(r) => match r.set_khz((mhz * 1000.0) as u32) {
+                            Ok(()) => {
+                                let _ = writeln!(out, "fm tuned {mhz:.1} MHz");
+                            }
+                            Err(e) => {
+                                let _ = writeln!(out, "fm: {e}");
+                            }
+                        },
+                        Err(e) => {
+                            let _ = writeln!(out, "fm: {e}");
+                        }
+                    },
+                    Err(_) => {
+                        let _ = writeln!(out, "usage: fm <MHz|status>");
+                    }
+                },
+                None => {
+                    let _ = writeln!(out, "usage: fm <MHz|status>");
+                }
+            },
             "poweroff" => {
                 power(libc::RB_POWER_OFF, &mut out);
             }
