@@ -22,7 +22,7 @@ DRV_DIR=$ROOT/out/native/drivers
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-pkg nova-recovery)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-app nova-pkg nova-recovery)
 GUI_BINS=(nova-shell qeaf-run qeaf-verify)
 
 for b in "${BINS[@]}"; do

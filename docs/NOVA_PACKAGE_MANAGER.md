@@ -119,6 +119,23 @@ hiện tại vẫn giữ nguyên cho tới khi bản Rust được kiểm chứn
 - Cross-build aarch64 musl: `nova-pkg` 456.784 B, `nova-recovery` 380.056 B
   (manifest `alpine_packages=none`).
 
+## 6.1 Trình cài đặt ứng dụng `.qeapp` (Rust)
+
+`nova-app` (`native/crates/nova-package/src/bin/nova-app.rs`) là bản Rust thay
+cho `qeaf-install` shell, không dùng `unzip`, `sha256sum` hay BusyBox:
+
+- Đọc ZIP bằng code Rust (`zip.rs` + `inflate.rs` DEFLATE + CRC32 tự viết),
+  từ chối entry traversal/tuyệt đối/ZIP64/trùng tên.
+- Xác minh `SIGNATURE` HMAC-SHA256 đúng thuật toán `qeaf-verify.c`
+  (`VQEAF-QEAPP-V1\0` + từng entry `name\0u32le(size)+data`), đọc
+  `manifest.json` bằng JSON parser Rust, kiểm tra id/version/entry/icon/ABI
+  2–10/kiến trúc arm64.
+- Giải nén vào staging trên ext4, ghi `app.conf`, `run.sh`, metadata
+  `.qeaf-install`, hoán đổi atomic và **giữ `data/`** của app qua cập nhật;
+  từ chối hạ cấp trừ `--allow-downgrade`.
+- Lệnh: `nova-app verify FILE`, `install FILE`, `list`, `info ID`, `remove ID`
+  (`--root` để test trong thư mục tạm).
+
 ## 7. Giới hạn & rollback
 
 - Chưa có kho gói từ xa/HTTP, chưa có version constraint ngoài tên, chưa có
