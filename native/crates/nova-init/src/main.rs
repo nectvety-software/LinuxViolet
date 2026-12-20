@@ -235,7 +235,7 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
             Err(e) => {
                 logger.warn(&format!("userdata mount failed: {e}"));
                 if let Some(b) = blog.as_mut() {
-                    b.warn(&format!("userdata: {e}"));
+                    b.fail(&format!("userdata: {e}"));
                 }
             }
         }
@@ -288,7 +288,7 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
             if ok {
                 b.ok(&line);
             } else {
-                b.info(&line);
+                b.deferred(&line);
             }
         }
         // Driver/firmware census from the Rust HAL, like the old boot
@@ -339,6 +339,29 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
             b.ok(&format!("firmware Bluetooth QCA ({qca} file)"));
         } else {
             b.warn("firmware Bluetooth QCA missing");
+        }
+    }
+
+    // States shown in the boot terminal footer (like /run/boot-st.* of the
+    // old nova-boot: mobile, wifi, firmware).
+    {
+        let mut modem = false;
+        for i in 0..8 {
+            let base = format!("/sys/bus/msm_subsys/devices/subsys{i}");
+            let name = std::fs::read_to_string(format!("{base}/name")).unwrap_or_default();
+            let state = std::fs::read_to_string(format!("{base}/state")).unwrap_or_default();
+            if name.trim() == "modem" && state.trim() == "ONLINE" {
+                modem = true;
+            }
+        }
+        let wifi = std::path::Path::new("/sys/class/net/wlan0").exists();
+        let fw = std::path::Path::new("/lib/firmware/modem.mdt").exists();
+        let _ = std::fs::create_dir_all("/run");
+        for (name, ok) in [("mobile", modem), ("wifi", wifi), ("fw", fw)] {
+            let _ = std::fs::write(
+                format!("/run/boot-st.{name}"),
+                if ok { "ok\n" } else { "warn\n" },
+            );
         }
     }
 
