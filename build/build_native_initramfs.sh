@@ -16,7 +16,9 @@ BINDIR=$ROOT/out/native/$PROFILE
 STAGE=${NATIVE_STAGE:-/tmp/nova-native-rootfs}
 GUI=${NATIVE_GUI:-0}
 SSH=${NATIVE_SSH:-0}
+HW=${NATIVE_HW:-0}
 SSH_DIR=$ROOT/out/native/ssh
+DRV_DIR=$ROOT/out/native/drivers
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
@@ -43,13 +45,20 @@ if [ "$SSH" = "1" ]; then
         exit 1
     }
 fi
+if [ "$HW" = "1" ]; then
+    [ -x "$DRV_DIR/nova-drives" ] || {
+        echo "missing $DRV_DIR/nova-drives - run build/build_native_drivers.sh first" >&2
+        exit 1
+    }
+fi
 command -v cpio >/dev/null || { echo "missing cpio" >&2; exit 1; }
 command -v xz >/dev/null || { echo "missing xz" >&2; exit 1; }
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"/proc "$STAGE"/sys "$STAGE"/dev "$STAGE"/tmp "$STAGE"/run \
          "$STAGE"/etc/nova/services "$STAGE"/etc/nova/nvpkg-keys \
-         "$STAGE"/usr/bin "$STAGE"/usr/share/nova "$STAGE"/opt "$STAGE"/var/log
+         "$STAGE"/usr/bin "$STAGE"/usr/share/nova "$STAGE"/opt "$STAGE"/var/log \
+         "$STAGE"/lib/firmware "$STAGE"/modem "$STAGE"/btfw
 chmod 1777 "$STAGE/tmp"
 
 for b in "${BINS[@]}"; do
@@ -73,6 +82,7 @@ usb_mode = "tether"
 boot_log = true
 boot_logo_ms = 500
 boot_log_ms = 1200
+hardware = true
 
 [service.serviced]
 exec = "/usr/bin/nova-serviced"
@@ -159,6 +169,17 @@ restart = "on-failure"
 EOF
 fi
 
+if [ "$HW" = "1" ]; then
+    install -m 0755 "$DRV_DIR/nova-drives" "$STAGE/usr/bin/nova-drives"
+    cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.hal]
+exec = "/usr/bin/nova-drives"
+args = "hal"
+restart = "never"
+EOF
+fi
+
 # Offline structure checks before packing.
 for b in "${BINS[@]}"; do
     file "$STAGE/usr/bin/$b" | grep -q 'ARM aarch64' || {
@@ -233,6 +254,10 @@ MUSL_LIBC=$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/sel
         echo "ssh_binaries:"
         echo "  dropbear sha256=$(sha256sum "$STAGE/usr/sbin/dropbear" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/sbin/dropbear")"
         echo "  dropbear_source=upstream DROPBEAR_2026.95 (self-built musl)"
+    fi
+    if [ "$HW" = "1" ]; then
+        echo "hw_binaries:"
+        echo "  nova-drives sha256=$(sha256sum "$STAGE/usr/bin/nova-drives" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/nova-drives")"
     fi
 } > "$STAGE/usr/share/nova/initramfs-manifest.txt"
 

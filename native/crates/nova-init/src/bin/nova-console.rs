@@ -27,8 +27,35 @@ fn log_path() -> &'static str {
     "/var/log/nova-init.log"
 }
 
-fn ps(out: &mut impl Write) {
-    let mut rows = Vec::new();
+fn hw(out: &mut impl Write) {
+    let _ = writeln!(out, "=== hardware ===");
+    for (label, path) in [
+        ("display", "/sys/class/drm/card0-DSI-1/status"),
+        ("battery", "/sys/class/power_supply/battery/capacity"),
+        ("charger", "/sys/class/power_supply/usb/online"),
+        ("usb-mode", "/opt/state/usb_mode"),
+        ("wifi", "/sys/class/net/wlan0/operstate"),
+        ("bt", "/sys/class/bluetooth/hci0/address"),
+        ("gpu", "/sys/class/kgsl/kgsl-3d0/gpu_model"),
+        ("cpu-gov", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        ("backlight", "/sys/class/backlight/panel0-backlight/brightness"),
+    ] {
+        let v = std::fs::read_to_string(path).unwrap_or_else(|_| "n/a".into());
+        let v = v.trim();
+        let v: String = v.chars().take(40).collect();
+        let _ = writeln!(out, "{label:>10}: {v}");
+    }
+    for i in 0..8 {
+        let base = format!("/sys/bus/msm_subsys/devices/subsys{i}");
+        let name = std::fs::read_to_string(format!("{base}/name")).unwrap_or_default();
+        let state = std::fs::read_to_string(format!("{base}/state")).unwrap_or_default();
+        if !name.trim().is_empty() {
+            let _ = writeln!(out, "{:>10}: {}", name.trim(), state.trim());
+        }
+    }
+}
+
+fn ps(out: &mut impl Write) {    let mut rows = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.filter_map(Result::ok) {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -186,7 +213,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | recovery | fastboot | poweroff | reboot | exit"
+                    "help | status | ps | hw | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -204,6 +231,7 @@ fn main() {
                 }
             }
             "ps" => ps(&mut out),
+            "hw" => hw(&mut out),
             "log" => {
                 let n = it.next().and_then(|s| s.parse().ok()).unwrap_or(12);
                 for line in tail(log_path(), n) {

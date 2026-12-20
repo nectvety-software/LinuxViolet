@@ -15,6 +15,7 @@
 
 mod bootlog;
 mod fb;
+mod hardware;
 mod mount;
 mod signals;
 mod supervisor;
@@ -266,6 +267,18 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
                 mode.as_str(),
                 if nova_device::usb::cable_present() { "yes" } else { "no" }
             ));
+        }
+    }
+    if cfg.get_bool("init", "hardware").unwrap_or(false) {
+        let lines = hardware::bringup(&logger, "/dev/mmcblk0");
+        if let Some(b) = blog.as_mut() {
+            for l in lines {
+                match l.status {
+                    hardware::Status::Ok => b.ok(&l.text),
+                    hardware::Status::Warn => b.warn(&l.text),
+                    hardware::Status::Info => b.info(&l.text),
+                }
+            }
         }
     }
     if let Some(b) = blog.as_mut() {
