@@ -43,6 +43,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [FLASH_WORKFLOW.md](FLASH_WORKFLOW.md) | Quy trình build rootfs/boot image (legacy + native), vào recovery, nạp ảnh có sha256/read-back, tự động hoá qua MCP (`exec`, `flash_image`), tự cập nhật từ native và rollback |
 | [UEFI_BOOT_CHAIN.md](UEFI_BOOT_CHAIN.md) | Chuỗi boot PBL→XBL→ABL (UEFI Qualcomm) trên violet, tầng nào thay được, đường EDK2/edk2-msm cho SM6150, rủi ro và lộ trình UEFI cho NovaLinux |
 | [UEFI_SM6150_SURVEY.md](UEFI_SM6150_SURVEY.md) | Khảo sát port EDK2 cho SM6150/violet: phần cứng ↔ DXE driver, chiến lược tái dùng binary XBL, build plan, rủi ro và cổng nghiệm thu |
+| [OOBE.md](OOBE.md) | Chuỗi thiết lập ban đầu 12 bước (ngôn ngữ/khu vực/bàn phím/múi giờ, mạng, license, tài khoản, PIN, restore, quyền riêng tư), state files, cách chạy lại và đối chiếu với mô tả OOBE kiểu Windows |
 | [SECURITY_DESIGN.md](SECURITY_DESIGN.md) | Hiện trạng bảo mật và thiết kế đích (quyền, sandbox, chữ ký, OTA) |
 | [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | Lộ trình 7 milestone, điều kiện nghiệm thu và thứ tự công việc |
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |

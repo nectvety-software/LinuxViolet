@@ -246,7 +246,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | hw | torch on|off | vibrate [ms] | fm <MHz|status> | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
+                    "help | status | ps | hw | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -386,6 +386,49 @@ fn main() {
                 }
             },
             "fastboot" => arm_bootloader(&mut out),
+            "oobe" => match it.next() {
+                Some("reset") => match std::fs::remove_file("/opt/state/oobe_done") {
+                    Ok(()) => {
+                        let _ = writeln!(out, "đã xoá marker OOBE - reboot để chạy lại");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let _ = writeln!(out, "OOBE chưa hoàn tất (không có marker)");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "oobe: {e}");
+                    }
+                },
+                _ => {
+                    let done = std::path::Path::new("/opt/state/oobe_done").exists();
+                    let _ = writeln!(
+                        out,
+                        "oobe: {} (dùng 'oobe reset' để chạy lại)",
+                        if done { "đã hoàn tất" } else { "chưa hoàn tất" }
+                    );
+                }
+            },
+            "write" => match (it.next(), it.next()) {
+                (Some(path), Some(value))
+                    if path.starts_with("/opt/state/")
+                        || path.starts_with("/tmp/")
+                        || path.starts_with("/run/") =>
+                {
+                    match std::fs::write(path, format!("{value}\n")) {
+                        Ok(()) => {
+                            let _ = writeln!(out, "đã ghi {path} = {value}");
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "{path}: {e}");
+                        }
+                    }
+                }
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "usage: write </opt/state|/tmp|/run path> <one-word-value>"
+                    );
+                }
+            },
             "usbmode" => match it.next() {
                 None => {
                     let cur = nova_device::usb::saved_mode();
