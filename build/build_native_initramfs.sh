@@ -1,17 +1,25 @@
 #!/bin/bash
 # Build the Alpine-free Nova Native initramfs from Rust artifacts.
 #
-# No Alpine minirootfs, no apk, no Alpine repository: the only libc is the
-# musl that ships with the Rust aarch64-unknown-linux-musl target, and every
-# userspace binary is built by build/build_native_userspace.sh.
+# No Alpine minirootfs, no apk, no Alpine repository: the only libc for the
+# Rust binaries is the musl that ships with the Rust aarch64-unknown-linux-musl
+# target, and every Rust binary is built by build/build_native_userspace.sh.
+#
+# NATIVE_GUI=1 additionally packages the existing static VQE shell and QEAF
+# runtime (built from this repo's sources by the legacy build script) plus the
+# system fonts: still zero Alpine files in the image, but the C GUI binaries
+# are a transitional dependency on the legacy build pipeline.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PROFILE=${NATIVE_PROFILE:-release}
 BINDIR=$ROOT/out/native/$PROFILE
 STAGE=${NATIVE_STAGE:-/tmp/nova-native-rootfs}
-OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native.cpio.lzma}
+GUI=${NATIVE_GUI:-0}
+LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
+OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
 BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-pkg nova-recovery)
+GUI_BINS=(nova-shell qeaf-run qeaf-verify)
 
 for b in "${BINS[@]}"; do
     [ -x "$BINDIR/$b" ] || {
@@ -19,6 +27,14 @@ for b in "${BINS[@]}"; do
         exit 1
     }
 done
+if [ "$GUI" = "1" ]; then
+    for b in "${GUI_BINS[@]}"; do
+        [ -x "$LEGACY_RF/usr/bin/$b" ] || {
+            echo "missing $LEGACY_RF/usr/bin/$b - run build/make_rootfs.sh first" >&2
+            exit 1
+        }
+    done
+fi
 command -v cpio >/dev/null || { echo "missing cpio" >&2; exit 1; }
 command -v xz >/dev/null || { echo "missing xz" >&2; exit 1; }
 
@@ -35,7 +51,7 @@ done
 install -m 0755 "$BINDIR/nova-init" "$STAGE/init"
 
 cat > "$STAGE/etc/nova/init.toml" <<'EOF'
-# Nova Native initramfs (phase F). No Alpine components.
+# Nova Native initramfs. No Alpine components.
 [init]
 log = "/var/log/nova-init.log"
 hostname = "violet-linux"
@@ -56,12 +72,24 @@ exec = "/usr/bin/nova-console"
 args = "/dev/ttyGS0"
 after = "serviced"
 restart = "on-failure"
+EOF
+if [ "$GUI" = "1" ]; then
+    cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.shell]
+exec = "/usr/bin/nova-shell"
+after = "serviced"
+restart = "always"
+EOF
+else
+    cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
 
 [service.ui]
 exec = "/usr/bin/nova-ui"
 after = "serviced"
 restart = "always"
 EOF
+fi
 
 # The kernel runs /init with no arguments: this marker is the initramfs'
 # explicit opt-in to PID 1 mode (a dev namespace still needs --allow-pid1).
@@ -71,6 +99,23 @@ touch "$STAGE/etc/nova/allow-pid1"
 mknod -m 600 "$STAGE/dev/console" c 5 1
 mknod -m 666 "$STAGE/dev/null" c 1 3
 mknod -m 666 "$STAGE/dev/zero" c 1 5
+
+if [ "$GUI" = "1" ]; then
+    for b in "${GUI_BINS[@]}"; do
+        install -m 0755 "$LEGACY_RF/usr/bin/$b" "$STAGE/usr/bin/$b"
+    done
+    mkdir -p "$STAGE/usr/share/fonts" "$STAGE/usr/share/qeaf/preload" \
+             "$STAGE/opt/state" "$STAGE/opt/apps"
+    cp "$ROOT/tools/ui-kit/fonts/Roboto-wd75.ttf" "$STAGE/usr/share/fonts/Roboto.ttf"
+    cp "$ROOT/tools/ui-kit/fonts/MaterialIcons-Regular.ttf" \
+       "$STAGE/usr/share/fonts/MaterialIcons.ttf"
+    cp "$ROOT/rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.qeapp" \
+       "$STAGE/usr/share/qeaf/preload/vqeaf-store.qeapp"
+    printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$STAGE/etc/nova-ui.conf"
+    # No userdata mount in this test image: the shell would otherwise run the
+    # first-boot wizard. A real image mounts /opt and uses the user's state.
+    touch "$STAGE/opt/state/oobe_done"
+fi
 
 # Offline structure checks before packing.
 for b in "${BINS[@]}"; do
@@ -83,6 +128,18 @@ for b in "${BINS[@]}"; do
         exit 1
     fi
 done
+if [ "$GUI" = "1" ]; then
+    for b in "${GUI_BINS[@]}"; do
+        file "$STAGE/usr/bin/$b" | grep -q 'ARM aarch64' || {
+            echo "not an aarch64 binary: $b" >&2
+            exit 1
+        }
+        if readelf -l "$STAGE/usr/bin/$b" 2>/dev/null | grep -q 'interpreter'; then
+            echo "dynamic interpreter in $b (GUI binaries must be static)" >&2
+            exit 1
+        fi
+    done
+fi
 if find "$STAGE" -name '*.apk' | grep -q .; then
     echo "Alpine .apk found in staging" >&2
     exit 1
@@ -113,6 +170,13 @@ MUSL_LIBC=$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/sel
     for b in "${BINS[@]}"; do
         echo "  $b sha256=$(sha256sum "$STAGE/usr/bin/$b" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/$b")"
     done
+    if [ "$GUI" = "1" ]; then
+        echo "gui_binaries:"
+        for b in "${GUI_BINS[@]}"; do
+            echo "  $b sha256=$(sha256sum "$STAGE/usr/bin/$b" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/$b")"
+        done
+        echo "gui_fonts=Roboto.ttf,MaterialIcons.ttf"
+    fi
 } > "$STAGE/usr/share/nova/initramfs-manifest.txt"
 
 mkdir -p "$(dirname "$OUT")"

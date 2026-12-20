@@ -112,6 +112,31 @@ embedded ramdisk sha256     c69a4efa87bd384bbfceb452ba5e0559cdc27acfe0bc3cd0fc8e
 
 (Hash đổi mỗi lần build; manifest cạnh artifact ghi bản mới nhất.)
 
+### 4.1.1 Bản GUI: shell VQGraphies + QEAF runtime
+
+`NATIVE_GUI=1` đóng thêm `nova-shell`, `qeaf-run`, `qeaf-verify`, font hệ
+thống, store preload và chạy shell thay cho launcher tối giản. Không có file
+Alpine nào trong ảnh; các binary C là static (kiểm tra `readelf` không có
+interpreter) nhưng hiện do pipeline legacy build - đây là bước chuyển tiếp
+trước khi tự quản lý musl.
+
+```sh
+NATIVE_GUI=1 bash build/build_native_initramfs.sh
+NATIVE_INITRAMFS=$PWD/out/native/initramfs-nova-native-gui.cpio.lzma \
+NATIVE_BOOT_OUT=$PWD/out/boot-nova-native-gui.img \
+    bash build/build_native_boot.sh
+```
+
+Lần chạy ghi nhận:
+
+```
+initramfs-nova-native-gui.cpio.lzma  1.593.063 B  sha256 21544ee6bb615e3fab60ab068916f38dbd44844d75a66b33ea69fd972fc1a0c6
+boot-nova-native-gui.img         21.159.936 B  sha256 d49e523f2433413e21fd0ad89944c386a90a9c82e90d89ed2f4b038f1eeaf86c
+```
+
+Chưa mount userdata `/opt` trong ảnh test nên app/state của shell dùng mặc
+định; ảnh thật sẽ mount `/opt` ở giai đoạn storage.
+
 ## 4.2 Boot rehearsal và boot thử thiết bị (giai đoạn G)
 
 Rehearsal trên host (không đụng thiết bị): chạy `/init` đã stage như **PID 1 của
