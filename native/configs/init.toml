@@ -37,6 +37,16 @@ args = "/dev/ttyGS0"
 after = "serviced"
 restart = "on-failure"
 
+[service.klog]
+exec = "/usr/bin/nova-klog"
+after = "serviced"
+restart = "always"
+
+[service.watchdog]
+exec = "/usr/bin/nova-watchdog"
+after = "serviced"
+restart = "on-failure"
+
 [service.ui]
 exec = "/usr/bin/nova-ui"
 after = "serviced"
