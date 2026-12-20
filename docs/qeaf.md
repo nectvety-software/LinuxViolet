@@ -236,7 +236,12 @@ trỏ:
   `ime_poll` trả 0 chờ / 1 xong / -1 huỷ. Host headless trả `-1` khi request.
   Toolbar bàn phím có nút Clipboard mở lịch sử 24 mục và dán vào ô IME (chỉ
   TEXT). App không tự vẽ bàn phím — xem `docs/KEYBOARD.md` bên VQEAFEngine.
-- `font_scale_percent` đọc `/opt/state/font_scale`, kẹp 85–150 (mặc định 100).
+- `font_scale_percent` đọc `/opt/state/font_scale`, kẹp 85–150 (mặc định 100);
+  app đọc một lần lúc khởi động và nhân mọi cỡ chữ. Đây là cài đặt font OS
+  **duy nhất** mà ABI v8/v9 truyền xuống QEAF; `font_family`/`font_weight`/
+  `font_italic` chỉ áp dụng cho native OS (`nv_text`/`nv_textw`, `shell_font`),
+  `.qeapp` không đọc trực tiếp `/opt/state/font_*`. Xem `docs/fonts.md` và quy
+  tắc font `font-no-pixel-prompt.md` (bên VQEAFEngine).
 - Wrapper C: `framework/application_api/qeaf_os_services.h`; Rust:
   `ApiV8` trong `sdk/rust/src/api.rs`. Trên runtime v6/v7 wrapper suy giảm rõ
   ràng (`-1`/0/100%).
@@ -293,8 +298,11 @@ Canvas và font:
   `nv_touch_map()` rồi trừ offset thư viện trước khi gửi `QEAF_INPUT_TOUCH`.
 - `qeaf_host_present()` xoá nền đen và blit canvas vào đúng khung
   letterbox (tỉ lệ 720:1560 luôn giữ nguyên).
-- Glyph 8×8 raster; `size_px` được làm tròn xuống bội số 8
-  (`scale = size_px / 8`), ký tự không phải ASCII vẽ thành `?`.
+- Glyph 8×8 raster chỉ là fallback kỹ thuật: `size_px` được làm tròn xuống bội
+  số 8 (`scale = size_px / 8`), ký tự không phải ASCII vẽ thành `?`. App UI
+  phải tự render font outline (`qeaf_fonts.h`/VQGraphies) và theo cỡ chữ OS;
+  không thiết kế bằng font pixel/8×8 (xem `docs/fonts.md`,
+  `font-no-pixel-prompt.md`).
 - Thang cỡ chữ Material: `CAPTION 16`, `LABEL 20`, `BODY 24`, `TITLE 32`,
   `HEADLINE 48`, `DISPLAY 64`.
 - `draw_text_ex` vẽ nền cho từng ô glyph (fg/bg RGB565) nên không bị bóng

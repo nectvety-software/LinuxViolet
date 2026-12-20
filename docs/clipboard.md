@@ -74,6 +74,9 @@ Các app Rust (music/video player) dùng cùng kho qua FFI mỏng trong
 
 ## Cỡ chữ hệ thống
 
+> Tóm tắt quy tắc font/cỡ chữ theo cài đặt OS ở [fonts.md](fonts.md); mục này
+> ghi chi tiết cài đặt và hành vi.
+
 Cài đặt → Trợ năng → **Kích thước chữ**: 5 mức Nhỏ 85% / Mặc định 100% /
 Lớn 115% / Rất lớn 130% / Cực lớn 150%, lưu phần trăm ở
 `/opt/state/font_scale` (70..200). Từ 2026-12-19 còn có
@@ -82,22 +85,26 @@ Ubuntu, DejaVu Mono), cùng 5 mức cỡ chữ, độ đậm (Chuẩn/Đậm v�
 nghiêng và thu phóng màn hình (Mặc định 100% / Chữ lớn 110% / Lớn 120%,
 `/opt/state/display_scale` cho toàn bộ layout shell), lưu ở
 `/opt/state/font_family`, `font_weight`, `font_italic`; nút
-Đặt lại mặc định xoá ba file và trả cỡ chữ về 100%. Mọi app dùng chung:
+Đặt lại mặc định xoá ba file và trả cỡ chữ về 100% (không đặt lại
+`display_scale`). Áp dụng theo tầng:
 
 - App nova-ui: `nv_font_scale_percent()`/`nv_font_scale_set()` trong
-  `nova-ui.c` — `nv_text()`/`nv_textw()` tự nhân cỡ glyph (đường TTF và
-  bitmap fallback đều khớp), app giữ nguyên tham số `s` cho hình học.
-  Giá trị được cache trong tiến trình: đổi cỡ chữ trong Cài đặt áp dụng
-  ngay cho shell ("Đang dùng" đổi sau khi mở lại app nova-ui).
+  `nova-ui.c` — `nv_text()`/`nv_textw()` tự nhân cỡ glyph và tự áp
+  phông/độ đậm/nghiêng (đường TTF; fallback bitmap chỉ nhân cỡ), app giữ
+  nguyên tham số `s` cho hình học. Giá trị được cache trong tiến trình: đổi
+  trong Cài đặt áp dụng ngay cho shell ("Đang dùng" đổi sau khi mở lại app
+  nova-ui).
 - Shell VQE: `shell_font()` nhân cỡ theo cùng file; cache font khoá theo
   cỡ hiệu dụng + phông + độ đậm + nghiêng nên đổi mức áp dụng ngay khi vẽ
   lại màn hình. Độ đậm/nghiêng là tổng hợp (thêm mực ngang, shear glyph)
   trong `vqe_font_open_style()` và đường TTF của `nova-ui.c`.
-- App QEAF: runtime `qeaf-run` ánh xạ font-scale xuống API ABI v8
-  `font_scale_percent` (đọc `/opt/state/font_scale`, kẹp 85–150); app nhân
-  cỡ chữ Material của mình theo `qeaf_font_scale_percent()` (xem
-  VQEAFEngine `docs/OS_SERVICES.md`). `examples/codeeditor-qeapp` đã dùng
-  đúng dịch vụ này.
+- App QEAF: runtime `qeaf-run` ánh xạ **chỉ cỡ chữ** xuống API ABI v8
+  `font_scale_percent` (đọc `/opt/state/font_scale`, kẹp 85–150; v6/v7 trả
+  100); app nhân cỡ chữ Material của mình theo `qeaf_font_scale_percent()`
+  (xem VQEAFEngine `docs/OS_SERVICES.md`). ABI v8/v9 **chưa** có API cho
+  `font_family`/`font_weight`/`font_italic` — đó là cài đặt native OS, QEAF
+  không nhận và không đọc trực tiếp `/opt/state/font_*`. Chi tiết đầy đủ:
+  [fonts.md](fonts.md).
 
 Lưu ý giới hạn: layout cố định (hàng cao cố định) không reflow — ở mức
 130–150% chữ dài có thể tràn ô như các hệ thống font-scale đơn giản khác.

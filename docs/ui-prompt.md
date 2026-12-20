@@ -8,8 +8,15 @@ Prompt ngắn để giao việc chỉnh giao diện launcher cho AI/agent. Chi t
 Bạn đang sửa giao diện launcher của NovaLinux (repo `LinuxViolet`), chạy trực
 tiếp DRM/KMS trên Redmi Note 7 Pro, màn **1080×2340**. Code là C thuần:
 `tools/launcher/launcher.c` + bộ kit `tools/ui-kit/nova-ui.{c,h}`. Không
-LVGL, không libm, không thư viện đồ hoạ, font bitmap 8×16 ASCII sinh từ
-Roboto (`gen_font_roboto.py`; đổi font thì sinh lại bảng, không sửa tay).
+LVGL, không libm, không thư viện đồ hoạ. **Quy tắc font (2026-12-20):** mặc
+định dùng font outline/TrueType (Roboto TTF qua `nv_text`/`nv_textw`) cho
+giao diện; **không dùng font pixel/bitmap/8×8/8×16 khi thiết kế, trừ khi nhà
+phát triển yêu cầu rõ ràng**. Bảng bitmap 8×16 sinh từ Roboto
+(`gen_font_roboto.py`) chỉ là fallback kỹ thuật khi thiếu TTF, không phải lựa
+chọn thiết kế; đổi font fallback thì sinh lại bảng, không sửa tay. Font chữ,
+cỡ chữ, độ đậm, chữ nghiêng của UI phải theo cài đặt hệ điều hành (xem mục
+**Font & cỡ chữ** và [fonts.md](fonts.md)). Chi tiết rule:
+`.agents/prompts/font-no-pixel-prompt.md`.
 
 ## Lưới bố cục (bắt buộc dùng)
 
@@ -27,6 +34,33 @@ Roboto (`gen_font_roboto.py`; đổi font thì sinh lại bảng, không sửa t
   home indicator `24 dp`; `nav_y()`, `body_y()`, `body_bottom()`.
 - Status bar của OS hiện **mặc định** trên mọi app; chỉ ẩn khi có chế độ ẩn
   rõ ràng (màn khoá ẩn và dùng chính sách "pull-down hiện trước").
+
+## Font & cỡ chữ (theo cài đặt OS — bắt buộc)
+
+- **Nguồn sự thật:** [fonts.md](fonts.md). Cài đặt → Hiển thị → Tùy chỉnh hiển
+  thị và Cài đặt → Trợ năng → Kích thước chữ ghi vào `/opt/state/`:
+  - `font_family` `0..3` (Roboto, Montserrat, Ubuntu, DejaVu Mono; mặc định 0);
+  - `font_scale` phần trăm, preset 85/100/115/130/150 (file nhận 70..200);
+  - `font_weight` `0..2` (Chuẩn/Đậm vừa/Đậm), `font_italic` `0/1`;
+  - `display_scale` 100/110/120 (85..130) là zoom bố cục **chỉ của shell**
+    (`SDP()`), không phải cỡ chữ app.
+- **App nova-ui:** gọi `nv_text`/`nv_textw` (hoặc `shell_font(px)` trong
+  shell-vq) với cỡ `s` gốc; toolkit tự nhân `font_scale` và tự áp
+  family/weight/italic. Không nhân đôi hệ số, không tự đọc/ghi
+  `/opt/state/font_*` trong app thường (dùng `nv_font_*()` nếu cần), không áp
+  `display_scale` trong app. Giá trị cache theo tiến trình: app đang mở nhận
+  thay đổi sau khi mở lại; shell áp dụng ngay.
+- **Layout:** chừa chỗ và đo bằng `nv_textw()`/`vqe_font_width()`/`trunc()`;
+  chịu được 85–150% không tràn/cắt chữ quan trọng. `nova-ui` không auto
+  fallback glyph; chọn family có glyph tiếng Việt (Roboto an toàn; Ubuntu có
+  thể ra `?`). Icon Material qua `nv_icon()` không đổi kiểu.
+- **QEAF:** chỉ nhận `qeaf_font_scale_percent()` (ABI v8, kẹp 85–150, mặc
+  định 100, đọc một lần lúc khởi động) và nhân mọi cỡ chữ theo; ABI v8/v9
+  **chưa** có API `font_family`/`font_weight`/`font_italic` nên không được
+  tuyên bố QEAF theo các cài đặt đó.
+- **Kiểm chứng:** preview/ảnh chụp ở 85/100/150% không cắt chữ; đổi
+  family/weight/italic trên shell và app native thấy đúng sau khi mở lại app;
+  `font8x16`/`font8x8` chỉ còn là fallback.
 
 ## Quy tắc code
 

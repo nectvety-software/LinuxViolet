@@ -29,6 +29,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [HARDWARE_DIAGNOSTICS.md](HARDWARE_DIAGNOSTICS.md) | Bộ script chỉ-đọc `tools/diagnostics/`: cách chạy trên máy/WSL, quy tắc an toàn, đọc kết quả |
 | [HARDWARE_TEST_PLAN.md](HARDWARE_TEST_PLAN.md) | Kế hoạch test thủ công theo subsystem, tiêu chí pass, mẫu báo cáo |
 | [clipboard.md](clipboard.md) | Clipboard hệ thống nhiều mục, định dạng lưu, API `nv_clip_*`, điểm nối UI, cỡ chữ hệ thống 85–150% |
+| [fonts.md](fonts.md) | Font & cỡ chữ hệ thống: quy tắc outline/không pixel, cài đặt Hiển thị → Tùy chỉnh hiển thị (phông chữ, cỡ chữ, độ đậm, nghiêng, thu phóng), file `/opt/state/font_*`, cách nova-ui/shell/QEAF áp dụng và giới hạn |
 | [keyboard.md](keyboard.md) | Một bàn phím hệ thống cho toàn OS: nguồn sự thật, quy ước, overlay bàn phím QEAF, picker clipboard Wi-Fi/thư mục, prompt không tự vẽ bàn phím |
 | [BUILD_SYSTEM.md](BUILD_SYSTEM.md) | Quy trình build, artifact/hash, khoảng trống và CLI `nova` đề xuất |
 | [ALPINE_INDEPENDENCE_AUDIT.md](ALPINE_INDEPENDENCE_AUDIT.md) | Kiểm toán phụ thuộc Alpine (build-time, runtime, BusyBox, musl, daemon), hợp đồng hành vi, đề xuất thay thế Rust và trạng thái từng hạng mục |
@@ -45,7 +46,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [SECURITY_DESIGN.md](SECURITY_DESIGN.md) | Hiện trạng bảo mật và thiết kế đích (quyền, sandbox, chữ ký, OTA) |
 | [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | Lộ trình 7 milestone, điều kiện nghiệm thu và thứ tự công việc |
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |
-| [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, bàn phím ảo + Telex tiếng Việt, OOBE/PIN, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy |
+| [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, bàn phím ảo + Telex tiếng Việt, OOBE/PIN, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy; font/cỡ chữ theo cài đặt OS xem `fonts.md` §15.33 |
 | [camera.md](camera.md) | Ứng dụng camera UVC (`nova-camera`): V4L2 trên `/dev/video*`, preview, chụp JPEG, quay AVI MJPG/YUY2, lưu `/opt/state/DCIM`, build/test và giới hạn |
 | [GECKO_BROWSER_ROADMAP.md](GECKO_BROWSER_ROADMAP.md) | Lộ trình trình duyệt NovaBrowser theo mã nguồn mở Firefox (Fork Gecko/Firefox, quyết định 2026-12-19): display bridge, 4 phase có Exit Gate, mức fork L1/L2/L3, cấu trúc `tools/gecko` + `tools/display-bridge`, prompt Phase 0, 5 câu hỏi chốt cấu hình |
 | [gecko-decisions.md](gecko-decisions.md) | 5 quyết định cấu hình chốt (mức fork L1, backend Xorg+fbdev+libinput, ESR mới nhất, UI stock + branding/policies, codec mở không DRM + OSK uinput/XTest) kèm kết quả Phase 0 điền vào và 4 quyết định tiếp theo |
