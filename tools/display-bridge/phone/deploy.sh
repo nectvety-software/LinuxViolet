@@ -32,6 +32,7 @@ put "tools/display-bridge/xorg/harness.sh" "$BASE/harness.sh"
 # userChrome.css ẩn toàn bộ chrome (UI Firefox Rust vẽ giao diện thay thế).
 put "$PH/user.js" "$BASE/profile/user.js"
 put "$PH/userChrome.css" "$BASE/profile/chrome/userChrome.css"
+put "$PH/userContent.css" "$BASE/profile/chrome/userContent.css"
 
 # Font Roboto + Material Icons của OS -> chroot để shim vẽ chữ/icon giống OS.
 remote "cp /usr/share/fonts/Roboto.ttf $ROOT/usr/share/fonts/Roboto.ttf && cp /usr/share/fonts/MaterialIcons.ttf $ROOT/usr/share/fonts/MaterialIcons.ttf && ls -l $ROOT/usr/share/fonts/Roboto.ttf $ROOT/usr/share/fonts/MaterialIcons.ttf"
