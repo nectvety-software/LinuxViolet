@@ -102,15 +102,9 @@ bash build/build_native_boot.sh        # -> out/boot-nova-native.img (có verify
 - Nhánh legacy vẫn là mặc định: `build/make_rootfs.sh` + `build/build_boot.sh`
   không bị sửa; chỉ chạy script `build_native_*` khi muốn thử nhánh mới.
 
-Artifact của lần chạy ghi nhận:
-
-```
-initramfs-nova-native.cpio.lzma  436.631 B  sha256 c69a4efa87bd384bbfceb452ba5e0559cdc27acfe0bc3cd0fc8efd7251940d8d
-boot-nova-native.img         20.004.864 B  sha256 7f8e44dff1e95efc6f41687257f770faa5bc5062010b20eb33199d19978eb0e7
-embedded ramdisk sha256     c69a4efa87bd384bbfceb452ba5e0559cdc27acfe0bc3cd0fc8efd7251940d8d
-```
-
-(Hash đổi mỗi lần build; manifest cạnh artifact ghi bản mới nhất.)
+Artifact của lần chạy: hash và kích thước thay đổi mỗi lần build, nên tài
+liệu không chép hash cố định. Đọc `out/native/*.sha256`, `*.manifest.txt` và
+entry CHANGELOG tương ứng để tra bản đã dựng.
 
 ### 4.1.1 Bản GUI: shell VQGraphies + QEAF runtime
 
@@ -127,12 +121,8 @@ NATIVE_BOOT_OUT=$PWD/out/boot-nova-native-gui.img \
     bash build/build_native_boot.sh
 ```
 
-Lần chạy ghi nhận:
-
-```
-initramfs-nova-native-gui.cpio.lzma  1.593.063 B  sha256 21544ee6bb615e3fab60ab068916f38dbd44844d75a66b33ea69fd972fc1a0c6
-boot-nova-native-gui.img         21.159.936 B  sha256 d49e523f2433413e21fd0ad89944c386a90a9c82e90d89ed2f4b038f1eeaf86c
-```
+Lần chạy: xem `out/native/initramfs-nova-native-gui*.sha256` và CHANGELOG
+(hash thay đổi mỗi build).
 
 Chưa mount userdata `/opt` trong ảnh test nên app/state của shell dùng mặc
 định; ảnh thật sẽ mount `/opt` ở giai đoạn storage.

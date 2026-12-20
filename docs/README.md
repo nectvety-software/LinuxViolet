@@ -3,6 +3,16 @@
 Bộ tài liệu cho bản Linux chạy trực tiếp trên Redmi Note 7 Pro ("violet",
 Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 
+> **Quy tắc không dùng Alpine (bắt buộc):** mọi việc phát triển mới trên
+> **Nova Native Userspace** phải theo
+> [`.agents/prompts/nova-native-no-alpine.md`](../.agents/prompts/nova-native-no-alpine.md):
+> không thêm minirootfs/`apk`/BusyBox/musl từ Alpine vào nhánh native; daemon
+> ngoài phải build từ source upstream với musl/zig của dự án và khai báo
+> manifest. Nhánh legacy Alpine chỉ còn để rollback. Điểm bắt đầu:
+> [NOVA_NATIVE_ARCHITECTURE.md](NOVA_NATIVE_ARCHITECTURE.md),
+> [ALPINE_INDEPENDENCE_AUDIT.md](ALPINE_INDEPENDENCE_AUDIT.md),
+> [NATIVE_BUILD_GUIDE.md](NATIVE_BUILD_GUIDE.md).
+
 | Tài liệu | Nội dung |
 |---|---|
 | [CHANGELOG.md](../CHANGELOG.md) | Nhật ký thay đổi theo phiên bản ABI/SDK QEAF (v9/v8/v7/v6…) và các đợt UI Browser, Gallery, Music, download manager; bản build mới nhất |

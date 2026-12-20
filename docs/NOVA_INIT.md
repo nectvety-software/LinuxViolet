@@ -1,8 +1,9 @@
 # NOVA_INIT
 
 `nova-init` là PID 1 viết bằng Rust cho LinuxViolet, nguồn ở
-`native/crates/nova-init`. Giai đoạn C hoàn thiện phần lõi nhưng **chưa** thay
-`/init` Alpine đang chạy trên máy.
+`native/crates/nova-init`. Giai đoạn C hoàn thiện phần lõi và đã boot thật
+trong initramfs `nova-native` (2026-12-20); nhánh legacy Alpine vẫn là mặc
+định để rollback.
 
 ## 1. Chế độ chạy
 

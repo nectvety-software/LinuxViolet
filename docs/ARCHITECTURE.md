@@ -4,6 +4,13 @@ Tài liệu mô tả kiến trúc **hiện tại** (đo từ mã nguồn và thi
 trúc **đích** theo master plan, kèm khoảng trống và nguyên tắc chuyển đổi.
 Không có thành phần nào trong mục "đích" được coi là đã tồn tại.
 
+> **Trạng thái chuyển đổi (2026-12-20):** nhánh `feature/rust-native-userspace`
+> đã boot **Nova Native Userspace** (Rust) trên Redmi Note 7 Pro **không có
+> Alpine** - xem `NOVA_NATIVE_ARCHITECTURE.md`. Tài liệu này mô tả nhánh
+> legacy Alpine vẫn được giữ để rollback; **mọi phát triển mới phải theo**
+> `.agents/prompts/nova-native-no-alpine.md`: không thêm Alpine vào nhánh
+> native.
+
 ## 1. Kiến trúc hiện tại (as-is)
 
 ```

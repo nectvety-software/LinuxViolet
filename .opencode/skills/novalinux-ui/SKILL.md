@@ -8,6 +8,13 @@ description: Work on the NovaLinux phone UI (launcher, Control Center, on-screen
 Reusable workflow for changing the user interface of NovaLinux, the Linux
 phone OS for the Redmi Note 7 Pro (violet, 1080x2340) in this repo.
 
+> **No-Alpine rule (2026-12-20):** the native branch
+> (`feature/rust-native-userspace`) runs the same VQGraphies UI on an
+> Alpine-free userspace. Any new work must follow
+> `.agents/prompts/nova-native-no-alpine.md`: never add Alpine packages,
+> minirootfs, `apk`, BusyBox or Alpine musl to the native tree. The legacy
+> Alpine build steps below are kept only for rollback.
+
 Read `docs/ui.md` for the full specification and `docs/ui-prompt.md` for the
 short constraint list before editing.
 

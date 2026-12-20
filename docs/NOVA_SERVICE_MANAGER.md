@@ -100,8 +100,9 @@ Không có driver kernel nào được viết lại; mọi thao tác là syscall
 
 ## 8. Giới hạn & rollback
 
-- Chưa dùng trong boot thật: `/init` vẫn là bản Alpine. Muốn dùng phải có
-  initramfs `nova-native` (giai đoạn F).
+- Đã boot thật trên máy trong nhánh native (`nova-init` + `nova-serviced` là
+  PID 1/service manager của initramfs Rust, 2026-12-20); nhánh legacy Alpine
+  vẫn là mặc định để rollback. Muốn dùng đại trà phải qua giai đoạn G.
 - Chưa có DHCP/Wi-Fi Rust hoàn chỉnh; `wpa_supplicant`/`udhcpc` vẫn là
   `LEGACY_DEPENDENCY`.
 - Chưa thay `qeaf-run`, shell hay app nào.
