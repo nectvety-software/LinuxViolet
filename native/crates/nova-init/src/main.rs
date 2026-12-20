@@ -165,7 +165,7 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         .get("logging", "level")
         .and_then(Level::parse)
         .unwrap_or(Level::Info);
-    let logger = match cfg.get("init", "log") {
+    let mut logger = match cfg.get("init", "log") {
         Some(path) => Logger::to_file(level, path).unwrap_or_else(|_| Logger::new(level)),
         None => Logger::new(level),
     };
@@ -190,7 +190,13 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
 
     if cfg.get_bool("init", "userdata").unwrap_or(false) {
         match nova_storage::mount_userdata() {
-            Ok(Some(dev)) => logger.info(&format!("userdata mounted at /opt ({dev})")),
+            Ok(Some(dev)) => {
+                logger.info(&format!("userdata mounted at /opt ({dev})"));
+                match logger.set_file("/opt/state/nova-init.log") {
+                    Ok(()) => logger.info("boot log now persisted on /opt"),
+                    Err(e) => logger.warn(&format!("cannot persist boot log: {e}")),
+                }
+            }
             Ok(None) => logger.info("userdata already mounted at /opt"),
             Err(e) => logger.warn(&format!("userdata mount failed: {e}")),
         }
@@ -213,9 +219,11 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         );
     }
     if cfg.get_bool("init", "usb_console").unwrap_or(false) {
-        if let Err(e) = usb::acm_console(&logger) {
-            logger.warn(&format!("usb console: {e}"));
-        }
+        let mode = cfg
+            .get("init", "usb_mode")
+            .and_then(nova_device::usb::UsbMode::parse)
+            .unwrap_or(nova_device::usb::UsbMode::Tether);
+        usb::apply_mode(mode, true, &logger);
     }
 
     signals::install().map_err(|e| format!("signal setup: {e}"))?;

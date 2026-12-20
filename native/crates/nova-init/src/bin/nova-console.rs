@@ -81,6 +81,50 @@ fn cat(path: &str, max: usize, out: &mut impl Write) {
     }
 }
 
+/// Writes the Android BCB `boot-recovery` command into misc (/dev/mmcblk0p50)
+/// so the bootloader enters recovery on the next boot. The existing block is
+/// saved to /opt/state/misc-bcb-backup.bin first when /opt is mounted.
+fn arm_recovery() -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/mmcblk0p50")?;
+    let mut block = [0u8; 2048];
+    f.read_exact(&mut block)?;
+    let _ = std::fs::create_dir_all("/opt/state");
+    let _ = std::fs::write("/opt/state/misc-bcb-backup.bin", block);
+    block.fill(0);
+    block[..13].copy_from_slice(b"boot-recovery");
+    block[64..74].copy_from_slice(b"--recovery");
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&block)?;
+    f.sync_all()?;
+    // SAFETY: sync flushes filesystem data; the BCB write is already synced.
+    unsafe {
+        libc::sync();
+    }
+    Ok(())
+}
+
+/// Best effort fastboot entry: Linux reboot with the "bootloader" reason is
+/// what Android's `reboot bootloader` uses; Qualcomm ABL usually honours it.
+fn arm_bootloader(out: &mut impl Write) {
+    // SAFETY: raw reboot(2) with the documented magic numbers and a static
+    // NUL-terminated reason string.
+    unsafe {
+        libc::sync();
+        libc::syscall(
+            libc::SYS_reboot,
+            libc::LINUX_REBOOT_MAGIC1,
+            libc::LINUX_REBOOT_MAGIC2,
+            libc::LINUX_REBOOT_CMD_RESTART2,
+            b"bootloader\0".as_ptr() as *const libc::c_void,
+        );
+    }
+    let _ = writeln!(out, "không vào được bootloader: {}", std::io::Error::last_os_error());
+}
+
 fn uptime_s() -> f64 {
     std::fs::read_to_string("/proc/uptime")
         .ok()
@@ -104,27 +148,37 @@ fn power(action: libc::c_int, out: &mut impl Write) {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| "/dev/ttyGS0".into());
-    let tty = match OpenOptions::new().read(true).write(true).open(&path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("nova-console: {path}: {e}");
-            std::process::exit(1);
+    // With a tty path: write to that tty (the USB ACM console service).
+    // Without an argument: use stdin/stdout (SSH session, root's shell).
+    let arg = std::env::args().nth(1);
+    let (input, mut out): (Box<dyn BufRead>, Box<dyn Write>) = match arg {
+        Some(path) => {
+            let tty = match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("nova-console: {path}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let out = match tty.try_clone() {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("nova-console: {e}");
+                    std::process::exit(1);
+                }
+            };
+            (Box::new(BufReader::new(tty)), Box::new(out))
         }
-    };
-    let mut out = match tty.try_clone() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("nova-console: {e}");
-            std::process::exit(1);
-        }
+        None => (
+            Box::new(BufReader::new(std::io::stdin())),
+            Box::new(std::io::stdout()),
+        ),
     };
     let _ = writeln!(out, "\nNovaLinux native console");
     let _ = writeln!(out, "gõ 'help' để xem lệnh, 'exit' để thoát");
     let _ = write!(out, "nova> ");
     let _ = out.flush();
-    let reader = BufReader::new(tty);
-    for line in reader.lines() {
+    for line in input.lines() {
         let Ok(line) = line else { break };
         let mut it = line.split_whitespace();
         match it.next().unwrap_or("") {
@@ -132,7 +186,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | log [n] | mounts | ls [path] | cat <path> [max] | poweroff | reboot | exit"
+                    "help | status | ps | log [n] | mounts | ls [path] | cat <path> [max] | usbmode [charge|tether|debug] | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -177,6 +231,40 @@ fn main() {
             "reboot" => {
                 power(libc::RB_AUTOBOOT, &mut out);
             }
+            "recovery" => match arm_recovery() {
+                Ok(()) => {
+                    let _ = writeln!(out, "BCB boot-recovery đã ghi, đang reboot...");
+                    power(libc::RB_AUTOBOOT, &mut out);
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "không ghi được BCB: {e}");
+                }
+            },
+            "fastboot" => arm_bootloader(&mut out),
+            "usbmode" => match it.next() {
+                None => {
+                    let cur = nova_device::usb::saved_mode();
+                    let _ = writeln!(
+                        out,
+                        "usb mode: {} (cáp: {})",
+                        cur.as_str(),
+                        if nova_device::usb::cable_present() { "có" } else { "không" }
+                    );
+                }
+                Some(name) => match nova_device::usb::UsbMode::parse(name) {
+                    Some(mode) => match nova_device::usb::apply(mode, false) {
+                        Ok(m) => {
+                            let _ = writeln!(out, "usb mode: {}", m.as_str());
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "usb mode lỗi: {e}");
+                        }
+                    },
+                    None => {
+                        let _ = writeln!(out, "usage: usbmode [charge|tether|debug]");
+                    }
+                },
+            },
             "exit" | "quit" => break,
             other => {
                 let _ = writeln!(out, "không rõ lệnh: {other} (help)");

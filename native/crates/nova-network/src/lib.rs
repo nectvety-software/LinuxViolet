@@ -12,6 +12,8 @@
 use std::ffi::CString;
 use std::io;
 
+pub mod dhcp;
+
 pub use nova_device::{net_devices, operstate};
 
 /// Interface state as one word: `up`, `down`, `unknown`, ...

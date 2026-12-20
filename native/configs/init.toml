@@ -11,12 +11,19 @@ recovery = ""
 # Draw a status band on /dev/fb0 and expose the USB ACM console.
 splash = true
 usb_console = true
+usb_mode = "tether"
 
 [service.serviced]
 exec = "/usr/bin/nova-serviced"
 args = "--config /etc/nova/services --socket /run/nova/service.sock --log /run/nova-serviced.log"
 restart = "always"
 critical = false
+
+[service.netd]
+exec = "/usr/bin/nova-netd"
+args = "--serve"
+after = "serviced"
+restart = "on-failure"
 
 [service.console]
 exec = "/usr/bin/nova-console"

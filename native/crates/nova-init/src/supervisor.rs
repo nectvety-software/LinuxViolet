@@ -216,6 +216,24 @@ impl Supervisor {
         let args = self.services[i].spec.args.clone();
         let mut cmd = Command::new(&exec);
         cmd.args(&args);
+        // Persist service output where it survives a reboot/hang: /opt when
+        // userdata is mounted, otherwise the ramfs log directory.
+        let logdir = if std::path::Path::new("/opt/state").is_dir() {
+            "/opt/state/services"
+        } else {
+            "/var/log/services"
+        };
+        let _ = std::fs::create_dir_all(logdir);
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{logdir}/{name}.log"))
+        {
+            if let Ok(clone) = f.try_clone() {
+                cmd.stdout(std::process::Stdio::from(clone));
+            }
+            cmd.stderr(std::process::Stdio::from(f));
+        }
         match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id() as libc::pid_t;

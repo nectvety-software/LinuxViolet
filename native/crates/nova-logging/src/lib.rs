@@ -63,6 +63,14 @@ impl Logger {
         self.level
     }
 
+    /// Replaces the log file (e.g. after /opt is mounted, so boot logs
+    /// survive a hang/reboot on the persistent userdata partition).
+    pub fn set_file(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        self.file = Some(Mutex::new(file));
+        Ok(())
+    }
+
     pub fn enabled(&self, level: Level) -> bool {
         level <= self.level
     }

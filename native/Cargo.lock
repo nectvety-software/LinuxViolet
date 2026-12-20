@@ -25,6 +25,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nova-config",
+ "nova-device",
  "nova-logging",
  "nova-mount",
  "nova-process",

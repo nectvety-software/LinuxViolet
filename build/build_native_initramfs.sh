@@ -15,10 +15,12 @@ PROFILE=${NATIVE_PROFILE:-release}
 BINDIR=$ROOT/out/native/$PROFILE
 STAGE=${NATIVE_STAGE:-/tmp/nova-native-rootfs}
 GUI=${NATIVE_GUI:-0}
+SSH=${NATIVE_SSH:-0}
+SSH_DIR=$ROOT/out/native/ssh
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-pkg nova-recovery)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-pkg nova-recovery)
 GUI_BINS=(nova-shell qeaf-run qeaf-verify)
 
 for b in "${BINS[@]}"; do
@@ -34,6 +36,12 @@ if [ "$GUI" = "1" ]; then
             exit 1
         }
     done
+fi
+if [ "$SSH" = "1" ]; then
+    [ -x "$SSH_DIR/dropbear" ] || {
+        echo "missing $SSH_DIR/dropbear - run build/build_dropbear.sh first" >&2
+        exit 1
+    }
 fi
 command -v cpio >/dev/null || { echo "missing cpio" >&2; exit 1; }
 command -v xz >/dev/null || { echo "missing xz" >&2; exit 1; }
@@ -61,12 +69,19 @@ shutdown_timeout_ms = 3000
 recovery = ""
 splash = true
 usb_console = true
+usb_mode = "tether"
 
 [service.serviced]
 exec = "/usr/bin/nova-serviced"
 args = "--config /etc/nova/services --socket /run/nova/service.sock --log /run/nova-serviced.log"
 restart = "always"
 critical = false
+
+[service.netd]
+exec = "/usr/bin/nova-netd"
+args = "--serve"
+after = "serviced"
+restart = "on-failure"
 
 [service.console]
 exec = "/usr/bin/nova-console"
@@ -118,6 +133,29 @@ if [ "$GUI" = "1" ]; then
     touch "$STAGE/opt/state/oobe_done"
 fi
 
+if [ "$SSH" = "1" ]; then
+    mkdir -p "$STAGE/usr/sbin" "$STAGE/etc/dropbear" "$STAGE/root"
+    install -m 0755 "$SSH_DIR/dropbear" "$STAGE/usr/sbin/dropbear"
+    install -m 0755 "$SSH_DIR/dropbearkey" "$STAGE/usr/bin/dropbearkey"
+    command -v openssl >/dev/null || {
+        echo "openssl is required to hash the root password" >&2
+        exit 1
+    }
+    HASH=$(openssl passwd -6 novalinux)
+    printf 'root:x:0:0:root:/root:/usr/bin/nova-console\n' > "$STAGE/etc/passwd"
+    printf 'root:%s:0:0:99999:7:::\n' "$HASH" > "$STAGE/etc/shadow"
+    chmod 600 "$STAGE/etc/shadow"
+    printf 'root:x:0:\n' > "$STAGE/etc/group"
+    cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.ssh]
+exec = "/usr/sbin/dropbear"
+args = "-R -p 22 -E -F"
+after = "netd"
+restart = "on-failure"
+EOF
+fi
+
 # Offline structure checks before packing.
 for b in "${BINS[@]}"; do
     file "$STAGE/usr/bin/$b" | grep -q 'ARM aarch64' || {
@@ -140,6 +178,16 @@ if [ "$GUI" = "1" ]; then
             exit 1
         fi
     done
+fi
+if [ "$SSH" = "1" ]; then
+    file "$STAGE/usr/sbin/dropbear" | grep -q 'ARM aarch64' || {
+        echo "dropbear is not aarch64" >&2
+        exit 1
+    }
+    if readelf -l "$STAGE/usr/sbin/dropbear" 2>/dev/null | grep -q 'interpreter'; then
+        echo "dropbear is dynamic (must be static musl)" >&2
+        exit 1
+    fi
 fi
 if find "$STAGE" -name '*.apk' | grep -q .; then
     echo "Alpine .apk found in staging" >&2
@@ -177,6 +225,11 @@ MUSL_LIBC=$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/sel
             echo "  $b sha256=$(sha256sum "$STAGE/usr/bin/$b" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/$b")"
         done
         echo "gui_fonts=Roboto.ttf,MaterialIcons.ttf"
+    fi
+    if [ "$SSH" = "1" ]; then
+        echo "ssh_binaries:"
+        echo "  dropbear sha256=$(sha256sum "$STAGE/usr/sbin/dropbear" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/sbin/dropbear")"
+        echo "  dropbear_source=upstream DROPBEAR_2026.95 (self-built musl)"
     fi
 } > "$STAGE/usr/share/nova/initramfs-manifest.txt"
 
