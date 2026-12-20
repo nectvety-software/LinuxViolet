@@ -1,5 +1,5 @@
 #!/bin/sh
-# Firefox harness (chạy từ /opt/apps/novabrowser/run.sh khi shell đã nhả DRM).
+# Firefox harness (chạy từ /opt/apps/org.mozilla.firefox/run.sh khi shell đã nhả DRM).
 # Chế độ qua $BASE/mode: phone (mặc định — điện thoại responsive) | kiosk | window.
 # Biến thể X qua $BASE/variant: xorg-shadow | xorg-glamor | xorg-plain | xorg-swcursor | xvfb | weston.
 #

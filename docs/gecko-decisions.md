@@ -93,3 +93,28 @@ WorkBuddy (Phase 0 Gecko feasibility spike), phối hợp thiết bị với age
    gõ bằng XTest (pool keycode + Shift cho chữ hoa); cử chỉ OS ghi
    `/opt/state/after_app` rồi `run.stop` theo hợp đồng shell. Chấp nhận một
    ngón, chưa pinch, trang không có `touchstart`, mic cần helper trong chroot.
+6. **Giao diện Firefox (port firefox-ios/Fenix sang Rust, 2026-12-19 ~21:10 UTC+7):**
+   chốt UI điện thoại viết lại bằng **Rust** (`tools/firefox-rs`, package `firefox-ui`,
+   staticlib `firefox_ui` + cầu C `native/ffx.c`) thay cho `nova-phone` (vẫn giữ
+   `nova-touch`/`nova-gesture`/`nova-scroll` làm chạm/cử chỉ OS), đúng 5 ảnh Fenix
+   (Home, Browser, menu sheet, Cài đặt, Thẻ) và đổi tên app thành **Firefox**. Điều
+   khiển Gecko qua **Marionette** (`--marionette -remote-allow-system-access`, cổng
+   2828, `Marionette:SetContext chrome`; ẩn chrome desktop bằng `userChrome.css`,
+   Firefox `(0,228) 1080×1812` ↔ `1080×1248` khi bàn phím OS hiện). Vẫn dùng thành
+   phần OS: `nova-kb.c` (bàn phím/Telex/clipboard/mic), `nova-status.c`,
+   `nova-home-indicator.c`, theme/font OS. Dấu trang/Lịch sử là **màn Rust native**
+   truy vấn Places qua `WebDriver:ExecuteAsyncScript` (vì Firefox ESR desktop không có
+   `about:bookmarks`/`about:history`, sidebar chrome không render trong tab); Tải
+   xuống/Mật khẩu mở `about:downloads`/`about:logins`. Đăng nhập/Đồng bộ/đặt mặc định
+   và thẻ Riêng tư/Đồng bộ chỉ toast. Tên trong danh sách shell đổi sau lần khởi động
+   shell kế tiếp (không giết `nova-shell`). Chưa flash, chưa commit/push.
+
+
+7. **Package Firefox chính thức của Mozilla (2026-12-20 07:25 UTC+7):** đổi id/package
+   app Firefox thành **`org.mozilla.firefox`** (thư mục `/opt/apps/org.mozilla.firefox`)
+   theo yêu cầu người dùng; giữ `app.conf` (`NAME=Firefox`, `EXEC=run.sh`, `ICON=F`,
+   `VERSION=0.0.1`), `run.sh` và `assets/icon.rgba`; state lưới `home_layout`/
+   `home_order` và `files_recent` chuyển theo id mới; đường dẫn nội bộ
+   `/opt/state/novabrowser-gecko` (harness, profile, `firefox-ui`, `nova-touch`) giữ
+   nguyên. Shell đang chạy cập nhật danh sách qua `shell_scan_apps()` ở handoff sau
+   khi app thoát (không giết `nova-shell`). Chưa flash, chưa commit/push.

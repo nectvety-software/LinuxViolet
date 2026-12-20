@@ -25,7 +25,7 @@ chạy trên runtime QEAF (ABI v2–v9; hiện hành v9, thêm socket TCP/UDP `n
   charger/xoay/cpufreq/storage), C ABI `libnova_drives.a` và
   `qeaf_drives_api()` cho language runtime/dịch vụ phân tán; tài liệu
   `docs/drives.md`.
-- **Trình duyệt NovaBrowser** (`/opt/apps/novabrowser`): Firefox ESR/Gecko
+- **Trình duyệt Firefox** (`/opt/apps/org.mozilla.firefox`, package `org.mozilla.firefox`): Firefox ESR/Gecko
   (mức fork L1) qua display bridge Xorg modesetting + uinput/XTest; xem
   `docs/gecko-phase0-report.md`.
 - **Trình duyệt C dự phòng** (`tools/browser`): engine WML/HTML port từ Qeafbrowser

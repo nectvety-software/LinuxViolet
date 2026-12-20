@@ -344,7 +344,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 
 # web browser fallback (Qeafbrowser engine port + nova-ui front-end +
 # QuickJS, no Chromium). Installed as nova-browser-c; the default
-# NovaBrowser is the Gecko-based app under /opt/apps/novabrowser.
+# browser is Firefox (Gecko), packaged as /opt/apps/org.mozilla.firefox.
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I"$VQE_UI_INC" \
     -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
