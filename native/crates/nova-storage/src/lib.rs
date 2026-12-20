@@ -112,6 +112,22 @@ pub fn unmount(target: &str) -> io::Result<()> {
     nova_mount::umount(target, false)
 }
 
+/// Mounts the GPT partition named `userdata` at `/opt` (the phone's only
+/// writable store). Returns the device path when it mounted something, or
+/// `None` when `/opt` is already mounted.
+pub fn mount_userdata() -> io::Result<Option<String>> {
+    if is_mounted("/opt") {
+        return Ok(None);
+    }
+    let disk = "/dev/mmcblk0";
+    let part = nova_device::find_partition(disk, "userdata")?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no userdata partition"))?;
+    let dev = part.device(disk);
+    std::fs::create_dir_all("/opt")?;
+    nova_mount::mount(&dev, "/opt", "ext4", 0, None)?;
+    Ok(Some(dev))
+}
+
 /// Per-device I/O counters from `/sys/block/<dev>/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IoStats {

@@ -188,6 +188,14 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         logger.info("API filesystem mounts skipped");
     }
 
+    if cfg.get_bool("init", "userdata").unwrap_or(false) {
+        match nova_storage::mount_userdata() {
+            Ok(Some(dev)) => logger.info(&format!("userdata mounted at /opt ({dev})")),
+            Ok(None) => logger.info("userdata already mounted at /opt"),
+            Err(e) => logger.warn(&format!("userdata mount failed: {e}")),
+        }
+    }
+
     if let Some(host) = cfg.get("init", "hostname") {
         if !host.is_empty() {
             set_hostname(host, &logger);

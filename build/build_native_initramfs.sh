@@ -56,6 +56,7 @@ cat > "$STAGE/etc/nova/init.toml" <<'EOF'
 log = "/var/log/nova-init.log"
 hostname = "violet-linux"
 mount = true
+userdata = true
 shutdown_timeout_ms = 3000
 recovery = ""
 splash = true

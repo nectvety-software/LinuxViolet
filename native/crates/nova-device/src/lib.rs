@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub fn read_attr(path: impl AsRef<Path>) -> io::Result<String> {
@@ -222,6 +222,87 @@ impl Drop for UEventSocket {
     }
 }
 
+/* ---------- GPT ---------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GptPartition {
+    /// 1-based entry index; matches /dev/mmcblk0p<index>.
+    pub index: u32,
+    pub name: String,
+    pub first_lba: u64,
+    pub last_lba: u64,
+}
+
+impl GptPartition {
+    pub fn sectors(&self) -> u64 {
+        self.last_lba.saturating_sub(self.first_lba) + 1
+    }
+
+    pub fn device(&self, disk: &str) -> String {
+        format!("{disk}p{}", self.index)
+    }
+}
+
+fn utf16le_name(raw: &[u8]) -> String {
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|u| *u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Parses a GPT header (LBA 1) and its partition entry array.
+pub fn parse_gpt(header: &[u8], entries: &[u8]) -> io::Result<Vec<GptPartition>> {
+    if header.len() < 92 || &header[0..8] != b"EFI PART" {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a GPT header"));
+    }
+    let count = u32::from_le_bytes(header[80..84].try_into().unwrap());
+    let esize = u32::from_le_bytes(header[84..88].try_into().unwrap());
+    if esize < 128 || count == 0 || count > 256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad GPT entry layout"));
+    }
+    if entries.len() < count as usize * esize as usize {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short GPT entries"));
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let e = &entries[i as usize * esize as usize..];
+        if e[0..16].iter().all(|b| *b == 0) {
+            continue;
+        }
+        out.push(GptPartition {
+            index: i + 1,
+            name: utf16le_name(&e[56..128]),
+            first_lba: u64::from_le_bytes(e[32..40].try_into().unwrap()),
+            last_lba: u64::from_le_bytes(e[40..48].try_into().unwrap()),
+        });
+    }
+    Ok(out)
+}
+
+/// Reads the primary GPT of a whole-disk device (read-only).
+pub fn read_gpt(disk: &str) -> io::Result<Vec<GptPartition>> {
+    let mut f = fs::File::open(disk)?;
+    let mut header = [0u8; 512];
+    f.seek(SeekFrom::Start(512))?;
+    f.read_exact(&mut header)?;
+    let entry_lba = u64::from_le_bytes(header[72..80].try_into().unwrap());
+    let count = u32::from_le_bytes(header[80..84].try_into().unwrap());
+    let esize = u32::from_le_bytes(header[84..88].try_into().unwrap());
+    if esize < 128 || count == 0 || count > 256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad GPT entry layout"));
+    }
+    let mut entries = vec![0u8; count as usize * esize as usize];
+    f.seek(SeekFrom::Start(entry_lba * 512))?;
+    f.read_exact(&mut entries)?;
+    parse_gpt(&header, &entries)
+}
+
+pub fn find_partition(disk: &str, name: &str) -> io::Result<Option<GptPartition>> {
+    Ok(read_gpt(disk)?.into_iter().find(|p| p.name == name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +343,49 @@ mod tests {
                 assert!(partitions(b).is_ok());
             }
         }
+    }
+
+    fn gpt_file() -> std::path::PathBuf {
+        let mut header = vec![0u8; 512];
+        header[0..8].copy_from_slice(b"EFI PART");
+        header[72..80].copy_from_slice(&2u64.to_le_bytes());
+        header[80..84].copy_from_slice(&2u32.to_le_bytes());
+        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        let mut entries = vec![0u8; 256];
+        entries[0] = 1;
+        entries[32..40].copy_from_slice(&2048u64.to_le_bytes());
+        entries[40..48].copy_from_slice(&4095u64.to_le_bytes());
+        for (i, u) in "boot".encode_utf16().enumerate() {
+            entries[56 + i * 2..58 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let base = 128;
+        entries[base] = 2;
+        entries[base + 32..base + 40].copy_from_slice(&4096u64.to_le_bytes());
+        entries[base + 40..base + 48].copy_from_slice(&8191u64.to_le_bytes());
+        for (i, u) in "userdata".encode_utf16().enumerate() {
+            entries[base + 56 + i * 2..base + 58 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("nova-gpt-{}.img", std::process::id()));
+        let mut data = vec![0u8; 1024];
+        data[512..1024].copy_from_slice(&header);
+        data.extend_from_slice(&entries);
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn reads_and_finds_gpt_partitions() {
+        let path = gpt_file();
+        let parts = read_gpt(path.to_str().unwrap()).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].name, "boot");
+        assert_eq!(parts[1].name, "userdata");
+        assert_eq!(parts[1].index, 2);
+        assert_eq!(parts[1].sectors(), 4096);
+        assert_eq!(parts[1].device("/dev/mmcblk0"), "/dev/mmcblk0p2");
+        let found = find_partition(path.to_str().unwrap(), "userdata").unwrap();
+        assert_eq!(found.unwrap().index, 2);
+        assert!(find_partition(path.to_str().unwrap(), "missing").unwrap().is_none());
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -12,3 +12,4 @@ nova-config = { workspace = true }
 nova-logging = { workspace = true }
 nova-mount = { workspace = true }
 nova-process = { workspace = true }
+nova-storage = { workspace = true }

@@ -5,6 +5,7 @@
 log = "/var/log/nova-init.log"
 hostname = "violet-linux"
 mount = true
+userdata = true
 shutdown_timeout_ms = 3000
 recovery = ""
 # Draw a status band on /dev/fb0 and expose the USB ACM console.
