@@ -1,0 +1,13 @@
+[package]
+name = "nova-service"
+description = "Service manager and control CLI for Nova Native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+nova-config = { workspace = true }
+nova-ipc = { workspace = true }
+nova-logging = { workspace = true }

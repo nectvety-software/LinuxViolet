@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nova-init",
+    "crates/nova-service",
+    "crates/nova-process",
+    "crates/nova-mount",
+    "crates/nova-device",
+    "crates/nova-ipc",
+    "crates/nova-network",
+    "crates/nova-storage",
+    "crates/nova-package",
+    "crates/nova-config",
+    "crates/nova-logging",
+    "crates/nova-security",
+    "crates/nova-recovery",
+    "crates/nova-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["NovaLinux"]
+
+[workspace.dependencies]
+libc = "0.2"
+nova-config = { path = "crates/nova-config" }
+nova-device = { path = "crates/nova-device" }
+nova-ipc = { path = "crates/nova-ipc" }
+nova-logging = { path = "crates/nova-logging" }
+nova-mount = { path = "crates/nova-mount" }
+nova-package = { path = "crates/nova-package" }
+nova-process = { path = "crates/nova-process" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

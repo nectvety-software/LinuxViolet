@@ -1,0 +1,29 @@
+# Sample /etc/nova/init.toml for the Nova Native initramfs.
+# The current Alpine /init is untouched; this file is only read by nova-init.
+
+[init]
+log = "/var/log/nova-init.log"
+hostname = "violet-linux"
+mount = true
+shutdown_timeout_ms = 3000
+recovery = ""
+# Draw a status band on /dev/fb0 and expose the USB ACM console.
+splash = true
+usb_console = true
+
+[service.serviced]
+exec = "/usr/bin/nova-serviced"
+args = "--config /etc/nova/services --socket /run/nova/service.sock --log /run/nova-serviced.log"
+restart = "always"
+critical = false
+
+[service.console]
+exec = "/usr/bin/nova-console"
+args = "/dev/ttyGS0"
+after = "serviced"
+restart = "on-failure"
+
+[service.ui]
+exec = "/usr/bin/nova-ui"
+after = "serviced"
+restart = "always"

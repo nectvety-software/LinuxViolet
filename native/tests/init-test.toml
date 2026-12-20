@@ -1,0 +1,29 @@
+# Host smoke config for nova-init (used by tests/init_smoke.sh).
+[init]
+log = "/tmp/nova-init-test.log"
+mount = false
+hostname = ""
+shutdown_timeout_ms = 500
+recovery = ""
+
+[service.first]
+exec = "/bin/sleep"
+args = "0.2"
+restart = "never"
+critical = true
+
+[service.second]
+exec = "/bin/sleep"
+args = "0.1"
+after = "first"
+restart = "never"
+
+[service.boom]
+exec = "/bin/false"
+restart = "never"
+
+[service.retry]
+exec = "/bin/false"
+restart = "on-failure"
+max_restarts = 1
+restart_delay_ms = 50

@@ -1,0 +1,7 @@
+[package]
+name = "nova-logging"
+description = "Small levelled logger for Nova Native userspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true

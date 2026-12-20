@@ -1,0 +1,67 @@
+#!/bin/bash
+# Build the Nova Native userspace (Rust) for LinuxViolet without any Alpine
+# SDK, apk-tools or Alpine repository. Host tests run on x86_64 first; the
+# ARM64 binaries are cross-compiled for aarch64-unknown-linux-musl.
+#
+# The legacy build scripts (build/make_rootfs.sh, build/make_recovery.sh)
+# are untouched: this script writes only under out/native/.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+NATIVE=$ROOT/native
+OUT=${NATIVE_OUT:-$ROOT/out/native}
+TARGET=${NATIVE_TARGET:-aarch64-unknown-linux-musl}
+PROFILE=${NATIVE_PROFILE:-release}
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-pkg nova-recovery)
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || {
+        echo "build_native_userspace: missing $1 (Ubuntu/WSL: apt install $2)" >&2
+        exit 1
+    }
+}
+need cargo rustc
+need sha256sum
+
+if [ "${NATIVE_HOST_TESTS:-1}" = "1" ]; then
+    echo "== host tests (x86_64) =="
+    # .cargo/config.toml defaults to the ARM64 target; tests must run on the
+    # host architecture.
+    ( cd "$NATIVE" && cargo test --workspace --target x86_64-unknown-linux-gnu )
+fi
+
+echo "== cross build $TARGET ($PROFILE) =="
+cd "$NATIVE"
+ARGS=(build --target "$TARGET")
+if [ "$PROFILE" = "release" ]; then
+    ARGS+=(--release)
+fi
+if [ -f Cargo.lock ]; then
+    ARGS+=(--locked)
+fi
+cargo "${ARGS[@]}"
+
+SRC="$NATIVE/target/$TARGET/$PROFILE"
+DEST="$OUT/$PROFILE"
+rm -rf "$DEST"
+mkdir -p "$DEST"
+for b in "${BINS[@]}"; do
+    [ -x "$SRC/$b" ] || { echo "missing binary: $SRC/$b" >&2; exit 1; }
+    install -m 0755 "$SRC/$b" "$DEST/$b"
+done
+
+{
+    echo "# Nova Native userspace build manifest"
+    echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "target=$TARGET"
+    echo "profile=$PROFILE"
+    echo "rustc=$(rustc -V)"
+    echo "cargo=$(cargo -V)"
+    echo "git=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo "branch=$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+    echo "alpine_packages=none"
+    echo "binaries:"
+    for b in "${BINS[@]}"; do
+        echo "  $b sha256=$(sha256sum "$DEST/$b" | cut -d' ' -f1) size=$(stat -c %s "$DEST/$b")"
+    done
+} > "$OUT/BUILD_MANIFEST.txt"
+cat "$OUT/BUILD_MANIFEST.txt"

@@ -1,0 +1,10 @@
+# Mirrors the current rootfs-overlay/init supervision of the VQE shell.
+# Not started by anything yet: phase B only validates the format.
+
+[service]
+name = "nova-shell"
+exec = "/usr/bin/nova-shell"
+args = []
+after = []
+restart = "always"
+timeout_ms = 0

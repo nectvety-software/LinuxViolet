@@ -21,6 +21,12 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [clipboard.md](clipboard.md) | Clipboard hệ thống nhiều mục, định dạng lưu, API `nv_clip_*`, điểm nối UI, cỡ chữ hệ thống 85–150% |
 | [keyboard.md](keyboard.md) | Một bàn phím hệ thống cho toàn OS: nguồn sự thật, quy ước, overlay bàn phím QEAF, picker clipboard Wi-Fi/thư mục, prompt không tự vẽ bàn phím |
 | [BUILD_SYSTEM.md](BUILD_SYSTEM.md) | Quy trình build, artifact/hash, khoảng trống và CLI `nova` đề xuất |
+| [ALPINE_INDEPENDENCE_AUDIT.md](ALPINE_INDEPENDENCE_AUDIT.md) | Kiểm toán phụ thuộc Alpine (build-time, runtime, BusyBox, musl, daemon), hợp đồng hành vi, đề xuất thay thế Rust và trạng thái từng hạng mục |
+| [NOVA_NATIVE_ARCHITECTURE.md](NOVA_NATIVE_ARCHITECTURE.md) | Kiến trúc Nova Native Userspace: ranh giới kernel/userspace, mô hình tiến trình, crate map, quy ước phụ thuộc, hai nhánh rootfs và lộ trình |
+| [NATIVE_BUILD_GUIDE.md](NATIVE_BUILD_GUIDE.md) | Build userspace Rust cho `aarch64-unknown-linux-musl` trên Ubuntu/WSL không cần Alpine SDK: yêu cầu, lệnh, artifact, manifest, kiểm tra và rollback |
+| [NOVA_INIT.md](NOVA_INIT.md) | `nova-init` PID 1: chế độ chạy, cấu hình service, vòng đời/restart, signal/reap/shutdown, mount API fs, kiểm thử host/namespace và giới hạn |
+| [NOVA_SERVICE_MANAGER.md](NOVA_SERVICE_MANAGER.md) | `nova-serviced`/`nova-service-cli`: IPC Unix socket, cấu hình TOML, vòng đời service, CLI, cùng các lớp syscall mount/device/network/storage đã thêm ở giai đoạn D |
+| [NOVA_PACKAGE_MANAGER.md](NOVA_PACKAGE_MANAGER.md) | `.nvpkg` + `nova-pkg`: format ustar, chữ ký HMAC-SHA256, keyring, package DB, install/remove/upgrade/rollback/verify, và công cụ `nova-recovery` an toàn (giai đoạn E) |
 | [SECURITY_DESIGN.md](SECURITY_DESIGN.md) | Hiện trạng bảo mật và thiết kế đích (quyền, sandbox, chữ ký, OTA) |
 | [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | Lộ trình 7 milestone, điều kiện nghiệm thu và thứ tự công việc |
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |

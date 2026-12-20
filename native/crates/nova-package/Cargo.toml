@@ -1,0 +1,10 @@
+[package]
+name = "nova-package"
+description = "Package manifest and version model for nova-pkg (.nvpkg)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+nova-config = { workspace = true }

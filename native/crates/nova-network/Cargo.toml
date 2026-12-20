@@ -1,0 +1,11 @@
+[package]
+name = "nova-network"
+description = "Interface and link state helpers for the Nova Native network stack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+nova-device = { workspace = true }
