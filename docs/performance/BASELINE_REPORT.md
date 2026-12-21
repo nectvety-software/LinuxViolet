@@ -123,3 +123,27 @@ hoạt động. Bảng dưới là khung sẽ đo, không phải kết quả:
 
 Không tuyên bố bất kỳ mục GPU nào đã hoàn thành khi chưa có phép đo trên phần
 cứng.
+
+## 8. Host baseline (x86_64) - đo thật
+
+Vì chưa có GPU userspace trên thiết bị, baseline CPU được đo trên **host
+x86_64** bằng `tools/gpu/bench_qeaf.c`: dùng chính các header rasterizer
+QEAF (`qeaf_game.h`, `qeaf_game3d.h`) với mock ABI v6 blit vào backbuffer
+720×1560. **Đây không phải số đo của Redmi Note 7 Pro**; chỉ dùng để so sánh
+tương đối trước/sau tối ưu.
+
+Lệnh: `bash tools/gpu/build_probe.sh` (gcc -O2, 60 frame/workload).
+
+| Workload | avg | FPS avg | best | p99 | FPS 1% low |
+|---|---|---|---|---|---|
+| clear toàn màn hình | 0,065 ms | 15.433 | 0,059 ms | 0,142 ms | 7.042 |
+| 500 tam giác depth-tested | 42,231 ms | 23,7 | 38,870 ms | 60,582 ms | 16,5 |
+| 150 tam giác anti-alias | 80,531 ms | 12,4 | 68,716 ms | 103,767 ms | 9,6 |
+| 200 lần vẽ text | 0,410 ms | 2.437 | 0,249 ms | 0,987 ms | 1.013 |
+| 100 blit 64×64 | 0,430 ms | 2.326 | 0,287 ms | 0,659 ms | 1.518 |
+| g3_present | 0,819 ms | 1.221 | 0,770 ms | 0,899 ms | 1.113 |
+
+Kết luận từ số đo: **nút thắt là rasterizer 3D (fill_triangle / AA)**, chậm
+hơn nhiều bậc so với clear/blit/text. Đây chính là phần cần GPU (hoặc tối ưu
+inner loop) trong các milestone sau.
+

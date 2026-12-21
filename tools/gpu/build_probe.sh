@@ -20,5 +20,9 @@ EGL_PLATFORM=surfaceless VQG_BACKEND=gles \
     "$OUT/gles_backend_test" "$OUT/gles-backend.ppm"
 VQG_BACKEND=cpu "$OUT/gles_backend_test" "$OUT/gles-backend-cpu.ppm"
 
+gcc -O2 -Wall -Wextra -I"$ROOT/tools/qeaf/include" \
+    -o "$OUT/bench_qeaf" "$ROOT/tools/gpu/bench_qeaf.c" -lm
+"$OUT/bench_qeaf" | tee "$OUT/bench_qeaf.txt"
+
 file "$OUT"/gles-*.ppm
 sha256sum "$OUT"/gles-*.ppm
