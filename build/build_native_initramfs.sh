@@ -18,12 +18,15 @@ GUI=${NATIVE_GUI:-0}
 SSH=${NATIVE_SSH:-0}
 HW=${NATIVE_HW:-0}
 WIFI=${NATIVE_WIFI:-0}
+MESA=${NATIVE_MESA:-0}
 SSH_DIR=$ROOT/out/native/ssh
 DRV_DIR=$ROOT/out/native/drivers
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
+MUSL_DYN=${MUSL_DYN_ROOT:-/root/build/musl-dyn/root}
+MESA_STAGE=${MESA_STAGE:-/root/build/mesa/stage}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app nova-pkg nova-recovery)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set)
 GUI_BINS=(nova-shell qeaf-run qeaf-verify)
 
 for b in "${BINS[@]}"; do
@@ -59,26 +62,42 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"/proc "$STAGE"/sys "$STAGE"/dev "$STAGE"/tmp "$STAGE"/run \
          "$STAGE"/etc/nova/services "$STAGE"/etc/nova/nvpkg-keys \
          "$STAGE"/usr/bin "$STAGE"/usr/share/nova "$STAGE"/opt "$STAGE"/var/log \
-         "$STAGE"/lib/firmware "$STAGE"/modem "$STAGE"/btfw
+         "$STAGE"/lib/firmware "$STAGE"/modem "$STAGE"/btfw \
+         "$STAGE"/mnt/sdcard "$STAGE"/readwrite "$STAGE"/var/lib/tqftpserv
 chmod 1777 "$STAGE/tmp"
+chmod 0777 "$STAGE/readwrite"
 
 for b in "${BINS[@]}"; do
     install -m 0755 "$BINDIR/$b" "$STAGE/usr/bin/$b"
 done
+# The VQE shell rebinds USB after resume with `sh /usr/bin/usb-mode boot`.
+# Keep that path a POSIX shell script (the shell would otherwise feed the
+# Rust ELF to dash and never rebind the gadget); the real binary lives next
+# to it as usb-mode.bin.
+mv "$STAGE/usr/bin/usb-mode" "$STAGE/usr/bin/usb-mode.bin"
+cat > "$STAGE/usr/bin/usb-mode" <<'EOF'
+#!/bin/sh
+exec /usr/bin/usb-mode.bin "$@"
+EOF
+chmod 0755 "$STAGE/usr/bin/usb-mode"
 # App run.sh scripts use dirname/basename; provide them without BusyBox.
 if [ -x "$STAGE/usr/bin/nova-sh-utils" ]; then
     ln -sf nova-sh-utils "$STAGE/usr/bin/dirname"
     ln -sf nova-sh-utils "$STAGE/usr/bin/basename"
 fi
 
-# Speaker amplifier calibration firmware (TAS2563). The kernel driver asks for
-# it at probe; without it the amp stays silent (seen as a firmware timeout).
+# Speaker amplifier calibration (TAS2563) and WLAN driver configuration
+# (WCNSS_qcom_cfg.ini under wlan/qca_cld). All bundled firmware comes from
+# the explicit rootfs-overlay; the modem/bluetooth partitions are mounted at
+# runtime by nova-init for the vendor images.
 mkdir -p "$STAGE/lib/firmware"
-for fw in tas2563_uCDSP.bin; do
-    if [ -f "$ROOT/rootfs-overlay/lib/firmware/$fw" ]; then
-        cp "$ROOT/rootfs-overlay/lib/firmware/$fw" "$STAGE/lib/firmware/$fw"
-    fi
-done
+if [ -d "$ROOT/rootfs-overlay/lib/firmware" ]; then
+    cp -a "$ROOT/rootfs-overlay/lib/firmware/." "$STAGE/lib/firmware/"
+fi
+# Firmware bundled into Nova Native must come from the explicit overlay. The
+# legacy rootfs is only a comparison source. nova-init mounts the phone's
+# official modem/bluetooth partitions read-only and exposes those files at
+# runtime; no vendor blob is copied out of the legacy rootfs here.
 # The kernel execs /init before anything else.
 install -m 0755 "$BINDIR/nova-init" "$STAGE/init"
 
@@ -122,13 +141,32 @@ critical = false
 exec = "/usr/bin/nova-netd"
 args = "--serve"
 after = "serviced"
-restart = "on-failure"
+restart = "always"
+max_restarts = 1000
 
 [service.console]
 exec = "/usr/bin/nova-console"
 args = "/dev/ttyGS0"
 after = "serviced"
+restart = "always"
+max_restarts = 1000
+
+[service.btattach]
+exec = "/usr/bin/nova-btattach"
+args = "/dev/ttyHS0"
+after = "serviced"
+restart = "never"
+
+[service.audio-route]
+exec = "/usr/bin/audio-route"
+after = "serviced"
 restart = "on-failure"
+max_restarts = 10
+
+[service.sdcard]
+exec = "/usr/bin/nova-sdcard"
+after = "serviced"
+restart = "always"
 
 [service.klog]
 exec = "/usr/bin/nova-klog"
@@ -185,6 +223,33 @@ if [ "$GUI" = "1" ]; then
         fi
         install -m 0755 "$f" "$STAGE/usr/bin/$b"
     done
+    # Local AI runtime: llama-server binary (static) + wrapper that locates
+    # the GGUF model in /opt/model when the service starts it without -m.
+    if [ -x "$LEGACY_RF/usr/bin/llama-server" ]; then
+        install -m 0755 "$LEGACY_RF/usr/bin/llama-server" "$STAGE/usr/bin/llama-server.bin"
+        install -m 0755 "$ROOT/tools/nova-ai/llama-server.sh" "$STAGE/usr/bin/llama-server"
+        cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.llama]
+exec = "/usr/bin/llama-server"
+args = "--host 127.0.0.1 --port 8080 -c 4096 -t 6 -np 1"
+after = "netd"
+restart = "on-failure"
+max_restarts = 10
+EOF
+    else
+        echo "warning: llama-server missing from legacy rootfs; AI runtime disabled" >&2
+    fi
+    if [ -x "$STAGE/usr/bin/nova-mcp" ]; then
+        cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.mcp]
+exec = "/usr/bin/nova-mcp"
+args = "--listen 127.0.0.1:7331"
+after = "netd"
+restart = "always"
+EOF
+    fi
     mkdir -p "$STAGE/usr/share/fonts" "$STAGE/usr/share/qeaf/preload" \
              "$STAGE/opt/state" "$STAGE/opt/apps"
     cp "$ROOT/tools/ui-kit/fonts/Roboto-wd75.ttf" "$STAGE/usr/share/fonts/Roboto.ttf"
@@ -214,6 +279,9 @@ if [ "$SSH" = "1" ]; then
     printf 'root:%s:0:0:99999:7:::\n' "$HASH" > "$STAGE/etc/shadow"
     chmod 600 "$STAGE/etc/shadow"
     printf 'root:x:0:\n' > "$STAGE/etc/group"
+    # Dropbear checks the root login shell against /etc/shells; without this
+    # file every SSH login is rejected as "User 'root' has invalid shell".
+    printf '/usr/bin/nova-console\n/bin/sh\n' > "$STAGE/etc/shells"
     cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
 
 [service.ssh]
@@ -239,13 +307,67 @@ if [ "$WIFI" = "1" ]; then
     NATIVE_STAGE="$STAGE" bash "$ROOT/build/stage_native_wifi.sh"
 fi
 
+if [ "$MESA" = "1" ]; then
+    # Mesa (softpipe) for the native musl userspace, plus the dynamic musl
+    # loader it needs (all built by this project, no Alpine).
+    [ -f "$MUSL_DYN/usr/lib/libc.so" ] || {
+        echo "missing $MUSL_DYN/usr/lib/libc.so (build musl dynamic first)" >&2
+        exit 1
+    }
+    [ -f "$MESA_STAGE/usr/lib/libEGL.so.1.0.0" ] || {
+        echo "missing staged Mesa (meson install --destdir)" >&2
+        exit 1
+    }
+    mkdir -p "$STAGE/lib" "$STAGE/usr/lib"
+    install -m 0755 "$MUSL_DYN/usr/lib/libc.so" "$STAGE/usr/lib/libc.so"
+    ln -sf /usr/lib/libc.so "$STAGE/lib/ld-musl-aarch64.so.1"
+    # libdrm is a NEEDED dependency of libEGL/libgallium (from the Mesa sysroot).
+    DRM_SYS=${MESA_SYSROOT:-/root/build/mesa/sysroot}
+    DRM_REAL=""
+    for f in "$DRM_SYS"/usr/lib/libdrm.so.2.*; do
+        if [ -f "$f" ]; then
+            install -m 0755 "$f" "$STAGE/usr/lib/$(basename "$f")"
+            DRM_REAL=$(basename "$f")
+        fi
+    done
+    if [ -n "$DRM_REAL" ]; then
+        ln -sf "$DRM_REAL" "$STAGE/usr/lib/libdrm.so.2"
+    fi
+    for lib in libEGL.so.1.0.0 libGLESv2.so.2.0.0 libgallium-26.3.2.so; do
+        if [ -f "$MESA_STAGE/usr/lib/$lib" ]; then
+            aarch64-linux-gnu-strip -s \
+                -o "$STAGE/usr/lib/$lib" "$MESA_STAGE/usr/lib/$lib" 2>/dev/null \
+                || cp "$MESA_STAGE/usr/lib/$lib" "$STAGE/usr/lib/$lib"
+        fi
+    done
+    ln -sf libEGL.so.1.0.0 "$STAGE/usr/lib/libEGL.so.1"
+    ln -sf libGLESv2.so.2.0.0 "$STAGE/usr/lib/libGLESv2.so.2"
+    if [ -f "$ROOT/out/native/gpu/libcompat.so" ]; then
+        install -m 0755 "$ROOT/out/native/gpu/libcompat.so" "$STAGE/usr/lib/libcompat.so"
+    fi
+    if [ -x "$ROOT/out/native/gpu/gles_backend_test" ]; then
+        install -m 0755 "$ROOT/out/native/gpu/gles_backend_test" \
+            "$STAGE/usr/bin/gles_backend_test"
+        cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.glestest]
+exec = "/usr/bin/gles_backend_test"
+args = "/tmp/gles.ppm"
+env = "VQG_BACKEND=gles LD_PRELOAD=/usr/lib/libcompat.so"
+restart = "never"
+EOF
+    fi
+fi
+
 # Offline structure checks before packing.
 for b in "${BINS[@]}"; do
-    file "$STAGE/usr/bin/$b" | grep -q 'ARM aarch64' || {
+    bin="$STAGE/usr/bin/$b"
+    [ "$b" = "usb-mode" ] && bin="$STAGE/usr/bin/usb-mode.bin"
+    file "$bin" | grep -q 'ARM aarch64' || {
         echo "not an aarch64 binary: $b" >&2
         exit 1
     }
-    if readelf -l "$STAGE/usr/bin/$b" 2>/dev/null | grep -q 'interpreter'; then
+    if readelf -l "$bin" 2>/dev/null | grep -q 'interpreter'; then
         echo "dynamic interpreter in $b (must be static musl)" >&2
         exit 1
     fi
@@ -261,6 +383,16 @@ if [ "$GUI" = "1" ]; then
             exit 1
         fi
     done
+    if [ -f "$STAGE/usr/bin/llama-server.bin" ]; then
+        file "$STAGE/usr/bin/llama-server.bin" | grep -q 'ARM aarch64' || {
+            echo "llama-server.bin is not aarch64" >&2
+            exit 1
+        }
+        if readelf -l "$STAGE/usr/bin/llama-server.bin" 2>/dev/null | grep -q 'interpreter'; then
+            echo "llama-server.bin is dynamic (must be static)" >&2
+            exit 1
+        fi
+    fi
 fi
 if [ "$SSH" = "1" ]; then
     file "$STAGE/usr/sbin/dropbear" | grep -q 'ARM aarch64' || {
@@ -300,7 +432,9 @@ MUSL_LIBC=$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/sel
     fi
     echo "binaries:"
     for b in "${BINS[@]}"; do
-        echo "  $b sha256=$(sha256sum "$STAGE/usr/bin/$b" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/$b")"
+        bin="$STAGE/usr/bin/$b"
+        [ "$b" = "usb-mode" ] && bin="$STAGE/usr/bin/usb-mode.bin"
+        echo "  $b sha256=$(sha256sum "$bin" | cut -d' ' -f1) size=$(stat -c %s "$bin")"
     done
     if [ "$GUI" = "1" ]; then
         echo "gui_binaries:"
@@ -308,6 +442,13 @@ MUSL_LIBC=$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/sel
             echo "  $b sha256=$(sha256sum "$STAGE/usr/bin/$b" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/$b")"
         done
         echo "gui_fonts=Roboto.ttf,MaterialIcons.ttf"
+    fi
+    if [ -f "$STAGE/usr/bin/llama-server.bin" ]; then
+        echo "ai_runtime:"
+        echo "  llama-server.bin sha256=$(sha256sum "$STAGE/usr/bin/llama-server.bin" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/llama-server.bin")"
+        echo "  llama-server sha256=$(sha256sum "$STAGE/usr/bin/llama-server" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/llama-server")"
+        echo "  nova-ai sha256=$(sha256sum "$STAGE/usr/bin/nova-ai" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/nova-ai")"
+        echo "  nova-mcp sha256=$(sha256sum "$STAGE/usr/bin/nova-mcp" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/nova-mcp")"
     fi
     if [ "$SSH" = "1" ]; then
         echo "ssh_binaries:"
@@ -318,6 +459,22 @@ MUSL_LIBC=$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/sel
         echo "hw_binaries:"
         echo "  nova-drives sha256=$(sha256sum "$STAGE/usr/bin/nova-drives" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/nova-drives")"
     fi
+    if [ "$MESA" = "1" ]; then
+        echo "mesa_libs:"
+        for lib in libEGL.so.1.0.0 libGLESv2.so.2.0.0 libgallium-26.3.2.so; do
+            [ -f "$STAGE/usr/lib/$lib" ] && \
+                echo "  $lib sha256=$(sha256sum "$STAGE/usr/lib/$lib" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/lib/$lib")"
+        done
+        echo "  musl_loader sha256=$(sha256sum "$STAGE/usr/lib/libc.so" | cut -d' ' -f1)"
+        echo "  musl_source=upstream musl self-built dynamic"
+    fi
+    echo "overlay_firmware:"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        rel=${f#"$STAGE"/}
+        echo "  $rel sha256=$(sha256sum "$f" | cut -d' ' -f1) size=$(stat -c %s "$f") source=rootfs-overlay/$rel"
+    done < <(find "$STAGE/lib/firmware" -type f | sort)
+    echo "runtime_firmware_source=official read-only modem and bluetooth partitions on device; mounted by nova-init"
 } > "$STAGE/usr/share/nova/initramfs-manifest.txt"
 
 mkdir -p "$(dirname "$OUT")"
