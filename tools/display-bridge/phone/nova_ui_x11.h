@@ -14,4 +14,15 @@
 void nvx_init(int w, int h);
 uint32_t *nvx_pixels(void);
 
+/* OS volume HUD (nova-volume-hud.h): same geometry/painting as the DRM
+ * framebuffer path, drawn at full-screen coordinates in the X11 pixbuf. */
+void nvx_volume_hud_bounds(int expanded, int *x, int *y, int *w, int *h);
+void nvx_volume_hud_draw(int expanded);
+
+/* Vẽ chữ theo cỡ pixel tường minh (xem nova_ui_x11.c). */
+int nv_textw_px(const char *str, int px);
+void nv_text_px(int x, int y, int px, uint32_t rgb, const char *str);
+int nv_textw_px_sp(const char *str, int px, int sp);
+void nv_text_px_sp(int x, int y, int px, uint32_t rgb, const char *str, int sp);
+
 #endif

@@ -97,7 +97,10 @@ impl FmRadio {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let radio = FmRadio { fd, card: String::new() };
+        let radio = FmRadio {
+            fd,
+            card: String::new(),
+        };
         let mut cap = V4l2Capability::default();
         ioctl(fd, VIDIOC_QUERYCAP, &mut cap)?;
         if cap.capabilities & V4L2_CAP_RADIO == 0 {
@@ -134,7 +137,10 @@ impl FmRadio {
 
     /// (signal 0..65535, stereo flag)
     pub fn status(&self) -> io::Result<(i32, bool)> {
-        let mut t = V4l2Tuner { index: 0, ..Default::default() };
+        let mut t = V4l2Tuner {
+            index: 0,
+            ..Default::default()
+        };
         ioctl(self.fd, VIDIOC_G_TUNER, &mut t)?;
         Ok((t.signal, t.rxsubchans & 2 != 0))
     }

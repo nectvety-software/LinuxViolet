@@ -125,7 +125,8 @@ impl BootLog {
     }
 
     fn footer(&mut self, y: i32) {
-        self.canvas.fill_rect(24, H as i32 - 76, W as i32 - 48, 2, LINE);
+        self.canvas
+            .fill_rect(24, H as i32 - 76, W as i32 - 48, 2, LINE);
         let status = format!(
             "mobile:{} wifi:{} fw:{}",
             state_label("/run/boot-st.mobile"),

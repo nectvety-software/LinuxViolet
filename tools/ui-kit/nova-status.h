@@ -38,5 +38,10 @@ uint32_t nv_sb_accent(int dark);
 /* Paints the strip at the top of the logical canvas; caller owns the
  * background it is drawn over. */
 void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
+/* Same strip with explicit UI darkness: dark_ui=1 uses the dark-UI
+ * semantic colours (bright charging/accent battery/Wi-Fi) even when the OS
+ * theme is light — for always-dark apps such as the Firefox UI. */
+void nv_status_bar_ex(const struct nv_status_info *si, uint32_t fg, uint32_t dim,
+		      int dark_ui);
 
 #endif /* NOVA_STATUS_H */

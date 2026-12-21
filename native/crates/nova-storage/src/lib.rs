@@ -36,9 +36,7 @@ pub fn partitions() -> io::Result<Vec<Partition>> {
         if f.len() != 4 {
             continue;
         }
-        let (Ok(major), Ok(minor), Ok(blocks)) =
-            (f[0].parse(), f[1].parse(), f[2].parse())
-        else {
+        let (Ok(major), Ok(minor), Ok(blocks)) = (f[0].parse(), f[1].parse(), f[2].parse()) else {
             continue;
         };
         out.push(Partition {
@@ -146,7 +144,10 @@ pub fn io_stats(dev: &str) -> io::Result<IoStats> {
         .filter_map(|s| s.parse().ok())
         .collect();
     if f.len() < 11 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short block stat"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short block stat",
+        ));
     }
     Ok(IoStats {
         reads: f[0],

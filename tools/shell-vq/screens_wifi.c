@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Settings sub-pages owned here:
  * 1 nearby list, 2 network details, 3 saved networks,
@@ -48,6 +49,9 @@ static int wifi_field_len;
 static char wifi_conn_ssid[40];
 static time_t wifi_conn_t0;
 static void wifi_conn_tick(const char *ssid);
+static int wifi_join_pending;
+static time_t wifi_join_started;
+#define WIFI_JOIN_RESULT "/opt/state/.wifi-join-result"
 
 struct saved_net {
     int id;
@@ -138,6 +142,28 @@ static int wifi_kick_scan(void)
 {
     return system("(/sbin/wpa_cli -i wlan0 scan >/dev/null 2>&1 "
                   "</dev/null &)");
+}
+
+/* Run a fixed wpa_cli verb and require its protocol-level OK response. The
+ * old fire-and-forget shell line treated FAIL and a missing client as success,
+ * so saved profiles could survive a supposedly successful Forget action. */
+static int wifi_cli_ok(const char *verb)
+{
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd),
+             "/sbin/wpa_cli -i wlan0 %s 2>/dev/null", verb);
+    FILE *f = popen(cmd, "r");
+    if(!f) return 0;
+    char line[128];
+    int ok = 0;
+    while(fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if(nl) *nl = 0;
+        if(!strcmp(line, "OK")) ok = 1;
+        else if(!strcmp(line, "FAIL")) ok = 0;
+    }
+    pclose(f);
+    return ok;
 }
 
 static int wifi_saved(struct saved_net *out, int max)
@@ -606,6 +632,11 @@ static int pass_ok(const char *p)
 
 static void wifi_join_cmd(const char *ssid, const char *pass)
 {
+    if(wifi_join_pending) {
+        shell_toast("Đang xử lý kết nối Wi-Fi");
+        shell_dirty = 1;
+        return;
+    }
     if(!ssid_ok(ssid)) {
         shell_toast("Tên mạng không hỗ trợ");
         shell_dirty = 1;
@@ -616,14 +647,69 @@ static void wifi_join_cmd(const char *ssid, const char *pass)
         shell_dirty = 1;
         return;
     }
-    char cmd[360];
+    unlink(WIFI_JOIN_RESULT);
+    char cmd[400];
     snprintf(cmd, sizeof(cmd),
-             "(/usr/bin/wifi-join '%s' '%s' >/dev/null 2>&1 </dev/null &)",
-             ssid, pass);
+             "(/usr/bin/wifi-join '%s' '%s' > '%s' 2>&1 </dev/null &)",
+             ssid, pass, WIFI_JOIN_RESULT);
     int rc = system(cmd);
-    (void)rc;
+    if(rc < 0) {
+        shell_toast("Không thể khởi chạy kết nối Wi-Fi");
+        shell_dirty = 1;
+        return;
+    }
+    wifi_join_pending = 1;
+    wifi_join_started = time(NULL);
     shell_toast("Đang kết nối...");
     shell_dirty = 1;
+}
+
+/* wifi-join keeps running off the UI thread; consume its final protocol line
+ * once per second so a failed PSK or DHCP attempt produces a useful toast. */
+void vq_wifi_tick(void)
+{
+    if(!wifi_join_pending) return;
+    static time_t next_poll;
+    time_t now = time(NULL);
+    if(now < next_poll) return;
+    next_poll = now + 1;
+
+    FILE *f = fopen(WIFI_JOIN_RESULT, "r");
+    char result[256] = "";
+    if(f) {
+        char line[256];
+        while(fgets(line, sizeof(line), f)) {
+            if(!strncmp(line, "WIFI-OK", 7) ||
+               !strncmp(line, "WIFI-FAIL", 9)) {
+                snprintf(result, sizeof(result), "%s", line);
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if(result[0]) {
+        wifi_join_pending = 0;
+        unlink(WIFI_JOIN_RESULT);
+        if(!strncmp(result, "WIFI-OK", 7)) {
+            shell_toast("Đã kết nối Wi-Fi");
+        } else if(strstr(result, "state=DISCONNECTED") ||
+                  strstr(result, "state=4WAY_HANDSHAKE") ||
+                  strstr(result, "WRONG_KEY")) {
+            shell_toast("Mật khẩu sai hoặc xác thực bị từ chối");
+        } else if(strstr(result, "dhcp:")) {
+            shell_toast("Đã xác thực nhưng không nhận được địa chỉ IP");
+        } else {
+            shell_toast("Kết nối Wi-Fi thất bại, hãy thử lại");
+        }
+        shell_dirty = 1;
+        return;
+    }
+    if(now - wifi_join_started >= 45) {
+        wifi_join_pending = 0;
+        unlink(WIFI_JOIN_RESULT);
+        shell_toast("Kết nối Wi-Fi hết thời gian; kiểm tra mật khẩu");
+        shell_dirty = 1;
+    }
 }
 
 static const char *wifi_field_name(int f)
@@ -813,22 +899,38 @@ static void wifi_saved_forget(vqe_node_t *n, void *u)
 {
     (void)n;
     int id = (int)(intptr_t)u;
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd),
-             "/sbin/wpa_cli -i wlan0 remove_network %d >/dev/null 2>&1; "
-             "/sbin/wpa_cli -i wlan0 save_config >/dev/null 2>&1", id);
-    int rc = system(cmd);
-    (void)rc;
-    shell_toast("Đã quên mạng");
+    if(id < 0) {
+        shell_toast("Mạng chưa được lưu");
+        shell_dirty = 1;
+        return;
+    }
+    char cur[40];
+    wifi_current(cur, sizeof(cur));
+    int was_connected = wifi_sel_ssid[0] && !strcmp(cur, wifi_sel_ssid);
+    char verb[64];
+    if(was_connected)
+        (void)wifi_cli_ok("disconnect");
+    snprintf(verb, sizeof(verb), "remove_network %d", id);
+    if(!wifi_cli_ok(verb)) {
+        shell_toast("Không thể xóa hồ sơ Wi-Fi");
+        shell_dirty = 1;
+        return;
+    }
+    if(!wifi_cli_ok("save_config")) {
+        shell_toast("Đã xóa tạm; không lưu được cấu hình mạng");
+        shell_dirty = 1;
+        return;
+    }
+    vq_settings_sub = 1;
+    shell_toast(was_connected ? "Đã quên và ngắt mạng" : "Đã quên mạng");
     shell_dirty = 1;
 }
 
 static void wifi_disc_tap(vqe_node_t *n, void *u)
 {
     (void)n; (void)u;
-    int rc = system("/sbin/wpa_cli -i wlan0 disconnect >/dev/null 2>&1");
-    (void)rc;
-    shell_toast("Đã ngắt kết nối");
+    shell_toast(wifi_cli_ok("disconnect") ?
+                "Đã ngắt kết nối" : "Không thể ngắt kết nối Wi-Fi");
     shell_dirty = 1;
 }
 

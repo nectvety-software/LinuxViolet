@@ -1602,28 +1602,22 @@ const qeaf_app_api_v10 *qeaf_host_api_v10(void)
 
 /* ---------- presentation ---------- */
 
-/* The 720x1560 canvas keeps its aspect ratio inside the area below the shared
- * system status bar; a landscape display (or any other size) gets it
- * letterboxed and centred in that area. */
+/* Full-bleed, like the shell: the QEAPP canvas is 720x1560 and the panel is
+ * 1080x2340 (exactly 1.5x), so reserving the status bar and home indicator
+ * here only shrank every app. Those system strips are painted on top of the
+ * app, not cut out of it. Mismatched canvases are still letterboxed. */
 static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
 {
-    int top = nv_status_height();
-    int bottom = nv_hi_default_safe_bottom(fw, fh);
-    int ah = fh - top - bottom;
-    if (ah < 1) {
-        top = 0;
-        ah = fh;
-    }
-    *vh = ah;
-    *vw = (int)((int64_t)g_canvas_w * ah / g_canvas_h);
-    if (*vw > fw) {
-        *vw = fw;
-        *vh = (int)((int64_t)g_canvas_h * fw / g_canvas_w);
+    *vw = fw;
+    *vh = (int)((int64_t)g_canvas_h * fw / g_canvas_w);
+    if (*vh > fh) {
+        *vh = fh;
+        *vw = (int)((int64_t)g_canvas_w * fh / g_canvas_h);
     }
     if (*vw < 1) *vw = 1;
     if (*vh < 1) *vh = 1;
     *ox = (fw - *vw) / 2;
-    *oy = top + (ah - *vh) / 2;
+    *oy = (fh - *vh) / 2;
 }
 
 void qeaf_host_present(void)

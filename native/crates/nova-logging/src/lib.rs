@@ -56,7 +56,10 @@ impl Logger {
 
     pub fn to_file(level: Level, path: impl AsRef<Path>) -> std::io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(Logger { level, file: Some(Mutex::new(file)) })
+        Ok(Logger {
+            level,
+            file: Some(Mutex::new(file)),
+        })
     }
 
     pub fn level(&self) -> Level {

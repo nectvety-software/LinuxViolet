@@ -36,9 +36,7 @@ impl Message {
     fn payload(&self) -> Vec<u8> {
         match self {
             Message::Log(s) => s.as_bytes().to_vec(),
-            Message::ServiceState { name, state } => {
-                format!("{name}\n{state}").into_bytes()
-            }
+            Message::ServiceState { name, state } => format!("{name}\n{state}").into_bytes(),
             Message::Shutdown => Vec::new(),
             Message::Command(s) | Message::Reply(s) => s.as_bytes().to_vec(),
         }
@@ -56,9 +54,7 @@ impl Message {
                 })
             }
             3 => Some(Message::Shutdown),
-            4 => Some(Message::Command(
-                String::from_utf8(payload.to_vec()).ok()?,
-            )),
+            4 => Some(Message::Command(String::from_utf8(payload.to_vec()).ok()?)),
             5 => Some(Message::Reply(String::from_utf8(payload.to_vec()).ok()?)),
             _ => None,
         }

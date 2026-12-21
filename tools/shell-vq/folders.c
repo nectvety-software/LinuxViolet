@@ -167,6 +167,33 @@ int vq_folder_remove_app(int fi, int ai)
     return -1;
 }
 
+int vq_folder_remove_id(const char *id)
+{
+    if(!id || !*id) return -1;
+    folder_load();
+    int changed = 0;
+    for(int fi = nfolders - 1; fi >= 0; fi--) {
+        int k = 0;
+        while(k < folders[fi].n && strcmp(folders[fi].ids[k], id)) k++;
+        if(k >= folders[fi].n) continue;
+        for(int j = k; j < folders[fi].n - 1; j++)
+            memcpy(folders[fi].ids[j], folders[fi].ids[j + 1], 32);
+        folders[fi].n--;
+        if(folders[fi].n == 0) {
+            char p[256];
+            snprintf(p, sizeof(p), "%s/%s.list", FOLDER_DIR, folders[fi].name);
+            unlink(p);
+            snprintf(p, sizeof(p), "%s/%s.pin", FOLDER_DIR, folders[fi].name);
+            unlink(p);
+        } else {
+            folder_write(folders[fi].name);
+        }
+        changed = 1;
+    }
+    if(changed) vq_home_layout_invalidate();
+    return changed;
+}
+
 int vq_folder_dissolve(int fi)
 {
     if(fi < 0 || fi >= nfolders) return -1;

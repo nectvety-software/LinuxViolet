@@ -100,7 +100,10 @@ pub fn read_backup_manifest(backup: &Path) -> Result<Vec<FileRecord>, String> {
         let (hash, path) = line
             .split_once('\t')
             .ok_or_else(|| format!("bad backup manifest line: {line:?}"))?;
-        out.push(FileRecord { path: path.to_string(), sha256: hash.to_string() });
+        out.push(FileRecord {
+            path: path.to_string(),
+            sha256: hash.to_string(),
+        });
     }
     Ok(out)
 }
@@ -162,7 +165,10 @@ pub fn partitions() -> io::Result<Vec<Partition>> {
             continue;
         }
         if let Ok(blocks) = f[2].parse() {
-            out.push(Partition { name: f[3].to_string(), blocks });
+            out.push(Partition {
+                name: f[3].to_string(),
+                blocks,
+            });
         }
     }
     Ok(out)

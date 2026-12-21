@@ -15,11 +15,21 @@ pub struct TarEntry {
 
 impl TarEntry {
     pub fn file(name: impl Into<String>, data: Vec<u8>, mode: u32) -> Self {
-        TarEntry { name: name.into(), mode, data, dir: false }
+        TarEntry {
+            name: name.into(),
+            mode,
+            data,
+            dir: false,
+        }
     }
 
     pub fn dir(name: impl Into<String>, mode: u32) -> Self {
-        TarEntry { name: name.into(), mode, data: Vec::new(), dir: true }
+        TarEntry {
+            name: name.into(),
+            mode,
+            data: Vec::new(),
+            dir: true,
+        }
     }
 }
 
@@ -46,7 +56,13 @@ fn checksum(header: &[u8]) -> u32 {
     header
         .iter()
         .enumerate()
-        .map(|(i, b)| if (148..156).contains(&i) { b' ' as u32 } else { *b as u32 })
+        .map(|(i, b)| {
+            if (148..156).contains(&i) {
+                b' ' as u32
+            } else {
+                *b as u32
+            }
+        })
         .sum()
 }
 
@@ -134,7 +150,12 @@ pub fn tar_read(data: &[u8]) -> Result<Vec<TarEntry>, String> {
         }
         let body = data[start..start + size].to_vec();
         match kind {
-            b'0' | 0 => out.push(TarEntry { name: full, mode, data: body, dir: false }),
+            b'0' | 0 => out.push(TarEntry {
+                name: full,
+                mode,
+                data: body,
+                dir: false,
+            }),
             b'5' => out.push(TarEntry {
                 name: full.trim_end_matches('/').to_string(),
                 mode,

@@ -43,6 +43,7 @@ static int64_t home_now_ms(void)
  * declared here because vq_build_home already reads them) */
 static int wid_drag_pos = -1, wid_drag_y, wid_drag_off;
 static int wid_drag_order[16], wid_drag_n;
+static void home_layout_remove_key(const char *key);
 
 static vqe_node_t *wall(vqe_node_t *root)
 {
@@ -179,6 +180,119 @@ static int item_ai[MAX_APPS];
 static int home_nitems;
 static int folder_base;
 
+/* Apps removed from Home ("Xóa khỏi Màn hình chính") stay installed in
+ * /opt/apps and visible in the App Library; their ids live one per line in
+ * /opt/state/home_hidden. */
+#define HOME_HIDDEN_FILE "/opt/state/home_hidden"
+#define HOME_HIDDEN_MAX 128
+
+static int home_hidden_load(char ids[][32], int max)
+{
+    int n = 0;
+    FILE *f = fopen(HOME_HIDDEN_FILE, "r");
+    if(!f) return 0;
+    char line[96];
+    while(n < max && fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if(nl) *nl = 0;
+        char *st = line;
+        while(*st == ' ' || *st == '\t') st++;
+        if(!*st) continue;
+        int dup = 0;
+        for(int i = 0; i < n; i++)
+            if(!strcmp(ids[i], st)) { dup = 1; break; }
+        if(dup) continue;
+        snprintf(ids[n++], 32, "%s", st);
+    }
+    fclose(f);
+    return n;
+}
+
+static int home_hidden_write(char ids[][32], int n)
+{
+    mkdir("/opt/state", 0755);
+    FILE *f = fopen(HOME_HIDDEN_FILE ".tmp", "w");
+    if(!f) return -1;
+    for(int i = 0; i < n; i++) fprintf(f, "%s\n", ids[i]);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    if(rename(HOME_HIDDEN_FILE ".tmp", HOME_HIDDEN_FILE) != 0) {
+        unlink(HOME_HIDDEN_FILE ".tmp");
+        return -1;
+    }
+    return 0;
+}
+
+int vq_home_app_hidden(const char *id)
+{
+    if(!id || !*id) return 0;
+    char ids[HOME_HIDDEN_MAX][32];
+    int n = home_hidden_load(ids, HOME_HIDDEN_MAX);
+    for(int i = 0; i < n; i++)
+        if(!strcmp(ids[i], id)) return 1;
+    return 0;
+}
+
+int vq_home_unhide_app(const char *id)
+{
+    if(!id || !*id) return -1;
+    char ids[HOME_HIDDEN_MAX][32];
+    int n = home_hidden_load(ids, HOME_HIDDEN_MAX);
+    int out = 0, changed = 0;
+    for(int i = 0; i < n; i++) {
+        if(!strcmp(ids[i], id)) { changed = 1; continue; }
+        if(out != i) snprintf(ids[out], 32, "%s", ids[i]);
+        out++;
+    }
+    if(!changed) return 0;
+    if(out == 0) {
+        unlink(HOME_HIDDEN_FILE);
+    } else if(home_hidden_write(ids, out) != 0) {
+        return -1;
+    }
+    vq_home_layout_invalidate();
+    return 0;
+}
+
+static void home_dock_drop_app(int ai)
+{
+    if(ai < 0) return;
+    int changed = 0;
+    for(int s = 0; s < 4; s++)
+        if(dock_idx[s] == ai) { dock_idx[s] = -1; changed = 1; }
+    if(changed) shell_dock_save();
+}
+
+int vq_home_hide_app(const char *id)
+{
+    if(!id || !*id || strchr(id, '/')) return -1;
+    char ids[HOME_HIDDEN_MAX][32];
+    int n = home_hidden_load(ids, HOME_HIDDEN_MAX);
+    int found = 0;
+    for(int i = 0; i < n; i++)
+        if(!strcmp(ids[i], id)) found = 1;
+    if(!found && n < HOME_HIDDEN_MAX) {
+        snprintf(ids[n++], 32, "%s", id);
+        if(home_hidden_write(ids, n) != 0) return -1;
+    }
+    vq_folder_remove_id(id);
+    home_dock_drop_app(app_find(id));
+    home_layout_remove_key(id);
+    vq_home_layout_invalidate();
+    return 0;
+}
+
+void vq_home_forget_app(const char *id)
+{
+    if(!id || !*id) return;
+    vq_home_unhide_app(id);
+    vq_folder_remove_id(id);
+    home_dock_drop_app(app_find(id));
+    home_layout_remove_key(id);
+    vq_home_layout_invalidate();
+}
+
 static int home_dock_slot_of(int ai)
 {
     if(ai < 0) return -1;
@@ -190,9 +304,16 @@ static int home_dock_slot_of(int ai)
 static void home_items_build(void)
 {
     home_nitems = 0;
-    for(int i = 0; i < napps; i++)
+    char hidden[HOME_HIDDEN_MAX][32];
+    int nhidden = home_hidden_load(hidden, HOME_HIDDEN_MAX);
+    for(int i = 0; i < napps; i++) {
+        int hidden_app = 0;
+        for(int k = 0; k < nhidden; k++)
+            if(!strcmp(hidden[k], apps[i].id)) { hidden_app = 1; break; }
+        if(hidden_app) continue;
         if(vq_app_in_folder(i) < 0 && home_dock_slot_of(i) < 0)
             item_ai[home_nitems++] = i;
+    }
     folder_base = home_nitems;
     home_nitems += vq_folder_count();
 }
@@ -284,6 +405,39 @@ void vq_home_layout_folder_renamed(const char *old_name, const char *new_name)
     }
     home_model_invalidate();
     home_bg_invalidate();
+}
+
+static void home_layout_remove_key(const char *key)
+{
+    if(!key || !*key) return;
+    FILE *f = fopen(HOME_LAYOUT_FILE, "r");
+    if(!f) return;
+    static char lines[160][256];
+    int n = 0;
+    while(n < 160 && fgets(lines[n], sizeof(lines[n]), f)) n++;
+    fclose(f);
+    FILE *o = fopen(HOME_LAYOUT_FILE ".tmp", "w");
+    if(!o) return;
+    int changed = 0;
+    for(int i = 0; i < n; i++) {
+        int p = 0, r = 0, c = 0;
+        char k[96] = "";
+        if(sscanf(lines[i], "%d %d %d %95[^\n]", &p, &r, &c, k) >= 4) {
+            size_t l = strlen(k);
+            while(l && (k[l - 1] == ' ' || k[l - 1] == '\t' ||
+                        k[l - 1] == '\r' || k[l - 1] == '\n'))
+                k[--l] = 0;
+            if(!strcmp(k, key)) { changed = 1; continue; }
+        }
+        fputs(lines[i], o);
+    }
+    fflush(o);
+    fsync(fileno(o));
+    fclose(o);
+    if(changed)
+        rename(HOME_LAYOUT_FILE ".tmp", HOME_LAYOUT_FILE);
+    else
+        unlink(HOME_LAYOUT_FILE ".tmp");
 }
 
 static void home_item_key(int idx, char *out, size_t n)
@@ -598,6 +752,7 @@ static const uint32_t *home_bg_image(void)
     for(int s = 0; s < 4; s++) {
         int ai = dock_idx[s];
         if(ai < 0 || ai >= napps) continue;
+        if(vq_home_app_hidden(apps[ai].id)) continue;
         int cx = dm + (w - 2 * dm) * (2 * s + 1) / 8;
         int cy = g.dock_top + (g.dock_h - g.icon) / 2;
         unsigned tint = vq_tint(apps[ai].name);
@@ -1510,6 +1665,7 @@ vqe_node_t *vq_build_home(vqe_node_t *root)
             continue;
         }
         if(ai < 0 || ai >= napps) continue;
+        if(vq_home_app_hidden(apps[ai].id)) continue;
         int dgsz = (apps[ai].icon_tile || vq_app_has_icon(ai)) ? g.icon : g.icon * 58 / 100;
         if(!vq_app_has_icon(ai) && !apps[ai].icon_tile)
             vq_app_plate(root, ai, cx - g.icon / 2, cy, g.icon);

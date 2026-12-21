@@ -159,8 +159,38 @@ static void manifest_name(const char *dir, char *out, size_t out_len)
     snprintf(out, out_len, "%s", base[0] ? base : "QEAF");
 }
 
+static int g_cleanup_armed;
+static int g_cleanup_display_up;
+static int g_cleanup_rotated;
+static int g_cleanup_prev_rot;
+
+/* exit() from inside a QEAF module (e.g. a game quitting through Back) skips
+ * run_app()'s return path. Restore the pre-app rotation and release the
+ * display/media marker here so the shell takes over upright. */
+static void qeaf_exit_cleanup(void)
+{
+    if (!g_cleanup_armed) return;
+    g_cleanup_armed = 0;
+    nv_volume_set_active(NV_VOL_STREAM_MEDIA, 0);
+    if (g_cleanup_display_up) {
+        g_cleanup_display_up = 0;
+        nv_ui_release();
+    }
+    if (g_cleanup_rotated) {
+        g_cleanup_rotated = 0;
+        nv_set_rotation(g_cleanup_prev_rot);
+    }
+}
+
 static void close_display(int display_up, int rotated, int previous_rotation)
 {
+    (void)display_up;
+    (void)rotated;
+    (void)previous_rotation;
+    if (g_cleanup_armed) {
+        qeaf_exit_cleanup();
+        return;
+    }
     if (!display_up) return;
     nv_ui_release();
     if (rotated) nv_set_rotation(previous_rotation);
@@ -1143,6 +1173,11 @@ static int run_app(const char *dir)
             nv_set_rotation(90);
             rotated = 1;
         }
+        g_cleanup_prev_rot = previous_rotation;
+        g_cleanup_display_up = 1;
+        g_cleanup_rotated = rotated;
+        g_cleanup_armed = 1;
+        atexit(qeaf_exit_cleanup);
         /* Cheap OS splash before module load/create/start so opening any
          * QEAF app (including slow legacy modules) never shows white. */
         nv_splash_draw(app_name, "Đang tải ứng dụng...", 0, 12);
@@ -1311,6 +1346,14 @@ static int run_app(const char *dir)
                 nv_volume_set_active(NV_VOL_STREAM_MEDIA, 0);
                 input_close();
                 nv_ui_release();
+                /* The shell re-inits the display from /opt/state/rotation
+                 * when it takes over (Home, Recents, Control Center). Put
+                 * the user's pre-game rotation back before SIGSTOP, or a
+                 * landscape game would leave Home/Recents rotated sideways.
+                 * On resume below the landscape canvas is applied again. */
+                if (rotated) nv_set_rotation(previous_rotation);
+                g_cleanup_display_up = 0;
+                g_cleanup_rotated = 0;
                 raise(SIGSTOP);
                 int ok = 0;
                 for (int k = 0; k < 60; k++) {
@@ -1327,6 +1370,8 @@ static int run_app(const char *dir)
                         nv_set_rotation(90);
                         rotated = 1;
                     }
+                    g_cleanup_display_up = 1;
+                    g_cleanup_rotated = rotated;
                     /* ng_set_screen(fb.w, fb.h) ran inside nv_ui_init(), so
                      * zone axes and thresholds now match the rotated screen. */
                     input_reset_gesture_state();
@@ -1372,9 +1417,13 @@ static int run_app(const char *dir)
     qeaf_host_ime_set_ui(0);
     qen_unload(&mod);
     if (!headless) {
-        nv_volume_set_active(NV_VOL_STREAM_MEDIA, 0);
-        nv_ui_release();
-        if (rotated) nv_set_rotation(previous_rotation);
+        if (g_cleanup_armed) {
+            qeaf_exit_cleanup();
+        } else {
+            nv_volume_set_active(NV_VOL_STREAM_MEDIA, 0);
+            nv_ui_release();
+            if (rotated) nv_set_rotation(previous_rotation);
+        }
     }
     fprintf(stderr, "qeaf-run: exit\n");
     return 0;

@@ -73,7 +73,11 @@ fn now_secs() -> u64 {
 
 impl Installer {
     pub fn new(root: impl Into<PathBuf>, db: impl Into<PathBuf>) -> Self {
-        Installer { root: root.into(), db: db.into(), arch: "aarch64".into() }
+        Installer {
+            root: root.into(),
+            db: db.into(),
+            arch: "aarch64".into(),
+        }
     }
 
     pub fn arch(&self) -> &str {
@@ -211,8 +215,7 @@ impl Installer {
                 .map_err(|e| e.to_string())?;
             fs::remove_file(&src).map_err(|e| e.to_string())?;
         }
-        fs::write(dir.join("manifest.toml"), pkg.manifest.to_toml())
-            .map_err(|e| e.to_string())?;
+        fs::write(dir.join("manifest.toml"), pkg.manifest.to_toml()).map_err(|e| e.to_string())?;
         fs::write(dir.join("files.tsv"), format::files_tsv(&pkg.files))
             .map_err(|e| e.to_string())?;
         Ok(dir)
@@ -335,19 +338,36 @@ impl Installer {
         }
 
         let files = pkg.files.clone();
-        fs::write(self.manifest_path(&pkg.manifest.name), pkg.manifest.to_toml())
-            .map_err(|e| e.to_string())?;
-        fs::write(self.files_path(&pkg.manifest.name), format::files_tsv(&files))
-            .map_err(|e| e.to_string())?;
+        fs::write(
+            self.manifest_path(&pkg.manifest.name),
+            pkg.manifest.to_toml(),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            self.files_path(&pkg.manifest.name),
+            format::files_tsv(&files),
+        )
+        .map_err(|e| e.to_string())?;
         let outcome = match &existing {
-            Some(old) => Outcome::Upgraded { from: old.manifest.version },
+            Some(old) => Outcome::Upgraded {
+                from: old.manifest.version,
+            },
             None => Outcome::Installed,
         };
         self.log(
             "install",
-            &format!("{} {} files={}", pkg.manifest.name, pkg.manifest.version, files.len()),
+            &format!(
+                "{} {} files={}",
+                pkg.manifest.name,
+                pkg.manifest.version,
+                files.len()
+            ),
         );
-        Ok(InstallReport { manifest: pkg.manifest, outcome, files: files.len() })
+        Ok(InstallReport {
+            manifest: pkg.manifest,
+            outcome,
+            files: files.len(),
+        })
     }
 
     pub fn install_file(
@@ -361,7 +381,9 @@ impl Installer {
 
     /// Removes a package, moving its files into the backup area first.
     pub fn remove(&self, name: &str, purge: bool) -> Result<Version, String> {
-        let pkg = self.info(name).ok_or_else(|| format!("not installed: {name}"))?;
+        let pkg = self
+            .info(name)
+            .ok_or_else(|| format!("not installed: {name}"))?;
         for other in self.list() {
             if other.manifest.name != name && other.manifest.depends.iter().any(|d| d == name) {
                 return Err(format!("{} depends on {name}", other.manifest.name));
@@ -373,7 +395,10 @@ impl Installer {
         if purge {
             let _ = fs::remove_dir_all(dir.parent().unwrap_or(&dir));
         }
-        self.log("remove", &format!("{name} {} purge={purge}", pkg.manifest.version));
+        self.log(
+            "remove",
+            &format!("{name} {} purge={purge}", pkg.manifest.version),
+        );
         Ok(pkg.manifest.version)
     }
 
@@ -387,7 +412,9 @@ impl Installer {
             .filter(|p| p.is_dir())
             .collect();
         versions.sort();
-        let dir = versions.last().ok_or_else(|| format!("no backup for {name}"))?;
+        let dir = versions
+            .last()
+            .ok_or_else(|| format!("no backup for {name}"))?;
         if let Some(current) = self.info(name) {
             let _ = self.backup_package(&current);
         }
@@ -405,16 +432,12 @@ impl Installer {
                 match fs::read(&path) {
                     Ok(data) => {
                         if hex(&sha256(&data)) != f.sha256 {
-                            issues.push(format!(
-                                "{}: {} hash mismatch",
-                                pkg.manifest.name, f.path
-                            ));
+                            issues.push(format!("{}: {} hash mismatch", pkg.manifest.name, f.path));
                         }
                     }
-                    Err(e) => issues.push(format!(
-                        "{}: {} missing ({e})",
-                        pkg.manifest.name, f.path
-                    )),
+                    Err(e) => {
+                        issues.push(format!("{}: {} missing ({e})", pkg.manifest.name, f.path))
+                    }
                 }
             }
         }
@@ -432,7 +455,11 @@ mod tests {
     const KEY: &[u8] = b"test-key";
 
     fn keyring(id: &str) -> Option<Vec<u8>> {
-        if id == "test" { Some(KEY.to_vec()) } else { None }
+        if id == "test" {
+            Some(KEY.to_vec())
+        } else {
+            None
+        }
     }
 
     /// Builds a signed package with the given manifest and payload files.
@@ -483,11 +510,19 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!(
             "nova-pkg-test-{}-{}",
             std::process::id(),
-            now_secs() as u128 * 1_000_000 + std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos() as u128
+            now_secs() as u128 * 1_000_000
+                + std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos() as u128
         ));
         fs::create_dir_all(tmp.join("root")).unwrap();
         fs::create_dir_all(tmp.join("db")).unwrap();
-        Env { root: tmp.join("root"), db: tmp.join("db"), _tmp: tmp }
+        Env {
+            root: tmp.join("root"),
+            db: tmp.join("db"),
+            _tmp: tmp,
+        }
     }
 
     #[test]
@@ -497,8 +532,10 @@ mod tests {
         let m = manifest("demo-app", Version::new(1, 0, 0), PackageKind::Application);
         let blob = package(
             &m,
-            &[("opt/apps/demo-app/run", b"#!/bin/sh\n", 0o755),
-              ("opt/apps/demo-app/data.txt", b"data", 0o644)],
+            &[
+                ("opt/apps/demo-app/run", b"#!/bin/sh\n", 0o755),
+                ("opt/apps/demo-app/data.txt", b"data", 0o644),
+            ],
         );
         let r = inst.install_bytes(&blob, &keyring).unwrap();
         assert_eq!(r.outcome, Outcome::Installed);
@@ -511,11 +548,22 @@ mod tests {
         let m2 = manifest("demo-app", Version::new(2, 0, 0), PackageKind::Application);
         let blob2 = package(&m2, &[("opt/apps/demo-app/run", b"v2", 0o755)]);
         let r = inst.install_bytes(&blob2, &keyring).unwrap();
-        assert_eq!(r.outcome, Outcome::Upgraded { from: Version::new(1, 0, 0) });
-        assert_eq!(inst.info("demo-app").unwrap().manifest.version, Version::new(2, 0, 0));
+        assert_eq!(
+            r.outcome,
+            Outcome::Upgraded {
+                from: Version::new(1, 0, 0)
+            }
+        );
+        assert_eq!(
+            inst.info("demo-app").unwrap().manifest.version,
+            Version::new(2, 0, 0)
+        );
         let restored = inst.rollback("demo-app").unwrap();
         assert_eq!(restored.version, Version::new(1, 0, 0));
-        assert_eq!(fs::read(e.root.join("opt/apps/demo-app/run")).unwrap(), b"#!/bin/sh\n");
+        assert_eq!(
+            fs::read(e.root.join("opt/apps/demo-app/run")).unwrap(),
+            b"#!/bin/sh\n"
+        );
 
         inst.remove("demo-app", false).unwrap();
         assert!(inst.info("demo-app").is_none());
@@ -532,7 +580,10 @@ mod tests {
         let mut a = manifest("pkg-a", Version::new(1, 0, 0), PackageKind::System);
         a.depends = vec!["missing-dep".into()];
         let blob = package(&a, &[("usr/bin/a", b"a", 0o755)]);
-        assert!(inst.install_bytes(&blob, &keyring).unwrap_err().contains("missing dependency"));
+        assert!(inst
+            .install_bytes(&blob, &keyring)
+            .unwrap_err()
+            .contains("missing dependency"));
 
         let b = manifest("pkg-b", Version::new(1, 0, 0), PackageKind::System);
         let blob = package(&b, &[("usr/bin/b", b"b", 0o755)]);
@@ -541,7 +592,10 @@ mod tests {
         // Same file from another package.
         let c = manifest("pkg-c", Version::new(1, 0, 0), PackageKind::System);
         let blob = package(&c, &[("usr/bin/b", b"c", 0o755)]);
-        assert!(inst.install_bytes(&blob, &keyring).unwrap_err().contains("file conflict"));
+        assert!(inst
+            .install_bytes(&blob, &keyring)
+            .unwrap_err()
+            .contains("file conflict"));
 
         // x86_64 manifest on an aarch64 host.
         let mut d = manifest("pkg-d", Version::new(1, 0, 0), PackageKind::System);
@@ -555,13 +609,21 @@ mod tests {
         let mut inst = Installer::new(&e.root, &e.db);
         let m = manifest("pkg-x", Version::new(1, 0, 0), PackageKind::System);
         let blob = package(&m, &[("usr/bin/x", b"x", 0o755)]);
-        assert!(inst.install_bytes(&blob, &|_| Some(b"wrong".to_vec())).is_err());
+        assert!(inst
+            .install_bytes(&blob, &|_| Some(b"wrong".to_vec()))
+            .is_err());
         assert!(inst.install_bytes(&blob, &|_| None).is_err());
 
         let bad = package(&m, &[("../escape", b"x", 0o644)]);
-        assert!(inst.install_bytes(&bad, &keyring).unwrap_err().contains("escapes"));
+        assert!(inst
+            .install_bytes(&bad, &keyring)
+            .unwrap_err()
+            .contains("escapes"));
         let bad = package(&m, &[("proc/sysrq-trigger", b"x", 0o644)]);
-        assert!(inst.install_bytes(&bad, &keyring).unwrap_err().contains("touches"));
+        assert!(inst
+            .install_bytes(&bad, &keyring)
+            .unwrap_err()
+            .contains("touches"));
     }
 
     #[test]

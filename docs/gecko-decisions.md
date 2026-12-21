@@ -93,3 +93,45 @@ WorkBuddy (Phase 0 Gecko feasibility spike), phối hợp thiết bị với age
    gõ bằng XTest (pool keycode + Shift cho chữ hoa); cử chỉ OS ghi
    `/opt/state/after_app` rồi `run.stop` theo hợp đồng shell. Chấp nhận một
    ngón, chưa pinch, trang không có `touchstart`, mic cần helper trong chroot.
+6. **Giao diện Firefox (port firefox-ios/Fenix sang Rust, 2026-12-19 ~21:10 UTC+7):**
+   chốt UI điện thoại viết lại bằng **Rust** (`tools/firefox-rs`, package `firefox-ui`,
+   staticlib `firefox_ui` + cầu C `native/ffx.c`) thay cho `nova-phone` (vẫn giữ
+   `nova-touch`/`nova-gesture`/`nova-scroll` làm chạm/cử chỉ OS), đúng 5 ảnh Fenix
+   (Home, Browser, menu sheet, Cài đặt, Thẻ) và đổi tên app thành **Firefox**. Điều
+   khiển Gecko qua **Marionette** (`--marionette -remote-allow-system-access`, cổng
+   2828, `Marionette:SetContext chrome`; ẩn chrome desktop bằng `userChrome.css`,
+   Firefox `(0,228) 1080×1812` ↔ `1080×1248` khi bàn phím OS hiện). Vẫn dùng thành
+   phần OS: `nova-kb.c` (bàn phím/Telex/clipboard/mic), `nova-status.c`,
+   `nova-home-indicator.c`, theme/font OS. Dấu trang/Lịch sử là **màn Rust native**
+   truy vấn Places qua `WebDriver:ExecuteAsyncScript` (vì Firefox ESR desktop không có
+   `about:bookmarks`/`about:history`, sidebar chrome không render trong tab); Tải
+   xuống/Mật khẩu mở `about:downloads`/`about:logins`. Đăng nhập/Đồng bộ/đặt mặc định
+   và thẻ Riêng tư/Đồng bộ chỉ toast. Tên trong danh sách shell đổi sau lần khởi động
+   shell kế tiếp (không giết `nova-shell`). Chưa flash, chưa commit/push.
+
+
+7. **Package Firefox chính thức của Mozilla (2026-12-20 07:25 UTC+7):** đổi id/package
+   app Firefox thành **`org.mozilla.firefox`** (thư mục `/opt/apps/org.mozilla.firefox`)
+   theo yêu cầu người dùng; giữ `app.conf` (`NAME=Firefox`, `EXEC=run.sh`, `ICON=F`,
+   `VERSION=0.0.1`), `run.sh` và `assets/icon.rgba`; state lưới `home_layout`/
+   `home_order` và `files_recent` chuyển theo id mới; đường dẫn nội bộ
+   `/opt/state/novabrowser-gecko` (harness, profile, `firefox-ui`, `nova-touch`) giữ
+   nguyên. Shell đang chạy cập nhật danh sách qua `shell_scan_apps()` ở handoff sau
+   khi app thoát (không giết `nova-shell`). Chưa flash, chưa commit/push.
+
+
+
+8. **Firefox trên Nova Native Userspace không Alpine (2026-12-20):** chọn viết lại launcher
+   thành **ELF tĩnh Rust `aarch64-unknown-linux-musl`** (`tools/firefox-harness-rs`, bin
+   `nova-firefox`, không phụ thuộc `/bin/sh`/BusyBox/mount/chroot của host) và giữ nguyên toàn
+   bộ runtime Gecko/Xorg/UI trong rootfs `/opt/geckoroot` chạy qua `chroot(2)` — không port
+   Gecko sang musl/nguồn khác ở bước này (đúng ghi chú của `docs/ALPINE_INDEPENDENCE_AUDIT.md`:
+   port Gecko là hạng mục riêng). Launcher làm mount/umount2/chroot/mkdir/symlink/chmod/mkfifo,
+   sinh `xorg.conf` (trùng byte với shell), chạy Xorg/Xvfb/weston + xrandr, spawn
+   `nova-touch`/`firefox-ui`/`firefox-esr`, watcher xdotool, helper Phase 0 và cleanup như
+   `harness.sh`. Cài bằng `tools/firefox-harness-rs/deploy.sh`: `$BASE/nova-firefox` +
+   `app.conf` `EXEC=/opt/state/novabrowser-gecko/nova-firefox` (shell `execl()` thẳng ELF; chạy
+   được cả trên ảnh Alpine cũ vì `/opt` dùng chung). Logic thuần tách `src/core.rs` có 7 unit
+   test; `xorg.conf` diff 0 dòng với `write_xorg_conf`; ELF tĩnh 489.632 B không interpreter. Ảnh native 09:04 thêm `/bin/sh` (dash) nhưng vẫn thiếu
+   mount/chroot/ps/date/xrandr/xdotool nên harness.sh vẫn không chạy — harness Rust không cần
+   các lệnh đó. Chưa flash, chưa commit/push.

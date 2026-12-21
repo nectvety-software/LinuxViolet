@@ -121,8 +121,8 @@ hiện tại vẫn giữ nguyên cho tới khi bản Rust được kiểm chứn
 
 ## 6.1 Trình cài đặt ứng dụng `.qeapp` (Rust)
 
-`nova-app` (`native/crates/nova-package/src/bin/nova-app.rs`) là bản Rust thay
-cho `qeaf-install` shell, không dùng `unzip`, `sha256sum` hay BusyBox:
+`nova-app` (`native/crates/nova-package/src/bin/nova-app.rs`) là CLI quản lý
+ứng dụng bằng Rust, không dùng `unzip`, `sha256sum` hay BusyBox:
 
 - Đọc ZIP bằng code Rust (`zip.rs` + `inflate.rs` DEFLATE + CRC32 tự viết),
   từ chối entry traversal/tuyệt đối/ZIP64/trùng tên.
@@ -136,12 +136,21 @@ cho `qeaf-install` shell, không dùng `unzip`, `sha256sum` hay BusyBox:
 - Lệnh: `nova-app verify FILE`, `install FILE`, `list`, `info ID`, `remove ID`
   (`--root` để test trong thư mục tạm).
 
+Nova Files gọi `qeaf-install <FILE>` qua protocol dòng `META`, `VERIFY`,
+`STAGE`, `ERROR` và `INSTALL-OK`. Binary Rust này được stage tại
+`/usr/bin/qeaf-install` trong Nova Native; nó cài `.qeapp` và `.vqea`, kiểm
+tra HMAC/payload, áp dụng chính sách chữ ký publisher khi cập nhật và giữ
+`data/` của ứng dụng. Installer cũng giữ `QEAF_INSTALLER=preload` để ghi dấu
+ứng dụng hệ thống như script cũ. Khi `qeaf-verify` có trong ảnh GUI, installer
+dùng nó để xác minh metadata publisher; nếu không có, xác minh
+HMAC/manifest/payload bằng thư viện Rust.
+
 ## 7. Giới hạn & rollback
 
 - Chưa có kho gói từ xa/HTTP, chưa có version constraint ngoài tên, chưa có
   prompt xác nhận tương tác, chưa nối vào boot/init.
 - HMAC dùng khoá chia sẻ; danh sách keyring phải do người dùng quản lý.
-- Gói `.qeapp`/QEAF vẫn cài bằng `qeaf-install`; `.nvpkg` dành cho thành phần
+- Gói `.qeapp`/`.vqea`/QEAF cài bằng `qeaf-install`; `.nvpkg` dành cho thành phần
   hệ thống.
 - Không đụng máy thật trong giai đoạn E. Rollback: `git checkout main`;
   `native/` độc lập với rootfs đang chạy.

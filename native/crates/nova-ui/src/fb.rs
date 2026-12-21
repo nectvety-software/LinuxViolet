@@ -243,7 +243,10 @@ impl Fb {
         }
 
         for cid in conns {
-            let mut conn = GetConnector { connector_id: cid, ..Default::default() };
+            let mut conn = GetConnector {
+                connector_id: cid,
+                ..Default::default()
+            };
             ioctl(fd, iowr::<GetConnector>(0xA7), &mut conn)?;
             let mut modes = vec![ModeInfo::default(); conn.count_modes as usize];
             let mut enc_list = vec![0u32; conn.count_encoders as usize];
@@ -271,7 +274,10 @@ impl Fb {
                 .copied()
                 .unwrap_or(modes[0]);
 
-            let mut enc = GetEncoder { encoder_id: conn.encoder_id, ..Default::default() };
+            let mut enc = GetEncoder {
+                encoder_id: conn.encoder_id,
+                ..Default::default()
+            };
             ioctl(fd, iowr::<GetEncoder>(0xA6), &mut enc)?;
             let crtc_id = if enc.crtc_id != 0 {
                 enc.crtc_id
@@ -292,7 +298,10 @@ impl Fb {
                 ..Default::default()
             };
             ioctl(fd, iowr::<CreateDumb>(0xB2), &mut dumb)?;
-            let mut map_arg = MapDumb { handle: dumb.handle, ..Default::default() };
+            let mut map_arg = MapDumb {
+                handle: dumb.handle,
+                ..Default::default()
+            };
             ioctl(fd, iowr::<MapDumb>(0xB3), &mut map_arg)?;
             let len = dumb.size as usize;
             // SAFETY: offset/length come from the kernel's map_dumb answer.
@@ -330,7 +339,11 @@ impl Fb {
             };
             ioctl(fd, iowr::<Crtc>(0xA2), &mut crtc)?;
             return Ok(Fb {
-                backend: Backend::Drm { file, dumb: dumb.handle, fb: addfb.fb_id },
+                backend: Backend::Drm {
+                    file,
+                    dumb: dumb.handle,
+                    fb: addfb.fb_id,
+                },
                 w: dumb.width as usize,
                 h: dumb.height as usize,
                 stride: dumb.pitch as usize,
@@ -339,7 +352,10 @@ impl Fb {
                 map: map as *mut u8,
             });
         }
-        Err(io::Error::new(io::ErrorKind::NotFound, "no connected DRM connector"))
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no connected DRM connector",
+        ))
     }
 
     fn open_fbdev() -> io::Result<Self> {
@@ -406,7 +422,12 @@ impl Fb {
             vh = self.h;
             vw = (cw * self.h / ch.max(1)).max(1);
         }
-        (((self.w - vw) / 2) as i32, ((self.h - vh) / 2) as i32, vw, vh)
+        (
+            ((self.w - vw) / 2) as i32,
+            ((self.h - vh) / 2) as i32,
+            vw,
+            vh,
+        )
     }
 
     pub fn present(&mut self, canvas: &Canvas) {
@@ -420,7 +441,11 @@ impl Fb {
             let sy = dy * canvas.h / vh;
             for dx in 0..vw {
                 let sx = dx * canvas.w / vw;
-                self.put(ox + dx as i32, oy + dy as i32, canvas.px[sy * canvas.w + sx]);
+                self.put(
+                    ox + dx as i32,
+                    oy + dy as i32,
+                    canvas.px[sy * canvas.w + sx],
+                );
             }
         }
     }
@@ -477,9 +502,8 @@ impl Fb {
                 *p.add(2) = r;
                 *p.add(3) = 0xFF;
             } else {
-                *(p as *mut u16) = ((r as u16 >> 3) << 11)
-                    | ((g as u16 >> 2) << 5)
-                    | (b as u16 >> 3);
+                *(p as *mut u16) =
+                    ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3);
             }
         }
     }

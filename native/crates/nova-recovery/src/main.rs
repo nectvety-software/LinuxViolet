@@ -55,8 +55,12 @@ fn main() {
                     i += 1;
                 }
                 let records = backup_dir(&from, &to)?;
-                println!("backed up {} file(s) from {} to {}", records.len(),
-                         from.display(), to.display());
+                println!(
+                    "backed up {} file(s) from {} to {}",
+                    records.len(),
+                    from.display(),
+                    to.display()
+                );
             }
             "restore" => {
                 let backup = args.get(1).ok_or("restore needs a backup directory")?;
@@ -75,9 +79,12 @@ fn main() {
                     i += 1;
                 }
                 let planned = restore_dir(PathBuf::from(backup).as_path(), &to, apply)?;
-                println!("{} {} file(s) to {}",
-                         if apply { "restored" } else { "would restore" },
-                         planned.len(), to.display());
+                println!(
+                    "{} {} file(s) to {}",
+                    if apply { "restored" } else { "would restore" },
+                    planned.len(),
+                    to.display()
+                );
             }
             "verify" => {
                 let mut root = PathBuf::from("/");

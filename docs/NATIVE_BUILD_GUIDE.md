@@ -109,8 +109,11 @@ entry CHANGELOG tương ứng để tra bản đã dựng.
 ### 4.1.1 Bản GUI: shell VQGraphies + QEAF runtime
 
 `NATIVE_GUI=1` đóng thêm `nova-shell`, `qeaf-run`, `qeaf-verify`, font hệ
-thống, store preload và chạy shell thay cho launcher tối giản. Không có file
-Alpine nào trong ảnh; các binary C là static (kiểm tra `readelf` không có
+thống, store preload và chạy shell thay cho launcher tối giản. `qeaf-install`
+luôn được build vào Nova Native: Nova Files gọi `/usr/bin/qeaf-install` để
+cài `.qeapp`/`.vqea`; binary Rust này thay script shell dựa vào `unzip`,
+`sha256sum` và các tiện ích Alpine. Không có file Alpine nào trong ảnh; các
+binary C là static (kiểm tra `readelf` không có
 interpreter) nhưng hiện do pipeline legacy build - đây là bước chuyển tiếp
 trước khi tự quản lý musl.
 
@@ -126,6 +129,84 @@ Lần chạy: xem `out/native/initramfs-nova-native-gui*.sha256` và CHANGELOG
 
 Chưa mount userdata `/opt` trong ảnh test nên app/state của shell dùng mặc
 định; ảnh thật sẽ mount `/opt` ở giai đoạn storage.
+
+### 4.1.2 MTP/PTP, Bluetooth, Wi-Fi, loa/mic — viết lại bằng Rust
+
+Toàn bộ userspace của các subsystem này trong ảnh native giờ là binary Rust
+static musl (không còn C helper của bản legacy):
+
+- **USB mode / Windows enumeration:** `usb-mode` (Rust, `nova-network`) thay
+  script `/usr/bin/usb-mode` (CLI `charge|tether|debug|mtp|ptp|boot`).
+  `nova_device::usb` dựng gadget configfs (RNDIS/ACM hoặc FunctionFS), sửa lỗi
+  unbind UDC ghi rỗng → `"\n"`, và `nova-init` dùng `usb::boot_mode()` để
+  mode đã lưu trong `/opt/state/usb_mode` thắng config mặc định.
+  Trong initramfs binary Rust nằm ở `/usr/bin/usb-mode.bin`, còn
+  `/usr/bin/usb-mode` là wrapper `#!/bin/sh` + `exec ... "$@"` để shell VQE
+  (gọi `sh /usr/bin/usb-mode boot` khi resume sau screen-off/deep-sleep) bind
+  lại UDC đúng; nếu để ELF trực tiếp, `dash` không chạy được và USB mất sau
+  khoảng 30 s.
+- **MTP/PTP responder:** `nova-mtp` (Rust, `nova-storage/src/bin/nova-mtp.rs`)
+  thay `/usr/bin/mtp-responder`: giao thức MTP/PTP (GetDeviceInfo, storage,
+  object tree, SendObject/GetObject/GetPartialObject, folder creation, device
+  prop battery) qua `--pipe` hoặc FunctionFS `--ffs /dev/ffs-mtp`. Gadget dùng
+  VID/PID `0x18d1:0x4ee1` (MTP) / `0x18d1:0x4ee2` (PTP), cây `/opt/storage`
+  có `Documents/Downloads/Videos`, symlink `Music` → `/opt/music`,
+  `Pictures` → `/opt/state/DCIM`. Windows nhận thiết bị qua FunctionFS
+  descriptors MTP class 6/1/1 do `nova-mtp` ghi.
+- **Bluetooth:** `nova-btattach` (Rust, thay C `btattach`) dò 115200/3 Mbaud,
+  `HCI_Reset`, `TIOCSETD N_HCI` + `HCIUARTSETPROTO QCA`; service
+  `[service.btattach]` chạy `/usr/bin/nova-btattach /dev/ttyHS0`.
+  `bluetoothctl` (Rust, MGMT socket + L2CAP) thay BlueZ `bluetoothctl` cho các
+  lệnh shell dùng: `show`, `devices`, `--timeout N scan on`, `connect`,
+  `pair`, `disconnect`, `info`, `power on|off`, `trust`, `remove`; cache
+  thiết bị ở `/opt/state/bluetooth_devices`. `hardware.rs` liên kết firmware
+  `/modem/image/*` → `/lib/firmware`, `qca/*` + `crbt*`/`crnv*` →
+  `/lib/firmware/qca`, `/btfw/image` → `qca` và unblock rfkill BT.
+- **Wi-Fi:** `nova-qrtr-ns` (Rust, thay C `qrtr-ns`) giữ namespace
+  QRTR/lookup/relay với log `server svc=69 inst=1 node=0 port=...`;
+  `nova-wlfwprobe` + `nova_network::qrtr::wlfw_download_bdf()` (Rust, thay C
+  `wlfwprobe`) đăng ký indication, upload `bdwlan.bin` theo TLV BDF, gửi cal
+  report và chờ FW-ready; `nova-wifid` gọi trực tiếp Rust WLFW client;
+  `wpa_cli` (Rust, control socket `SOCK_DGRAM` đúng chuẩn wpa_ctrl) thay C `wpa_cli` cho shell;
+  `wifi-join`, DHCP client/server, `nova-netd`, `nova-wifid` đều Rust.
+  `wpa_supplicant` (upstream 2.11 build musl/zig, không Alpine), `rmtfs`,
+  `tqftpserv`, `pd-mapper` vẫn là daemon upstream tự build (khai báo trong
+  manifest/audit, không phải Alpine package).
+- **Loa / mic:** `nova-audio-route` và `audio-route` (Rust) thay script
+  `tinymix`: đọc/ghi mixer qua `SNDRV_CTL_IOCTL_ELEM_*`, resolve enum name
+  (`AIF1_PB`, `SWR_MIC`, `ADC0`, `KHZ_48`, ...), route tai nghe WCD937x,
+  loa TAS2563 (`PRI_MI2S_RX`, `Configuration`, `Amp Output Level`), mic AMIC1
+  (`TX DEC0 MUX`, `TX SMIC MUX0`, `ADC1 Volume`, `TX_DEC0 Volume`);
+  service `[service.audio-route]` chạy `/usr/bin/audio-route` sau ADSP boot;
+  `nova-aplay` (Rust PCM/mixer/WAV) phát/ghi file hoặc tone. Ảnh native có
+  thêm `aplay`/`arecord` (Rust thay `alsa-utils`, dùng bởi Nova AI, media-rs,
+  Music, keyboard voice) và `volume-set` (Rust giữ CLI/state files, PA
+  headroom + call gain; `aplay` scale S16 theo `volume_state` cho
+  `default`/`ring`/`alarm`).
+- **Firmware aliases / modem-ADSP-WiFi:** `hardware.rs` tạo
+  `/lib/firmware/image` → `/modem/image`, `/lib/firmware/modem_pr` →
+  `/modem/image/modem_pr`, workaround `subsystem_restart`, link
+  `/dev/qcom_rmtfs_uio1`; `nova-netd` bật `lo` + `127.0.0.1/8`; `nova-wifid`
+  chờ `/dev/subsys_modem` 30 s, chờ WLFW svc 69 tối đa 120 s, retry
+  `/dev/wlan ON`; image tạo `/readwrite` cho `tqftpserv`. Native build only
+  bundles files from `rootfs-overlay/lib/firmware`; modem/Bluetooth blobs come
+  from the phone's official read-only partitions at runtime, never from the
+  legacy rootfs.
+- **Kiểm tra nhanh:**
+
+  ```sh
+  cargo test --workspace --target x86_64-unknown-linux-gnu   # native/
+  MTP_BIN=native/target/x86_64-unknown-linux-gnu/debug/nova-mtp \
+      python3 tools/mtp/test_mtp.py                           # PASS mtp-responder
+  bash native/tests/boot_rehearsal.sh                         # NOVA_BOOT_REHEARSAL_PASS
+  bash build/build_native_userspace.sh
+  NATIVE_GUI=1 NATIVE_SSH=1 NATIVE_HW=1 NATIVE_WIFI=1 \
+    NATIVE_INITRAMFS_OUT=$PWD/out/native/initramfs-nova-native-full.cpio.lzma \
+    bash build/build_native_initramfs.sh
+  NATIVE_INITRAMFS=$PWD/out/native/initramfs-nova-native-full.cpio.lzma \
+  NATIVE_BOOT_OUT=$PWD/out/boot-nova-native-full.img \
+    bash build/build_native_boot.sh
+  ```
 
 ## 4.2 Boot rehearsal và boot thử thiết bị (giai đoạn G)
 

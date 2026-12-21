@@ -691,22 +691,33 @@ static int ensure_llm(struct ai_agent *a)
 	}
 
 	long long t0 = now_ms();
-	if (!loading && access("/usr/bin/llama-server", X_OK) == 0) {
+	if (!loading) {
+		const char *bin = NULL;
+		if (access("/usr/bin/llama-server", X_OK) == 0)
+			bin = "/usr/bin/llama-server";
+		else if (access("/opt/llama/llama-server", X_OK) == 0)
+			bin = "/opt/llama/llama-server";
+		if (!bin) {
+			set_error(a, "Không tìm thấy llama-server (/usr/bin/llama-server hoặc /opt/llama/llama-server).");
+			return -1;
+		}
 		char model[560];
-		if (find_model(model, sizeof(model)) == 0) {
-			char ports[16];
-			snprintf(ports, sizeof(ports), "%d", u.port);
-			char *argv[] = {
-				"llama-server", "-m", model,
-				"--host", u.host, "--port", ports,
-				"-c", "4096", "-t", "6", "-np", "1", NULL
-			};
-			int pid = ai_tool_spawn_detached(argv, "/tmp/llama-server.log");
-			log_line(a, "Khởi động llama-server (pid %d) với %s", pid, model);
-			if (pid < 0) {
-				set_error(a, "Không chạy được /usr/bin/llama-server.");
-				return -1;
-			}
+		if (find_model(model, sizeof(model)) != 0) {
+			set_error(a, "Không tìm thấy model GGUF trong /opt/model.");
+			return -1;
+		}
+		char ports[16];
+		snprintf(ports, sizeof(ports), "%d", u.port);
+		char *argv[] = {
+			(char *)bin, "-m", model,
+			"--host", u.host, "--port", ports,
+			"-c", "4096", "-t", "6", "-np", "1", NULL
+		};
+		int pid = ai_tool_spawn_detached(argv, "/tmp/llama-server.log");
+		log_line(a, "Khởi động llama-server (pid %d) với %s", pid, model);
+		if (pid < 0) {
+			set_error(a, "Không chạy được %s.", bin);
+			return -1;
 		}
 	}
 

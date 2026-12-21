@@ -228,3 +228,54 @@ ADSP firmware (`adsp.*`) được copy từ dump stock như mô tả ở `wifi.m
   `VOLUME`; Rust Video scale từng chunk resample trước khi gửi `aplay -D
   mediaplay`; C `nova-music` bơm WAV qua `aplay -D mediaplay` (scale thư viện)
   và dùng mpg123 remote cho MP3. Chi tiết: [`media-volume.md`](media-volume.md).
+
+## 10. ALSA kernel uAPI trong Nova Native (2026-12-21)
+
+- `native/crates/nova-device/src/audio.rs` dùng trực tiếp PCM/control uAPI,
+  không cần alsa-lib. ABI layout được kiểm bằng C probe với header kernel
+  SM6150 4.14: `native/tests/alsa_uapi_probe.c`.
+- Probe xác nhận `snd_xferi` có `result` ở byte 0, `buf` ở byte 8 và `frames`
+  ở byte 16. Rust layout cũ đặt `result` cuối nên ioctl PCM báo sai số frame;
+  struct Rust đã được sửa theo header kernel.
+- Chạy probe trong WSL/Linux:
+
+  ```sh
+  gcc -std=c11 -Wall -Wextra -Werror -Wno-error=cpp \
+    -I/root/lineageos-src/kernel/xiaomi/sm6150/include/uapi \
+    -I/root/lineageos-src/kernel/xiaomi/sm6150/include \
+    native/tests/alsa_uapi_probe.c -o /tmp/nova-alsa-uapi-probe
+  /tmp/nova-alsa-uapi-probe
+  ```
+
+  Kết quả mong đợi: `ALSA_UAPI_PROBE_PASS kernel=SM6150-Linux-4.14`.
+  Các static assert cũng đã compile với arm64 target headers:
+
+  ```sh
+  K=/root/lineageos-src/kernel/xiaomi/sm6150
+  aarch64-linux-gnu-gcc-12 -std=c11 -Wall -Wextra -Werror -Wno-error=cpp \
+    -I"$K/arch/arm64/include/uapi" -I"$K/include/uapi" \
+    -I"$K/arch/arm64/include" -I"$K/include" \
+    -c native/tests/alsa_uapi_probe.c -o /tmp/nova-alsa-uapi-probe-aarch64.o
+  ```
+- `nova-init` chỉ dùng TAS2563 firmware từ `rootfs-overlay/lib/firmware`;
+  firmware ADSP/WLAN trên ảnh native đến từ phân vùng chính thức gắn chỉ đọc
+  lúc chạy. Nguồn và giới hạn kiểm chứng được ghi ở
+  [`FIRMWARE_INVENTORY.md`](FIRMWARE_INVENTORY.md).
+- Test workspace trên host xác nhận parse/WAV/tone và ABI layout. Route loa,
+  tai nghe và mic trên bản Rust cần tiếp tục xác nhận bằng log/âm thanh trên
+  violet; test host không thay cho bằng chứng phần cứng.
+
+
+## 11. Kiểm chứng trên violet (2026-12-21, Nova Native)
+
+- **Thứ tự boot ADSP:** phải boot ADSP sau khi modem/service locator đã lên
+  (native `nova-init` chờ modem ONLINE + 2 s, fallback 16 s). Boot ở 1 s làm
+  ADSP bỏ lỡ `msm/adsp/audio_pd`; `lpi_pinctrl` defer `-517`, không có card.
+- **Firmware:** ADSP/WLAN lấy từ phân vùng modem chính thức read-only; riêng
+  `wlan/qca_cld/WCNSS_qcom_cfg.ini` và `tas2563_uCDSP.bin` nằm trong
+  `rootfs-overlay/lib/firmware`. Thiếu WCNSS config làm `icnss` probe fail.
+- **Kết quả đo:** `/proc/asound/cards` → `sm6150-idp-snd-card`;
+  `audio-route` áp route tai nghe + loa TAS2563 với 0 cảnh báo; `aplay` WAV và
+  PCM raw `mediaplay` trả 0; PCM `state: RUNNING` với `hw_ptr` tiến.
+- **Giới hạn:** `nova-music` phát WAV tốt; MP3 cần `mpg123` chưa có trong ảnh
+  native (port decoder/remote mpg123 là việc tiếp theo).

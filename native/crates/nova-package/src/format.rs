@@ -48,7 +48,11 @@ pub fn parse_files_tsv(text: &str) -> Result<Vec<OwnedFile>, String> {
         if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!("bad sha256 in files.tsv: {sha:?}"));
         }
-        out.push(OwnedFile { path: path.to_string(), sha256: sha.to_string(), mode });
+        out.push(OwnedFile {
+            path: path.to_string(),
+            sha256: sha.to_string(),
+            mode,
+        });
     }
     Ok(out)
 }
@@ -91,13 +95,11 @@ impl Package {
 
     pub fn from_bytes(data: &[u8]) -> Result<Package, String> {
         let entries = tar_read(data)?;
-        let manifest_entry =
-            entry(&entries, MANIFEST).ok_or("package is missing manifest.toml")?;
+        let manifest_entry = entry(&entries, MANIFEST).ok_or("package is missing manifest.toml")?;
         let manifest_text = String::from_utf8(manifest_entry.data.clone())
             .map_err(|_| "manifest.toml is not UTF-8")?;
         let manifest = Manifest::parse(&manifest_text)?;
-        let files_entry =
-            entry(&entries, FILES).ok_or("package is missing metadata/files.tsv")?;
+        let files_entry = entry(&entries, FILES).ok_or("package is missing metadata/files.tsv")?;
         let files = parse_files_tsv(&String::from_utf8_lossy(&files_entry.data))?;
         let signature = entry(&entries, SIGNATURE).and_then(|sig| {
             let text = String::from_utf8_lossy(&sig.data).into_owned();
@@ -107,7 +109,12 @@ impl Package {
                 _ => None,
             }
         });
-        Ok(Package { manifest, files, entries, signature })
+        Ok(Package {
+            manifest,
+            files,
+            entries,
+            signature,
+        })
     }
 
     pub fn read(path: impl AsRef<Path>) -> Result<Package, String> {
@@ -185,8 +192,8 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, Vec<u8>, u32, bool)>) -> R
 
 /// Packs `<dir>/manifest.toml` + `<dir>/payload/` into a signed `.nvpkg`.
 pub fn pack_dir(dir: &Path, key: &[u8], key_id: &str) -> Result<Vec<u8>, String> {
-    let manifest_text = std::fs::read_to_string(dir.join(MANIFEST))
-        .map_err(|e| format!("manifest.toml: {e}"))?;
+    let manifest_text =
+        std::fs::read_to_string(dir.join(MANIFEST)).map_err(|e| format!("manifest.toml: {e}"))?;
     Manifest::parse(&manifest_text)?;
     let payload_dir = dir.join("payload");
     if !payload_dir.is_dir() {
@@ -214,11 +221,7 @@ pub fn pack_dir(dir: &Path, key: &[u8], key_id: &str) -> Result<Vec<u8>, String>
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    entries.push(TarEntry::file(
-        FILES,
-        files_tsv(&files).into_bytes(),
-        0o644,
-    ));
+    entries.push(TarEntry::file(FILES, files_tsv(&files).into_bytes(), 0o644));
     let sig = hmac_sha256(key, &signing_blob(&entries));
     entries.push(TarEntry::file(
         SIGNATURE,
@@ -282,7 +285,11 @@ mod tests {
         assert_eq!(pkg.payload_files().len(), 2);
         pkg.verify_file_list().unwrap();
         pkg.verify_signature(&|id| {
-            if id == "test" { Some(key.to_vec()) } else { None }
+            if id == "test" {
+                Some(key.to_vec())
+            } else {
+                None
+            }
         })
         .unwrap();
         assert!(pkg.verify_signature(&|_| Some(b"wrong".to_vec())).is_err());

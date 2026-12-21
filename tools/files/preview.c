@@ -211,6 +211,19 @@ int nv_read_str(const char *path, char *buf, int len)
 #include "main.c"
 #undef main
 
+/* Drain the async thumbnail queue so the preview shows decoded images and
+ * package icons, the same frames the device paints after a few ticks. */
+static void draw_list_with_thumbs(void)
+{
+	draw_list();
+	while (thumb_q_n > 0) {
+		thumb_load_one();
+		if (thumb_q_n > 0)
+			draw_list(); /* let thumb_for enqueue entries seen on this page */
+	}
+	draw_list();
+}
+
 static void dump(const char *name)
 {
 	char path[256];
@@ -252,13 +265,13 @@ int main(void)
 	load_dir();
 	tab = TAB_FILES;
 	scroll_px = 0;
-	draw_list();
+	draw_list_with_thumbs();
 	dump("files.ppm");
 
 	snprintf(cwd, sizeof(cwd), "%s/build", root);
 	load_dir();
 	scroll_px = 0;
-	draw_list();
+	draw_list_with_thumbs();
 	dump("files_sub.ppm");
 
 	nfav = 3;
@@ -267,7 +280,7 @@ int main(void)
 	snprintf(fav_paths[2], 512, "%s/build", root);
 	tab = TAB_FAV;
 	scroll_px = 0;
-	draw_list();
+	draw_list_with_thumbs();
 	dump("files_fav.ppm");
 
 	nrec = 4;
@@ -275,7 +288,7 @@ int main(void)
 		snprintf(rec_paths[i], 512, "%s", fav_paths[i % 3]);
 	tab = TAB_RECENT;
 	scroll_px = 0;
-	draw_list();
+	draw_list_with_thumbs();
 	dump("files_recent.ppm");
 
 	tab = TAB_SETTINGS;
@@ -344,7 +357,7 @@ int main(void)
 	tab = TAB_FILES;
 	snprintf(cwd, sizeof(cwd), "%s", root);
 	load_dir();
-	draw_list();
+	draw_list_with_thumbs();
 	dump("files_light.ppm");
 	tab = TAB_SETTINGS;
 	draw_list();

@@ -35,7 +35,10 @@ fn power(action: libc::c_int) {
         libc::sync();
         libc::reboot(action);
     }
-    eprintln!("nova-ui: cannot reboot: {}", std::io::Error::last_os_error());
+    eprintln!(
+        "nova-ui: cannot reboot: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 fn main() {

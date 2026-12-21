@@ -2143,3 +2143,202 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
 - **Preview host:** `SHELL_SCREEN=settings|home`, `NOVA_TRUE_TONE=1`,
   `NOVA_AMBIENT_LUX=<lux>`; ảnh so sánh cho thấy kênh xanh dương giảm từ
   trung bình 52,4 (tắt) xuống 39,8 ở 5 lux trong khi đỏ không đổi.
+
+### 15.35 Ngày & giờ: date picker, time picker & menu `.vqe` (2026-12-21)
+
+- **Vị trí:** Cài đặt → Ngày & giờ (`vq_settings_sub = 11`,
+  `vq_build_datetime_settings()` trong `tools/shell-vq/screens_system.c`).
+- **Ngày:** hàng **Ngày** mở dialog lịch từ
+  `vqeafengine-date-picker-0.1.0.vqe` (`qeaf_date_picker.h`): lưới 6×7, chọn
+  ngày, chuyển tháng `‹ ›`, dropdown tháng, hôm nay/đang chọn, Cancel/OK.
+  OK ghi ngày vào đồng hồ hệ thống (giữ giờ/phút hiện tại), đặt
+  `/opt/state/time_auto=0` và lưu `/opt/state/time`.
+- **Giờ & phút:** gộp hai hàng cũ thành một hàng **Giờ & phút** mở dialog từ
+  `vqeafengine-time-picker-0.1.0.vqe` (`qeaf_time_picker.h`): mặt đồng hồ 12
+  số, ô giờ/phút, AM/PM, icon đổi bàn phím (bánh xe) — chạm cột bánh xe để
+  tăng/giảm. OK đặt giờ/phút hiện tại (giữ ngày), tắt tự động và lưu
+  `/opt/state/time`.
+- **Múi giờ:** hàng **Múi giờ** mở popup từ
+  `vqeafengine-menu-0.1.0.vqe` (`qeaf_menu.h`): select field + danh sách
+  highlight/check, trang 1 gồm 7 múi giờ đầu + mục **Múi giờ khác...**
+  (submenu) vì thư viện giới hạn 8 item; trang 2 gồm 5 múi giờ còn lại +
+  **Quay lại**. Chọn xong ghi `/opt/state/tz`, cập nhật `TZ` và toast.
+- **Renderer/input:** `tools/shell-vq/datetime_vq.c` cung cấp bảng
+  `qeaf_app_api_v6` (`fill_rounded_rect` + `blit_pixels`) vẽ vào canvas RGBA
+  672×960, node ảnh VQE co theo kích thước màn hình; tap ánh xạ ngược về
+  672×960. Tap ngoài dialog hoặc back gesture đóng dialog (menu trang 2 quay
+  lại trang 1). Theme lấy từ palette shell sáng/tối.
+- **Chạm mở picker kể cả khi Tự động đang bật:** OK sẽ tự chuyển sang thủ
+  công (`time_auto=0`) để giá trị vừa chọn có hiệu lực.
+- **Host preview:** `SHELL_SCREEN=datetime|datetime-date|datetime-time|
+  datetime-time-wheel|datetime-tz|datetime-tz-more`; ảnh mẫu
+  `out/dt-preview/dt-datetime*.png`. Test tương tác:
+  `SHELL_DT_TEST=1 /tmp/shell-host/nova-shell` →
+  `DATETIME_PICKER_TEST_PASS fails=0` (điều hướng tháng/dropdown/chọn ngày,
+  dial giờ/phút/đổi bàn phím/bánh xe, submenu múi giờ, Cancel/outside).
+- **Giới hạn:** chưa hỗ trợ kéo liên tục trên bánh xe giờ/phút (chạm hàng
+  trên/dưới để ±1); nút bút chì trong date picker không có bàn phím nhập tay
+  (thư viện chỉ trả action EDIT); ABI không đổi.
+
+
+### 15.36 Gỡ ứng dụng / Xóa khỏi Màn hình chính kiểu iOS (2026-12-21)
+
+- **Vị trí:** menu ngữ cảnh khi nhấn giữ biểu tượng ở Home/Thư viện ứng dụng
+  (mục **Gỡ cài đặt**) và nút **Gỡ cài đặt** trong Thông tin ứng dụng.
+- **Hộp thoại:** action sheet tự vẽ trong `screens_chrome.c` (không dùng
+  `qeaf_dialog`): scrim đen mờ 150, thẻ tối bo tròn giữa màn hình, tiêu đề
+  in đậm `Xóa "<tên ứng dụng>"?`, mô tả *“Xóa khỏi Màn hình chính sẽ giữ
+  ứng dụng trong Thư viện ứng dụng của bạn.”*, ba nút pill xếp dọc:
+  **Xóa khỏi Màn hình chính** (chữ trắng), **Xóa ứng dụng** (chữ đỏ),
+  **Hủy** (chữ trắng). Chạm nền tối/Hủy/Back để đóng; `vq_dlg_active()` chặn
+  mọi sự kiện chạm/kéo phía sau khi sheet mở.
+- **Xóa khỏi Màn hình chính:** ghi id app vào `/opt/state/home_hidden`;
+  `home_items_build()` và Dock/bộ nhớ đệm nền Home bỏ qua các id này. Ứng
+  dụng vẫn ở `/opt/apps` và vẫn hiện trong Thư viện ứng dụng (`S_APPS`).
+  Thao tác ẩn tự gỡ app khỏi thư mục (`vq_folder_remove_id`), Dock,
+  `/opt/state/home_layout`; menu ngữ cảnh của app đang ẩn có **Thêm vào Màn
+  hình chính** (`vq_home_unhide_app`).
+- **Xóa ứng dụng:** `remove_tree()` xóa đệ quy nội bộ
+  (`opendir/readdir/lstat/unlink/rmdir`) — không gọi `rm`/BusyBox, vì ảnh
+  native không có các lệnh này. Sau khi xóa, `vq_home_forget_app()` dọn thư
+  mục/Dock/layout/hidden, `recent_remove()`, `shell_job_close()`, xóa badge
+  `/opt/state/notif/<id>`, `shell_scan_apps()` và đưa Thông tin ứng dụng/thư
+  mục rỗng về Home. Ứng dụng built-in (`@builtin`) và app có
+  `/opt/state/preload/<id>` (VQEAF Store…) vẫn bị chặn gỡ.
+- **Kiểm thử:** host `SHELL_REMOVE_TEST=1` → `REMOVE_HOST_TEST_PASS fails=0`;
+  preview `SHELL_SCREEN=home SHELL_DLG=HiFami` →
+  `out/remove-preview/action-sheet.png`. Ảnh boot native chứa shell mới đã
+  được flash recovery VERIFIED; trên máy thật đã thấy action sheet hiển thị,
+  chạm Hủy giữ nguyên Night Racer, và gỡ thành công qua UI các app test
+  `org.test.hifami` (cây thư mục lồng nhau) + `org.vqeaf.furry-guardian`
+  (mất `/opt/apps/<id>` + dòng `home_layout`, App Library cập nhật còn 26 app).
+
+
+### 15.37 Menu nhấn giữ icon ứng dụng kiểu action sheet (2026-12-21)
+
+- **Vị trí:** nhấn giữ icon ở Home hoặc Thư viện ứng dụng
+  (`vq_ctx_open_at` → `app_menu_draw`).
+- **Giao diện:** thay `qeaf_context_menu` bằng action sheet giống menu xóa:
+  scrim đen mờ 150, thẻ tối bo tròn căn giữa, đầu thẻ là icon ứng dụng + tên
+  app in đậm, dưới là các nút pill xếp dọc. Menu gồm: **Thêm vào Màn hình
+  chính** (nếu app đang ẩn), **Xóa ứng dụng** (chữ đỏ, chỉ app người dùng
+  không phải built-in/preload), **Thông tin**, **Sắp xếp màn hình**, **Hủy**.
+- **Đổi tên:** “Gỡ cài đặt” → **Xóa ứng dụng** trong menu nhấn giữ và hàng
+  thao tác của Thông tin ứng dụng (`screens_system.c`); toast chặn app hệ
+  thống dùng “Không thể xóa ứng dụng hệ thống”.
+- **Điều hướng:** `vq_app_menu_active()` chặn tap/long/drag phía sau khi menu
+  mở; chạm nền tối, **Hủy** hoặc Back gọi `vq_app_menu_close()`. Nút **Xóa
+  ứng dụng** gọi `ctx_uninstall()` → mở hộp thoại xác nhận 3 nút
+  (`vq_dlg = 1`); **Thông tin** mở `S_APPINFO`; **Sắp xếp màn hình** vào chế
+  độ jiggle; **Thêm vào Màn hình chính** gọi `vq_home_unhide_app()`.
+- **Preview/test:** `SHELL_SCREEN=home SHELL_APP_MENU=HiFami` →
+  `out/remove-preview/app-menu.png`; host `SHELL_REMOVE_TEST=1` vẫn PASS.
+  Ảnh boot `2b0ab4d0…` (shell `9b44078f…`, giữ Mesa softpipe) đã flash
+  recovery VERIFIED và boot trên máy.
+
+
+### 15.38 Volume HUD của OS trên Firefox (2026-12-21)
+
+- **Một renderer duy nhất:** `tools/ui-kit/nova-volume-hud.h` chứa hình học
+  và phần vẽ HUD volume OS (`nvh_*`), được `nova-ui.c` (DRM, mọi app/shell)
+  và `nova_ui_x11.c` (cầu X11 của `firefox-ui`) cùng include. HUD đọc chung
+  `/opt/state/volume_state` (stream chọn, mức, mute, DND).
+- **Firefox X11:** bỏ HUD tự vẽ kiểu cũ trong `lib.rs`; `firefox-ui` gọi
+  `nvx_volume_hud_draw(0)` và blit vào cửa sổ `nova-volume-hud` có bounds
+  đúng hình học OS (192×912 tại 858,714 trên 1080×2340). `ffx_shape_hud()`
+  dùng XShape mask 1-bit (cùng công thức bo góc `nv_rrect`) để cửa sổ chỉ
+  hiện đúng silhouette pill + nút mute, phần còn lại trong suốt; Expose vẽ
+  lại khi đang hiện, tự ẩn sau 1.6 s, `raise_browser_windows()` giữ HUD trên
+  cửa sổ Gecko.
+- **Kiểm thử:** `out/remove-preview/os-hud.png` (renderer dùng chung) và
+  `out/remove-preview/os-hud-test.png` (Xvfb + `firefox-ui` mới + sự kiện
+  `NOVA_VOLUME_KEY`): window shape `192x910+0+1`, HUD OS 70% + mute hiện
+  trên Home Firefox và tự unmap sau 1.7 s. `firefox-ui` trên máy sha
+  `b348f5a0…`; không cần flash boot.
+
+
+### 15.39 Khôi phục hướng xoay gốc khi thoát game ngang (2026-12-22)
+
+- **Hành vi:** màn hình hệ thống đang dọc (rotation 0°/180°) → mở game có
+  `manifest.json` `"orientation":"landscape"` (DOOM, Night Racer…) → thoát
+  game (Back/menu thoát/crash/SIGKILL) hoặc vuốt Home/Recent Apps → Home/
+  Recents luôn trở lại đúng hướng xoay trước khi mở game, không còn kẹt
+  ngang 90°.
+- **QEAF runtime (`tools/qeaf/src/qeaf-run.c`):**
+  - Khi handoff hệ thống (Home/Recents/Control Center/đổi app), gọi
+    `nv_set_rotation(previous_rotation)` sau `nv_ui_release()` và trước
+    `raise(SIGSTOP)`; lúc resume áp lại `nv_set_rotation(90)` cho app
+    landscape rồi mở lại input/present.
+  - Thêm `qeaf_exit_cleanup()` đăng ký bằng `atexit()` ngay sau `nv_ui_init()`
+    (cờ `g_cleanup_armed/display_up/rotated/prev_rot`): nếu module gọi
+    `exit()` giữa chừng, dọn marker media, `nv_ui_release()` và trả rotation
+    cũ. Handoff tạm xóa cờ display/rotated để SIGSTOP không đụng display;
+    resume đặt lại cờ. `close_display()` và đường kết thúc bình thường dùng
+    chung cleanup, không double-free.
+- **Shell fallback (`tools/shell/shell_core.c`, `shell_launch`):**
+  - Lưu `rot_before = nv_rotation()` trước khi nhả display/spawn app.
+  - Sau `wait_foreground(p)` (dù app suspend, tự thoát, crash hay bị
+    SIGKILL), nếu `/opt/state/rotation` khác `rot_before` thì gọi
+    `nv_set_rotation(rot_before)` trước `nv_ui_init()`. Đây là lưới an toàn
+    cuối cùng để Home/Recents không bao giờ kế thừa rotation landscape của
+    app đã chết.
+- **Kiểm thử trên máy thật (sau flash boot `a97bf975…`, shell `bc53570f…`,
+  qeaf-run `ccf6e933…`):**
+  - DOOM mở → `rotation=90`; vuốt nhanh đáy→lên → log
+    `qeaf-run: home handoff`, app state `T` (SIGSTOP), rotation về 0°,
+    shell Home `screen=1 rot=0`; chạm lại DOOM → chạy tiếp, rotation 90°.
+  - Vuốt đáy→lên giữ 350 ms → log `qeaf-run: recents handoff`, app state `T`,
+    rotation 0°, shell Recents `screen=4 rot=0`.
+  - `kill -9` app foreground → shell `nv_set_rotation(rot_before)` → Home
+    `screen=1 rot=0`; Back trong DOOM (DOOM tự thoát) cũng về Home dọc 0°.
+  - Ảnh chụp Home sau test `out/remove-preview/device-rotfix-home.png`
+    (1080×2340); đã dọn vtouch/tiến trình test.
+- **Build/flash:** boot `out/boot-nova-native-rotfix.img` sha
+  `a97bf975c20c7e8bf0ba625cade531566304952d6f1427a96a238ff523b034c4`
+  (41.975.808 B, initramfs `a7d7cf5e…` 22.408.214 B — giữ nguyên danh sách
+  file ảnh full trước, `NATIVE_MEDIA=1` + offline_voice), flash recovery
+  VERIFIED, BCB p50 zero; backup p76 cũ (`1d80b8f1…`) tại
+  `D:\backups\violet-before-flash-rotfix-20261221\`.
+
+
+### 15.40 Phông chữ dùng menu `.vqe` & Ngày giờ theo thư viện nâng cấp (2026-12-22)
+
+- **Phông chữ (Cài đặt → Hiển thị → Tùy chỉnh → Phông chữ):**
+  `A_FONT_FAMILY` không còn xoay vòng mà gọi `vq_dt_open_font()` (trong
+  `tools/shell-vq/datetime_vq.c`) để mở popup bằng
+  `vqeafengine-menu-0.1.0.vqe` (`qeaf_menu.h`): select field “Phông chữ” +
+  danh sách 4 phông (`Roboto`, `Montserrat`, `Ubuntu`, `DejaVu Mono`), dấu
+  check ở phông hiện tại; chạm một dòng gọi `nv_font_family_set()` ghi
+  `/opt/state/font_family`, toast `Phông chữ: …` và đóng popup; chạm ngoài
+  hoặc Back đóng không đổi. Preview host: `SHELL_SCREEN=font-menu` hoặc
+  `datetime-font`.
+- **Header VQEAFEngine nâng cấp:** mirror lại byte-for-byte
+  `tools/qeaf/include/qeaf_date_picker.h` (`580d71b9…`, 30.733 B) và
+  `qeaf_time_picker.h` (`95f938c8…`, 34.399 B) từ `dist/vqe`; bản mới thêm
+  `ime_active`, `qeaf_cal_edit_start/set_text/key`,
+  `qeaf_tp_edit_start/set_text/key` và vẽ lại bút chì.
+- **Ngày & giờ — nhập tay bằng bút chì:**
+  - `datetime_vq.c` gọi `qeaf_cal_touch_api()` / `qeaf_tp_touch_api()` thay
+    cho `qeaf_cal_touch`/`qeaf_tp_touch`, nên chạm bút chì đặt `editing=1`
+    (kể cả không có hệ IME ABI v8) và dialog hiển thị `edit_text` + con trỏ.
+  - Khi editing, dialog dời lên phía trên shared OS numeric keypad
+    (`vq_kb_draw_geo`, `kb_layout(1, SDP(24), 0)`): hàng số 0–9, `- / : .`,
+    `ABC` đổi sang trang chữ để nhập A/P/M, backspace, Enter; tap bàn phím
+    xử lý trong `dt_kb_tap()` → `dt_edit_feed()` → `qeaf_*_edit_key()`.
+  - Enter/OK commit text vào `selected` (ngày) hoặc `hour/minute` (giờ); text
+    sai hiện toast `Ngày/Giờ không hợp lệ` và giữ chế độ nhập; Back/Esc huỷ
+    nhập trước khi đóng dialog; tap ngoài đóng dialog.
+- **Kiểm thử:** host `SHELL_DT_TEST=1` → `DATETIME_PICKER_TEST_PASS fails=0`
+  (thêm chọn phông, keypad nhập `2026-03-15`, `18:45`, `7:30p → 19:30`).
+  Ảnh host: `out/dt-preview/{font-menu,font-menu-dt,date-edit,time-edit}.png`.
+  Trên máy thật: menu phông chữ chọn Montserrat (`font_family=1`) rồi trả
+  Ubuntu (`2`); bút chì Ngày mở bàn phím số và tap phím đổi text
+  (`out/remove-preview/device-font-menu-device.png`,
+  `device-date-edit-device.png`, `device-date-edit-key-device.png`).
+- **Build/flash:** shell `ad193019f46a9b996af2e2e75319b45c449f3163a8f45a5be8511e701a137362`
+  (8.935.248 B); initramfs `out/native/initramfs-nova-native-fontmenu.cpio.lzma`
+  sha `905cc5c3…` (22.411.000 B, cùng bố cục file + `NATIVE_MEDIA=1` +
+  offline_voice); boot `out/boot-nova-native-fontmenu.img` sha
+  `76f739dab01dc9644e62113b8c67ad4c87fd09998c248881fb8cc2e84c408149`
+  (41.979.904 B) — flash recovery **VERIFIED**, BCB p50 zero; backup p76 cũ
+  (`a97bf975…`) tại `D:\backups\violet-before-flash-fontmenu-20261221\`.

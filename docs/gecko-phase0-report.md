@@ -491,3 +491,304 @@ không gộp các tiến trình đặc quyền.
   override-redirect); thời gian mở máy đo được ~5–7 s chủ yếu do Firefox khởi động,
   chưa đo lại cold boot; đã dọn file tạm trên máy, trả `/opt/state/kb_vi=0`, `url` về
   Wikipedia tiếng Việt, xoá `after_app`/`run.stop`.
+
+## 11. Giao diện Firefox (port firefox-ios/Fenix sang Rust) — 2026-12-19 ~21:10 UTC+7
+
+- **Yêu cầu:** user gửi 5 ảnh chụp Firefox Android (Fenix) → «UI lại trình duyệt như
+  hình ảnh và đặt về tên gốc là Firefox», rồi «port lại
+  https://github.com/mozilla-mobile/firefox-ios sang rust từ dự án Nova Browser đổi
+  thành Firefox».
+- **Sản phẩm:** `tools/firefox-rs` — package Rust **`firefox-ui`** (`Cargo.toml`,
+  `[lib] name="firefox_ui"`, `crate-type=["staticlib"]`, release `opt-level="z"` + LTO
+  + `panic=abort` + strip), `src/lib.rs` (~2.400 dòng), `native/main.c` (gọi
+  `firefox_ui_main(argc, argv)`), `native/ffx.c` (≈500 dòng cầu X11/XTest/thành phần
+  OS), `assets/` (`firefox.rgba` logo 128×128, 7 favicon 96×96, `icon.rgba` 64×64),
+  `build.sh`. `build.sh`: `cargo build --release --target aarch64-unknown-linux-musl`
+  → put `.a` + C lên `$BASE/rust/` → clang trong chroot link với `nova_ui_x11.c`,
+  `nova-kb.c`, `nova-clipboard.c`, `nova-status.c`, `nova-home-indicator.c`
+  `-lX11 /usr/lib/libXtst.so.6 -lm` → `$BASE/firefox-ui` (2.342.440 B).
+- **Kiến trúc (một tiến trình X11 `firefox-ui` trong chroot, override-redirect,
+  không WM):** 6 cửa sổ: 0 `firefox-statusbar` (0,0 1080×72), 1
+  `firefox-home-indicator` (0,2268 1080×72), 2 `firefox-ui` (0,72 1080×2196 — Home,
+  Menu, Cài đặt, Thẻ, Danh sách), 3 `firefox-topbar` (0,72 1080×156), 4
+  `firefox-bottombar` (0,2040 1080×228), 5 `firefox-keyboard` (0,1476 1080×792).
+  - **Rust (`lib.rs`):** toàn bộ giao diện + state machine màn hình `Home / Browser /
+    Menu / Settings / Tabs / List`; vẽ bằng primitive OS `nv_fill/nv_rrect/nv_text/
+    nv_icon` (Roboto + Material Icons + theme token, nền `#1c1b1f`), ảnh RGBA nhúng
+    `blit_rgba`, ảnh chụp trang `blit_u32`; bàn phím OS (`kb_layout/kb_draw/
+    kb_draw_toolbar/kb_hit/kb_tool_hit/kb_clip_*` + `kb_telex_key` + `kb_telex_backspace`
+    + 2 bảng `kb_layout` trang `123/ABC`), Telex bật/tắt ghi `/opt/state/kb_vi`, dán
+    clipboard OS (`/opt/state/clipboard.d`), mic `kb_voice_poll`; tiêm chữ vào trang
+    bằng XTest (`inject_diff`, pool keycode, Shift cho chữ hoa, `ffx_focus_firefox()`
+    trước khi tiêm); client Marionette TCP `127.0.0.1:2828` (`WebDriver:NewSession` →
+    `Marionette:SetContext chrome` → `WebDriver:ExecuteScript` cho `navigate/new_tab/
+    close_tab/select_tab/go_back/go_forward/reload/JS_STATE` và
+    `WebDriver:ExecuteAsyncScript` cho truy vấn Places); toast 2,2 s; tự về Home khi
+    tab trở lại `about:blank` không có lịch sử (`!can_back`, chờ `pending_until` 2500 ms
+    khi `open_url`, 1500 ms khi `new_tab`).
+  - **Cầu C (`native/ffx.c`):** `ffx_open/width/height/set_pix/create/map/unmap/
+    raise/move/put` (XPutImage từ buffer chung theo gốc cửa sổ), `ffx_poll` trả loại
+    event 1 chạm chuột (ButtonPress), 2 invoker `_MB_IM_INVOKER_COMMAND`, 3 Expose, 4
+    MapNotify cửa sổ lạ; `find_firefox()` chọn cửa sổ viewable lớn nhất ≥300×300 có
+    class chứa `firefox`/`navigator`; `ffx_firefox_fit(x,y,w,h)` (0/1/2) +
+    `ffx_focus_firefox()`; `ffx_capture(out,w,h)` (XGetImage lấy mẫu → 0x00RRGGBB, phải
+    chụp **trước** khi cửa sổ UI che vì X không có backing store); `ffx_kc_for_keysym/
+    ffx_key_tap/ffx_shortcut`; `ffx_draw_status` (`nova-status.c`), `ffx_draw_bottom`
+    (`nova-home-indicator.c`), `ffx_voice_toggle/poll` (`nova-kb-voice.h`),
+    `ffx_clip_add_text` (`nova-clipboard.c`).
+  - **Phía Gecko:** `tools/display-bridge/phone/userChrome.css` ẩn toàn bộ chrome
+    desktop (`#titlebar,#TabsToolbar,#toolbar-menubar,#PersonalToolbar,#nav-bar,
+    #navigator-toolbox,#sidebar-box,#fullscr-toggler,#browser-bottombox,#statuspanel,
+    #findbar,#tabbrowser-tabs,…`, zero margin/padding, `#browser/#tabbrowser-tabbox/
+    #tabbrowser-tabpanels{height:100vh}`) → nội dung web chiếm trọn cửa sổ Firefox
+    `(0,228) 1080×1812` (hoặc `1080×1248` khi có bàn phím). `user.js`: bỏ
+    `remote.active-protocols=0` (bản cũ chặn Marionette), thêm `marionette.port=2828`;
+    giữ UA Android Firefox 153, `devPixelsPerPx=2.16`, `touch=true`,
+    `ui.primaryPointerCapabilities=1`, `browser.tabs.inTitlebar=0`, prefs tốc độ.
+  - **`harness.sh` phone:** `IMENV=""`, `MARIONETTE="--marionette
+    -remote-allow-system-access"`, chạy `nova-touch` + `$BASE/firefox-ui run.stop
+    gesture.log > $BASE/phone.err &`, Firefox stdout/stderr → `$BASE/ff.err`; watcher
+    phone chỉ log `WIN id=… name="…"` (không resize); cleanup/pre-kill thêm `firefox-ui`.
+    `deploy.sh`: đẩy thêm `user.js`/`userChrome.css` vào `$BASE/profile` và gọi
+    `sh tools/firefox-rs/build.sh` sau khi build `os/`. Log UI tiền tố `firefox: `
+    trong `gesture.log`.
+  - **Đổi tên:** `/opt/apps/novabrowser/app.conf` → `NAME=Firefox`, `ICON=F`,
+    `VERSION=0.0.1`; `assets/icon.rgba` thay icon Firefox 64×64. `nova-shell` đang
+    chạy giữ danh sách app cũ (`state.txt`: `14 novabrowser NovaBrowser`) vì
+    `shell_scan_apps()` chỉ chạy lúc khởi động/sau cài-gỡ — không giết shell; lần khởi
+    động shell kế tiếp sẽ hiện **Firefox**.
+- **Các màn (theo 5 ảnh Fenix, tiếng Việt, theme tối):**
+  - **Home:** logo Firefox 112×112 @(346,212) + chữ «Firefox» @(472,234); lưới lối tắt
+    2×4 (tile 160×160 bo 38 @ x=147+268·c, y=466/778): Google, Skyscanner, Traveloka,
+    Facebook, YouTube, Amazon, Wikipedia, «Thêm lối tắt» (+); pill «Trình theo dõi bị
+    chặn: 1» (238..842, y 1115..1211); thanh địa chỉ pill 1032×120 y 2016..2136; toolbar
+    y 2202: back/forward (mờ), tìm kiếm, «…» (menu), badge thẻ.
+  - **Browser:** top bar 156 px nền `#1b1a1f`: hamburger (64,150) → menu; pill 692×96
+    (y 102..198) khoá + domain; nút xanh «Đăng nhập» `#1e6be0` (824..1048). Bottom bar
+    228 px: hàng 1 (2040..2148): chia sẻ/sao chép địa chỉ (64,2094), pill 936×96 khoá +
+    domain giữa, reload (1006,2094); hàng 2: back (108), forward (324), «+» (540), «…»
+    (756), badge thẻ (972) — back/fwd mờ khi không có lịch sử.
+  - **Menu (bottom sheet):** thẻ bo 56 từ y 1236; khi mở từ Browser, nền là ảnh chụp
+    trang hiện tại (540×906) phủ tối (blend `#0c0b10` alpha 168); thẻ «Đặt Firefox làm
+    trình duyệt mặc định của bạn» + nút X (992,1322); thẻ 4 lối tắt Dấu trang / Lịch
+    sử / Tải xuống / Mật khẩu (icon Material, x=171+246·i); thẻ Đăng nhập + Cài đặt.
+  - **Cài đặt:** «Cài đặt» + nút «Xong» (876..1044, y 152..248); thẻ mặc định; mục
+    TÀI KHOẢN («Đồng bộ hóa và lưu dữ liệu»); TỔNG QUÁT 9 dòng (Duyệt, Tìm kiếm:
+    Google, Thẻ mới, Trang chủ, Giao diện, Thanh địa chỉ, Thông báo, Quyền riêng tư và
+    bảo mật, Xoá dữ liệu duyệt web). «Xong» trả về Browser nếu mở từ Browser, ngược lại
+    Home.
+  - **Thẻ (tabs tray — lưới nhiều thẻ theo ảnh thiết kế):** lưới 2 cột × 3 hàng, thẻ
+    473×504 bo 28 @ x=46/561, y=168+596·hàng (6 thẻ/trang, trang chứa thẻ đang chọn):
+    thẻ thường viền mỏng `#413e48` 3 px; thẻ đang chọn viền gradient conic dày 9 px nới
+    ngoài thân (bán kính 38, 23 mốc màu đo từ ảnh: tím oải hương → hồng đào → cam san
+    hô → tím sẫm). Ảnh xem trước: tab Trang chủ vẽ trang chủ thu nhỏ (thẻ cập nhật
+    gradient dọc `#3c3b41`→`#56545c` 176 px bo 24 có nút × 44 px + nút tím «Tìm hiểu
+    thêm» + 3 dòng chữ 24 px; lưới 4×2 lối tắt 70×70 r18, tên 24 px), tab web dùng ảnh
+    chụp 300×504 fit giữa hoặc khung giữ chỗ. Dưới mỗi thẻ: logo Firefox 47 px + tên
+    đậm 49 px giãn chữ 3 px («Trang chủ»…), canh giữa. Segmented «Riêng tư | Thẻ |
+    Đồng bộ hóa» y 1968..2083 (track `#1a1822`, pill «Thẻ» 124×92 `#121214`, chữ đậm
+    50 px); 3 nút tròn r=62 tâm y 2208: thùng rác (131, glyph nét mảnh tự vẽ), «+»
+    (539), tích tím `#b194ff` (948, glyph tích nét tròn dày tự vẽ). Chữ khay Thẻ dùng
+    `nv_text_px`/`nv_textw_px` (+`_sp` giãn chữ) của OS — cỡ pixel tường minh, không
+    đụng `/opt/state/font_scale`. Chạm thẻ (kể cả nhãn) → chọn thẻ; pill «Thẻ» không
+    làm gì, «Riêng tư»/«Đồng bộ hóa» → toast «Chỉ hỗ trợ thẻ thường».
+  - **Xem trước giao diện trên host:** `tmp/uiprev/` (ngoài repo) dựng `lib.rs` +
+    `nova_ui_x11.c` thật (MinGW gcc + rustc, font Roboto/MaterialIcons) → `prev.exe`
+    xuất `tabs0..3.png` 1080×2340 (2 thẻ Trang chủ giống ảnh, Trang chủ + web, 5 thẻ,
+    6 thẻ) — đối chiếu số đo với ảnh tham chiếu trước khi deploy; chưa deploy lên máy
+    (thiết bị không phản hồi RNDIS/SSH).
+  - **Danh sách Dấu trang / Lịch sử (màn mới, kiểu Fenix):** header back (72,150) +
+    tiêu đề; tối đa 14 dòng × 136 px từ y 252: tile 104×104 bo 30 + icon sao/đồng hồ
+    `#c4a7ff`, tiêu đề 2×, domain 1×; chạm dòng → mở URL trong Browser; chạm back → về
+    màn trước (Browser/Home). Dữ liệu hỏi Places qua Marionette: `ChromeUtils.
+    importESModule("resource://gre/modules/PlacesUtils.sys.mjs")` →
+    `promiseDBConnection().execute("SELECT … FROM moz_bookmarks b JOIN moz_places p …
+    ORDER BY b.dateAdded DESC LIMIT 24")` (Dấu trang) / `FROM moz_places p WHERE
+    p.hidden=0 AND p.last_visit_date>0 ORDER BY p.last_visit_date DESC LIMIT 24` (Lịch
+    sử), trả `title\u001c url\u001d…`; Rust lọc `place:`/`javascript:`. «Tải xuống» →
+    `about:downloads`, «Mật khẩu» → `about:logins` (trang Firefox thật, tự focus ô nhập
+    → invoker op=1 bật bàn phím OS).
+- **Kiểm chứng trên máy thật (xorg-shadow, launch 1797685114, 1797685683, 1797686209,
+  1797686550, 1797687159, 1797687843, 1797688064, 1797688351; điều khiển bằng
+  `tools/vtouch.c` trên `/dev/input/event6` + `nova-touch` thứ hai trong chroot; ảnh
+  chụp `xwd -root` → `tmp/xwd2png.py` → `tmp/probe.py`/`tmp/ascii.py` vì model không
+  nhận ảnh):**
+  - Khởi động: `LAUNCHED at 1797685114 tile=667,1322` → `firefox: start 1080x2340
+    status=72 bottom=72 vi=1` → `marionette connected` → Firefox `(0,228) 1080×1812`
+    ↔ `(0,228) 1080×1248` khi bàn phím hiện (`firefox window -> 0,228 1080x1248`,
+    `kbd show/hide`).
+  - Home: pill → `toast [Trình theo dõi bị chặn: 1]`; lối tắt Wikipedia → `home shortcut
+    Wikipedia -> https://www.wikipedia.org`, `navigate [https://www.wikipedia.org]
+    ok=true`; trang tự focus ô tìm kiếm → `invoker op=1` → `kbd show`; chạm nội dung →
+    `invoker op=2` → `kbd hide`; ảnh chụp Browser: (936,150) `#1e6be0`, (540,2070)
+    `#2a2930`, trang `#ffffff`.
+  - Browser: `back` → tiêu đề «Việt Nam – Wikipedia tiếng Việt — Mozilla Firefox»;
+    `forward` → «Wikipedia — Mozilla Firefox»; `reload ok=true` + toast «Đang tải
+    lại…»; chia sẻ → toast «Đã sao chép địa chỉ» + mục clipboard OS mới `14 1
+    https://vi.wikipedia.org/wiki/Vi%E1%BB%87t_Nam` (`/opt/state/clipboard.d/14.txt`);
+    «Đăng nhập» → toast «Đăng nhập Firefox chưa được hỗ trợ»; «+» → `new tab from=Tabs
+    n=1` → Home; badge thẻ → `open tabs from=Browser n=1 preview=true` (chụp trang
+    300×504, thẻ gradient + preview + nhãn); chạm thẻ → Browser; thùng rác →
+    `close tab sel=1 n=2 multi=true`; check → Browser; đóng thẻ cuối → `close tab
+    sel=0 n=1 multi=false` → Home (probe nền `#1c1b1f`, logo `#795ff0`, pill `#2a2930`).
+  - Menu/Cài đặt: `open menu from=Browser page_preview=true` (nền ảnh trang thật);
+    thẻ đăng nhập → toast; thẻ mặc định → toast «Firefox đã là trình duyệt mặc định»;
+    `open settings from=Browser` → `settings done -> Browser`; từ Home →
+    `settings done -> Home`; dòng khác → toast «Tính năng đang được phát triển»; đóng
+    bằng X (992,1322) và chạm nền → `menu close -> Home`.
+  - Lối tắt menu: «Tải xuống» → `about:downloads` (tiêu đề «Downloads — Mozilla
+    Firefox»); «Mật khẩu» → `about:logins` («Passwords — Mozilla Firefox», invoker
+    op=1 → bàn phím); «Dấu trang» → `open list kind=0 raw_len=318`, `list items=4`
+    (4 bookmark mặc định), render 4 dòng, chạm dòng 0 → `list open idx=0
+    url=[https://www.mozilla.org/about/]` → «Learn about Mozilla — Mozilla Firefox»;
+    «Lịch sử» → `open list kind=1 raw_len=3117`, `list items=24`; back (72,150) →
+    `list close -> Browser` (probe `#1e6be0`).
+  - Ô địa chỉ/bàn phím: chạm ô địa chỉ Browser → `edit from=Browser` + `kbd show`
+    (prefill `https://www.mozilla.org/en-US/about/`), Enter → `commit […] -> […]`,
+    `navigate […] ok=true`, `kbd hide`; «Thêm lối tắt» Home → `edit from=Home`; nút
+    clipboard (837,1542) → `tool clipboard total=11`, chọn dòng 0 →
+    `clip paste idx=0 buf=[https://vi.wikipedia.org/wiki/Vi%E1%BB%87t_Nam]`; phím VI
+    (229,2175) → toast «Telex: tiếng Việt tắt», `key label=VI code=8 … vi=0`,
+    `/opt/state/kb_vi=0`; Enter → commit URL đã dán → navigate; ô địa chỉ rỗng + Enter →
+    `kbd hide` (không điều hướng); Home back/forward → toast «Không có trang trước» /
+    «Không có trang tiếp theo».
+  - Người dùng thật chạm màn hình trong lúc test: gõ `qeapp.xtgem.com` → `commit
+    [qeapp.xtgem.com] -> [https://qeapp.xtgem.com]`, `navigate … ok=true`, thấy lịch
+    sử «My personal page»; cử chỉ Home (vuốt từ đáy 526,2339) và Control (vuốt đỉnh) →
+    `touch: gesture … -> exit app` → harness `=== stop requested by run.stop` /
+    `=== done`, `firefox: stop`.
+- **Lỗi đã sửa trong lúc kiểm chứng:** (a) Firefox thoát 1–2 s sau `FIREFOX_START` do
+  tiến trình Firefox test khác giữ `profile/lock`/`.parentlock` → giết tiến trình lạ,
+  xoá lock; (b) menu mở từ Browser chỉ thấy nền đen vì XGetImage sau khi UI che → chụp
+  trong `open_menu()` trước `sync_windows()` (chỉ khi `!kbd_visible`); (c) preview Thẻ
+  bị kéo giãn/cắt và nhãn đè thẻ → chụp 300×504 tỉ lệ gốc + blit aspect-fit giữa +
+  dời logo/nhãn xuống y 752–764; (d) `const` trong ExecuteScript lỗi redeclaration →
+  `var`; thiếu focus Firefox khi tiêm XTest → `ffx_focus_firefox()`; `auto-home` bắn
+  nhầm lúc trang đang chuyển hướng (tìm kiếm Wikipedia) → guard `!can_back` +
+  `pending_until` + log chẩn đoán; (e) `about:bookmarks`/`about:history` không tồn tại
+  trên Firefox ESR desktop («Problem loading page»), tài liệu `chrome://…/places/
+  *Sidebar.xhtml` render trắng trong tab → làm màn List native Rust hỏi Places;
+  (f) `db.execute` từ chối SQL chứa `LIKE` (`Sqlite.sys.mjs`: «Please enter a LIKE
+  clause with bindings») → bỏ `NOT LIKE 'place:%'`, lọc trong Rust; (g) `nova-touch`
+  thứ hai báo «cannot open display» khi chạy trước lúc Xorg tạo socket → chờ
+  `/opt/geckoroot/tmp/.X11-unix/X0`.
+- **Giới hạn / ghi chú:** Đăng nhập/Đồng bộ hóa/«Đặt làm trình duyệt mặc định» chỉ
+  hiện toast (chưa có Firefox Account/UI đặt mặc định); segmented «Riêng tư»/«Đồng bộ
+  hóa» trong Thẻ chỉ toast «Chỉ hỗ trợ thẻ thường»; Danh sách hiển thị 14/24 mục đầu,
+  chưa có cửa sổ cuộn riêng (chưa nhận bánh xe trong cửa sổ UI) và chưa có long-press
+  xoá mục; Dấu trang/Lịch sử vẽ native còn Tải xuống/Mật khẩu là trang `about:` của
+  Firefox; mic cần helper trong chroot (thiếu → toast lỗi); vẫn không WM, chạm trang
+  là click chuột XTest (`touch=false`, không pinch); tên app trong danh sách shell chỉ
+  đổi sau khi shell khởi động lại (không giết `nova-shell`); đã dọn file tạm trên máy
+  (`vtouch.c/.log`, `vtouch2.*`, `shot.xwd`, `proftest`, `os/vtouch`, lock,
+  `after_app`/`run.stop`), trả `/opt/state/kb_vi=0`, `mode=phone`,
+  `variant=xorg-shadow`, `url` Wikipedia tiếng Việt; giữ 1 mục clipboard 14 (URL đã
+  sao chép khi test); chưa flash, chưa commit/push (chỉ `tools/firefox-rs/src/lib.rs`
+  đang sửa dở so với commit gần nhất).
+
+
+## 12. Đổi package Firefox thành `org.mozilla.firefox` (2026-12-20 07:25 UTC+7)
+
+- **Yêu cầu:** “trình duyệt Firefox đổi package org.mozilla.firefox đúng của công ty mozilla”.
+- **Cơ chế:** id/package của app trong shell NovaLinux = **tên thư mục** dưới `/opt/apps`
+  (`shell_scan_apps`, `tools/shell/shell_core.c`); App Info hiển thị `a->id` ở dòng
+  «Package». Không có mã nào hardcode `/opt/apps/novabrowser` (chỉ comment/tài liệu).
+- **Thiết bị:**
+  - `mv /opt/apps/novabrowser /opt/apps/org.mozilla.firefox` — giữ nguyên `app.conf`
+    (`NAME=Firefox`, `EXEC=run.sh`, `ICON=F`, `VERSION=0.0.1`), `run.sh`
+    (`exec /opt/state/novabrowser-gecko/harness.sh`) và `assets/icon.rgba`; đường dẫn
+    runtime `/opt/state/novabrowser-gecko` giữ nguyên.
+  - Cập nhật state theo id cũ: `/opt/state/home_layout` (`1 0 2 org.mozilla.firefox`
+    — giữ nguyên ô lưới trang 1 hàng 0 cột 2), `/opt/state/home_order` (dòng 15),
+    `/opt/state/files_recent` (`/opt/apps/novabrowser*` → `/opt/apps/org.mozilla.firefox*`).
+    `home_dock`, `dock`, `folders` không chứa id cũ.
+  - Kích hoạt quét lại **không giết `nova-shell`** (pid 1368): app đang chạy foreground
+    được dừng mềm (`touch run.stop` → `=== done 1797726117`); luồng handoff về shell gọi
+    `shell_scan_apps()` (`shell_core.c:1672`). Chạm `/opt/state/home_layout` sau đó để
+    `home_model_sync` dựng lại mô hình lưới theo khoá mới.
+- **Kiểm chứng:**
+  - Dump debug `state` (ghi `/opt/state/debug/state.txt`): `apps=20`, dòng
+    `14 org.mozilla.firefox Firefox run.sh`.
+  - Mở lại qua tile của shell (`launch_via_shell.sh 667 1322`): `LAUNCHED at
+    1797726242. tile=667,1322`; `XORG_OK pid=27847 at 1797726243`,
+    `FIREFOX_START pid=27865 at 1797726243`, `WIN id=6291460 at 1797726247.
+    name="Việt Nam – Wikipedia tiếng Việt — Mozilla Firefox"` — app chạy từ package mới.
+- **Repo:** cập nhật comment/README trỏ package mới: `README.md` (mục Trình duyệt
+  Firefox), `build/make_rootfs.sh`, `tools/display-bridge/xorg/{harness.sh,launch_via_shell.sh}`.
+  Các dòng lịch sử trong `docs/gecko-phase0-report.md` / `docs/GECKO_BROWSER_ROADMAP.md`
+  giữ nguyên; đường dẫn runtime `/opt/state/novabrowser-gecko` **không đổi**.
+- **Giới hạn / ghi chú:** màn hình App Info chưa chụp lại (id lấy từ cùng `apps[i].id`
+  đã dump ở `state`); `firefox-ui`/`nova-touch`/profile giữ nguyên; chưa flash,
+  chưa commit/push.
+
+
+
+## 13. Nova Native Userspace (không Alpine): harness Firefox viết lại bằng Rust tĩnh (2026-12-20)
+
+- **Yêu cầu:** “tôi đã loại bỏ Alpine khỏi os vậy nên firefox sẽ phải sửa lại cho phù hợp với os mới này”.
+- **Nguyên nhân Firefox không chạy được trên OS mới:** ảnh Nova Native Userspace (PID 1
+  `nova-init` Rust) **không có `/bin/sh`, BusyBox, `mount`, `chroot`, `ps`, `date`, `sed`, `awk`**
+  trên host. `/opt/apps/org.mozilla.firefox/run.sh` là `#!/bin/sh` → nova-shell `execl()` trả
+  ENOENT → `_exit(127)`; `harness.sh` cũng là shell script và gọi các lệnh host không còn tồn tại.
+  Rootfs runtime `/opt/geckoroot` (chroot) + state `/opt/state/novabrowser-gecko` + app trong
+  `/opt/apps` vẫn còn nguyên trên userdata ext4 (dùng chung giữa ảnh Alpine cũ và OS native).
+- **Thiết kế:** `tools/firefox-harness-rs/` — crate Rust `nova-firefox-harness`, bin
+  `nova-firefox` = **ELF tĩnh `aarch64-unknown-linux-musl`** (linker `rust-lld` đi kèm toolchain,
+  `.cargo/config.toml`; không cần `cc`). Giữ nguyên kiến trúc Gecko/Xorg/UI trong
+  `/opt/geckoroot` chạy qua `chroot(2)` (đặt trong `pre_exec` của `Command`), chỉ thay các việc
+  harness shell từng làm bằng lệnh host:
+  - `mount(2)`/`umount2(MNT_DETACH)` cho proc/sysfs/bind `/opt/state`/tmpfs `/dev` (16m) +
+    `/dev/shm` (64m), bind node thiết bị tối thiểu (không bind `/dev/video*`), symlink
+    fd/stdin/stdout/stderr, `chmod 666` null/uinput/ptmx; `/proc/self/mountinfo` để kiểm tra
+    mountpoint (không cần `mountpoint`).
+  - Sinh `xorg.conf` (4 biến thể `xorg-shadow|glamor|plain|swcursor`), chạy `Xorg :0` / `Xvfb :1` /
+    `weston` (XDG_RUNTIME_DIR/LIBSEAT_BACKEND/WESTON_CONFIG_FILE), poll `xrandr --query` tới khi
+    sẵn sàng, ép layout `DSI-1 1080x2340` + tắt `Virtual-1` (4 vòng), log giữ nguyên định dạng
+    `XORG_OK pid=… at …`, `XRANDR screen=… at …`, `XOR/XVFB_DIED`, `WESTON_OK`.
+  - Chạy trong chroot: `nova-touch` + `firefox-ui` (chỉ mode phone, trừ weston),
+    `firefox-esr` (phone: `--marionette -remote-allow-system-access --width 504 --height 1025
+    about:blank`; kiosk/window như cũ; env `HOME`, `DISPLAY`/Wayland, `MOZ_X11_EGL=0`,
+    `LIBGL_ALWAYS_SOFTWARE=1`, `GDK_BACKEND=x11`, `NO_AT_BRIDGE=1`, `DBUS_SESSION_BUS_ADDRESS=disabled:`).
+  - `use_helper` (Phase 0): `mkfifo osk.fifo`, `nb_helper daemon`, đọc `KB=`/`MOUSE=` từ
+    `osk.fifo.nodes`, chạy `$BASE/vtouch` trên host, dò input `NovaVirtualTouch` thành `UT` —
+    giống harness.sh; dò touch `NVTCapacitiveTouchScreen` (fallback `/dev/input/event1`).
+  - Watcher thread `xdotool` (log `WIN id=… name="…"` khi đổi tiêu đề, `FIT …` cho mode khác
+    phone), chờ `run.stop` hoặc Firefox thoát, cleanup đúng thứ tự cũ (helper/vtouch → Firefox
+    TERM 4 s → KILL → Xorg TERM 3 s → KILL và chờ hẳn → nova-touch/firefox-ui → quét tiến trình
+    sót → xoá `osk.fifo*`, `run.lock`, log `=== done <ts>`).
+  - Log giữ tương thích harness.sh: `=== run mode=… variant=… url=… start_url=…`,
+    `DEV restricted: … video_nodes=…`, `nodes KB=… MS=… TOUCH=… UT=… helper=…`,
+    `FIREFOX_START pid=… mode=… WxH url=…`, `=== stop requested by run.stop at …` /
+    `=== firefox exited at …`, `--- cleanup …`, `=== done …`.
+  - `src/core.rs` (thuần, không unix) + `src/lib.rs`: `xorg_conf`, `parse_screen_q`,
+    `mountinfo_has`, `cmdline_from_bytes`, `parse_helper_nodes` để test trên host.
+- **Cài đặt (khi có kênh SSH tới `/opt`):** `tools/firefox-harness-rs/deploy.sh` (build + đẩy)
+  đặt `$BASE/nova-firefox` (755) và ghi `/opt/apps/org.mozilla.firefox/app.conf`
+  `EXEC=/opt/state/novabrowser-gecko/nova-firefox` (đường dẫn tuyệt đối — `shell_launch()`
+  `access(X_OK)` rồi `execl()` thẳng ELF, không qua `/bin/sh`; ELF tĩnh chạy được cả trên ảnh
+  Alpine cũ lẫn OS native vì `/opt` dùng chung). `run.sh` cũ giữ nguyên làm fallback legacy.
+  `deploy.sh` tự nhận chế độ: nếu `/opt/apps` chưa có (NovaLinux Recovery) thì mount
+  `/dev/mmcblk0p87` (ext4, root chính là `/opt`) tại `/mnt/u`, ghi vào đó rồi `sync` +
+  `umount`; nếu `/opt/apps` có sẵn thì ghi thẳng `/opt`.
+- **Kiểm chứng offline:**
+  - `cargo test --lib`: 7/7 test pass (`parse_screen_q` 2, `mountinfo_has`, `xorg_conf` 2,
+    `cmdline_from_bytes`, `parse_helper_nodes`).
+  - `xorg_conf` Rust **trùng từng byte** với `write_xorg_conf` của `harness.sh` (diff 0 dòng) cả
+    khi không có và khi có đủ `oskbd`/`osmouse`/`utouch`.
+  - ELF: 489.632 B, `aarch64` (machine 183), không `PT_INTERP` (tĩnh), không chuỗi `alpine`/`/bin/sh`.
+  - `tools/firefox-harness-rs/build.sh` chạy từ gốc repo: test + build OK, 0 cảnh báo.
+- **Ghi chú kèm theo (đã sửa từ trước, cùng đợt):** `harness.sh`/harness Rust phone dùng
+  `START_URL=about:blank` (hết cảnh vào Wikipedia trước rồi mới chuyển hướng);
+  `tools/firefox-rs/src/lib.rs` thêm chặn điều hướng đang chờ (`pending_url`, `flush_nav`,
+  `same_page`, log `nav settled …`) và kênh debug `$BASE/dbg.cmd` (`text` / `eval <js>` /
+  `chrome <js>` / `open <url>` ghi vào `gesture.log`).
+- **Triển khai (2026-12-20 ~09:10 UTC+7, qua SSH của NovaLinux Recovery — máy lúc đó ở
+  recovery initramfs Alpine):** recovery không mount userdata nên đã mount `/dev/mmcblk0p87`
+  (ext4, chính là `/opt`) tại `/mnt/u`: copy `nova-firefox` vào
+  `/opt/state/novabrowser-gecko/nova-firefox` (755, sha256
+  `00bf5dd41a0b52b10758ace529ec6bd0934962c48c3ae4d35abdb1c2ceada802` khớp bản build), ghi
+  `/opt/apps/org.mozilla.firefox/app.conf` `EXEC=/opt/state/novabrowser-gecko/nova-firefox`;
+  build lại `firefox-ui` (bug Wikipedia-first + kênh debug `dbg.cmd`, `libfirefox_ui.a` 08:12)
+  trong chroot `/mnt/u/geckoroot` (bind `/mnt/u/state` → `/opt/state`, proc, dev, clang trong
+  rootfs) → `$BASE/firefox-ui` 2.356.328 B. `sync` + umount sạch, không còn mount sót.
+  Chưa test chạy thực tế trên ảnh native (máy đang ở recovery); chưa flash, chưa commit/push. Ghi chú: ảnh native build lúc 09:04 đã thêm `/bin/sh` (dash tĩnh, `build/build_dash.sh`) để app `run.sh` mở được, nhưng host vẫn không có BusyBox/mount/chroot/ps/date/xrandr/xdotool nên `harness.sh` vẫn không chạy; `nova-firefox` không phụ thuộc dash hay các lệnh host đó.

@@ -15,14 +15,17 @@ pub struct Version {
 
 impl Version {
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
-        Version { major, minor, patch }
+        Version {
+            major,
+            minor,
+            patch,
+        }
     }
 }
 
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
+        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch))
     }
 }
 
@@ -52,9 +55,7 @@ impl FromStr for Version {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut it = s.trim().split('.');
-        let (Some(a), Some(b), Some(c), None) =
-            (it.next(), it.next(), it.next(), it.next())
-        else {
+        let (Some(a), Some(b), Some(c), None) = (it.next(), it.next(), it.next(), it.next()) else {
             return Err(ParseVersionError);
         };
         Ok(Version::new(
@@ -119,10 +120,7 @@ impl Manifest {
             .map_err(|e: ParseVersionError| e.to_string())?;
         let kind = PackageKind::parse(c.get("package", "kind").unwrap_or("system"))
             .ok_or("package.kind must be system or application")?;
-        let arch = c
-            .get_array("package", "arch")
-            .unwrap_or(&[])
-            .to_vec();
+        let arch = c.get_array("package", "arch").unwrap_or(&[]).to_vec();
         let m = Manifest {
             name,
             version,
@@ -130,10 +128,7 @@ impl Manifest {
             arch,
             depends: c.get_array("package", "depends").unwrap_or(&[]).to_vec(),
             conflicts: c.get_array("package", "conflicts").unwrap_or(&[]).to_vec(),
-            description: c
-                .get("package", "description")
-                .unwrap_or("")
-                .to_string(),
+            description: c.get("package", "description").unwrap_or("").to_string(),
         };
         m.validate()?;
         Ok(m)
@@ -232,9 +227,18 @@ description = "demo"
 
     #[test]
     fn rejects_bad_manifests() {
-        assert!(Manifest::parse("[package]\nname = \"Bad Name\"\nversion = \"1.0.0\"\narch = [\"aarch64\"]\n").is_err());
-        assert!(Manifest::parse("[package]\nname = \"ok\"\nversion = \"1.0\"\narch = [\"aarch64\"]\n").is_err());
-        assert!(Manifest::parse("[package]\nname = \"ok\"\nversion = \"1.0.0\"\narch = [\"x86_64\"]\n").is_err());
+        assert!(Manifest::parse(
+            "[package]\nname = \"Bad Name\"\nversion = \"1.0.0\"\narch = [\"aarch64\"]\n"
+        )
+        .is_err());
+        assert!(Manifest::parse(
+            "[package]\nname = \"ok\"\nversion = \"1.0\"\narch = [\"aarch64\"]\n"
+        )
+        .is_err());
+        assert!(Manifest::parse(
+            "[package]\nname = \"ok\"\nversion = \"1.0.0\"\narch = [\"x86_64\"]\n"
+        )
+        .is_err());
         assert!(Manifest::parse("[package]\nname = \"ok\"\nversion = \"1.0.0\"\n").is_err());
         assert!(Manifest::parse("[package]\nname = \"ok\"\nversion = \"1.0.0\"\narch = [\"aarch64\"]\ndepends = [\"ok\"]\n").is_err());
     }

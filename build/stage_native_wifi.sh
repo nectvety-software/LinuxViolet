@@ -7,9 +7,10 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAGE=${NATIVE_STAGE:-/tmp/nova-native-rootfs}
 WPA_DIR=$ROOT/out/native/wifi
-QRTR_BINS=(qrtr-ns rmtfs tqftpserv pd-mapper wlfwprobe)
+QRTR_BINS=(rmtfs tqftpserv pd-mapper)
+BINDIR=${NATIVE_BINDIR:-$ROOT/out/native/release}
 
-for b in wpa_supplicant wpa_cli; do
+for b in wpa_supplicant; do
     [ -x "$WPA_DIR/$b" ] || {
         echo "missing $WPA_DIR/$b - run build/build_wpa.sh first" >&2
         exit 1
@@ -21,9 +22,14 @@ for b in "${QRTR_BINS[@]}"; do
         exit 1
     }
 done
+for b in wpa_cli nova-qrtr-ns nova-wlfwprobe; do
+    [ -x "$STAGE/usr/bin/$b" ] || {
+        echo "missing Rust binary in stage: $b" >&2
+        exit 1
+    }
+done
 
 install -m 0755 "$WPA_DIR/wpa_supplicant" "$STAGE/usr/bin/wpa_supplicant"
-install -m 0755 "$WPA_DIR/wpa_cli" "$STAGE/usr/bin/wpa_cli"
 for b in "${QRTR_BINS[@]}"; do
     install -m 0755 "$ROOT/out/$b" "$STAGE/usr/bin/$b"
 done
@@ -41,7 +47,7 @@ fi
 cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
 
 [service.qrtr-ns]
-exec = "/usr/bin/qrtr-ns"
+exec = "/usr/bin/nova-qrtr-ns"
 restart = "always"
 
 [service.rmtfs]

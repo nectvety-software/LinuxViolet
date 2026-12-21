@@ -122,6 +122,7 @@ vqe_node_t *vq_build_recents(vqe_node_t *root);
 vqe_node_t *vq_build_settings(vqe_node_t *root);
 vqe_node_t *vq_build_wifi(vqe_node_t *root);
 void vq_wifi_poll(void);
+void vq_wifi_tick(void);
 
 /* OOBE wizard and shared PIN keypad (screens_oobe.c) */
 extern int vq_oobe_wifi;
@@ -271,6 +272,16 @@ void vq_ctx_folder_open(int fi, int x, int y);
 void vq_ctx_empty_open(int x, int y);
 int  vq_wallpaper_poll(void);
 extern int vq_ctx_open;
+/* App removal action sheet */
+void vq_remove_sheet_open(int ai);
+int  vq_dlg_active(void);
+void vq_dlg_close(void);
+/* Styled long-press app context menu (modal) */
+int  vq_app_menu_active(void);
+void vq_app_menu_close(void);
+#ifdef NOVA_SHELL_HOST
+int  vq_remove_host_test(void);
+#endif
 
 /* extra settings sub-screens */
 vqe_node_t *vq_build_datetime_settings(vqe_node_t *root);
@@ -279,6 +290,9 @@ vqe_node_t *vq_build_tz_settings(vqe_node_t *root);
 vqe_node_t *vq_build_accessibility(vqe_node_t *root);
 vqe_node_t *vq_build_widget_picker(vqe_node_t *root);
 void vq_tz_pick(int i);
+int  vq_tz_count(void);
+const char *vq_tz_label(int i);
+int  vq_tz_index(void);
 void vq_widget_toggle(int i);
 void vq_font_cycle(void);
 void dev_cycle(int i);
@@ -311,6 +325,11 @@ int  vq_home_edit_done_hit(int x, int y);
 int  vq_home_anim_tick(void);
 void vq_home_layout_invalidate(void);
 void vq_home_layout_folder_renamed(const char *old_name, const char *new_name);
+/* App hidden from Home but still present in the App Library. */
+int  vq_home_app_hidden(const char *id);
+int  vq_home_hide_app(const char *id);
+int  vq_home_unhide_app(const char *id);
+void vq_home_forget_app(const char *id);   /* remove folders/dock/layout/hidden */
 #ifdef NOVA_SHELL_HOST
 int  vq_home_host_dock_test(void);
 int  vq_home_host_wallpaper_test(void);
@@ -325,6 +344,7 @@ int  vq_app_in_folder(int ai);
 int  vq_folder_create(int ai, int aj);
 int  vq_folder_add(int fi, int ai);
 int  vq_folder_remove_app(int fi, int ai);
+int  vq_folder_remove_id(const char *id);
 int  vq_folder_dissolve(int fi);
 int  vq_folder_rename(int fi, const char *newname);
 int  vq_folder_rename_active(void);

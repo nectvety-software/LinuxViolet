@@ -100,9 +100,7 @@ pub fn splash(status: Status, logger: &Logger) {
                 *p.add(2) = r as u8;
                 *p.add(3) = 0xFF;
             } else {
-                let v = (((r >> 3) as u16) << 11)
-                    | (((g >> 2) as u16) << 5)
-                    | ((b >> 3) as u16);
+                let v = (((r >> 3) as u16) << 11) | (((g >> 2) as u16) << 5) | ((b >> 3) as u16);
                 *(p as *mut u16) = v;
             }
         }

@@ -16,7 +16,7 @@ put() { python tools/ssh-exec.py put "$1" "$2"; }
 
 remote "mkdir -p $BASE/os/vendor $BASE/profile/chrome $ROOT/usr/share/fonts"
 
-for f in nova-ui.h nova-volume.h nova-kb.h nova-kb.c nova-kb-voice.h \
+for f in nova-ui.h nova-volume.h nova-volume-hud.h nova-volume.c nova-kb.h nova-kb.c nova-kb-voice.h \
          nova-clipboard.h nova-clipboard.c nova-status.h nova-status.c \
          nova-home-indicator.h nova-home-indicator.c nova-gesture.h \
          nova-gesture.c nova-scroll.h nova-scroll.c; do
@@ -27,11 +27,13 @@ put "tools/vqg/engine/vendor/stb_truetype.h" "$BASE/os/vendor/stb_truetype.h"
 for f in nova_ui_x11.h nova_ui_x11.c nova_phone.c nova_touch.c build.sh; do
     put "$PH/$f" "$BASE/os/$f"
 done
+put "out/native/release/volume-set" "$BASE/volume-set"
 put "tools/display-bridge/xorg/harness.sh" "$BASE/harness.sh"
 # Hồ sơ Firefox chế độ điện thoại: prefs (Marionette 2828, UA Mobile...) +
 # userChrome.css ẩn toàn bộ chrome (UI Firefox Rust vẽ giao diện thay thế).
 put "$PH/user.js" "$BASE/profile/user.js"
 put "$PH/userChrome.css" "$BASE/profile/chrome/userChrome.css"
+put "$PH/userContent.css" "$BASE/profile/chrome/userContent.css"
 
 # Font Roboto + Material Icons của OS -> chroot để shim vẽ chữ/icon giống OS.
 remote "cp /usr/share/fonts/Roboto.ttf $ROOT/usr/share/fonts/Roboto.ttf && cp /usr/share/fonts/MaterialIcons.ttf $ROOT/usr/share/fonts/MaterialIcons.ttf && ls -l $ROOT/usr/share/fonts/Roboto.ttf $ROOT/usr/share/fonts/MaterialIcons.ttf"
@@ -43,3 +45,7 @@ remote "chmod +x $BASE/harness.sh $BASE/os/build.sh && chroot $ROOT /bin/sh $BAS
 
 # UI Firefox viết bằng Rust (tools/firefox-rs) -> $BASE/firefox-ui.
 sh tools/firefox-rs/build.sh
+
+# Launcher Firefox không Alpine (ELF tĩnh Rust) -> $BASE/nova-firefox và
+# app.conf EXEC trỏ tuyệt đối (chạy được trên cả ảnh Alpine cũ lẫn OS Nova Native).
+sh tools/firefox-harness-rs/deploy.sh

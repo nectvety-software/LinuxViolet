@@ -16,7 +16,7 @@ pub mod manifest;
 pub mod tar;
 pub mod zip;
 
-pub use app::{AppInstallReport, AppInstaller, AppManifest, InstalledApp};
+pub use app::{AppInstallReport, AppInstaller, AppManifest, InstalledApp, PublisherSignature};
 pub use format::{files_tsv, parse_files_tsv, OwnedFile, Package};
-pub use install::{InstallReport, Installer, InstalledPackage, Outcome};
+pub use install::{InstallReport, InstalledPackage, Installer, Outcome};
 pub use manifest::{arch_supported, Manifest, PackageKind, Version};

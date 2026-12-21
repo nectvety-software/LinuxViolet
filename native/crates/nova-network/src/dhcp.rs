@@ -61,7 +61,14 @@ impl DhcpPacket {
                 }
             }
         }
-        Some(DhcpPacket { op, xid, flags, yiaddr, chaddr, options })
+        Some(DhcpPacket {
+            op,
+            xid,
+            flags,
+            yiaddr,
+            chaddr,
+            options,
+        })
     }
 
     /// Parses a client request (op = BOOTREQUEST).
@@ -75,7 +82,12 @@ impl DhcpPacket {
     }
 
     pub fn ip(&self) -> Ipv4Addr {
-        Ipv4Addr::new(self.yiaddr[0], self.yiaddr[1], self.yiaddr[2], self.yiaddr[3])
+        Ipv4Addr::new(
+            self.yiaddr[0],
+            self.yiaddr[1],
+            self.yiaddr[2],
+            self.yiaddr[3],
+        )
     }
 
     pub fn msg_type(&self) -> Option<u8> {
@@ -83,9 +95,9 @@ impl DhcpPacket {
     }
 
     pub fn requested_ip(&self) -> Option<Ipv4Addr> {
-        self.options.get(&50).and_then(|v| {
-            (v.len() == 4).then(|| Ipv4Addr::new(v[0], v[1], v[2], v[3]))
-        })
+        self.options
+            .get(&50)
+            .and_then(|v| (v.len() == 4).then(|| Ipv4Addr::new(v[0], v[1], v[2], v[3])))
     }
 
     pub fn hostname(&self) -> Option<String> {
@@ -163,6 +175,14 @@ pub struct DhcpServer {
 
 impl DhcpServer {
     pub fn bind() -> io::Result<Self> {
+        Self::bind_on("")
+    }
+
+    /// Binds port 67 to `ifname` (SO_BINDTODEVICE). Without the bind the
+    /// broadcast reply to 255.255.255.255:68 can leave through another
+    /// interface (the image has dummy/bond/ip6tnl devices) and never reaches
+    /// the RNDIS host, even though serve_once logs a lease.
+    pub fn bind_on(ifname: &str) -> io::Result<Self> {
         // SAFETY: standard socket setup; sockaddr_in is zeroed then filled.
         unsafe {
             let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
@@ -184,6 +204,19 @@ impl DhcpServer {
                 &one as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
+            if !ifname.is_empty()
+                && libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    ifname.as_ptr() as *const libc::c_void,
+                    ifname.len() as libc::socklen_t,
+                ) != 0
+            {
+                let e = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(e);
+            }
             let mut addr: libc::sockaddr_in = std::mem::zeroed();
             addr.sin_family = libc::AF_INET as libc::sa_family_t;
             addr.sin_port = 67u16.to_be();
@@ -198,7 +231,10 @@ impl DhcpServer {
                 libc::close(fd);
                 return Err(e);
             }
-            Ok(DhcpServer { fd, server_ip: Ipv4Addr::new(192, 168, 42, 1) })
+            Ok(DhcpServer {
+                fd,
+                server_ip: Ipv4Addr::new(192, 168, 42, 1),
+            })
         }
     }
 
@@ -211,7 +247,9 @@ impl DhcpServer {
                 Some((p.build_reply(ip, self.server_ip, OFFER, 3600), ip))
             }
             REQUEST => {
-                let ip = p.requested_ip().unwrap_or_else(|| pool.lease_for(&p.chaddr));
+                let ip = p
+                    .requested_ip()
+                    .unwrap_or_else(|| pool.lease_for(&p.chaddr));
                 Some((p.build_reply(ip, self.server_ip, ACK, 3600), ip))
             }
             _ => None,
@@ -222,14 +260,7 @@ impl DhcpServer {
     pub fn serve_once(&self, pool: &LeasePool) -> io::Result<Option<Ipv4Addr>> {
         let mut buf = [0u8; 1500];
         // SAFETY: valid buffer; source address is not needed.
-        let n = unsafe {
-            libc::recv(
-                self.fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                0,
-            )
-        };
+        let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -366,7 +397,11 @@ impl DhcpClient {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(1);
-            Ok(DhcpClient { fd, xid: nanos ^ std::process::id(), mac })
+            Ok(DhcpClient {
+                fd,
+                xid: nanos ^ std::process::id(),
+                mac,
+            })
         }
     }
 
@@ -417,7 +452,11 @@ impl DhcpClient {
     }
 
     pub fn recv(&self, timeout_ms: i32) -> io::Result<Option<DhcpPacket>> {
-        let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: one valid pollfd; no timeout pointer.
         let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc < 0 {
@@ -428,9 +467,7 @@ impl DhcpClient {
         }
         let mut buf = [0u8; 1500];
         // SAFETY: valid buffer for its length.
-        let n = unsafe {
-            libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-        };
+        let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -544,7 +581,11 @@ mod tests {
 
     #[test]
     fn client_messages_and_lease() {
-        let c = DhcpClient { fd: -1, xid: 0x1122_3344, mac: [0xde, 0xad, 0xbe, 0xef, 0, 1] };
+        let c = DhcpClient {
+            fd: -1,
+            xid: 0x1122_3344,
+            mac: [0xde, 0xad, 0xbe, 0xef, 0, 1],
+        };
         let discover = c.message(DISCOVER, None, None);
         let p = DhcpPacket::parse(&discover).unwrap();
         assert_eq!(p.msg_type(), Some(DISCOVER));
@@ -585,7 +626,10 @@ mod tests {
 
     #[test]
     fn server_handles_discover_and_request() {
-        let server = DhcpServer { fd: -1, server_ip: Ipv4Addr::new(192, 168, 42, 1) };
+        let server = DhcpServer {
+            fd: -1,
+            server_ip: Ipv4Addr::new(192, 168, 42, 1),
+        };
         let pool = LeasePool::new();
         let (offer, ip) = server.handle(&client(DISCOVER, None), &pool).unwrap();
         assert_eq!(offer[0], 2);

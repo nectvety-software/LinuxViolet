@@ -70,9 +70,8 @@ pub fn set_torch(on: bool, level: Option<u32>) -> io::Result<PathBuf> {
 
 /// Fires the vibrator for `ms` milliseconds.
 pub fn vibrate_with(root: &Path, ms: u32) -> io::Result<()> {
-    let vib = find(root, &["vibrat", "haptic"])?.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "no vibrator LED")
-    })?;
+    let vib = find(root, &["vibrat", "haptic"])?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no vibrator LED"))?;
     if vib.join("duration").exists() {
         write_u32(&vib.join("duration"), ms)?;
         write_u32(&vib.join("activate"), 1)?;
@@ -120,13 +119,28 @@ mod tests {
         fs::write(root.join("led:switch_0/brightness"), "0\n").unwrap();
         let path = set_torch_with(&root, true, None).unwrap();
         assert_eq!(path, root.join("led:torch_0"));
-        assert_eq!(fs::read_to_string(root.join("led:torch_0/brightness")).unwrap(), "900\n");
-        assert_eq!(fs::read_to_string(root.join("led:switch_0/brightness")).unwrap(), "1\n");
+        assert_eq!(
+            fs::read_to_string(root.join("led:torch_0/brightness")).unwrap(),
+            "900\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("led:switch_0/brightness")).unwrap(),
+            "1\n"
+        );
         set_torch_with(&root, true, Some(100)).unwrap();
-        assert_eq!(fs::read_to_string(root.join("led:torch_0/brightness")).unwrap(), "100\n");
+        assert_eq!(
+            fs::read_to_string(root.join("led:torch_0/brightness")).unwrap(),
+            "100\n"
+        );
         set_torch_with(&root, false, None).unwrap();
-        assert_eq!(fs::read_to_string(root.join("led:torch_0/brightness")).unwrap(), "0\n");
-        assert_eq!(fs::read_to_string(root.join("led:switch_0/brightness")).unwrap(), "0\n");
+        assert_eq!(
+            fs::read_to_string(root.join("led:torch_0/brightness")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("led:switch_0/brightness")).unwrap(),
+            "0\n"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -137,8 +151,14 @@ mod tests {
         fs::write(root.join("vibrator/duration"), "0\n").unwrap();
         fs::write(root.join("vibrator/activate"), "0\n").unwrap();
         vibrate_with(&root, 80).unwrap();
-        assert_eq!(fs::read_to_string(root.join("vibrator/duration")).unwrap(), "80\n");
-        assert_eq!(fs::read_to_string(root.join("vibrator/activate")).unwrap(), "1\n");
+        assert_eq!(
+            fs::read_to_string(root.join("vibrator/duration")).unwrap(),
+            "80\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("vibrator/activate")).unwrap(),
+            "1\n"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

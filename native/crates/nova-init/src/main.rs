@@ -104,7 +104,10 @@ fn check(config: &str) -> i32 {
     logger.info("nova-init --check (read-only)");
     println!("pid={}", std::process::id());
     println!("pid1={}", nova_process::is_pid1());
-    println!("proc={}", std::path::Path::new("/proc/self/mountinfo").exists());
+    println!(
+        "proc={}",
+        std::path::Path::new("/proc/self/mountinfo").exists()
+    );
     println!("sys={}", std::path::Path::new("/sys").exists());
     println!("dev={}", std::path::Path::new("/dev").exists());
     match nova_mount::mountinfo() {
@@ -127,7 +130,10 @@ fn check(config: &str) -> i32 {
                     match supervisor::order(&specs) {
                         Ok(order) => println!(
                             "order={:?}",
-                            order.iter().map(|&i| specs[i].name.clone()).collect::<Vec<_>>()
+                            order
+                                .iter()
+                                .map(|&i| specs[i].name.clone())
+                                .collect::<Vec<_>>()
                         ),
                         Err(e) => println!("order=error({e})"),
                     }
@@ -177,9 +183,8 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         o.test
     ));
 
-    let want_mount = !o.no_mount
-        && cfg.get_bool("init", "mount").unwrap_or(pid1)
-        && (pid1 || o.force_mount);
+    let want_mount =
+        !o.no_mount && cfg.get_bool("init", "mount").unwrap_or(pid1) && (pid1 || o.force_mount);
     let mut mount_failed = 0;
     if want_mount {
         mount_failed = mount::api_filesystems(&logger);
@@ -241,6 +246,14 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         }
     }
 
+    if let Ok(tz) = std::fs::read_to_string("/opt/state/tz") {
+        let tz = tz.trim();
+        if !tz.is_empty() {
+            std::env::set_var("TZ", tz);
+            logger.info(&format!("timezone TZ={tz}"));
+        }
+    }
+
     if let Some(host) = cfg.get("init", "hostname") {
         if !host.is_empty() {
             set_hostname(host, &logger);
@@ -258,16 +271,23 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         );
     }
     if cfg.get_bool("init", "usb_console").unwrap_or(false) {
-        let mode = cfg
+        let configured = cfg
             .get("init", "usb_mode")
             .and_then(nova_device::usb::UsbMode::parse)
             .unwrap_or(nova_device::usb::UsbMode::Tether);
+        // Userdata is already mounted here: honour the mode saved by
+        // `/usr/bin/usb-mode` (MTP/PTP/tether/...) like the legacy boot path.
+        let mode = nova_device::usb::boot_mode(configured);
         usb::apply_mode(mode, true, &logger);
         if let Some(b) = blog.as_mut() {
             b.ok(&format!(
                 "usb {} cable={}",
                 mode.as_str(),
-                if nova_device::usb::cable_present() { "yes" } else { "no" }
+                if nova_device::usb::cable_present() {
+                    "yes"
+                } else {
+                    "no"
+                }
             ));
         }
     }
@@ -371,7 +391,10 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
     let order = supervisor::order(&specs)?;
     logger.info(&format!(
         "service order: {:?}",
-        order.iter().map(|&i| specs[i].name.clone()).collect::<Vec<_>>()
+        order
+            .iter()
+            .map(|&i| specs[i].name.clone())
+            .collect::<Vec<_>>()
     ));
     if let Some(b) = blog.as_mut() {
         let names = order

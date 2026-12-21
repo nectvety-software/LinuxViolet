@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use nova_package::AppInstaller;
 use nova_package::zip::{Zip, DEV_KEY, SIG_HEADER};
+use nova_package::AppInstaller;
 
 fn usage() -> &'static str {
     "nova-app 0.1.0\n\
@@ -83,7 +83,9 @@ fn main() {
             }
             "info" => {
                 let id = rest.get(1).ok_or("info needs an app id")?;
-                let app = installer.info(id).ok_or_else(|| format!("not installed: {id}"))?;
+                let app = installer
+                    .info(id)
+                    .ok_or_else(|| format!("not installed: {id}"))?;
                 let m = &app.manifest;
                 println!("id={}", m.id);
                 println!("name={}", m.name);
@@ -102,10 +104,9 @@ fn main() {
                 let zip = Zip::read(&data)?;
                 zip.verify_signature(DEV_KEY, SIG_HEADER)?;
                 let entry = zip.find("manifest.json").ok_or("manifest.json missing")?;
-                let manifest =
-                    nova_package::AppManifest::from_json(&String::from_utf8_lossy(
-                        &zip.read_entry(entry)?,
-                    ))?;
+                let manifest = nova_package::AppManifest::from_json(&String::from_utf8_lossy(
+                    &zip.read_entry(entry)?,
+                ))?;
                 manifest.validate()?;
                 println!(
                     "ok {} {} abi={} entries={}",

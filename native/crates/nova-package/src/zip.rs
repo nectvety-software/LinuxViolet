@@ -22,7 +22,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for (i, slot) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB88320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *slot = c;
     }
@@ -68,7 +72,11 @@ impl Zip {
         if count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF {
             return Err("zip: ZIP64 is not supported".into());
         }
-        if cd_off.checked_add(cd_size).map(|e| e > data.len()).unwrap_or(true) {
+        if cd_off
+            .checked_add(cd_size)
+            .map(|e| e > data.len())
+            .unwrap_or(true)
+        {
             return Err("zip: central directory outside the file".into());
         }
         let mut entries = Vec::with_capacity(count);
@@ -97,10 +105,20 @@ impl Zip {
             {
                 return Err(format!("zip: unsafe entry name {name:?}"));
             }
-            entries.push(ZipEntry { name, method, crc, comp_size, uncomp_size, local_offset });
+            entries.push(ZipEntry {
+                name,
+                method,
+                crc,
+                comp_size,
+                uncomp_size,
+                local_offset,
+            });
             off += 46 + name_len + extra_len + comment_len;
         }
-        Ok(Zip { entries, data: data.to_vec() })
+        Ok(Zip {
+            entries,
+            data: data.to_vec(),
+        })
     }
 
     pub fn find(&self, name: &str) -> Option<&ZipEntry> {
@@ -143,7 +161,9 @@ impl Zip {
         let sig_text = String::from_utf8(sig_raw).map_err(|_| "SIGNATURE is not UTF-8")?;
         let sig_text = sig_text.trim();
         if sig_text.len() != 64
-            || !sig_text.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || !sig_text
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         {
             return Err("SIGNATURE must be 64 lowercase hex characters".into());
         }
@@ -238,7 +258,10 @@ mod tests {
         let z = Zip::read(&blob).unwrap();
         assert_eq!(z.entries.len(), 2);
         assert_eq!(z.read_entry(z.find("a.txt").unwrap()).unwrap(), b"hello");
-        assert_eq!(z.read_entry(z.find("dir/b.bin").unwrap()).unwrap(), vec![0, 1, 2]);
+        assert_eq!(
+            z.read_entry(z.find("dir/b.bin").unwrap()).unwrap(),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -253,7 +276,10 @@ mod tests {
         assert!(Zip::read(b"not a zip").is_err());
         let zip64 = stored_zip(&[("a", b"x")]);
         let mut z64 = zip64.clone();
-        let eocd = z64.windows(4).rposition(|w| w == [0x50, 0x4b, 0x05, 0x06]).unwrap();
+        let eocd = z64
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4b, 0x05, 0x06])
+            .unwrap();
         z64[eocd + 10] = 0xff;
         z64[eocd + 11] = 0xff;
         assert!(Zip::read(&z64).is_err());

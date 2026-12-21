@@ -49,10 +49,10 @@ kernel
 | `nova-service` | lib + `nova-serviced`, `nova-service-cli` | Vòng đời service, dependency, restart policy, timeout, health, TOML | D |
 | `nova-process` | lib | Đọc `/proc`, theo dõi child/zombie, helper process | B→C |
 | `nova-mount` | lib | Parsing mountinfo, mount/umount syscall layer | C |
-| `nova-device` | lib | Sysfs block/net/thermal, uevent netlink, configfs gadget | D |
+| `nova-device` | lib + bins | Sysfs block/net/thermal, uevent netlink, configfs gadget (RNDIS/ACM/MTP/PTP FunctionFS), LED/audio/BT/FM/IR controls; `nova-aplay`, `aplay`, `arecord`, `volume-set`, `nova-audio-route`, `audio-route`, `nova-hwd`, `nova-bt`, `bluetoothctl`, `nova-btattach` | D |
 | `nova-ipc` | lib | Frame `kind|len|payload` giữa init, serviced và CLI | B |
-| `nova-network` | lib | Interface, DHCP, route, DNS, USB RNDIS/ACM; wpa_supplicant là ngoại vi | D |
-| `nova-storage` | lib | Partition, mount, ext4/vfat, userdata `/opt`, bảo vệ khi shutdown | D |
+| `nova-network` | lib + bins | Interface, DHCP, route, DNS, QRTR name service + WLFW QMI, `usb-mode`, `nova-netd`/`nova-wifid`/`wifi-join`/`wpa_cli`; wpa_supplicant là ngoại vi upstream | D |
+| `nova-storage` | lib + bins | Partition, mount, ext4/vfat, userdata `/opt`, `nova-sdcard`, MTP/PTP `nova-mtp`, bảo vệ khi shutdown | D |
 | `nova-package` | lib | `.nvpkg`: manifest, version, dependency, database, rollback | E |
 | `nova-config` | lib | Parser cấu hình khai báo (TOML con) | B |
 | `nova-logging` | lib | Logger có mức, stderr + file, timestamp đơn giản | B |
@@ -109,3 +109,42 @@ rootfs/
 | E | Package manager + recovery | XONG nền tảng: `nova-pkg` (.nvpkg) + `nova-recovery`; chưa nối vào boot |
 | F | Initramfs không Alpine | XONG build + verify offline; chưa boot thử |
 | G | Test tích hợp, boot thật, rollback | Boot native GUI XONG trên máy (2026-12-20); backup rollback đã verify |
+
+## 7. Ghi chú sửa lỗi Wi-Fi/duyệt web (2026-12-21)
+
+Hiện tượng: Wi-Fi đã nối, `wlan0` có IP và `/etc/resolv.conf` có nameserver
+nhưng trình duyệt báo lỗi tải trang. Ba nguyên nhân độc lập trong
+`nova-network`:
+
+1. **Tuyến mặc định không được thêm** — `build_default_route_msg()` trong
+   `native/crates/nova-network/src/lib.rs` thiếu 4 byte `rtm_flags` của
+   `struct rtmsg` (8 trường 1 byte + `unsigned int`), nên thuộc tính
+   `RTA_GATEWAY`/`RTA_OIF` lệch 3 byte; kernel trả `EINVAL` và caller cũ bỏ
+   qua lỗi bằng `let _ =`. Kết quả `/proc/net/route` chỉ có tuyến link
+   `192.168.0.0/24`, không có `0.0.0.0/0`. Đã thêm `rtm_flags = 0` (4 byte)
+   và log lỗi `set_default_route` trong `nova-wifid`/`wifi-join`.
+2. **`wifi-join <ssid đã lưu> -` làm rớt mạng đang chạy** — UI gọi
+   `wifi-join` với mật khẩu `-` cho mạng đã lưu; code cũ `ADD_NETWORK` mới
+   với `key_mgmt=NONE` (không thể nối AP có mật khẩu), `SELECT_NETWORK` của
+   wpa_supplicant đánh dấu mọi mạng khác `disabled=1`, rồi thất bại thì
+   `REMOVE_NETWORK` + `SAVE_CONFIG` ghi luôn cờ `disabled=1` vào
+   `/opt/wifi/wpa_supplicant.conf` → mọi mạng tắt, `wpa_state=INACTIVE`,
+   mất kết nối tới khi bật lại thủ công. `wifi-join` nay tìm mạng đã lưu
+   qua `LIST_NETWORKS` (`WpaCtrl::find_network`) và dùng lại `id` đó; nếu
+   thất bại thì `SELECT_NETWORK` lại mạng đang dùng trước đó.
+3. **Đồng hồ khởi động ở 1970 → HTTPS lỗi "certificate is not yet valid"** —
+   script `time-sync` (busybox ntpd) của ảnh Alpine không còn trong ảnh
+   native. Thêm module `native/crates/nova-network/src/sntp.rs`: SNTP UDP/123
+   (pool.ntp.org → time.google.com → time.cloudflare.com), phân giải qua
+   resolver hệ thống, `clock_settime(CLOCK_REALTIME)`, ghi
+   `/opt/state/time` (UTC `YYYY-MM-DD HH:MM:SS`) để `/init` khôi phục lần
+   boot sau; tôn trọng `/opt/state/time_auto=0`. `nova-wifid` gọi sau DHCP
+   và lặp lại mỗi 6 giờ; `wifi-join` gọi sau DHCP (không chặn `WIFI-OK` nếu
+   lỗi).
+
+Kiểm chứng trên máy thật (2026-12-21): `wifi-join TOTOLINK_A720R -` →
+`WIFI-OK`, `time 2026-12-21 03:37:54 UTC via pool.ntp.org`, HTTPS
+TLSv1.3 tới example.com trả 200, Firefox mở `https://example.com` và
+`https://www.youtube.com` (tiêu đề cửa sổ đổi thành "Example Domain" /
+"YouTube — Mozilla Firefox"). Image đã đóng gói lại từ initramfs mới nhất
+(`out/boot-nova-native-wififix.img`, `boot_verify=OK`) — chưa flash.

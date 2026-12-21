@@ -18,8 +18,7 @@ const BTN_TOUCH: u16 = 0x14a;
 /// `EVIOCGABS(abs)` = _IOR('E', 0x40 + abs, struct input_absinfo).
 fn eviocgabs(abs: u16) -> libc::Ioctl {
     let size = std::mem::size_of::<libc::input_absinfo>() as u32;
-    ((2u32 << 30) | (size << 16) | ((b'E' as u32) << 8) | (0x40 + abs as u32))
-        as libc::Ioctl
+    ((2u32 << 30) | (size << 16) | ((b'E' as u32) << 8) | (0x40 + abs as u32)) as libc::Ioctl
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +41,7 @@ fn abs_range(fd: RawFd, code: u16) -> Option<(i32, i32)> {
     // SAFETY: EVIOCGABS fills a valid absinfo for a valid fd.
     unsafe {
         let mut ai: libc::input_absinfo = std::mem::zeroed();
-        if libc::ioctl(fd, eviocgabs(code), &mut ai) == 0 && ai.maximum > ai.minimum
-        {
+        if libc::ioctl(fd, eviocgabs(code), &mut ai) == 0 && ai.maximum > ai.minimum {
             Some((ai.minimum, ai.maximum))
         } else {
             None
@@ -60,9 +58,7 @@ impl Touch {
                 Err(_) => continue,
             };
             let fd = file.as_raw_fd();
-            if abs_range(fd, ABS_MT_POSITION_X).is_some()
-                || abs_range(fd, ABS_X).is_some()
-            {
+            if abs_range(fd, ABS_MT_POSITION_X).is_some() || abs_range(fd, ABS_X).is_some() {
                 // Non-blocking so drain() never stalls the UI loop.
                 // SAFETY: fcntl on our own fd.
                 unsafe {

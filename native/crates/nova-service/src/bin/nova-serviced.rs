@@ -232,10 +232,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    manager
-        .logger()
-        .info(&format!("nova-serviced: {} services, socket {}",
-                       manager.names().len(), socket.display()));
+    manager.logger().info(&format!(
+        "nova-serviced: {} services, socket {}",
+        manager.names().len(),
+        socket.display()
+    ));
     manager.start_all();
     loop {
         if TERM.load(Ordering::SeqCst) {

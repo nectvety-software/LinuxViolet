@@ -406,3 +406,43 @@ aplay -q -D hw:0,0 /tmp/nova_voice_tts.wav
   `nova-scroll.c`). Cần chạy lại `make_rootfs.sh` (và boot/recovery) để có
   sau reboot; ảnh boot `371e57eb…`/recovery `bd555733…` của ZCode dựng lúc
   22:55–22:59 UTC+7 **trước** thay đổi giọng nói và chưa flash.
+
+
+## Nova Native services (2026-12-21)
+
+- Native image ships `llama-server.bin` (static aarch64) + wrapper
+  `/usr/bin/llama-server` (`tools/nova-ai/llama-server.sh`) which picks the
+  first `.gguf` in `/opt/model` and honors `-m` pass-through.
+- `init.toml` starts `[service.llama]` (`--host 127.0.0.1 --port 8080 -c 4096
+  -t 6 -np 1`, after `netd`, restart on-failure) and `[service.mcp]`
+  (`nova-mcp --listen 127.0.0.1:7331`, restart always).
+- `ai_agent.c` falls back to `/opt/llama/llama-server` and reports missing
+  binary/model immediately instead of waiting 180 s.
+
+
+## Offline voice trên NovaLinux OS native (2026-12-21)
+
+- **Stack:** `nova-audio-route voice` (đặt mixer loa TAS2563 + mic WCD937x)
+  → `/usr/bin/arecord` (Rust native, raw ALSA) → `/usr/bin/whisper-cli`
+  (static aarch64, model `/opt/model/ggml-base-q5_1.bin`) → agent
+  `nova-ai` → `/usr/bin/espeak-ng` (wrapper) → `/usr/bin/aplay` (Rust native).
+  Bàn phím dùng `/usr/bin/nova-kb-voice` (static) cho nút mic trên toolbar.
+- **Đóng gói trong initramfs (`NATIVE_GUI=1`):**
+  - `/usr/bin/whisper-cli` (2.197.648 B), `/usr/bin/nova-kb-voice`
+    (46.304 B): static aarch64 từ legacy rootfs.
+  - `/usr/bin/espeak-ng`: wrapper POSIX shell đặt
+    `LD_LIBRARY_PATH=/usr/lib/nova-voice` và `ESPEAK_DATA_PATH=/usr/share`,
+    exec `/usr/lib/nova-voice/espeak-ng`.
+  - `/usr/lib/nova-voice/`: `espeak-ng`, `libespeak-ng.so.1`,
+    `libpcaudio.so.0`, `libasound.so.2`, `libstdc++.so.6`, `libgcc_s.so.1`
+    (**LEGACY_DEPENDENCY** từ legacy rootfs; không có apk/minirootfs/Alpine
+    repo). `/usr/share/espeak-ng-data/` bản rút gọn `vi+en`.
+  - Cần dynamic musl `/lib/ld-musl-aarch64.so.1 -> /usr/lib/libc.so` và
+    symlink `/usr/lib/libc.musl-aarch64.so.1 -> libc.so` (đã có khi build
+    `NATIVE_MESA=1`/`NATIVE_MEDIA=1`); manifest ghi mục `offline_voice`.
+- **Kiểm chứng:** `arecord`/`aplay`/`nova-audio-route voice` OK;
+  `espeak-ng -v vi -a 80 -w` tạo WAV và phát OK; loopback TTS → mic →
+  whisper base nhận “Xin chào, hôm nay trời đẹp bòi.”; trong app Nova AI,
+  `voice say` chuyển state 3 → 0 (loa nói xong), `voice start` chuyển
+  1 → 2 → gửi text vào agent. Ảnh boot đã nạp: `1d80b8f1…` (initramfs
+  `01b3bf2a…`, 22.402.654 B).

@@ -129,7 +129,7 @@ file nào `#!/bin/sh`.
 |---|---|---|---|---|
 | `wifi-up.sh` | `rootfs-overlay/usr/bin/wifi-up.sh:1-139` | QRTR, modem PIL, WLFW BDF/cal, qcacld, `wpa_supplicant`, `udhcpc`, `ip`, time/weather sync | `nova-network` (Wi-Fi/DHCP/IP/DNS), `nova-service` cho wpa_supplicant | NOT_STARTED |
 | `wifi-join` | `rootfs-overlay/usr/bin/wifi-join` | Thêm mạng Wi-Fi vào `wpa_supplicant.conf`, DHCP | `nova-network` | NOT_STARTED |
-| `usb-mode` | `rootfs-overlay/usr/bin/usb-mode` | Gadget RNDIS/ACM/MTP, `udhcpd`, getty | `nova-network`/`nova-device` | NOT_STARTED |
+| `usb-mode` | `rootfs-overlay/usr/bin/usb-mode` | Gadget RNDIS/ACM/MTP/PTP, DHCP, console | `nova-network` (`usb-mode`) + `nova-device` (FunctionFS) + `nova-mtp` (Rust) | MIGRATED (host test) |
 | QRTR/rmtfs/tqftpserv/pd-mapper | `make_rootfs.sh:446-448` (`out/` binaries) | Dịch vụ QRTR cho modem/Wi-Fi | Giữ binary hiện tại; nguồn gốc cần ghi rõ (hiện không có source trong repo, xem `docs/wifi.md:743`) | LEGACY_DEPENDENCY |
 | `wpa_supplicant`, `iw` | `make_rootfs.sh:450-453` | nl80211, scan, join | Giữ `LEGACY_DEPENDENCY`; có thể dùng nl80211 Rust sau | LEGACY_DEPENDENCY |
 | `dropbear` | `init:194-200` | SSH | `LEGACY_DEPENDENCY`; SSH Rust là hạng mục sau | LEGACY_DEPENDENCY |
@@ -173,6 +173,34 @@ có thể thay bằng Rust (`cpio` + nén) trong `nova-recovery`/build tool.
 
 Các thành phần này chứng minh Rust chạy được trên kernel 4.14, nhưng **không
 làm giảm phụ thuộc Alpine** cho tới khi rootfs base được thay.
+
+### 5.6 Khôi phục driver/firmware + USB/Bluetooth/Wi-Fi/audio bằng Rust (2026-12-20)
+
+Các thành phần bị mất khi bỏ Alpine đã được đưa lại và viết lại bằng Rust
+trong ảnh native (không còn C helper legacy cho MTP/BT/Wi-Fi CLI/audio route):
+
+| Hạng mục | Bằng chứng / hợp đồng legacy | Bản native | Kiểm thử |
+|---|---|---|---|
+| USB enumeration + MTP/PTP | `tools/mtp/mtp-responder.c`, `usb-mode mtp/ptp`, VID/PID `0x18d1:0x4ee1/0x4ee2`, cây `/opt/storage` | `/usr/bin/usb-mode` (Rust) + `/usr/bin/nova-mtp` (Rust): FunctionFS descriptors MTP 6/1/1, MTP/PTP ops, folder creation, SendObject response-before-data | `MTP_BIN=…/nova-mtp python3 tools/mtp/test_mtp.py` PASS; `cargo test` 129 test pass |
+| USB mode khi boot | `init` gọi `usb-mode boot` sau `/opt` | `nova-init` dùng `usb::boot_mode()` (file `/opt/state/usb_mode` thắng config); sửa lỗi unbind UDC ghi rỗng → `"\n"` | cargo test + boot rehearsal |
+| Bluetooth HCI + control | `btattach`, BlueZ `bluetoothctl` | `/usr/bin/nova-btattach` (Rust termios/HCI line discipline/QCA proto) + `[service.btattach]`; `/usr/bin/bluetoothctl` (Rust MGMT + L2CAP, cache `/opt/state/bluetooth_devices`); `nova-bt` MGMT CLI; firmware qca links + rfkill | cargo test/build; cross build 343.336 B `nova-btattach`, 376.328 B `bluetoothctl` |
+| Wi-Fi bring-up + control | `qrtr-ns`, `wlfwprobe`, `wpa_cli`, `wifi-join`, `wpa_supplicant` | `/usr/bin/nova-qrtr-ns` (Rust), `/usr/bin/nova-wlfwprobe` + `nova_network::qrtr::wlfw_download_bdf` (Rust), `/usr/bin/wpa_cli` (Rust control-socket CLI), `nova-wifid`/`wifi-join`/DHCP/netd Rust; `wpa_supplicant` 2.11 upstream build musl/zig; `rmtfs`/`tqftpserv`/`pd-mapper` binary upstream | cargo test QRTR/QMI/TLV + cross build; full initramfs manifest |
+| Loa / mic | `audio-route`, `nova-audio-route`, `tinymix` | `/usr/bin/audio-route` + `/usr/bin/nova-audio-route` (Rust ALSA-uAPI mixer, enum-name resolve, WCD937x headphone, TAS2563 speaker, AMIC1 mic); `[service.audio-route]`; `nova-aplay` PCM/WAV/tone/mixer; exact 4.14 ALSA uAPI checked by C probe | cargo test and aarch64 build pass; route on violet still required |
+| Firmware modem/BT/qca | `init:257-309`, `wifi-up.sh` | Nova Native packages only overlay `tas2563_uCDSP.bin`; `hardware.rs` mounts modem + bluetooth partitions read-only and creates aliases, including `/lib/firmware/image` → `/modem/image` and `modem_pr`; no firmware copied from legacy rootfs | manifest records overlay SHA; device card/WLFW verification required because legacy stock ADSP/WLAN override is not packaged |
+| Loa / mic CLI | `alsa-utils` (`aplay`, `arecord`), `volume-set` | `aplay` (Rust PCM/WAV/raw + scale S16 theo `/opt/state/volume_state` cho `default`/`ring`/`alarm`), `arecord` (Rust capture WAV/raw), `volume-set` (Rust CLI + state files + PA headroom/call gain) | cargo test; cross build 371.768 B / 371.288 B / 346.472 B; chờ test card thật |
+| Thẻ nhớ ngoài | `init` watcher exFAT/VFAT | `nova-sdcard` Rust + service `[service.sdcard]` | cross build; boot rehearsal |
+| Resume/deep-sleep USB | shell gọi `sh /usr/bin/usb-mode boot` | `/usr/bin/usb-mode` là wrapper POSIX `exec /usr/bin/usb-mode.bin "$@"` (binary Rust đặt cạnh); shell `dash` gọi được sau resume và bind lại UDC | build manifest kiểm tra wrapper + binary aarch64; log thực tế xác nhận lỗi ELF + dash làm USB mất sau ~30 s |
+
+Ghi chú: `wpa_supplicant` (upstream 2.11, BSD, build musl bằng zig, không lấy
+từ Alpine), `rmtfs`, `tqftpserv`, `pd-mapper` vẫn là daemon upstream C; các
+phần còn lại của Wi-Fi/Bluetooth/audio/USB/MTP là Rust. Ảnh native cũng tạo
+`/readwrite` cho `tqftpserv`, bật loopback `lo` + `127.0.0.1/8` trong
+`nova-netd`, retry `/dev/wlan ON` và chờ `/dev/subsys_modem` tối đa 30 s
+trong `nova-wifid`, giống các bước legacy còn thiếu. Kernel 4.14, DTB,
+firmware Qualcomm và QEAF ABI v2–v10 không đổi. Các mục kernel-limited vẫn
+báo đúng theo HAL `nova-drives hal`: camera nội bộ (ISP), sensors, GPS, FM,
+IR, fingerprint TEE, modem/telephony userspace (QMI) giữ
+DEGRADED/FAILED/DEFERRED.
 
 ## 6. Kernel và các thành phần không được thay đổi
 
@@ -241,7 +269,7 @@ Mỗi bước phải dừng và báo cáo trước khi làm thay đổi lớn.
 | 2 | Alpine repository / apk-tools | MIGRATED trên nhánh native (`build_native_*` không dùng apk/repo) |
 | 3 | PID 1 `nova-init` | MIGRATED - boot thật trên Redmi Note 7 Pro 2026-12-20 |
 | 4 | `nova-service` manager | MIGRATED - `nova-serviced` + CLI, smoke test pass |
-| 5 | `nova-mount` / `nova-device` | TESTED - GPT userdata mount thật, uevent netlink, USB modes; gadget MTP còn thiếu |
+| 5 | `nova-mount` / `nova-device` | TESTED - GPT userdata mount thật, uevent netlink, USB modes; MTP/PTP FunctionFS + `usb-mode` đã port (18:03 2026-12-20, host test) |
 | 6 | `nova-network` | IN_PROGRESS - DHCP Rust + rtnetlink; Wi-Fi vẫn cần wpa_supplicant |
 | 7 | `nova-storage` | TESTED - statvfs/mount/IO stats/sync; fsck còn thiếu |
 | 8 | `nova-pkg` + `nova-app` | TESTED trên host - chưa nối vào boot |

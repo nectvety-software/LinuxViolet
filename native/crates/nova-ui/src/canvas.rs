@@ -32,14 +32,7 @@ pub fn isqrt(value: u32) -> u32 {
 }
 
 /// Row span of a rounded rect (same rule as qeaf_rounded_rect_row).
-pub fn rounded_row(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    mut radius: i32,
-    py: i32,
-) -> Option<(i32, i32)> {
+pub fn rounded_row(x: i32, y: i32, w: i32, h: i32, mut radius: i32, py: i32) -> Option<(i32, i32)> {
     if w <= 0 || h <= 0 || py < y || py >= y + h {
         return None;
     }
@@ -80,7 +73,11 @@ pub fn rounded_row(
 
 impl Canvas {
     pub fn new(w: usize, h: usize, bg: u16) -> Self {
-        Canvas { w, h, px: vec![bg; w * h] }
+        Canvas {
+            w,
+            h,
+            px: vec![bg; w * h],
+        }
     }
 
     pub fn clear(&mut self, color: u16) {
@@ -143,13 +140,7 @@ impl Canvas {
         for (row, bits) in g.iter().enumerate() {
             for col in 0..8 {
                 if bits & (0x80 >> col) != 0 {
-                    self.fill_rect(
-                        x + col * scale,
-                        y + row as i32 * scale,
-                        scale,
-                        scale,
-                        color,
-                    );
+                    self.fill_rect(x + col * scale, y + row as i32 * scale, scale, scale, color);
                 }
             }
         }

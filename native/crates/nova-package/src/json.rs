@@ -212,7 +212,8 @@ impl<'a> Parser<'a> {
         ) {
             self.pos += 1;
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "json: bad number")?;
+        let text =
+            std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "json: bad number")?;
         text.parse::<f64>()
             .map(Json::Num)
             .map_err(|_| format!("json: bad number {text:?}"))
@@ -220,7 +221,10 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse(text: &str) -> Result<Json, String> {
-    let mut p = Parser { bytes: text.as_bytes(), pos: 0 };
+    let mut p = Parser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
     let v = p.value()?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
@@ -246,7 +250,10 @@ mod tests {
         assert_eq!(j.get("id").unwrap().as_str(), Some("org.vqeaf.store"));
         assert_eq!(j.get("abi_version").unwrap().as_u64(), Some(9));
         assert_eq!(j.get("architecture").unwrap().as_array().unwrap().len(), 1);
-        assert_eq!(j.get("description").unwrap().as_str(), Some("dòng có tiếng Việt"));
+        assert_eq!(
+            j.get("description").unwrap().as_str(),
+            Some("dòng có tiếng Việt")
+        );
         assert_eq!(j.get("signature"), Some(&Json::Null));
         assert_eq!(j.get("ok").unwrap().as_bool(), Some(true));
     }

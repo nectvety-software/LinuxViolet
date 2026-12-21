@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use nova_network::dhcp::DhcpClient;
+use nova_network::sntp;
 use nova_network::wpa::WpaCtrl;
 use nova_network::{add_ipv4, set_default_route, set_link, write_resolv_conf_to};
 
@@ -19,14 +20,37 @@ fn prefix(mask: Ipv4Addr) -> u8 {
 fn join(ssid: &str, pass: &str) -> Result<(), String> {
     let _ = set_link("wlan0", true);
     let mut ctrl = WpaCtrl::open_default("wlan0").map_err(|e| format!("ctrl: {e}"))?;
-    let id = ctrl.add_network().map_err(|e| e.to_string())?;
-    ctrl.set_network(id, "ssid", ssid).map_err(|e| e.to_string())?;
-    if pass == "-" || pass.is_empty() {
-        let _ = ctrl.set_network_raw(id, "key_mgmt", "NONE");
+    // Network currently in use, so a failed attempt can restore it below.
+    let prev_id = ctrl
+        .status()
+        .ok()
+        .and_then(|s| s.get("id").and_then(|v| v.parse::<u32>().ok()));
+    // The UI calls `wifi-join <saved ssid> -` for saved networks: reuse the
+    // stored credentials instead of adding an open (key_mgmt NONE) duplicate,
+    // which can never associate with a secured AP.
+    let existing = ctrl.find_network(ssid).ok().flatten();
+    let mut added = false;
+    let id = if let Some(net) = existing {
+        if pass != "-" && !pass.is_empty() {
+            let _ = ctrl.set_network_raw(net.id, "key_mgmt", "WPA-PSK");
+            ctrl.set_network(net.id, "psk", pass)
+                .map_err(|e| e.to_string())?;
+        }
+        net.id
     } else {
-        let _ = ctrl.set_network_raw(id, "key_mgmt", "WPA-PSK");
-        ctrl.set_network(id, "psk", pass).map_err(|e| e.to_string())?;
-    }
+        let id = ctrl.add_network().map_err(|e| e.to_string())?;
+        added = true;
+        ctrl.set_network(id, "ssid", ssid)
+            .map_err(|e| e.to_string())?;
+        if pass == "-" || pass.is_empty() {
+            let _ = ctrl.set_network_raw(id, "key_mgmt", "NONE");
+        } else {
+            let _ = ctrl.set_network_raw(id, "key_mgmt", "WPA-PSK");
+            ctrl.set_network(id, "psk", pass)
+                .map_err(|e| e.to_string())?;
+        }
+        id
+    };
     ctrl.select_network(id).map_err(|e| e.to_string())?;
 
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -44,10 +68,23 @@ fn join(ssid: &str, pass: &str) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(500));
     }
     if state != "COMPLETED" {
-        let _ = ctrl.remove_network(id);
+        if added {
+            let _ = ctrl.remove_network(id);
+        }
+        // SELECT_NETWORK disables every other profile. Restore the previous
+        // link when there was one, then re-enable all profiles so one failed
+        // saved-network attempt cannot make every saved AP stay disabled.
+        if let Some(prev) = prev_id.filter(|p| *p != id) {
+            let _ = ctrl.select_network(prev);
+        }
+        let _ = ctrl.enable_all_networks();
+        let _ = ctrl.reconnect();
         let _ = ctrl.save_config();
         return Err(format!("state={state}"));
     }
+    // Keep the selected AP connected while preserving the other saved
+    // profiles as eligible fallback networks for the next disconnect/boot.
+    let _ = ctrl.enable_all_networks();
     let _ = ctrl.save_config();
 
     let lease = DhcpClient::bind("wlan0")
@@ -55,7 +92,11 @@ fn join(ssid: &str, pass: &str) -> Result<(), String> {
         .map_err(|e| format!("dhcp: {e}"))?;
     let _ = add_ipv4("wlan0", &lease.ip.to_string(), prefix(lease.mask));
     if let Some(router) = lease.router {
-        let _ = set_default_route("wlan0", &router.to_string());
+        if let Err(e) = set_default_route("wlan0", &router.to_string()) {
+            eprintln!("wifi-join: default route via {router}: {e}");
+        }
+    } else {
+        eprintln!("wifi-join: DHCP lease has no router option");
     }
     let dns: Vec<String> = lease.dns.iter().map(|d| d.to_string()).collect();
     let refs: Vec<&str> = dns.iter().map(String::as_str).collect();
@@ -63,6 +104,13 @@ fn join(ssid: &str, pass: &str) -> Result<(), String> {
         "/etc/resolv.conf",
         if refs.is_empty() { &["1.1.1.1"] } else { &refs },
     );
+    // The RTC starts at 1970: without a real clock HTTPS fails certificate
+    // validation ("certificate is not yet valid"). Best effort, non-fatal.
+    match sntp::sync_auto() {
+        Ok(Some((t, via))) => eprintln!("wifi-join: time {}", sntp::describe(t, &via)),
+        Ok(None) => {}
+        Err(e) => eprintln!("wifi-join: time sync: {e}"),
+    }
     eprintln!("wifi-join: {} via {:?}", lease.ip, lease.router);
     Ok(())
 }

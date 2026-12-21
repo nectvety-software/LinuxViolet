@@ -19,8 +19,8 @@ fn usage() -> &'static str {
 }
 
 fn request(socket: &PathBuf, command: &str) -> Result<String, String> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| format!("connect {}: {e}", socket.display()))?;
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("connect {}: {e}", socket.display()))?;
     let mut out = Vec::new();
     Message::Command(command.to_string()).encode(&mut out);
     stream.write_all(&out).map_err(|e| e.to_string())?;

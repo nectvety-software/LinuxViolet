@@ -1,0 +1,20 @@
+[package]
+name = "nova-firefox-harness"
+version = "0.1.0"
+edition = "2021"
+description = "Alpine-free Firefox/Gecko launcher for Nova Native Userspace"
+
+[lib]
+name = "nova_firefox_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nova-firefox"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

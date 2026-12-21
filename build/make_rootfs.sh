@@ -90,6 +90,18 @@ for f in "${AUDIO_COMMUNITY[@]}"; do tar -xzf "$AUD/community/$f" -C "$RF" 2>/de
 rm -f "$RF"/.PKGINFO "$RF"/.SIGN.* "$RF"/.pre-install "$RF"/.post-install \
     "$RF"/.pre-deinstall "$RF"/.post-upgrade "$RF"/.pre-upgrade
 
+# NAT router: legacy iptables userspace (kernel has IP_NF_IPTABLES/NAT; no nft).
+IPT=/root/build/iptables-pkgs
+mkdir -p "$IPT"
+IPT_PKGS=(libip4tc-1.8.13-r0.apk libip6tc-1.8.13-r0.apk
+          libxtables-1.8.13-r0.apk iptables-legacy-1.8.13-r0.apk)
+for f in "${IPT_PKGS[@]}"; do
+    [ -f "$IPT/$f" ] || curl -sfL -o "$IPT/$f" "$BASE/$f"
+done
+for f in "${IPT_PKGS[@]}"; do tar -xzf "$IPT/$f" -C "$RF" 2>/dev/null || true; done
+rm -f "$RF"/.PKGINFO "$RF"/.SIGN.* "$RF"/.pre-install "$RF"/.post-install \
+    "$RF"/.pre-deinstall "$RF"/.post-upgrade "$RF"/.pre-upgrade
+
 echo "== dropbear NEEDED =="
 aarch64-linux-gnu-readelf -d "$RF/usr/sbin/dropbear" | grep NEEDED || true
 echo "== busybox applets =="
@@ -242,6 +254,14 @@ install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-musl/release/nova-video" 
 install -m 0755 "$MEDIARS/target/aarch64-unknown-linux-musl/release/nova-livewall" \
     "$RF/usr/bin/nova-livewall-bin"
 
+# Rust NAT router daemon (tools/nat-router-rs): Wi-Fi STA upstream + USB RNDIS
+# downstream, netfilter NAT/forwarding + BusyBox udhcpd; QEAPP UI talks to it
+# over 127.0.0.1:8099 via ABI v9.
+ROUTERRS=/mnt/d/os-system/LinuxViolet/tools/nat-router-rs
+( cd "$ROUTERRS" && cargo build --release --target aarch64-unknown-linux-gnu )
+install -m 0755 "$ROUTERRS/target/aarch64-unknown-linux-gnu/release/nova-router" \
+    "$RF/usr/bin/nova-router"
+
 # Rust driver/firmware bridge (tools/drives-rs): HAL census, firmware parser,
 # protocol codecs and qeaf_drives_api(), static aarch64 musl (rust-lld).
 DRIVERSRS=/mnt/d/os-system/LinuxViolet/tools/drives-rs
@@ -303,6 +323,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/keypad_ui.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/screens_phone.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/feedback_vq.c \
+    /mnt/d/os-system/LinuxViolet/tools/shell-vq/datetime_vq.c \
     /mnt/d/os-system/LinuxViolet/tools/shell-vq/folders.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_core.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_icons.c \
@@ -344,7 +365,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 
 # web browser fallback (Qeafbrowser engine port + nova-ui front-end +
 # QuickJS, no Chromium). Installed as nova-browser-c; the default
-# NovaBrowser is the Gecko-based app under /opt/apps/novabrowser.
+# browser is Firefox (Gecko), packaged as /opt/apps/org.mozilla.firefox.
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I"$VQE_UI_INC" \
     -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
@@ -472,6 +493,7 @@ for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/nova-kb-voice \
          usr/bin/whisper-cli usr/bin/espeak-ng \
          usr/bin/nova-hw usr/bin/nova-drives usr/bin/nova-faceid \
+         usr/bin/nova-router usr/sbin/iptables-legacy \
          usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
          usr/bin/dbus-daemon usr/bin/dbus-uuidgen \
@@ -487,6 +509,7 @@ for f in usr/share/fonts/Roboto.ttf usr/share/fonts/DejaVuSansMono.ttf \
          usr/share/fonts/Montserrat-Medium.ttf usr/share/fonts/Ubuntu.ttf \
          usr/share/wallpapers/nova.jpg \
          usr/share/qeaf/preload/vqeaf-store.qeapp \
+         usr/share/qeaf/preload/router-qeapp.qeapp \
          usr/share/vqe/novalinux-osui-0.1.0.vqe \
          usr/share/vqe/installed.json; do
     [ -s "$RF/$f" ] || { echo "missing: $f"; exit 1; }

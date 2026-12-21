@@ -29,7 +29,12 @@ pub struct AppManifest {
 fn string_list(j: &Json, key: &str) -> Vec<String> {
     j.get(key)
         .and_then(Json::as_array)
-        .map(|a| a.iter().filter_map(Json::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Json::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -39,9 +44,9 @@ impl AppManifest {
         let get = |k: &str| j.get(k).and_then(Json::as_str).map(str::to_string);
         let id = get("id").ok_or("manifest.id is required")?;
         if id.is_empty()
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_')
+            || !id.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_'
+            })
         {
             return Err(format!("invalid app id: {id:?}"));
         }
@@ -84,6 +89,15 @@ pub struct AppInstallReport {
     pub manifest: AppManifest,
     pub updated: bool,
     pub files: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublisherSignature {
+    pub signed: bool,
+    pub key_id: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub trusted: bool,
 }
 
 fn meta_value(text: &str, key: &str) -> Option<String> {
@@ -132,7 +146,11 @@ impl AppInstaller {
                 if !dir.is_dir() {
                     continue;
                 }
-                let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let id = dir
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
                 if let Some(app) = self.info(&id) {
                     out.push(app);
                 }
@@ -145,7 +163,11 @@ impl AppInstaller {
     pub fn info(&self, id: &str) -> Option<InstalledApp> {
         let dir = self.apps_dir().join(id);
         let (manifest, system) = read_meta(&dir)?;
-        Some(InstalledApp { manifest, dir, system })
+        Some(InstalledApp {
+            manifest,
+            dir,
+            system,
+        })
     }
 
     /// Installs or updates a `.qeapp`; returns the extracted manifest.
@@ -153,6 +175,15 @@ impl AppInstaller {
         &self,
         package: &Path,
         allow_downgrade: bool,
+    ) -> Result<AppInstallReport, String> {
+        self.install_with_publisher(package, allow_downgrade, &PublisherSignature::default())
+    }
+
+    pub fn install_with_publisher(
+        &self,
+        package: &Path,
+        allow_downgrade: bool,
+        publisher: &PublisherSignature,
     ) -> Result<AppInstallReport, String> {
         let data = fs::read(package).map_err(|e| format!("{}: {e}", package.display()))?;
         let zip = Zip::read(&data)?;
@@ -177,13 +208,21 @@ impl AppInstaller {
         let old = self.info(&manifest.id);
         if let Some(old) = &old {
             if !allow_downgrade
-                && version_cmp(&manifest.version, &old.manifest.version)
-                    == std::cmp::Ordering::Less
+                && version_cmp(&manifest.version, &old.manifest.version) == std::cmp::Ordering::Less
             {
                 return Err(format!(
                     "version downgrade {} -> {} (use --allow-downgrade)",
                     old.manifest.version, manifest.version
                 ));
+            }
+            let old_fingerprint = fs::read_to_string(dest.join(".qeaf-install"))
+                .ok()
+                .and_then(|text| meta_value(&text, "publisher_fingerprint"))
+                .unwrap_or_default();
+            if !old_fingerprint.is_empty()
+                && (!publisher.signed || publisher.fingerprint != old_fingerprint)
+            {
+                return Err("publisher signature does not match the installed application".into());
             }
         }
 
@@ -237,26 +276,43 @@ impl AppInstaller {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let installer = std::env::var("QEAF_INSTALLER")
+            .unwrap_or_else(|_| "nova-app-rs".into())
+            .replace(['\n', '\r'], " ");
+        let system_marker = if installer == "preload" {
+            "system=1\n"
+        } else {
+            ""
+        };
         fs::write(
             staging.join(".qeaf-install"),
             format!(
-                "format_version=1\nid={}\nname={}\nversion={}\nentry={}\nabi={}\narch={}\nsigned=1\nsignature=hmac-sha256\npermissions={}\npackage_sha256={}\ninstalled_at={}\ninstaller=nova-app-rs\nicon_entry={}\n",
+                "format_version=1\nid={}\nname={}\nversion={}\nentry={}\nabi={}\narch={}\nsigned=1\nsignature=hmac-sha256\npublisher_signed={}\npublisher_key_id={}\npublisher_name={}\npublisher_fingerprint={}\npublisher_trusted={}\npermissions={}\npackage_sha256={}\ninstalled_at={}\ninstaller={}\n{}icon_entry={}\n",
                 manifest.id,
                 manifest.name,
                 manifest.version,
                 manifest.entry,
                 manifest.abi_version,
                 manifest.architecture.join(","),
+                publisher.signed as u8,
+                publisher.key_id,
+                publisher.name,
+                publisher.fingerprint,
+                publisher.trusted as u8,
                 manifest.permissions.join(","),
                 hex(&sha256(&data)),
                 now,
+                installer,
+                system_marker,
                 icon_name
             ),
         )
         .map_err(|e| e.to_string())?;
 
         fs::create_dir_all(self.apps_dir()).map_err(|e| e.to_string())?;
-        let old_dir = self.root.join(format!("opt/state/.qeaf-rs-old.{}", std::process::id()));
+        let old_dir = self
+            .root
+            .join(format!("opt/state/.qeaf-rs-old.{}", std::process::id()));
         let _ = fs::remove_dir_all(&old_dir);
         if dest.exists() {
             fs::rename(&dest, &old_dir).map_err(|e| e.to_string())?;
@@ -281,7 +337,9 @@ impl AppInstaller {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let app = self.info(id).ok_or_else(|| format!("not installed: {id}"))?;
+        let app = self
+            .info(id)
+            .ok_or_else(|| format!("not installed: {id}"))?;
         if app.system {
             return Err(format!("{id} is a system app"));
         }
@@ -324,7 +382,9 @@ mod tests {
         assert_eq!(m.abi_version, 9);
         assert_eq!(m.permissions, vec!["ui.display"]);
         m.validate().unwrap();
-        let bad = AppManifest::from_json(r#"{"id":"Bad Id","name":"x","version":"1","abi_version":9,"entry":"a","architecture":["arm64"]}"#);
+        let bad = AppManifest::from_json(
+            r#"{"id":"Bad Id","name":"x","version":"1","abi_version":9,"entry":"a","architecture":["arm64"]}"#,
+        );
         assert!(bad.is_err());
         let mut m2 = m.clone();
         m2.abi_version = 11;
@@ -349,7 +409,10 @@ mod tests {
         assert!(dir.join("app.conf").exists());
         assert!(dir.join("native/arm64/app.qen").exists());
         assert_eq!(inst.list().len(), 1);
-        assert_eq!(inst.info("org.vqeaf.store").unwrap().manifest.name, "VQEAF Store");
+        assert_eq!(
+            inst.info("org.vqeaf.store").unwrap().manifest.name,
+            "VQEAF Store"
+        );
         // Same version reinstall is allowed.
         assert!(inst.install(&pkg, false).unwrap().updated);
         inst.remove("org.vqeaf.store").unwrap();
@@ -361,7 +424,10 @@ mod tests {
     fn rejects_tampered_package() {
         let Some(pkg) = preload() else { return };
         let mut data = fs::read(&pkg).unwrap();
-        let pos = data.windows(6).position(|w| w == b"QEAPP\0").unwrap_or(data.len() / 2);
+        let pos = data
+            .windows(6)
+            .position(|w| w == b"QEAPP\0")
+            .unwrap_or(data.len() / 2);
         data[pos] ^= 0xFF;
         let bad = std::env::temp_dir().join(format!("nova-bad-{}.qeapp", std::process::id()));
         fs::write(&bad, &data).unwrap();
@@ -369,6 +435,35 @@ mod tests {
         let inst = AppInstaller::new(&root);
         assert!(inst.install(&bad, false).is_err());
         let _ = fs::remove_file(bad);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn publisher_signed_app_requires_same_key_on_update() {
+        let Some(pkg) = preload() else { return };
+        let root = temp_root("publisher");
+        let inst = AppInstaller::new(&root);
+        let publisher = PublisherSignature {
+            signed: true,
+            key_id: "0011223344556677".into(),
+            name: "Test Publisher".into(),
+            fingerprint: "a".repeat(64),
+            trusted: true,
+        };
+        inst.install_with_publisher(&pkg, false, &publisher)
+            .unwrap();
+        let meta = fs::read_to_string(root.join("opt/apps/org.vqeaf.store/.qeaf-install")).unwrap();
+        assert!(meta.contains("publisher_signed=1\n"));
+        assert!(meta.contains(&format!("publisher_fingerprint={}\n", "a".repeat(64))));
+        assert!(inst
+            .install(&pkg, false)
+            .unwrap_err()
+            .contains("publisher signature"));
+        assert!(
+            inst.install_with_publisher(&pkg, false, &publisher)
+                .unwrap()
+                .updated
+        );
         let _ = fs::remove_dir_all(root);
     }
 

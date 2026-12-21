@@ -1,6 +1,7 @@
 #define _GNU_SOURCE 1
 #include "shell_vq.h"
 #include "screens.h"
+#include "datetime_vq.h"
 #include "nova-kb.h"
 #include "nova-gesture.h"
 #include "nova-scroll.h"
@@ -454,7 +455,7 @@ static void cc_build_and_show(int reveal)
     int ph = vq_cc_height();
     if(reveal < 0) reveal = 0;
     if(reveal > ph) reveal = ph;
-    cc_cache_build();
+    if(!cc_cache_valid()) cc_cache_build();
     cc_reveal = reveal;
     vq_cc_set_reveal(reveal);
     if(!cc_present_reveal(reveal)) redraw();
@@ -1099,6 +1100,41 @@ static void handle_event(int ev, int x, int y)
         } else if(ev == NV_EV_GESTURE &&
                   nv_gesture_kind() == NV_GESTURE_BACK) {
             vq_faceid_gate_cancel();
+        }
+        return;
+    }
+    if(vq_dt_active()) {
+        if(ev == NV_EV_TAP) {
+            if(vq_dt_tap(x, y)) shell_dirty = 1;
+        } else if(ev == NV_EV_GESTURE &&
+                  nv_gesture_kind() == NV_GESTURE_BACK) {
+            vq_dt_back();
+        }
+        return;
+    }
+    if(vq_dlg_active()) {
+        if(ev == NV_EV_TAP) {
+            shell_tap_x = x;
+            shell_tap_y = y;
+            vqe_input_pointer(disp, x, y, true);
+            vqe_input_pointer(disp, x, y, false);
+            shell_dirty = 1;
+        } else if(ev == NV_EV_GESTURE &&
+                  nv_gesture_kind() == NV_GESTURE_BACK) {
+            vq_dlg_close();
+        }
+        return;
+    }
+    if(vq_app_menu_active()) {
+        if(ev == NV_EV_TAP) {
+            shell_tap_x = x;
+            shell_tap_y = y;
+            vqe_input_pointer(disp, x, y, true);
+            vqe_input_pointer(disp, x, y, false);
+            shell_dirty = 1;
+        } else if(ev == NV_EV_GESTURE &&
+                  nv_gesture_kind() == NV_GESTURE_BACK) {
+            vq_app_menu_close();
         }
         return;
     }
@@ -1905,6 +1941,20 @@ int main(void)
             shell_screen = S_SETTINGS;
             vq_settings_sub = 17;
         }
+        else if(!strcmp(want, "font-menu")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 17;
+            vq_dt_open_font();
+        }
+        else if(!strcmp(want, "datetime")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 11;
+        }
+        else if(!strncmp(want, "datetime-", 9)) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 11;
+            vq_dt_host_preview(want + 9);
+        }
         else if(!strcmp(want, "faceid-apps")) {
             shell_screen = S_SETTINGS;
             vq_settings_sub = 21;
@@ -1938,10 +1988,26 @@ int main(void)
 #endif
 
 #ifdef NOVA_SHELL_HOST
+    const char *dttest = getenv("SHELL_DT_TEST");
+    if(dttest && *dttest) {
+        int rc = vq_dt_host_test();
+        fprintf(rc ? stderr : stdout, "DATETIME_PICKER_TEST_%s fails=%d\n",
+                rc ? "FAIL" : "PASS", rc);
+        return rc ? 1 : 0;
+    }
+
     const char *phonetest = getenv("SHELL_PHONE_TEST");
     if(phonetest && *phonetest) {
         int rc = vq_phone_host_test();
         fprintf(rc ? stderr : stdout, "PHONE_HOST_TEST_%s fails=%d\n",
+                rc ? "FAIL" : "PASS", rc);
+        return rc ? 1 : 0;
+    }
+
+    const char *rmtest = getenv("SHELL_REMOVE_TEST");
+    if(rmtest && *rmtest) {
+        int rc = vq_remove_host_test();
+        fprintf(rc ? stderr : stdout, "REMOVE_HOST_TEST_%s fails=%d\n",
                 rc ? "FAIL" : "PASS", rc);
         return rc ? 1 : 0;
     }
@@ -2046,6 +2112,57 @@ int main(void)
             else
                 vq_ctx_empty_open(cx, cy);
         }
+    }
+
+    const char *dlg = getenv("SHELL_DLG");
+    if(dlg && *dlg && (shell_screen == S_HOME || shell_screen == S_APPS)) {
+        /* Host-preview helper: open the app removal action sheet. The value
+         * is an app index or a substring of the app id/name. */
+        shell_rebuild();
+        int ai = -1;
+        if(dlg[0] >= '0' && dlg[0] <= '9') {
+            ai = atoi(dlg);
+        } else {
+            for(int i = 0; i < napps; i++)
+                if(strstr(apps[i].id, dlg) || strstr(apps[i].name, dlg)) {
+                    ai = i;
+                    break;
+                }
+        }
+        if(ai >= 0 && ai < napps)
+            vq_remove_sheet_open(ai);
+        else
+            for(int i = 0; i < napps; i++)
+                if(strcmp(apps[i].exec, "@builtin") &&
+                   !shell_app_is_system(apps[i].id)) {
+                    vq_remove_sheet_open(i);
+                    break;
+                }
+    }
+
+    const char *amenu = getenv("SHELL_APP_MENU");
+    if(amenu && *amenu && (shell_screen == S_HOME || shell_screen == S_APPS)) {
+        /* Host-preview helper: open the long-press app context menu. */
+        shell_rebuild();
+        int ai = -1;
+        if(amenu[0] >= '0' && amenu[0] <= '9') {
+            ai = atoi(amenu);
+        } else {
+            for(int i = 0; i < napps; i++)
+                if(strstr(apps[i].id, amenu) || strstr(apps[i].name, amenu)) {
+                    ai = i;
+                    break;
+                }
+        }
+        if(ai >= 0 && ai < napps)
+            vq_ctx_open_at(ai, 0, 0);
+        else
+            for(int i = 0; i < napps; i++)
+                if(strcmp(apps[i].exec, "@builtin") &&
+                   !shell_app_is_system(apps[i].id)) {
+                    vq_ctx_open_at(i, 0, 0);
+                    break;
+                }
     }
 #endif
 
@@ -2369,7 +2486,17 @@ int main(void)
          * /tmp/shell.log as `a600000.ssusb failed to suspend`), so unbind
          * the UDC first and rebind the saved USB mode after resume. */
         static int slept;
-        if(screen_off && shell_deepsleep && !slept) {
+        /* Keep the USB gadget bound and skip system suspend while the phone
+         * is plugged into a USB host (RNDIS/SSH, MTP/PTP, ACM console).
+         * Unbinding the UDC for DWC3 suspend used to drop RNDIS/SSH after
+         * the screen timeout and the device stayed unreachable. */
+        char ds_udc[64] = "";
+        (void)nv_read_str("/sys/kernel/config/usb_gadget/g1/UDC",
+                          ds_udc, sizeof(ds_udc));
+        int ds_usb_online = nv_read_int("/sys/class/power_supply/usb/online", 0) ||
+                            nv_read_int("/sys/class/power_supply/usb/present", 0);
+        if(screen_off && shell_deepsleep && !slept &&
+           !(ds_usb_online && ds_udc[0])) {
             slept = 1;
             char udcbuf[64] = "";
             (void)nv_read_str("/sys/kernel/config/usb_gadget/g1/UDC",
@@ -2444,6 +2571,8 @@ int main(void)
 
         if(!screen_off && vq_kb_voice_poll())
             shell_dirty = 1;
+
+        vq_wifi_tick();
 
         if(!screen_off && (tm.tm_min != last_min || now >= last_batt + 30)) {
             shell_time_save();
@@ -2555,7 +2684,7 @@ int main(void)
                        nv_volume_holding() || nv_volume_active();
         int fid_anim = !screen_off && vq_faceid_animating();
         int fb_live = vq_feedback_active((uint32_t)mono_ms()) || was_fb_active;
-        nv_wait((cc_anim || app_fling) ? 6 :
+        nv_wait((cc_anim || cc_opening || cc_dragging || app_fling) ? 6 :
                 (screen_off ? 300 : ((live_wait || home_anim || fid_anim) ? 40 :
                  (fb_live ? 12 : (vol_loop ? 20 : 120)))));
     }

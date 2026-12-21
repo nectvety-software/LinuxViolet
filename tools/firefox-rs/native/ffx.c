@@ -7,6 +7,8 @@
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
+#include <X11/extensions/Xfixes.h>
+#include <X11/extensions/shape.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,12 +26,13 @@ extern int XTestFakeMotionEvent(Display *, int, int, int, unsigned long);
 #include "nova-home-indicator.h"
 #include "nova-kb-voice.h"
 #include "nova-clipboard.h"
+#include "nova-volume-hud.h"
 
-#define NWIN 6
-/* 0 status, 1 bottom, 2 ui, 3 top, 4 bot, 5 kbd */
+#define NWIN 8
+/* 0 status, 1 bottom, 2 ui, 3 top, 4 bot, 5 kbd, 6 volume HUD, 7 download card */
 
 typedef struct {
-    int type;  /* 0 none, 1 button, 2 invoker, 3 expose, 4 mapnotify */
+    int type;  /* 0 none, 1 button, 2 invoker, 3 expose, 4 map, 5 volume */
     int which; /* 0..5 or -1 */
     int x, y;
     int op;
@@ -43,7 +46,9 @@ static GC gc;
 static int scr_w = 1080, scr_h = 2340;
 static uint32_t *pixbuf;
 static Atom atom_invoker;
+static Atom atom_volume;
 static Window ffwin;
+static Cursor blank_cursor;
 static long long now_ms(void)
 {
     struct timespec ts;
@@ -51,8 +56,20 @@ static long long now_ms(void)
     return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
+void ffx_hide_cursor(void);
+
 int ffx_open(void)
 {
+    /* Giờ phải theo đúng múi giờ của OS: /opt/state/tz (mặc định ICT-7 như
+     * nova-shell/nova-init). Harness chạy firefox-ui với env sạch nên thiếu
+     * TZ thì localtime_r rơi về UTC và đồng hồ thanh trạng thái lệch 7 giờ. */
+    if (!getenv("TZ") || !getenv("TZ")[0]) {
+        char tz[64] = "";
+        if (nv_read_str("/opt/state/tz", tz, sizeof(tz)) != 0 || !tz[0])
+            snprintf(tz, sizeof(tz), "ICT-7");
+        setenv("TZ", tz, 1);
+    }
+    tzset();
     d = XOpenDisplay(NULL);
     if (!d)
         return 0;
@@ -62,8 +79,30 @@ int ffx_open(void)
     scr_h = DisplayHeight(d, scr);
     gc = XCreateGC(d, root, 0, NULL);
     atom_invoker = XInternAtom(d, "_MB_IM_INVOKER_COMMAND", False);
+    atom_volume = XInternAtom(d, "NOVA_VOLUME_KEY", False);
     XSelectInput(d, root, SubstructureNotifyMask | StructureNotifyMask);
+    ffx_hide_cursor();
     return 1;
+}
+
+/* Ẩn con trỏ chuột ảo: chế độ điện thoại chỉ dùng cử chỉ chạm/vuốt, không
+ * hiện mũi tên chuột trên màn hình. XFixesHideCursor ẩn con trỏ toàn cục
+ * (kể cả khi trang tự đổi hình con trỏ); kèm con trỏ trong suốt 1x1 gán cho
+ * root làm dự phòng nếu thiếu XFixes. */
+void ffx_hide_cursor(void)
+{
+    if (!d)
+        return;
+    if (!blank_cursor) {
+        Pixmap pm = XCreatePixmap(d, root, 1, 1, 1);
+        XColor c;
+        memset(&c, 0, sizeof(c));
+        blank_cursor = XCreatePixmapCursor(d, pm, pm, &c, &c, 0, 0);
+        XFreePixmap(d, pm);
+        XDefineCursor(d, root, blank_cursor);
+    }
+    XFixesHideCursor(d, root);
+    XFlush(d);
 }
 
 int ffx_width(void) { return scr_w; }
@@ -90,8 +129,95 @@ int ffx_create(int which, int x, int y, int w, int h, const char *name,
     wx[which] = x; wy[which] = y; ww[which] = w; wh[which] = h;
     wmapped[which] = 0;
     XStoreName(d, win[which], name);
+    if (blank_cursor)
+        XDefineCursor(d, win[which], blank_cursor);
     XSync(d, False);
     return 1;
+}
+
+/* Shape mask helpers: the HUD window is cut to the exact OS HUD silhouette
+ * (pill + mute circle, or expanded card + button bar) so the pixels around
+ * the rounded shapes show the real underlying Firefox content. Uses the same
+ * rounded-rectangle inset formula as nv_rrect() in nova_ui_x11.c. */
+static int ffx_shape_inset(int dy, int h, int r)
+{
+    if (r < 1)
+        return 0;
+    int dd = dy < r ? r - dy : (dy >= h - r ? dy - (h - r) + 1 : 0);
+    if (dd <= 0)
+        return 0;
+    int rr = r;
+    int v = r * r - dd * dd;
+    if (v <= 0)
+        return r;
+    for (int i = 0; i < 16 && rr > 1; i++) {
+        int nr = (rr + v / rr) / 2;
+        if (nr >= rr)
+            break;
+        rr = nr;
+    }
+    while (rr * rr > v)
+        rr--;
+    return r - rr;
+}
+
+static void ffx_shape_rrect(Display *dd, Pixmap pm, GC gc, int x, int y,
+                            int w, int h, int r)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    if (r < 0)
+        r = 0;
+    if (r * 2 > w)
+        r = w / 2;
+    if (r * 2 > h)
+        r = h / 2;
+    for (int j = 0; j < h; j++) {
+        int inset = ffx_shape_inset(j, h, r);
+        int rw = w - 2 * inset;
+        if (rw > 0)
+            XFillRectangle(dd, pm, gc, x + inset, y + j,
+                           (unsigned int)rw, 1);
+    }
+}
+
+void ffx_shape_hud(int which, int expanded)
+{
+    if (!d || which < 0 || which >= NWIN || !win[which])
+        return;
+    const struct nv_fb *fb = nv_fb();
+    int w = ww[which], h = wh[which];
+    if (!fb || w <= 0 || h <= 0)
+        return;
+    int ox = wx[which], oy = wy[which];
+    Pixmap pm = XCreatePixmap(d, win[which], (unsigned int)w,
+                              (unsigned int)h, 1);
+    if (!pm)
+        return;
+    GC gc = XCreateGC(d, pm, 0, NULL);
+    XSetForeground(d, gc, 0);
+    XFillRectangle(d, pm, gc, 0, 0, (unsigned int)w, (unsigned int)h);
+    XSetForeground(d, gc, 1);
+    if (!expanded) {
+        nvh_rect_t pill, mute;
+        nvh_pill_geo(fb, &pill, &mute);
+        ffx_shape_rrect(d, pm, gc, pill.x - ox, pill.y - oy,
+                        pill.w, pill.h, pill.w / 2);
+        ffx_shape_rrect(d, pm, gc, mute.x - ox, mute.y - oy,
+                        mute.w, mute.h, mute.w / 2);
+    } else {
+        int u = nvh_unit(fb);
+        nvh_rect_t card, bars[NV_VOL_STREAM_COUNT], btns;
+        nvh_panel_geo(fb, &card, bars, &btns);
+        ffx_shape_rrect(d, pm, gc, card.x - ox, card.y - oy,
+                        card.w, card.h, 28 * u);
+        ffx_shape_rrect(d, pm, gc, btns.x - ox, btns.y - oy,
+                        btns.w, btns.h, btns.h / 2);
+    }
+    XShapeCombineMask(d, win[which], ShapeBounding, 0, 0, pm, ShapeSet);
+    XFreeGC(d, gc);
+    XFreePixmap(d, pm);
+    XSync(d, False);
 }
 
 void ffx_map(int which)
@@ -192,6 +318,14 @@ int ffx_poll(ffx_ev *e, int timeout_ms)
             e->x = e->y = 0;
             e->op = (int)ev.xclient.data.l[0];
             return 1;
+        } else if (ev.type == ClientMessage &&
+                   ev.xclient.message_type == atom_volume) {
+            e->type = 5;
+            e->which = (int)ev.xclient.data.l[0];
+            e->x = (int)ev.xclient.data.l[1];
+            e->y = (int)ev.xclient.data.l[2];
+            e->op = 0;
+            return 1;
         } else if (ev.type == Expose && ev.xexpose.count == 0) {
             for (int i = 0; i < NWIN; i++)
                 if (win[i] && ev.xexpose.window == win[i]) {
@@ -290,6 +424,7 @@ int ffx_firefox_fit(int x, int y, int w, int h)
         if (!XGetWindowAttributes(d, ffwin, &a))
             return 0;
     }
+    ffx_hide_cursor();
     if (a.x != x || a.y != y || a.width != w || a.height != h) {
         XMoveResizeWindow(d, ffwin, x, y, w, h);
         XSync(d, False);
@@ -461,15 +596,24 @@ void ffx_shortcut(int ctrl, int alt, int shift, unsigned long ks)
 
 /* ---------------- thanh trạng thái + dải Home của OS ---------------- */
 
+/* Thanh trạng thái dùng thanh mặc định của OS (tools/ui-kit/nova-status.c)
+ * với bảng màu mặc định nền tối của shell OS (status_bar_ex + palette DARK:
+ * nền 0x0f1317, chữ 0xFFFFFF, chữ phụ 0xB7C7DB, pin/Wi-Fi theo màu ngữ nghĩa
+ * dark_ui=1). Chrome Firefox luôn tối nên không lấy NV_BG/NV_TEXT/NV_DIM
+ * theo theme OS (theme sáng sẽ thành dải trắng chữ đen trên nền tối). */
+#define FFX_SB_BG  0x0f1317u
+#define FFX_SB_INK 0xffffffu
+#define FFX_SB_DIM 0xb7c7dbu
+
 void ffx_draw_status(void)
 {
     if (!d || !win[0])
         return;
     int status_h = nv_status_height();
-    nv_fill(0, 0, scr_w, status_h, NV_BG);
+    nv_fill(0, 0, scr_w, status_h, FFX_SB_BG);
     struct nv_status_info si;
     nv_status_collect(&si);
-    nv_status_bar(&si, NV_TEXT, NV_DIM);
+    nv_status_bar_ex(&si, FFX_SB_INK, FFX_SB_DIM, 1);
     ffx_put(0);
 }
 

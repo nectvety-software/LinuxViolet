@@ -5,10 +5,11 @@ trên máy. Không tạo file giả, không bịa hash. Giấy phép các blob Q
 **chưa được xác định** trong repo; không tái phân phối ngoài phạm vi thiết bị
 cá nhân khi chưa kiểm tra quyền.
 
-Nguồn build của initramfs (WLAN + ADSP):
-`/mnt/d/os-system/Homo-OS/out/stock-firmware` — `make_rootfs.sh` cảnh báo và
-bỏ qua nếu thiếu. Nguồn trên máy: phân vùng `modem` (p82, vfat) mount tại
-`/modem`, phân vùng `bluetooth` (p38, vfat) mount tại `/btfw`.
+Nguồn firmware của ảnh legacy là dump firmware stock; Nova Native không lấy
+blob từ `/root/build/rootfs`. Ảnh native chỉ đóng gói firmware nằm trong
+`rootfs-overlay/lib/firmware`; lúc boot, `nova-init` mount phân vùng chính
+thức `modem` (p82, vfat) và `bluetooth` (p38, vfat) chỉ đọc tại `/modem` và
+`/btfw`, rồi tạo alias cho kernel driver.
 
 ## 1. WLAN / WCSS
 
@@ -90,3 +91,17 @@ WCN3990 trước khi kết luận.
 4. Kiểm tra license/quyền phân phối trước khi đưa vào repo.
 5. Thêm bước kiểm tra tồn tại/hash vào `make_rootfs.sh`; không im lặng bỏ qua.
 6. Chỉ đánh VERIFIED sau khi có log driver tải thành công và chức năng chạy.
+
+## Nova Native packaging policy
+
+- `build/build_native_initramfs.sh` copies only `rootfs-overlay/lib/firmware`
+  and records each bundled file's source, size, and SHA-256 in the image
+  manifest. It does not copy ADSP/WLAN files from the legacy rootfs.
+- Modem and Bluetooth files are supplied at runtime by the device's official
+  read-only partitions and linked by `nova-init`; partition firmware is not
+  embedded in the initramfs.
+- The legacy rootfs has ADSP/WLAN files that differ from files under
+  `/modem/image`. Until an allowed source for matching ADSP/WLAN files is
+  available under `rootfs-overlay/lib/firmware`, Nova Native must treat
+  sound-card registration and WLFW bring-up as requiring device verification.
+  Do not infer success from host build results.

@@ -1255,6 +1255,34 @@ void shell_clock_adjust(int secs)
     state_write(STATE_DIR "/time", b);
 }
 
+/* Set the wall clock from a local calendar date/time (TZ is already set from
+ * /opt/state/tz by the shell) and persist the same UTC string /init reads. */
+void shell_clock_set_local(int year, int month, int day,
+                           int hour, int minute, int second)
+{
+    struct tm t;
+    memset(&t, 0, sizeof(t));
+    t.tm_year = year - 1900;
+    t.tm_mon = month - 1;
+    t.tm_mday = day;
+    t.tm_hour = hour;
+    t.tm_min = minute;
+    t.tm_sec = second;
+    t.tm_isdst = -1;
+    time_t val = mktime(&t);
+    if(val == (time_t)-1)
+        return;
+    struct timeval tv;
+    tv.tv_sec = val;
+    tv.tv_usec = 0;
+    settimeofday(&tv, NULL);
+    struct tm g;
+    gmtime_r(&val, &g);
+    char b[40];
+    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S\n", &g);
+    state_write(STATE_DIR "/time", b);
+}
+
 /* ---------- detached helpers ----------
  * Anything that spawns a program from a UI callback must not block the
  * render loop. shell_run_bg() starts a shell command detached and
@@ -1588,6 +1616,11 @@ void shell_launch(int i)
         return;
     }
 
+    /* Remember the launcher's orientation so an app that dies without
+     * releasing its landscape rotation (module exit/crash) can never leave
+     * Home/Recents sideways. */
+    int rot_before = nv_rotation();
+
     recent_push(a->id);
 
     int ji = shell_job_find(a->id);
@@ -1661,6 +1694,8 @@ void shell_launch(int i)
     int switch_target = switch_app
                             ? recent_neighbor(i, want_next ? 1 : -1) : -1;
     int still_stopped = suspended && shell_job_stopped_app(i);
+    if(nv_read_int(STATE_DIR "/rotation", rot_before) != rot_before)
+        nv_set_rotation(rot_before);
     nv_ui_init();
     shell_wallpaper_reload();
     /* Top-edge Control Center handoff is an overlay over the app's last

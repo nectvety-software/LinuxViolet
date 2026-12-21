@@ -1934,6 +1934,8 @@ vqe_node_t *vq_build_datetime_settings(vqe_node_t *root)
     char tz[32] = "";
     nv_read_str("/opt/state/tz", tz, sizeof(tz));
     if(!tz[0]) snprintf(tz, sizeof(tz), "ICT-7");
+    int tzi = vq_tz_index();
+    const char *tzv = tzi >= 0 ? vq_tz_label(tzi) : tz;
     time_t nowt = time(NULL);
     struct tm lt;
     localtime_r(&nowt, &lt);
@@ -1948,23 +1950,20 @@ vqe_node_t *vq_build_datetime_settings(vqe_node_t *root)
                  "Dùng thời gian do mạng cung cấp", NULL, 1, auto_on, 0,
                  A_DT_AUTO, 0);
     ry = set_row(sl, x, ry, cw, rh, "wifi", 0x2A8FA8, "Múi giờ",
-                 auto_on ? "Tự động theo nhà mạng" : "Chọn tay", tz, 0, 0, 1,
+                 auto_on ? "Tự động theo nhà mạng" : "Chọn tay", tzv, 0, 0, 1,
                  A_DT_TZ, 1);
     y += 2 * rh + SDP(12);
 
-    vq_fill(sl, x, y, cw, 3 * rh, shell_theme_dark ? C(0x1C1C1E) : pal()->card,
+    /* Date and time open the VQEAFEngine date/time picker dialogs; hour and
+     * minute are one merged row. */
+    vq_fill(sl, x, y, cw, 2 * rh, shell_theme_dark ? C(0x1C1C1E) : pal()->card,
             255, SDP(18));
     ry = y;
     ry = set_row(sl, x, ry, cw, rh, "clock", 0xE37400, "Ngày",
-                 auto_on ? "Tự động" : "Chạm để +1 ngày", dv, 0, 0, 0,
-                 auto_on ? 0 : A_DT_DAY, 0);
-    ry = set_row(sl, x, ry, cw, rh, "clock", 0xE37400, "Giờ",
-                 auto_on ? "Tự động" : "Chạm để +1 giờ", hv, 0, 0, 0,
-                 auto_on ? 0 : A_DT_HOUR, 0);
-    ry = set_row(sl, x, ry, cw, rh, "clock", 0xE37400, "Phút",
-                 auto_on ? "Tự động" : "Chạm để +10 phút", NULL, 0, 0, 0,
-                 auto_on ? 0 : A_DT_MIN, 1);
-    y += 3 * rh + SDP(12);
+                 "Chạm để chọn ngày", dv, 0, 0, 1, A_DT_DAY, 0);
+    ry = set_row(sl, x, ry, cw, rh, "clock", 0xE37400, "Giờ & phút",
+                 "Chạm để chọn giờ và phút", hv, 0, 0, 1, A_DT_HOUR, 1);
+    y += 2 * rh + SDP(12);
 
     vq_fill(sl, x, y, cw, 2 * rh, shell_theme_dark ? C(0x1C1C1E) : pal()->card,
             255, SDP(18));
@@ -2067,6 +2066,24 @@ static const struct tzrow TZS[] = {
     { "Auckland GMT+13:00", "NZST-12NZDT" },
 };
 #define NTZS ((int)(sizeof(TZS) / sizeof(TZS[0])))
+
+int vq_tz_count(void) { return NTZS; }
+
+const char *vq_tz_label(int i)
+{
+    if(i < 0 || i >= NTZS) return "";
+    return TZS[i].label;
+}
+
+int vq_tz_index(void)
+{
+    char cur[32] = "";
+    nv_read_str("/opt/state/tz", cur, sizeof(cur));
+    if(!cur[0]) snprintf(cur, sizeof(cur), "ICT-7");
+    for(int i = 0; i < NTZS; i++)
+        if(!strcmp(TZS[i].tz, cur)) return i;
+    return -1;
+}
 
 void vq_tz_pick(int i)
 {
@@ -3403,8 +3420,8 @@ vqe_node_t *vq_build_appinfo(vqe_node_t *root)
 	vq_fill(sl, x, y, cw, nact * rh, card_col, 255, SDP(18));
 	ry = y;
 	if(!sysapp)
-		ry = set_row(sl, x, ry, cw, rh, "settings", 0xF06A5E, "Gỡ cài đặt",
-			     "Xoá ứng dụng và dữ liệu", NULL, 0, 0, 1,
+		ry = set_row(sl, x, ry, cw, rh, "settings", 0xF06A5E, "Xóa ứng dụng",
+			     "Xóa ứng dụng và dữ liệu", NULL, 0, 0, 1,
 			     A_APP_UNINSTALL, 0);
 	if(!sysapp)
 		set_row(sl, x, ry, cw, rh, "settings", 0x5F6368, "Đóng",

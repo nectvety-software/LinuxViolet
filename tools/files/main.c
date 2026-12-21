@@ -1130,82 +1130,154 @@ static struct thumb *thumb_slot(const char *key, long long size, time_t mtime)
 	return lru;
 }
 
+static unsigned z_u16(const unsigned char *p)
+{
+	return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static uint32_t z_u32(const unsigned char *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* In-process ZIP entry reader. QEAF packages are ordinary ZIPs (stored or
+ * raw DEFLATE); Native images have no unzip/BusyBox, so the Files app reads
+ * them itself with the DEFLATE decoder already compiled into stb_image.
+ * Returns a malloc'd buffer owned by the caller, or NULL. */
+static unsigned char *zip_entry_read(const char *arch, const char *entry,
+				     size_t max_out, size_t *outlen)
+{
+	FILE *f = NULL;
+	unsigned char *tail = NULL, *cd = NULL, *out = NULL, *comp = NULL;
+	if (!arch || !entry || !outlen)
+		return NULL;
+	f = fopen(arch, "rb");
+	if (!f)
+		return NULL;
+	if (fseek(f, 0, SEEK_END) != 0)
+		goto done;
+	long fsz = ftell(f);
+	if (fsz < 22)
+		goto done;
+	size_t tail_cap = (size_t)fsz < 65557 ? (size_t)fsz : 65557;
+	tail = malloc(tail_cap);
+	if (!tail)
+		goto done;
+	if (fseek(f, fsz - (long)tail_cap, SEEK_SET) != 0 ||
+	    fread(tail, 1, tail_cap, f) != tail_cap)
+		goto done;
+	long eocd = -1;
+	for (long i = (long)tail_cap - 22; i >= 0; i--) {
+		if (z_u32(tail + i) == 0x06054b50u) {
+			size_t clen = z_u16(tail + i + 20);
+			if ((size_t)i + 22 + clen == tail_cap) {
+				eocd = i;
+				break;
+			}
+		}
+	}
+	if (eocd < 0)
+		goto done;
+	const unsigned char *e = tail + eocd;
+	uint32_t total = z_u16(e + 10);
+	uint32_t cd_size = z_u32(e + 12);
+	uint32_t cd_off = z_u32(e + 16);
+	if (total == 0xffffu || cd_off == 0xffffffffu || cd_size == 0xffffffffu ||
+	    cd_size > (64u << 20) || (uint64_t)cd_off + cd_size > (uint64_t)fsz)
+		goto done;
+	cd = malloc(cd_size ? cd_size : 1);
+	if (!cd)
+		goto done;
+	if (fseek(f, (long)cd_off, SEEK_SET) != 0 ||
+	    fread(cd, 1, cd_size, f) != cd_size)
+		goto done;
+	size_t pos = 0;
+	for (uint32_t i = 0; i < total; i++) {
+		if (pos + 46 > cd_size || z_u32(cd + pos) != 0x02014b50u)
+			break;
+		uint32_t method = z_u16(cd + pos + 10);
+		uint32_t csize = z_u32(cd + pos + 20);
+		uint32_t usize = z_u32(cd + pos + 24);
+		uint32_t nlen = z_u16(cd + pos + 28);
+		uint32_t elen = z_u16(cd + pos + 30);
+		uint32_t clen = z_u16(cd + pos + 32);
+		uint64_t loff = z_u32(cd + pos + 42);
+		if (pos + 46 + nlen + elen + clen > cd_size)
+			break;
+		const char *nm = (const char *)(cd + pos + 46);
+		int match = (strlen(entry) == nlen &&
+			     memcmp(nm, entry, nlen) == 0);
+		pos += 46 + (size_t)nlen + elen + clen;
+		if (!match)
+			continue;
+		if ((method != 0 && method != 8) || csize == 0 ||
+		    csize > (128u << 20) || usize > max_out ||
+		    loff + 30 > (uint64_t)fsz)
+			goto done;
+		unsigned char lh[30];
+		if (fseek(f, (long)loff, SEEK_SET) != 0 ||
+		    fread(lh, 1, 30, f) != 30 || z_u32(lh) != 0x04034b50u)
+			goto done;
+		uint32_t lnlen = z_u16(lh + 26);
+		uint32_t lelen = z_u16(lh + 28);
+		uint64_t data_off = loff + 30 + lnlen + lelen;
+		if (data_off + csize > (uint64_t)fsz)
+			goto done;
+		comp = malloc(csize);
+		if (!comp)
+			goto done;
+		if (fseek(f, (long)data_off, SEEK_SET) != 0 ||
+		    fread(comp, 1, csize, f) != csize)
+			goto done;
+		if (method == 0) {
+			out = comp;
+			comp = NULL;
+			*outlen = csize;
+			goto done;
+		}
+		int olen = 0;
+		char *dec = stbi_zlib_decode_noheader_malloc(
+			(const char *)comp, (int)csize, &olen);
+		if (!dec || olen <= 0 || (size_t)olen > max_out) {
+			if (dec)
+				free(dec);
+			goto done;
+		}
+		out = (unsigned char *)dec;
+		*outlen = (size_t)olen;
+		goto done;
+	}
+done:
+	free(tail);
+	free(cd);
+	free(comp);
+	if (f)
+		fclose(f);
+	return out;
+}
+
 static unsigned char *run_unzip_p(const char *arch, const char *entry,
 				  size_t *outlen)
 {
-	int fds[2];
-	if (pipe(fds) != 0)
-		return NULL;
-	pid_t pid = fork();
-	if (pid == 0) {
-		dup2(fds[1], 1);
-		close(fds[0]);
-		close(fds[1]);
-		execlp("unzip", "unzip", "-p", arch, entry, (char *)NULL);
-		_exit(127);
-	}
-	if (pid < 0) {
-		close(fds[0]);
-		close(fds[1]);
-		return NULL;
-	}
-	close(fds[1]);
-	size_t cap = 1 << 16, len = 0;
-	unsigned char *buf = malloc(cap);
-	if (!buf) {
-		close(fds[0]);
-		int st;
-		waitpid(pid, &st, 0);
-		return NULL;
-	}
-	for (;;) {
-		if (len == cap) {
-			if (cap >= (4u << 20))
-				break;
-			cap *= 2;
-			unsigned char *nb = realloc(buf, cap);
-			if (!nb)
-				break;
-			buf = nb;
-		}
-		ssize_t r = read(fds[0], buf + len, cap - len);
-		if (r <= 0)
-			break;
-		len += (size_t)r;
-	}
-	close(fds[0]);
-	int st;
-	waitpid(pid, &st, 0);
-	if (len == 0) {
-		free(buf);
-		return NULL;
-	}
-	*outlen = len;
-	return buf;
+	return zip_entry_read(arch, entry, 8u << 20, outlen);
 }
-
 
 /* Extract one ZIP entry to a file. Used only for nested .vqea payloads,
  * whose .qeapp manifest/icon must be read without keeping the payload in
  * RAM (packages have no size ceiling). */
 static int zip_entry_to_file(const char *arch, const char *entry, const char *dst)
 {
-	int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0)
+	size_t len = 0;
+	unsigned char *data = zip_entry_read(arch, entry, 128u << 20, &len);
+	if (!data)
 		return -1;
-	pid_t pid = fork();
-	if (pid == 0) {
-		dup2(fd, 1);
-		close(fd);
-		execlp("unzip", "unzip", "-p", arch, entry, (char *)NULL);
-		_exit(127);
-	}
-	close(fd);
-	if (pid < 0)
-		return -1;
-	int st = 0;
-	waitpid(pid, &st, 0);
-	return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+	FILE *f = fopen(dst, "wb");
+	int ok = f && fwrite(data, 1, len, f) == len;
+	if (f && fclose(f) != 0)
+		ok = 0;
+	free(data);
+	return ok ? 0 : -1;
 }
 
 /* Find a JSON string field by key without depending on a JSON library. */
@@ -2182,6 +2254,10 @@ static void install_start(void)
 		close(pfd[1]);
 		setenv("QEAF_INSTALLER", "files", 1);
 		execl("/usr/bin/qeaf-install", "qeaf-install", inst_path, (char *)NULL);
+		int exec_err = errno;
+		dprintf(STDOUT_FILENO,
+			"ERROR INSTALLER_MISSING Không chạy được /usr/bin/qeaf-install: %s\n",
+			strerror(exec_err));
 		_exit(127);
 	}
 	if (pid < 0) {

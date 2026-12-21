@@ -1202,3 +1202,131 @@ flash**; cần rebuild image theo `docs/novalinux.md` trước khi test máy th�
 - **Kiến trúc:** bỏ `matchbox-keyboard`/`keyboard.xml` và cử chỉ/OSK tự viết. `nova-phone` vẽ thanh trạng thái (`nova-status.c`), dải Home + pill (`nova-home-indicator.c`), bàn phím OS (`nova-kb.c`: 4 hàng, Telex, trang 123, toolbar 7 icon) + clipboard OS (`nova-clipboard.c`) + theme/font OS (Roboto/MaterialIcons); hiện/ẩn bàn phím theo `_MB_IM_INVOKER_COMMAND` từ focus ô nhập của Firefox, ép hình học Firefox 1080×2196 ↔ 1080×1404 (trang reflow `ih=971` ↔ `ih=601`); gõ bằng XTest (pool keycode, Shift cho chữ hoa).
 - **Cảm ứng:** `nova-touch` dùng `nova-gesture.c` (Home/Recents/Control/Back/prev/next theo vùng + ngưỡng OS, ghi `/opt/state/after_app` rồi `run.stop`) và `nova-scroll.c` (slop/khoá trục/quán tính → bánh xe XTest); chạm trang = click, chạm vùng UI = chuột.
 - **Kiểm chứng:** trên máy thật — launch → tiêu đề trang 5–7 s; invoker op=1/2 đổi bàn phím & co giãn Firefox; gõ Telex `việt Á`, trang số, backspace, dán mục clipboard OS thật (`total=10`); cuộn `notches=4 vy=2589px/s` + fling `scroll=395→658→1053`; cử chỉ Back (`Alt+Left`), Home (`after_app=home`, shell `home handoff`), Recents, Control, prev đều chạy. Chi tiết `docs/gecko-phase0-report.md` §10, `docs/gecko-decisions.md` mục 5, `CHANGELOG/2026-12-19.md`; chưa flash, chưa commit/push.
+
+## Firefox UI port firefox-ios/Fenix sang Rust (2026-12-19 21:12 UTC+7)
+
+- **Loại:** lớn (UI mới + đổi tên app + Marionette)
+- **Người thực hiện:** OpenCode agent (SubQ Savant)
+- **Phạm vi:** `tools/firefox-rs/{Cargo.toml,src/lib.rs,native/main.c,native/ffx.c,assets/*,build.sh}` (thư mục mới); `tools/display-bridge/phone/{user.js,userChrome.css,deploy.sh}`; `tools/display-bridge/xorg/harness.sh`; thiết bị `/opt/apps/novabrowser/{app.conf,assets/icon.rgba}`; docs `docs/gecko-phase0-report.md` §11, `docs/gecko-decisions.md` mục 6.
+- **Tóm tắt:**
+  - **Rust `firefox-ui`** (staticlib `firefox_ui`, release z/LTO/abort/strip; main C + cầu X11/XTest `ffx.c`) = một tiến trình X11 6 cửa sổ override-redirect (status, home-indicator, ui, topbar, bottombar, keyboard) vẽ 5+1 màn kiểu Fenix tiếng Việt theme tối: Home (logo Firefox, 7 lối tắt + «Thêm lối tắt», pill chặn theo dõi, ô địa chỉ, toolbar), Browser (top bar hamburger/pill/«Đăng nhập» xanh; bottom bar chia sẻ + pill địa chỉ + reload, back/fwd/+ /…/badge thẻ), menu bottom sheet (nền ảnh trang chụp trước khi UI che, thẻ mặc định, 4 lối tắt, Đăng nhập, Cài đặt), Cài đặt («Xong» trả về Browser/Home), Thẻ (thẻ viền gradient + preview 300×504, segmented, thùng rác/+/check), Danh sách Dấu trang/Lịch sử (native, 14 dòng × 136 px, tap mở URL, back về màn trước).
+  - **Điều khiển Gecko:** Marionette cổng 2828 (`--marionette -remote-allow-system-access`, `WebDriver:NewSession` + `Marionette:SetContext chrome`) — navigate/new_tab/close_tab/select_tab/go_back/go_forward/reload/JS_STATE và `WebDriver:ExecuteAsyncScript` truy vấn Places (`PlacesUtils.promiseDBConnection`); ẩn toàn bộ chrome desktop bằng `userChrome.css` (`height:100vh`), `user.js` thêm `marionette.port=2828` và bỏ `remote.active-protocols=0`; `harness.sh` phone chạy `firefox-ui` + `MARIONETTE`, log `ff.err`; `deploy.sh` đẩy profile CSS/JS + build Rust.
+  - **Thành phần OS giữ nguyên:** bàn phím/Telex/clipboard/mic (`nova-kb.c`, `nova-clipboard.c`, `nova-kb-voice.h`), thanh trạng thái (`nova-status.c`), dải Home (`nova-home-indicator.c`), theme/font OS; tiêm chữ trang bằng XTest (`inject_diff`, `ffx_focus_firefox()`); `nova-touch`/`nova-gesture`/`nova-scroll` không đổi.
+  - **Đổi tên:** `/opt/apps/novabrowser/app.conf` `NAME=Firefox ICON=F` + `assets/icon.rgba` mới; shell đang chạy giữ danh sách cũ tới lần khởi động kế tiếp (không giết `nova-shell`).
+- **Kiểm thử / bằng chứng (máy thật xorg-shadow, `tools/vtouch.c` event6 + `nova-touch` thứ hai, xwd/probe/ascii):**
+  - Launch qua shell (`LAUNCHED at 1797688351 tile=667,1322`) → `firefox: start 1080x2340 status=72 bottom=72 vi=1` → `marionette connected`; Firefox `(0,228) 1080×1812` ↔ `1080×1248` khi bàn phím (invoker op=1/2).
+  - Browser: probe `#1e6be0` (nút Đăng nhập), `#2a2930` (pill), trang trắng; back/forward đổi tiêu đề Wikipedia; `reload ok=true`; sao chép địa chỉ → clipboard.d `14 1 https://vi.wikipedia.org/wiki/Vi%E1%BB%87t_Nam`; «+» new tab → Home; Thẻ preview `preview=true`, card → Browser, thùng rác `close tab sel=1 n=2` / `sel=0 n=1 multi=false` → Home; check → Browser.
+  - Menu từ Browser `page_preview=true`; Settings từ Browser/Home: `settings done -> Browser/Home`; X và chạm nền đóng menu; toast đăng nhập/mặc định/tính năng.
+  - Lối tắt: Tải xuống → «Downloads — Mozilla Firefox»; Mật khẩu → «Passwords — Mozilla Firefox» (invoker op=1); Dấu trang `open list kind=0 raw_len=318 items=4`, tap dòng 0 → «Learn about Mozilla»; Lịch sử `kind=1 raw_len=3117 items=24`; back → Browser.
+  - Ô địa chỉ Browser prefill + Enter commit/navigate/kbd hide; «Thêm lối tắt» `edit from=Home`; clipboard `tool clipboard total=11`, `clip paste idx=0` URL đã chép; VI → toast «Telex: tiếng Việt tắt», `kb_vi=0`; Home back/fwd toast.
+- **Lưu ý / việc còn lại:** Đăng nhập/Đồng bộ/mặc định và segmented Riêng tư/Đồng bộ chỉ toast; danh sách 14/24 mục, chưa cuộn/long-press; touch=false (click XTest); mic cần helper chroot; đã dọn file tạm, trả `kb_vi=0`/`mode=phone`/`variant=xorg-shadow`/`url` Wikipedia VI; chưa flash, chưa commit/push. Chi tiết `docs/gecko-phase0-report.md` §11, `docs/gecko-decisions.md` mục 6, `CHANGELOG/2026-12-19.md`.
+
+
+## Firefox: đổi package thành `org.mozilla.firefox` (2026-12-20 07:25 UTC+7)
+
+- **Loại:** nhỏ (đổi định danh app + state lưới trên thiết bị)
+- **Người thực hiện:** phiên agent WorkBuddy
+- **Phạm vi:** thiết bị `/opt/apps/org.mozilla.firefox` (đổi tên từ `novabrowser`), `/opt/state/{home_layout,home_order,files_recent}`; repo `README.md`, `build/make_rootfs.sh`, `tools/display-bridge/xorg/{harness.sh,launch_via_shell.sh}`; docs `docs/gecko-phase0-report.md` §12, `docs/gecko-decisions.md` mục 7.
+- **Tóm tắt:** id/package app = tên thư mục dưới `/opt/apps` → `mv /opt/apps/novabrowser /opt/apps/org.mozilla.firefox` (giữ `app.conf` `NAME=Firefox EXEC=run.sh ICON=F VERSION=0.0.1`, `run.sh` trỏ `/opt/state/novabrowser-gecko/harness.sh`, `assets/icon.rgba`). Thay `novabrowser` bằng `org.mozilla.firefox` trong `/opt/state/home_layout` (ô trang 1 hàng 0 cột 2), `home_order` (dòng 15), `files_recent`. Dừng mềm app (`run.stop`), handoff về shell gọi `shell_scan_apps()` (không giết `nova-shell`), chạm `home_layout` để dựng lại mô hình lưới.
+- **Kiểm chứng:** dump debug `state` → `apps=20`, `14 org.mozilla.firefox Firefox run.sh`; mở lại qua tile (`launch_via_shell.sh 667 1322`, `LAUNCHED at 1797726242`) → `XORG_OK pid=27847`, `FIREFOX_START pid=27865`, `WIN … "Việt Nam – Wikipedia tiếng Việt — Mozilla Firefox"`. Chưa flash, chưa commit/push.
+
+## Firefox chạy trên Nova Native Userspace (không Alpine): harness Rust tĩnh `nova-firefox` (2026-12-20 09:05 UTC+7)
+
+- **Loại:** lớn (tương thích OS mới — thay harness shell bằng ELF tĩnh)
+- **Người thực hiện:** phiên agent WorkBuddy
+- **Phạm vi:** `tools/firefox-harness-rs/` (crate mới: `Cargo.toml`, `.cargo/config.toml`, `src/{main.rs,core.rs,lib.rs}`, `build.sh`, `deploy.sh`); docs `docs/gecko-phase0-report.md` §13, `docs/gecko-decisions.md` mục 8.
+- **Tóm tắt:** OS Nova Native Userspace không có `/bin/sh`/BusyBox/mount/chroot trên host → `run.sh` (`#!/bin/sh`) và `harness.sh` không chạy được. Viết lại launcher thành ELF tĩnh `aarch64-unknown-linux-musl` `nova-firefox` (489.632 B, linker `rust-lld`, không interpreter): mount(2)/umount2/chroot(2)/mkdir/symlink/chmod/mkfifo, sinh `xorg.conf` (trùng byte với `write_xorg_conf`), Xorg/Xvfb/weston + `xrandr`, spawn `nova-touch`/`firefox-ui`/`firefox-esr` trong `/opt/geckoroot`, watcher xdotool, helper Phase 0, cleanup; log tương thích harness.sh; phone khởi động `about:blank`. `deploy.sh` đặt `$BASE/nova-firefox` + `app.conf` `EXEC=/opt/state/novabrowser-gecko/nova-firefox`.
+- **Kiểm chứng:** `cargo test --lib` 7/7 pass; `xorg.conf` diff 0 dòng với shell; ELF aarch64 tĩnh, không chuỗi `alpine`/`/bin/sh`. **Đã cài lên userdata** qua SSH recovery (mount `/dev/mmcblk0p87` tại `/mnt/u`): `$BASE/nova-firefox` sha256 `00bf5dd4…`, `app.conf` `EXEC=/opt/state/novabrowser-gecko/nova-firefox`; `firefox-ui` build lại trong chroot recovery (2.356.328 B), sync + umount sạch. Chưa test chạy trên ảnh native; chưa flash, chưa commit/push.
+
+## Build boot image Nova Native trên host Windows (không WSL) + trạng thái nạp qua recovery (2026-12-20 11:18 UTC+7)
+
+- **Loại:** vận hành build/flash (không đổi mã nguồn)
+- **Người thực hiện:** phiên agent WorkBuddy (phiên OpenCode song song vẫn tự build/flash các bản mới hơn)
+- **Phạm vi:** `tmp/native_build_win.py` (script tạm ngoài repo), `tools/firefox-harness-rs/deploy.sh` (tự nhận recovery), `tmp/{wait_recovery.py,do_flash.py}`.
+- **Tóm tắt:** `wsl.exe` bị chặn và Git Bash thiếu `cpio`/`xz` → `tmp/native_build_win.py` nhân bản đúng 3 script chuẩn (`build_native_userspace.sh` copy binary + `BUILD_MANIFEST.txt`; `build_native_initramfs.sh` với `NATIVE_GUI=1 NATIVE_SSH=1 NATIVE_HW=1 NATIVE_WIFI=1` → staging, kiểm ELF aarch64 tĩnh, không `.apk`/chuỗi `alpine` trong file text, manifest, cpio newc + LZMA alone `-9`; `build_native_boot.sh` → `tools/mkbootimg.py` + verify header v2, cmdline, ramdisk trùng khít → `boot_verify=OK`), đọc kernel/dtb/template/legacy rootfs qua UNC WSL. Build 09:52 (initramfs 4.145.987 B, boot 23.715.840 B sha `935017c3…`) sau đó bị các bản của phiên OpenCode thay thế (10:25 `7e4f8cd6…`, 11:01 `88542505…`, 11:10 `5a061c91…`, 11:15 `b63ff271…`). Nạp qua recovery từ phiên này **chưa thực hiện được**: recovery SSH chỉ với tới một lần (`violet-recovery`, `/usr/bin/flash-image`, `rndis0` 192.168.42.1/24, `wget --spider` HTTP_OK) nhưng adapter host RNDIS "Ethernet 4" lúc APIPA 169.254.x, lúc link 0 bps/media disconnected, không có quyền admin đặt IP tĩnh → `tmp/do_flash.py` hết giờ sau 10 phút (`RECOVERY_NOT_REACHED`); **không có lệnh `flash-image` nào chạy từ phiên này, không ghi gì vào p76/p77**.
+- **Kiểm chứng:** ảnh hiện tại `out/boot-nova-native-full.img` 23.756.800 B sha `b63ff271…` (hver 2, page 4096, kernel 18.930.433, ramdisk 4.190.051 = file initramfs trong `out/native/`); serial COM8 `cat /usr/share/nova/initramfs-manifest.txt` → `date=2026-12-20T04:10:29Z git=2c52f3d alpine_packages=none` (khớp bản 11:10 đã flash + verify read-back theo CHANGELOG 11:13); `hw`: pin 2% (4,426 V, Not charging), charger 1.
+- **Lưu ý / việc còn lại:** RNDIS/DHCP phía host vẫn chập chờn (chưa có kênh SSH để kiểm chứng runtime Firefox D/C/A trên OS native); chưa commit.
+
+## Firefox: khay Thẻ dạng lưới nhiều thẻ theo ảnh thiết kế (2026-12-20 21:05 UTC+7)
+
+
+- **Loại:** giao diện (Firefox UI Rust) + primitive chữ của OS
+- **Người thực hiện:** phiên agent WorkBuddy
+- **Phạm vi:** `tools/firefox-rs/src/lib.rs`, `tools/display-bridge/phone/nova_ui_x11.c/.h`, `tmp/uiprev/` (bộ dựng ảnh xem trước trên host, ngoài repo), docs/changelog.
+- **Tóm tắt:**
+  - **Khay Thẻ:** đổi từ 1 thẻ lớn sang lưới 2 cột × 3 hàng (thẻ 473×504 bo 28 @ x=46/561, y=168+596·hàng, 6 thẻ/trang chứa thẻ đang chọn). Thẻ thường viền mảnh `#413e48` 3 px; thẻ đang chọn viền gradient conic dày 9 px nới ngoài (bán kính 38, 23 mốc màu trong `rrect_ring_conic` đo từ ảnh: tím oải hương → hồng đào → cam san hô → tím sẫm). Ảnh xem trước: tab Trang chủ vẽ trang chủ thu nhỏ (`draw_mini_home` viết lại: thẻ cập nhật gradient dọc `vgrad_rrect` `#3c3b41`→`#56545c` 176 px bo 24, nút × 44 px, 3 dòng chữ 24 px, nút tím «Tìm hiểu thêm», lưới 4×2 lối tắt 70×70 r18, tên 24 px trắng/xám); tab web dùng ảnh chụp 300×504 fit giữa hoặc khung giữ chỗ. Dưới mỗi thẻ: logo Firefox 47 px + tên đậm 49 px giãn chữ 3 px («Trang chủ»…), canh giữa. Thanh phân đoạn «Riêng tư | Thẻ | Đồng bộ hóa» y 1968..2083 (track `#1a1822`, pill «Thẻ» 124×92 `#121214`, chữ đậm 50 px). 3 nút tròn r=62 tâm y 2208: thùng rác (131, glyph nét mảnh tự vẽ `draw_trash_glyph`), «+» (539, icon 64), tích tím `#b194ff` (948, glyph tích nét tròn dày tự vẽ `draw_check_glyph` + `thick_seg`).
+  - **Chạm (`tap_tabs`):** vùng thẻ x±8, y-8..y+H+86 (gồm cả nhãn); thanh phân đoạn chỉ pill «Thẻ» (470..610) không làm gì, còn lại toast «Chỉ hỗ trợ thẻ thường»; 3 nút tròn ±70 (thùng rác đóng thẻ hiện tại → về Home nếu là thẻ cuối, «+» thẻ mới, tích chọn lại thẻ hiện tại).
+  - **Chữ OS:** thêm `nv_text_px`/`nv_textw_px` + bản `_sp` (giãn chữ) vào `nova_ui_x11.c/.h` — cỡ pixel tường minh, không đi qua `font_scale` và không ghi `/opt/state/font_scale`; `nv_text`/`nv_textw` gọi lại bản px; `TTF_GLYPHS` 768→1024. Rust thêm `text_px/text_px_c/text_px_bold_sp/text_px_bold_c_sp/trunc_px` (`BOLD_SP=3`), bỏ icon `I_TRASH`/`I_CHECK` khỏi khay Thẻ.
+  - **Xem trước trên host:** `tmp/uiprev/` dựng `lib.rs` + `nova_ui_x11.c` thật bằng MinGW gcc + rustc (font Roboto/MaterialIcons stage sẵn) → `prev.exe` xuất `tabs0..3.png` 1080×2340 (2 thẻ Trang chủ, Trang chủ + web, 5 thẻ, 6 thẻ) và chế độ `9` đo bề rộng chữ.
+- **Kiểm thử / bằng chứng:**
+  - Đối chiếu số đo với ảnh tham chiếu 1080×2340 (PIL, model không nhận ảnh): logo Firefox 677..718 × 701..743 (ảnh 675..717 × 701..743); chữ «Trang chủ» 729..915 × 703..743 (ảnh 729..914 × 703..743, chữ T cao 30 px); thanh phân đoạn «Riêng tư» 259..361 / «Thẻ» 505..572 / «Đồng bộ hóa» 664..904 (ảnh 260..362 / 504..577 / 665..907), đỉnh chữ 2009 (ảnh 2010); thùng rác 109..153 × 2183..2233 trùng khít ảnh; «+» 522..559 × 2191..2228 (ảnh 523..559 × 2191..2228); × 458..481 × 204..227 (ảnh 458..482 × 204..227); nhãn «Tìm hiểu thêm» 209..359 × 289..311 (ảnh 208..356 × 289..310); tích 930..970 × 2197..2220 (ảnh 929..970 × 2196..2220). Khác biệt còn lại chủ yếu do chữ đậm giả lập (Roboto thường vẽ đôi +2 px + giãn 3 px) và câu chữ 3 dòng thông báo trong ảnh bị mờ nên phải phỏng đoán.
+  - Lưới 6 thẻ: hàng 3 ở y 1351..1872, nhãn 1890..1935, thanh phân đoạn 1968..2082 → không đè nhau.
+  - `cargo build --release --target aarch64-unknown-linux-musl --manifest-path tools/firefox-rs/Cargo.toml`: thành công (còn cảnh báo cũ `c_ulong`, `text_bold_r`, `ffx_width/height/shortcut`).
+- **Lưu ý / việc còn lại:** thiết bị vẫn không phản hồi RNDIS/SSH (`ping 192.168.42.1` timeout) → **chưa deploy `nova_ui_x11.{c,h}` vào `$BASE/os`, chưa build lại `firefox-ui` và chưa kiểm chứng trên máy thật**. Chưa commit/push.
+## Wi-Fi có IP nhưng không duyệt web: tuyến mặc định rtnetlink, SNTP, wifi-join mạng đã lưu (2026-12-21 10:52 UTC+7)
+
+- **Loại:** native Rust userspace (`nova-network`) — sửa lỗi kernel/rtnetlink + SNTP + luồng Wi-Fi UI.
+- **Người thực hiện:** phiên agent WorkBuddy.
+- **Phạm vi:** `native/crates/nova-network/src/lib.rs`, `src/wpa.rs`,
+  `src/sntp.rs` (mới), `src/bin/nova-wifid.rs`, `src/bin/wifi-join.rs`,
+  `docs/NOVA_NATIVE_ARCHITECTURE.md` §7.
+- **Nguyên nhân (3 lỗi độc lập):**
+  1. **Thiếu tuyến mặc định:** `build_default_route_msg()` thiếu 4 byte
+     `rtm_flags` của `struct rtmsg` → thuộc tính `RTA_GATEWAY`/`RTA_OIF` lệch
+     3 byte, kernel trả `EINVAL`; caller `let _ = set_default_route(...)` bỏ
+     qua lỗi. `/proc/net/route` chỉ có tuyến link `192.168.0.0/24`, mọi gói
+     ra ngoài không có cửa. Đã thêm `rtm_flags = 0` (4 byte); unit test
+     `route_message_layout` kiểm thêm vị trí thuộc tính; `nova-wifid`/
+     `wifi-join` log lỗi thay vì bỏ qua.
+  2. **`wifi-join <ssid đã lưu> -` làm rớt mạng đang chạy:** UI gọi
+     `wifi-join` với `-` cho mạng đã lưu; code cũ `ADD_NETWORK` mới với
+     `key_mgmt=NONE` (không nối được AP có mật khẩu), `SELECT_NETWORK` của
+     wpa_supplicant đánh `disabled=1` mọi mạng khác, thất bại thì
+     `REMOVE_NETWORK` + `SAVE_CONFIG` ghi cả hai mạng `disabled=1` vào
+     `/opt/wifi/wpa_supplicant.conf` → `wpa_state=INACTIVE`, mất kết nối.
+     Thêm `WpaCtrl::list_networks/find_network` + `parse_list_networks`;
+     `wifi-join` dùng lại `id` mạng đã lưu (cập nhật `psk` nếu có mật khẩu
+     mới), khi thất bại `SELECT_NETWORK` lại mạng đang dùng trước đó.
+  3. **Đồng hồ 1970 → HTTPS "certificate is not yet valid":** máy không có
+     pin RTC, `/init` chỉ khôi phục `/opt/state/time`; script `time-sync`
+     (busybox ntpd) của ảnh Alpine không còn. Thêm `sntp.rs` (SNTP UDP/123
+     `pool.ntp.org` → `time.google.com` → `time.cloudflare.com`, phân giải
+     qua resolver hệ thống, `clock_settime(CLOCK_REALTIME)`, ghi
+     `/opt/state/time` dạng `YYYY-MM-DD HH:MM:SS`, tôn trọng
+     `/opt/state/time_auto=0`). `nova-wifid` gọi sau DHCP + lặp mỗi 6 giờ;
+     `wifi-join` gọi sau DHCP.
+- **Kiểm chứng trên máy thật (ảnh `51f03f36…` đang chạy, SSH 192.168.42.1):**
+  - Trước sửa: `wpa_state=INACTIVE`, `operstate=down`, hai mạng `[DISABLED]`,
+    `/opt/state/airplane=1`, không có tuyến `0.0.0.0/0`, `nslookup`/`wget`
+    timeout; TLS từ python trong chroot: `CERTIFICATE_VERIFY_FAILED:
+    certificate is not yet valid` (clock 1970-01-06).
+  - Hot-fix nhị phân mới vào `/usr/bin` (md5 khớp bản build): `wifi-join
+    TOTOLINK_A720R -` → tái dùng mạng id 1, `WIFI-OK`, `time 2026-12-21
+    03:37:54 UTC via pool.ntp.org (115.165.161.155:123)`, DHCP
+    192.168.0.7/24 gw 192.168.0.1; `/proc/net/route` có
+    `wlan0 00000000 0100A8C0 0003`; `ping 192.168.0.1` 0% loss;
+    `nslookup example.com` OK; `wget http://example.com` 577 B OK; TLS
+    python trong chroot: TLSv1.3 + `HTTP/1.1 200 OK` tới example.com.
+    Đặt `/opt/state/airplane=0`.
+  - Firefox (tiến trình đang chạy, qua kênh `dbg.cmd`): `open
+    https://example.com` → cửa sổ "Example Domain — Mozilla Firefox";
+    `open https://www.youtube.com` → "YouTube — Mozilla Firefox".
+  - Dọn `/tmp/setroute`, `/tmp/wifi-join`, `/tmp/nova-wifid`; dừng HTTP
+    server tạm trên host.
+- **Ảnh đã đóng gói (chưa flash):** delta-repack từ initramfs mới nhất của
+  phiên ZCode (`tmp/repack_initramfs.py`, cpio newc + LZMA alone, cập nhật
+  `usr/share/nova/initramfs-manifest.txt`):
+  - `out/native/initramfs-nova-native-wififix.cpio.lzma` 6.748.668 B sha256
+    `e0588383cd28b70481a6c08a00ef77735c0cf7d45359ddfde22de228262a2dc5`
+  - `out/boot-nova-native-wififix.img` 26.316.800 B sha256
+    `a36411d46411383c2da9de97c753f2fcf5330e35a70e211ff0ae9db1783c92d7`
+    (`boot_verify=OK`, ramdisk nhúng trùng khít, `nova-wifid` 456.000 B sha
+    `66549ee6…`, `wifi-join` 417.024 B sha `ed1c53cf…`).
+- **Lưu ý / việc còn lại:** máy đang pin **2%** (Charging) và ảnh
+  `out/boot-nova-native-full-latest.img` của phiên ZCode (03:11 UTC) **chưa
+  có** bản sửa này — flash `latest` sẽ tái hiện lỗi sau reboot; cần flash
+  `boot-nova-native-wififix.img` qua recovery (hoặc build lại full từ working
+  tree) khi pin đủ và có xác nhận người dùng. Binaries trong `/usr/bin` hiện
+  là bản hot-swap (mất khi reboot). Chưa chạy host `cargo test` (không có
+  Linux runner); logic thuần đã kiểm qua compile aarch64 + chạy thật trên
+  máy. Chưa commit/push.

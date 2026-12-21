@@ -32,6 +32,16 @@
 #define QEAF_RESP_KEY_DP 24
 #define QEAF_RESP_PAD_DP 32
 
+/* Layout policy defaults (dp). */
+#define QEAF_RESP_CONTENT_MAX_DP 840
+#define QEAF_RESP_MODAL_MEDIUM_DP 560
+#define QEAF_RESP_MODAL_EXPANDED_DP 640
+#define QEAF_RESP_NAV_BAR_DP 56
+#define QEAF_RESP_NAV_RAIL_DP 80
+
+#define QEAF_RESP_NAV_BOTTOM 0u
+#define QEAF_RESP_NAV_RAIL 1u
+
 #define QEAF_RESP_PORTRAIT 0u
 #define QEAF_RESP_LANDSCAPE 1u
 #define QEAF_RESP_SQUARE 2u
@@ -103,7 +113,13 @@ typedef struct {
     qeaf_resp_insets_t insets; /* combined, in dp */
     qeaf_resp_insets_t safe;   /* same values as a named inset set */
     int32_t safe_x, safe_y, safe_w, safe_h;
+    int32_t ime_dp;            /* IME inset alone, in dp (0 = hidden) */
 } qeaf_resp_metrics_t;
+
+/* Rectangle in dp used by the responsive layout helpers below. */
+typedef struct {
+    int32_t x, y, w, h;
+} qeaf_resp_rect_t;
 
 typedef struct {
     int32_t page;
@@ -288,7 +304,121 @@ static inline qeaf_resp_metrics_t qeaf_resp_update(
                      metrics.insets.bottom;
     if(metrics.safe_w < 0) metrics.safe_w = 0;
     if(metrics.safe_h < 0) metrics.safe_h = 0;
+    metrics.ime_dp = qeaf_resp_px_to_dp(
+        qeaf_resp_max(qeaf_resp_max(config->ime.left, config->ime.right),
+                      qeaf_resp_max(config->ime.top, config->ime.bottom)),
+        metrics.scale_q8);
     return metrics;
+}
+
+/* ---- adaptive layout rects in dp --------------------------------------- */
+
+static inline qeaf_resp_rect_t qeaf_resp_rect(int32_t x, int32_t y,
+                                              int32_t w, int32_t h)
+{
+    qeaf_resp_rect_t r;
+    r.x = x; r.y = y; r.w = w; r.h = h;
+    return r;
+}
+
+/* Safe area derived in qeaf_resp_update, in dp. */
+static inline qeaf_resp_rect_t qeaf_resp_safe_rect(
+    const qeaf_resp_metrics_t *metrics)
+{
+    if(metrics == NULL) return qeaf_resp_rect(0, 0, 0, 0);
+    return qeaf_resp_rect(metrics->safe_x, metrics->safe_y,
+                          metrics->safe_w, metrics->safe_h);
+}
+
+/* Horizontal page gutter: compact 16 dp, medium 24 dp, expanded 32 dp. */
+static inline int32_t qeaf_resp_gutter_dp(uint8_t window_class)
+{
+    if(window_class == QEAF_RESP_EXPANDED) return 32;
+    if(window_class == QEAF_RESP_MEDIUM) return 24;
+    return 16;
+}
+
+/* Centred content column clipped to max_width_dp (<= 0 uses 840 dp). */
+static inline qeaf_resp_rect_t qeaf_resp_content_rect(
+    const qeaf_resp_metrics_t *metrics, int32_t max_width_dp)
+{
+    int32_t max_w = max_width_dp > 0 ? max_width_dp : QEAF_RESP_CONTENT_MAX_DP;
+    qeaf_resp_rect_t safe = qeaf_resp_safe_rect(metrics);
+    if(max_w > safe.w) max_w = safe.w;
+    if(max_w < 0) max_w = 0;
+    return qeaf_resp_rect(safe.x + (safe.w - max_w) / 2, safe.y,
+                          max_w, safe.h);
+}
+
+/* Navigation policy: bottom bar on compact, rail on medium/expanded. */
+static inline uint8_t qeaf_resp_nav_mode(const qeaf_resp_metrics_t *metrics)
+{
+    if(metrics != NULL && metrics->window_class == QEAF_RESP_COMPACT)
+        return QEAF_RESP_NAV_BOTTOM;
+    return QEAF_RESP_NAV_RAIL;
+}
+
+static inline const char *qeaf_resp_nav_mode_name(uint8_t mode)
+{
+    return mode == QEAF_RESP_NAV_RAIL ? "rail" : "bottom";
+}
+
+static inline int32_t qeaf_resp_nav_bar_height_dp(void)
+{
+    return QEAF_RESP_NAV_BAR_DP;
+}
+
+static inline int32_t qeaf_resp_nav_rail_width_dp(void)
+{
+    return QEAF_RESP_NAV_RAIL_DP;
+}
+
+/* Modal sheet width: compact fills safe area minus 16 dp side margins, medium
+ * caps at 560 dp, expanded at 640 dp. */
+static inline int32_t qeaf_resp_modal_width_dp(
+    const qeaf_resp_metrics_t *metrics)
+{
+    if(metrics == NULL) return 0;
+    if(metrics->window_class == QEAF_RESP_EXPANDED) {
+        int32_t limit = metrics->safe_w - 64;
+        int32_t w = QEAF_RESP_MODAL_EXPANDED_DP;
+        if(limit < w) w = limit;
+        return w > 0 ? w : metrics->safe_w;
+    }
+    if(metrics->window_class == QEAF_RESP_MEDIUM) {
+        int32_t limit = metrics->safe_w - 48;
+        int32_t w = QEAF_RESP_MODAL_MEDIUM_DP;
+        if(limit < w) w = limit;
+        return w > 0 ? w : metrics->safe_w;
+    }
+    {
+        int32_t w = metrics->safe_w - 32;
+        return w > 0 ? w : metrics->safe_w;
+    }
+}
+
+/* Centred modal rect of height_dp capped to the safe area. */
+static inline qeaf_resp_rect_t qeaf_resp_dialog_rect(
+    const qeaf_resp_metrics_t *metrics, int32_t height_dp)
+{
+    qeaf_resp_rect_t safe = qeaf_resp_safe_rect(metrics);
+    int32_t w = qeaf_resp_modal_width_dp(metrics);
+    int32_t h = height_dp;
+    if(h > safe.h) h = safe.h;
+    if(h < 0) h = 0;
+    return qeaf_resp_rect(safe.x + (safe.w - w) / 2,
+                          safe.y + (safe.h - h) / 2, w, h);
+}
+
+static inline int32_t qeaf_resp_ime_inset_dp(
+    const qeaf_resp_metrics_t *metrics)
+{
+    return metrics != NULL ? metrics->ime_dp : 0;
+}
+
+static inline int qeaf_resp_ime_visible(const qeaf_resp_metrics_t *metrics)
+{
+    return metrics != NULL && metrics->ime_dp > 0;
 }
 
 /* Minimum physical touch target for the input kind, in dp. */
@@ -317,6 +447,8 @@ static inline int32_t qeaf_resp_columns(const qeaf_resp_metrics_t *metrics,
                                         int32_t min_item_dp, int32_t gap_dp)
 {
     if(metrics == NULL || min_item_dp <= 0) return 1;
+    if(gap_dp < 0) gap_dp = 0;
+    if(min_item_dp > 0x3FFFFFFF - gap_dp) return 1;
     int32_t columns = (metrics->safe_w + gap_dp) / (min_item_dp + gap_dp);
     if(columns < 1) columns = 1;
     if(columns > 8) columns = 8;
@@ -327,6 +459,7 @@ static inline int32_t qeaf_resp_cell_w(const qeaf_resp_metrics_t *metrics,
                                        int32_t columns, int32_t gap_dp)
 {
     if(metrics == NULL || columns <= 0) return 0;
+    if(gap_dp < 0) gap_dp = 0;
     int32_t width = (metrics->safe_w - gap_dp * (columns - 1)) / columns;
     return width > 0 ? width : 0;
 }
@@ -349,6 +482,28 @@ static inline qeaf_resp_grid_t qeaf_resp_grid(const qeaf_resp_metrics_t *metrics
     grid.h = grid.rows * item_h_dp +
              (grid.rows > 0 ? (grid.rows - 1) * gap_dp : 0);
     return grid;
+}
+
+/* Rect of one cell in the adaptive grid, in dp. Returns a zero rect when
+ * index is out of range. `origin_y_dp` is added to the safe top. */
+static inline qeaf_resp_rect_t qeaf_resp_grid_cell(
+    const qeaf_resp_metrics_t *metrics, int32_t index, int32_t item_count,
+    int32_t min_item_dp, int32_t gap_dp, int32_t item_h_dp,
+    int32_t origin_y_dp)
+{
+    qeaf_resp_rect_t cell = qeaf_resp_rect(0, 0, 0, 0);
+    if(metrics == NULL || index < 0 || index >= item_count ||
+       min_item_dp <= 0 || item_h_dp <= 0) return cell;
+    int32_t columns = qeaf_resp_columns(metrics, min_item_dp, gap_dp);
+    int32_t cell_w = qeaf_resp_cell_w(metrics, columns, gap_dp);
+    if(columns <= 0 || cell_w <= 0) return cell;
+    int32_t col = index % columns;
+    int32_t row = index / columns;
+    cell.x = metrics->safe_x + col * (cell_w + gap_dp);
+    cell.y = metrics->safe_y + origin_y_dp + row * (item_h_dp + gap_dp);
+    cell.w = cell_w;
+    cell.h = item_h_dp;
+    return cell;
 }
 
 /* ---- reflow without losing state --------------------------------------- */

@@ -137,7 +137,9 @@ fn main() {
             }
             "info" => {
                 let name = rest.get(1).ok_or("info needs a package name")?;
-                let p = inst.info(name).ok_or_else(|| format!("not installed: {name}"))?;
+                let p = inst
+                    .info(name)
+                    .ok_or_else(|| format!("not installed: {name}"))?;
                 print!("{}", p.manifest.to_toml());
                 println!("files = {}", p.files.len());
             }

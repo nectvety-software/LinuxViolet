@@ -12,7 +12,16 @@ một dải 24 dp ở đỉnh, cùng số liệu và cùng bố cục.
 int  nv_status_height(void);                 /* 24 * ui_unit */
 void nv_status_collect(struct nv_status_info *si);
 void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
+void nv_status_bar_ex(const struct nv_status_info *si, uint32_t fg, uint32_t dim,
+                      int dark_ui);
 ```
+
+`nv_status_bar_ex(..., dark_ui=1)` dùng màu ngữ nghĩa của UI tối
+(`nv_batt_color`/`nv_sb_accent` bản `dark`) kể cả khi theme OS đang sáng —
+dành cho app luôn tối như `firefox-ui`. `nv_status_bar()` giữ nguyên hành vi
+cũ (`dark = nv_theme_is_dark()`). Giờ in theo `/opt/state/time24` và múi giờ
+của tiến trình (`TZ` lấy từ `/opt/state/tz`, mặc định `ICT-7`), cùng logic
+`shell_clock_str()` của VQE shell.
 
 `nv_status_collect()` đọc:
 
@@ -37,6 +46,7 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim);
 | App cài ngoài (`.qeapp` chạy bằng `qeaf-run`) | `qeaf_host_present()` giữ dải trên, letterbox canvas 720×1560 bên dưới rồi vẽ status bar của runtime. |
 | `nova-files`, `nova-gallery`, `nova-music`, `nova-camera` | Gọi trực tiếp trong top bar. |
 | VQE shell / shell-vq | Vẽ bằng VQE node nhưng gọi `nv_status_collect()` nên số liệu khớp. |
+| Firefox UI (`tools/firefox-rs`) | `ffx_draw_status()` gọi `nv_status_bar_ex(&si, 0xFFFFFF, 0xB7C7DB, 1)` trên nền `0x0f1317` — đúng bảng màu mặc định nền tối của OS (`status_bar_ex` + palette DARK); `ffx_open()` đặt `TZ` từ `/opt/state/tz` (mặc định `ICT-7`) rồi `tzset()`; vẽ lại mỗi 1 s. `nova-firefox` cũng truyền `TZ` khi spawn `firefox-ui`/`nova-touch`/`firefox-esr`. |
 
 ## Thêm vào app mới
 

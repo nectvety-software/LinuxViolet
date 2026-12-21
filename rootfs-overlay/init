@@ -231,6 +231,12 @@ if [ -x /usr/bin/usb-mode ]; then
     /usr/bin/usb-mode boot >/tmp/usb-mode-boot.log 2>&1
 fi
 
+# NAT router daemon: control API on 127.0.0.1:8099 for the NAT Router QEAPP.
+# It only installs netfilter rules when enabled in /opt/state/nat_router.conf.
+if [ -x /usr/bin/nova-router ]; then
+    /usr/bin/nova-router daemon >/tmp/nova-router.log 2>&1 &
+fi
+
 # External microSD: mmcblk1, mounted rw at /mnt/sdcard. Cards can be inserted
 # at any time, so a watcher keeps mounting them after boot; the Files app also
 # triggers a mount on demand. Kernel has exFAT + VFAT built in.

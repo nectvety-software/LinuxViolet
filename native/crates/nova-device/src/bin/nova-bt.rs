@@ -32,10 +32,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("manufacturer={}", i.manufacturer);
             println!("supported=0x{:08x}", i.supported_settings);
             println!("current=0x{:08x}", i.current_settings);
-            println!(
-                "powered={}",
-                i.current_settings & MGMT_SETTING_POWERED != 0
-            );
+            println!("powered={}", i.current_settings & MGMT_SETTING_POWERED != 0);
         }
         Some("power") => {
             let on = match args.get(1).map(String::as_str) {
@@ -44,10 +41,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 _ => return Err("usage: nova-bt power on|off".into()),
             };
             let i = mgmt.set_powered(index, on).map_err(|e| e.to_string())?;
-            println!(
-                "powered={}",
-                i.current_settings & MGMT_SETTING_POWERED != 0
-            );
+            println!("powered={}", i.current_settings & MGMT_SETTING_POWERED != 0);
         }
         Some("scan") => {
             let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);

@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-BIN = ROOT / "mtp-responder-host"
+BIN = Path(os.environ.get("MTP_BIN", str(ROOT / "mtp-responder-host")))
 STORAGE = 0x00010001
 
 GET_DEVICE_INFO = 0x1001

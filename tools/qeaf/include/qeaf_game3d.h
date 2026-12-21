@@ -419,6 +419,7 @@ typedef struct {
     qeaf_g_fix fog_near;   /* distance where fog starts, 0 disables fog */
     qeaf_g_fix fog_far;    /* distance where fog is full */
     int32_t cull;          /* 1 = drop back-facing triangles */
+    int32_t aa;            /* 1 = coverage-blended edges */
     int32_t triangles;     /* frames stats, useful for a HUD */
     int32_t clipped;       /* triangles that needed near-plane clipping */
 } qeaf_g3_renderer_t;
@@ -454,6 +455,7 @@ static inline int qeaf_g3_begin(qeaf_g3_renderer_t *r, uint16_t *color,
     r->fog_near = 0;
     r->fog_far = 0;
     r->cull = 0;
+    r->aa = 1;
     r->triangles = 0;
     r->clipped = 0;
     return 0;
@@ -575,6 +577,79 @@ static inline int qeaf_g3_fill_triangle(qeaf_g3_renderer_t *r,
             if(z <= r->depth[index]) continue;
             r->depth[index] = z;
             r->color[index] = color;
+            drawn = 1;
+        }
+    }
+    if(drawn) r->triangles++;
+    return drawn;
+}
+
+/* Edge function in quarter-pixel space. Vertices stay integer pixels; the
+ * sample point is (x*4 + ox, y*4 + oy), so the result is 4x the integer edge. */
+static inline int64_t qeaf_g3_edge4(int32_t ax, int32_t ay, int32_t bx,
+                                    int32_t by, int32_t px4, int32_t py4)
+{
+    return (int64_t)(bx - ax) * (py4 - ay * 4) -
+           (int64_t)(by - ay) * (px4 - ax * 4);
+}
+
+/* Two-by-two coverage rasteriser. Each pixel is sampled at four quarter
+ * positions; the depth test runs per sample, the colour is blended by the
+ * number of samples that passed. This is the anti-aliased twin of
+ * qeaf_g3_fill_triangle() and keeps the same culling and clipping rules. */
+static inline int qeaf_g3_fill_triangle_aa(qeaf_g3_renderer_t *r,
+                                            qeaf_g3_pt_t p0, qeaf_g3_pt_t p1,
+                                            qeaf_g3_pt_t p2, uint16_t color)
+{
+    if(r == NULL || r->color == NULL || r->depth == NULL) return 0;
+    int64_t area4 = qeaf_g3_edge4(p0.x, p0.y, p1.x, p1.y, p2.x * 4, p2.y * 4);
+    if(area4 == 0) return 0;
+    if(area4 < 0) {
+        if(r->cull) return 0;
+        qeaf_g3_pt_t swap = p1;
+        p1 = p2;
+        p2 = swap;
+        area4 = -area4;
+    }
+    int32_t min_x = p0.x < p1.x ? (p0.x < p2.x ? p0.x : p2.x)
+                                : (p1.x < p2.x ? p1.x : p2.x);
+    int32_t max_x = p0.x > p1.x ? (p0.x > p2.x ? p0.x : p2.x)
+                                : (p1.x > p2.x ? p1.x : p2.x);
+    int32_t min_y = p0.y < p1.y ? (p0.y < p2.y ? p0.y : p2.y)
+                                : (p1.y < p2.y ? p1.y : p2.y);
+    int32_t max_y = p0.y > p1.y ? (p0.y > p2.y ? p0.y : p2.y)
+                                : (p1.y > p2.y ? p1.y : p2.y);
+    if(min_x < 0) min_x = 0;
+    if(min_y < 0) min_y = 0;
+    if(max_x >= r->w) max_x = r->w - 1;
+    if(max_y >= r->h) max_y = r->h - 1;
+    if(min_x > max_x || min_y > max_y) return 0;
+
+    static const int8_t offsets[4][2] = { { 1, 1 }, { 3, 1 }, { 1, 3 }, { 3, 3 } };
+    int32_t drawn = 0;
+    for(int32_t y = min_y; y <= max_y; y++) {
+        for(int32_t x = min_x; x <= max_x; x++) {
+            int32_t index = y * r->w + x;
+            int32_t z_max = 0;
+            int32_t count = 0;
+            for(int32_t s = 0; s < 4; s++) {
+                int32_t px4 = x * 4 + offsets[s][0];
+                int32_t py4 = y * 4 + offsets[s][1];
+                int64_t w0 = qeaf_g3_edge4(p1.x, p1.y, p2.x, p2.y, px4, py4);
+                int64_t w1 = qeaf_g3_edge4(p2.x, p2.y, p0.x, p0.y, px4, py4);
+                int64_t w2 = qeaf_g3_edge4(p0.x, p0.y, p1.x, p1.y, px4, py4);
+                if(w0 < 0 || w1 < 0 || w2 < 0) continue;
+                int32_t z = (int32_t)((w0 * p0.inv_z + w1 * p1.inv_z +
+                                       w2 * p2.inv_z) / area4);
+                if(z <= r->depth[index]) continue;
+                count++;
+                if(z > z_max) z_max = z;
+            }
+            if(count == 0) continue;
+            uint32_t alpha = (uint32_t)count * 255u / 4u;
+            r->color[index] = qeaf_g3_mix(r->color[index], color,
+                                         (int32_t)alpha);
+            r->depth[index] = z_max;
             drawn = 1;
         }
     }
@@ -705,8 +780,14 @@ static inline int32_t qeaf_g3_clip_near(const qeaf_g3_vec3 *in, int32_t count,
         qeaf_g3_pt_t pts[4];
         for(int32_t i = 0; i < count; i++)
             pts[i] = qeaf_g3_screen_point(r, poly[i]);
-        for(int32_t i = 1; i + 1 < count; i++)
-            (void)qeaf_g3_fill_triangle(r, pts[0], pts[i], pts[i + 1], color);
+        for(int32_t i = 1; i + 1 < count; i++) {
+            if(r->aa)
+                (void)qeaf_g3_fill_triangle_aa(r, pts[0], pts[i], pts[i + 1],
+                                              color);
+            else
+                (void)qeaf_g3_fill_triangle(r, pts[0], pts[i], pts[i + 1],
+                                           color);
+        }
     }
 }
 

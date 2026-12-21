@@ -11,6 +11,7 @@ transfers stream over exec channels.
 
 import os
 import sys
+import time
 
 import paramiko
 
@@ -47,16 +48,19 @@ def run(client, command):
 def put(client, local, remote):
     data = open(local, "rb").read()
     chan = client.get_transport().open_session()
-    chan.exec_command("cat > '%s'" % remote)
-    view = memoryview(data)
-    sent = 0
-    while sent < len(view):
-        if chan.closed or chan.exit_status_ready():
-            raise SystemExit("put: remote closed the channel after %d bytes" % sent)
-        n = chan.send(view[sent:sent + 32768])
-        if n <= 0:
-            break
-        sent += n
+    # Native NovaLinux intentionally has no `cat`. Keep the receiver to
+    # POSIX shell builtins: send each byte as a fixed-width octal escape and
+    # decode it with printf %b. The channel remains streaming and supports
+    # large artifacts without putting their contents in the exec argument.
+    quoted_remote = "'" + remote.replace("'", "'\\''") + "'"
+    chan.exec_command(
+        'while IFS= read -r line; do printf \'%b\' "$line"; done > '
+        + quoted_remote
+    )
+    for off in range(0, len(data), 1024):
+        chunk = data[off:off + 1024]
+        line = "".join("\\%03o" % b for b in chunk).encode("ascii") + b"\n"
+        chan.sendall(line)
     chan.shutdown_write()
     rc = chan.recv_exit_status()
     chan.close()
@@ -64,11 +68,28 @@ def put(client, local, remote):
 
 
 def get(client, remote, local):
-    rc, out = run(client, "cat '%s'" % remote)
-    if rc != 0:
-        return rc
-    open(local, "wb").write(out)
-    return 0
+    chan = client.get_transport().open_session()
+    chan.exec_command("cat '%s'" % remote)
+    os.makedirs(os.path.dirname(os.path.abspath(local)), exist_ok=True)
+    part = "%s.part.%d" % (local, os.getpid())
+    with open(part, "wb") as dst:
+        while True:
+            if chan.recv_ready():
+                dst.write(chan.recv(65536))
+                continue
+            if chan.exit_status_ready():
+                break
+            time.sleep(0.01)
+    rc = chan.recv_exit_status()
+    chan.close()
+    if rc == 0:
+        os.replace(part, local)
+    else:
+        try:
+            os.remove(part)
+        except FileNotFoundError:
+            pass
+    return rc
 
 
 def main():

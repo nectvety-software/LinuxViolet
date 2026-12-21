@@ -13,6 +13,8 @@ use std::ffi::CString;
 use std::io;
 
 pub mod dhcp;
+pub mod qrtr;
+pub mod sntp;
 pub mod wpa;
 
 pub use nova_device::{net_devices, operstate};
@@ -191,7 +193,10 @@ pub fn build_default_route_msg(index: u32, gateway: [u8; 4], seq: u32) -> Vec<u8
     m.push(libc::RTPROT_BOOT as u8);
     m.push(0); // scope universe
     m.push(libc::RTN_UNICAST as u8);
-    m.push(0); // flags
+    // struct rtmsg: 8 trường 1 byte rồi tới `unsigned int rtm_flags` (4 byte).
+    // Thiếu 4 byte này thì thuộc tính RTA_* lệch 3 byte, kernel trả EINVAL và
+    // tuyến mặc định không bao giờ được thêm (Wi-Fi có IP nhưng không ra mạng).
+    m.extend_from_slice(&0u32.to_le_bytes()); // rtm_flags
     push_attr(&mut m, libc::RTA_GATEWAY as u16, &gateway);
     push_attr(&mut m, libc::RTA_OIF as u16, &index.to_ne_bytes());
     finish(m)
@@ -331,21 +336,56 @@ mod tests {
     #[test]
     fn addr_message_layout() {
         let m = build_addr_msg(7, [10, 0, 0, 5], 24, 9);
-        assert_eq!(u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as usize, m.len());
+        assert_eq!(
+            u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as usize,
+            m.len()
+        );
         assert_eq!(u16::from_le_bytes([m[4], m[5]]), RTM_NEWADDR);
-        assert_eq!(u16::from_le_bytes([m[6], m[7]]), NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
+        assert_eq!(
+            u16::from_le_bytes([m[6], m[7]]),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        );
         assert_eq!(m[NLMSG_HDR], libc::AF_INET as u8);
         assert_eq!(m[NLMSG_HDR + 1], 24);
-        assert_eq!(u32::from_le_bytes([m[NLMSG_HDR + 4], m[NLMSG_HDR + 5], m[NLMSG_HDR + 6], m[NLMSG_HDR + 7]]), 7);
+        assert_eq!(
+            u32::from_le_bytes([
+                m[NLMSG_HDR + 4],
+                m[NLMSG_HDR + 5],
+                m[NLMSG_HDR + 6],
+                m[NLMSG_HDR + 7]
+            ]),
+            7
+        );
     }
 
     #[test]
     fn route_message_layout() {
         let m = build_default_route_msg(7, [192, 168, 42, 2], 3);
-        assert_eq!(u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as usize, m.len());
+        assert_eq!(
+            u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as usize,
+            m.len()
+        );
         assert_eq!(u16::from_le_bytes([m[4], m[5]]), RTM_NEWROUTE);
         assert_eq!(m[NLMSG_HDR], libc::AF_INET as u8);
         assert_eq!(m[NLMSG_HDR + 1], 0); // default route
+        assert_eq!(m[NLMSG_HDR + 4], libc::RT_TABLE_MAIN as u8);
+        assert_eq!(m[NLMSG_HDR + 7], libc::RTN_UNICAST as u8);
+        // struct rtmsg dài 12 byte (8 trường 1 byte + rtm_flags 4 byte):
+        // 4 byte cờ phải bằng 0 rồi mới tới thuộc tính đầu tiên.
+        let attr = NLMSG_HDR + 12;
+        assert_eq!(&m[NLMSG_HDR + 8..attr], &[0, 0, 0, 0]);
+        let rta_len = u16::from_le_bytes([m[attr], m[attr + 1]]) as usize;
+        let rta_type = u16::from_le_bytes([m[attr + 2], m[attr + 3]]);
+        assert_eq!(rta_len, 8);
+        assert_eq!(rta_type, libc::RTA_GATEWAY as u16);
+        assert_eq!(&m[attr + 4..attr + 8], &[192, 168, 42, 2]);
+        let attr2 = attr + 8;
+        assert_eq!(u16::from_le_bytes([m[attr2 + 2], m[attr2 + 3]]), libc::RTA_OIF as u16);
+        assert_eq!(
+            u32::from_ne_bytes([m[attr2 + 4], m[attr2 + 5], m[attr2 + 6], m[attr2 + 7]]),
+            7
+        );
+        assert_eq!(m.len(), attr2 + 8);
     }
 
     #[test]

@@ -41,7 +41,11 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             let level = args.get(2).and_then(|s| s.parse().ok());
             let path = led::set_torch(on, level).map_err(|e| e.to_string())?;
-            println!("torch {} -> {}", if on { "on" } else { "off" }, path.display());
+            println!(
+                "torch {} -> {}",
+                if on { "on" } else { "off" },
+                path.display()
+            );
         }
         Some("vibrate") => {
             let ms: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(120);

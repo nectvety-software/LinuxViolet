@@ -13,11 +13,50 @@
 //!
 //! X11/FFI bridge: native/ffx.c. C entry: native/main.c.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// Shared with Files app (Yêu thích > Tải xuống) and the Firefox download prefs.
+const DOWNLOADS_DIR: &str = "/opt/state/Downloads";
+const NOTIF_DIR: &str = "/opt/state/notif";
+const FIREFOX_APP_ID: &str = "org.mozilla.firefox";
+
+fn is_partial_download(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    name.starts_with('.')
+        || low.ends_with(".part")
+        || low.ends_with(".crdownload")
+        || low.ends_with(".tmp")
+        || low.ends_with(".downloading")
+}
+
+/// Returns completed files in `dir` that were not in `seen`, updating `seen`.
+fn scan_download_dir(dir: &std::path::Path, seen: &mut HashSet<String>) -> Vec<String> {
+    let mut fresh = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = e.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if is_partial_download(&name) {
+                continue;
+            }
+            if seen.insert(name.clone()) {
+                fresh.push(name);
+            }
+        }
+    }
+    fresh.sort();
+    fresh
+}
 
 // ---------------- FFI ----------------
 
@@ -87,6 +126,7 @@ extern "C" {
     fn ffx_unmap(which: c_int);
     fn ffx_raise(which: c_int);
     fn ffx_put(which: c_int);
+    fn ffx_shape_hud(which: c_int, expanded: c_int);
     fn ffx_poll(e: *mut FfxEv, timeout_ms: c_int) -> c_int;
     fn ffx_firefox_fit(x: c_int, y: c_int, w: c_int, h: c_int) -> c_int;
     fn ffx_focus_firefox();
@@ -102,6 +142,14 @@ extern "C" {
 
     fn nvx_init(w: c_int, h: c_int);
     fn nvx_pixels() -> *mut u32;
+    fn nvx_volume_hud_bounds(
+        expanded: c_int,
+        x: *mut c_int,
+        y: *mut c_int,
+        w: *mut c_int,
+        h: *mut c_int,
+    );
+    fn nvx_volume_hud_draw(expanded: c_int);
     fn nv_fill(x: c_int, y: c_int, w: c_int, h: c_int, rgb: u32);
     fn nv_rrect(x: c_int, y: c_int, w: c_int, h: c_int, r: c_int, rgb: u32);
     fn nv_rrect_outline(
@@ -115,6 +163,11 @@ extern "C" {
     );
     fn nv_text(x: c_int, y: c_int, s: c_int, rgb: u32, t: *const c_char);
     fn nv_textw(s: c_int, t: *const c_char) -> c_int;
+    // Chữ theo cỡ pixel tường minh (không phụ thuộc thang font_scale của OS).
+    fn nv_text_px(x: c_int, y: c_int, px: c_int, rgb: u32, t: *const c_char);
+    fn nv_textw_px(t: *const c_char, px: c_int) -> c_int;
+    fn nv_text_px_sp(x: c_int, y: c_int, px: c_int, rgb: u32, t: *const c_char, sp: c_int);
+    fn nv_textw_px_sp(t: *const c_char, px: c_int, sp: c_int) -> c_int;
     fn nv_icon(cx: c_int, cy: c_int, size: c_int, rgb: u32, cp: c_uint);
     fn nv_read_int(path: *const c_char, def: c_int) -> c_int;
 
@@ -184,15 +237,14 @@ const I_MORE: u32 = 0xe5d3;
 const I_BACK: u32 = 0xe5cb;
 const I_FWD: u32 = 0xe5cc;
 const I_ADD: u32 = 0xe145;
-const I_CHECK: u32 = 0xe5ca;
 const I_CLOSE: u32 = 0xe5cd;
 const I_STAR: u32 = 0xe838;
+const I_SCHEDULE: u32 = 0xe8b5;
 const I_HISTORY: u32 = 0xe889;
 const I_DOWNLOAD: u32 = 0xe2c4;
 const I_KEY: u32 = 0xe0da;
 const I_SETTINGS: u32 = 0xe8b8;
 const I_ACCOUNT: u32 = 0xe853;
-const I_TRASH: u32 = 0xe872;
 const I_SHIELD: u32 = 0xe8e8;
 const I_SYNC: u32 = 0xe627;
 const I_REFRESH: u32 = 0xe5d5;
@@ -247,6 +299,70 @@ fn text_bold_c(cx: i32, y: i32, scale: i32, rgb: u32, s: &str) {
     text_bold(cx - w / 2, y, scale, rgb, s);
 }
 
+// Chữ theo cỡ pixel (px = chiều cao pixel asc-desc của font): dùng cho khay Thẻ và ảnh Trang chủ
+// thu nhỏ, nơi cỡ chữ cố định theo thiết kế (24 / 57 / 58 px).
+fn textw_px(px: i32, s: &str) -> i32 {
+    let c = cstr(s);
+    unsafe { nv_textw_px(c.as_ptr(), px) }
+}
+
+fn text_px(x: i32, y: i32, px: i32, rgb: u32, s: &str) {
+    let c = cstr(s);
+    unsafe { nv_text_px(x, y, px, rgb, c.as_ptr()) };
+}
+
+fn text_px_c(cx: i32, y: i32, px: i32, rgb: u32, s: &str) {
+    let w = textw_px(px, s);
+    text_px(cx - w / 2, y, px, rgb, s);
+}
+
+// Đậm giả lập + giãn chữ (px mỗi khe) — bám bề rộng và khoảng cách chữ của
+// nhãn thẻ / thanh phân đoạn trong ảnh thiết kế (Roboto Bold thật bị thiếu
+// trên máy, Roboto thường hẹp hơn ~12% ở cùng chiều cao).
+const BOLD_SP: i32 = 3;
+
+fn textw_px_bsp(px: i32, s: &str) -> i32 {
+    let c = cstr(s);
+    unsafe { nv_textw_px_sp(c.as_ptr(), px, BOLD_SP) }
+}
+
+fn text_px_bold_sp(x: i32, y: i32, px: i32, rgb: u32, s: &str) {
+    let c = cstr(s);
+    unsafe {
+        nv_text_px_sp(x, y, px, rgb, c.as_ptr(), BOLD_SP);
+        nv_text_px_sp(x + 2, y, px, rgb, c.as_ptr(), BOLD_SP);
+    }
+}
+
+fn text_px_bold_c_sp(cx: i32, y: i32, px: i32, rgb: u32, s: &str) {
+    let w = textw_px_bsp(px, s) + 2;
+    text_px_bold_sp(cx - w / 2, y, px, rgb, s);
+}
+
+// Đậm giả lập không giãn chữ (dùng cho tiêu đề Tải xuống, tên tệp trên sheet,
+// dòng tiến độ trên thẻ thông báo — bám bề rộng chữ trong ảnh thiết kế).
+fn textw_px_bold(px: i32, s: &str) -> i32 {
+    textw_px(px, s) + 2
+}
+
+fn text_px_bold(x: i32, y: i32, px: i32, rgb: u32, s: &str) {
+    let c = cstr(s);
+    unsafe {
+        nv_text_px(x, y, px, rgb, c.as_ptr());
+        nv_text_px(x + 2, y, px, rgb, c.as_ptr());
+    }
+}
+
+fn text_px_bold_c(cx: i32, y: i32, px: i32, rgb: u32, s: &str) {
+    let w = textw_px_bold(px, s);
+    text_px_bold(cx - w / 2, y, px, rgb, s);
+}
+
+fn text_px_r(xr: i32, y: i32, px: i32, rgb: u32, s: &str) {
+    let w = textw_px(px, s);
+    text_px(xr - w, y, px, rgb, s);
+}
+
 fn text_bold_r(xr: i32, y: i32, scale: i32, rgb: u32, s: &str) {
     let w = textw(scale, s);
     text_bold(xr - w, y, scale, rgb, s);
@@ -273,6 +389,157 @@ fn trunc(s: &str, scale: i32, maxw: i32) -> String {
     }
     out.push_str(ell);
     out
+}
+
+// Như trunc() nhưng theo cỡ chữ pixel tường minh.
+fn trunc_px(s: &str, px: i32, maxw: i32) -> String {
+    if textw_px(px, s) <= maxw {
+        return s.to_string();
+    }
+    let ell = "...";
+    let ew = textw_px(px, ell);
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut trial = out.clone();
+        trial.push(ch);
+        if textw_px(px, &trial) + ew > maxw {
+            break;
+        }
+        out = trial;
+    }
+    out.push_str(ell);
+    out
+}
+
+// ---- định dạng số / thời gian cho giao diện Tải xuống ----
+
+/// "1,7" (MB, một chữ số thập phân, dấu phẩy kiểu Việt Nam).
+fn fmt_mb_vn(bytes: u64) -> String {
+    let mb = bytes as f64 / 1048576.0;
+    if mb >= 100.0 {
+        format!("{:.0}", mb)
+    } else {
+        format!("{:.1}", mb).replace('.', ",")
+    }
+}
+
+/// "6,8 MB" / "512 KB" / "980 B".
+fn fmt_size_vn(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1073741824.0 {
+        format!("{:.1} GB", b / 1073741824.0).replace('.', ",")
+    } else if b >= 1048576.0 {
+        format!("{:.1} MB", b / 1048576.0).replace('.', ",")
+    } else if b >= 1024.0 {
+        format!("{:.0} KB", b / 1024.0)
+    } else {
+        format!("{:.0} B", b)
+    }
+}
+
+/// Nhãn nhóm thời gian: "Vừa xong" / "N phút trước" / "N giờ trước" / "N ngày trước".
+fn rel_time_vn(age: u64) -> String {
+    if age < 60 {
+        "Vừa xong".into()
+    } else if age < 3600 {
+        format!("{} phút trước", age / 60)
+    } else if age < 86400 {
+        format!("{} giờ trước", age / 3600)
+    } else {
+        format!("{} ngày trước", age / 86400)
+    }
+}
+
+/// Phần mở rộng (chữ thường, tối đa 4 ký tự cho vừa ô 68px của danh sách).
+fn ext_label(name: &str) -> String {
+    let ext = match name.rfind('.') {
+        Some(i) if i + 1 < name.len() => name[i + 1..].to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    ext.chars().take(4).collect()
+}
+
+/// Tô phần tiến độ (màu tím) bên trong thẻ thông báo, cắt theo bo góc trái.
+fn dl_card_fill(x: i32, y: i32, w: i32, h: i32, r: i32, fw: i32, rgb: u32) {
+    let pix = unsafe { nvx_pixels() };
+    if pix.is_null() || fw <= 0 {
+        return;
+    }
+    let x1 = (x + fw).min(x + w);
+    for py in y..(y + h) {
+        if py < 0 || py >= SH {
+            continue;
+        }
+        for px in x..x1 {
+            if px < 0 || px >= SW {
+                continue;
+            }
+            if in_rrect(px, py, x, y, w, h, r) {
+                unsafe {
+                    *pix.add((py * SW + px) as usize) = 0xff000000 | rgb;
+                }
+            }
+        }
+    }
+}
+
+/// Lấy giá trị chuỗi của khoá `key` trong một đối tượng JSON phẳng (một dòng).
+fn json_field_str(s: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":\"", key);
+    let i = s.find(&pat)? + pat.len();
+    let mut out = String::new();
+    let mut it = s[i..].chars();
+    while let Some(ch) = it.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match it.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'u' => {
+                    let hex: String = it.by_ref().take(4).collect();
+                    let cp = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                    if (0xd800..0xdc00).contains(&cp) {
+                        let mut it2 = it.by_ref();
+                        if it2.next() == Some('\\') && it2.next() == Some('u') {
+                            let hex2: String = it2.take(4).collect();
+                            let lo = u32::from_str_radix(&hex2, 16).unwrap_or(0xdc00);
+                            let full = 0x10000
+                                + ((cp - 0xd800) << 10)
+                                + (lo.wrapping_sub(0xdc00) & 0x3ff);
+                            out.push(char::from_u32(full).unwrap_or('\u{fffd}'));
+                        }
+                    } else {
+                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                    }
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Lấy giá trị số nguyên của khoá `key` trong một đối tượng JSON phẳng.
+fn json_field_num(s: &str, key: &str) -> Option<i64> {
+    let pat = format!("\"{}\":", key);
+    let i = s.find(&pat)? + pat.len();
+    let rest = s[i..].trim_start();
+    let b = rest.as_bytes();
+    let mut e = 0;
+    if e < b.len() && b[e] == b'-' {
+        e += 1;
+    }
+    while e < b.len() && b[e].is_ascii_digit() {
+        e += 1;
+    }
+    if e == 0 {
+        return None;
+    }
+    rest[..e].parse().ok()
 }
 
 fn blit_u32(src: &[u32], sw: i32, sh: i32, dx: i32, dy: i32, dw: i32, dh: i32) {
@@ -406,26 +673,26 @@ fn in_rrect(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
-fn rrect_outline_gradient(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    r: i32,
-    t: i32,
-    c1: u32,
-    c2: u32,
-) {
+fn lerp_rgb(c0: u32, c1: u32, f: f32) -> u32 {
+    let f = f.clamp(0.0, 1.0);
+    let r = (((c0 >> 16) & 0xff) as f32 * (1.0 - f) + ((c1 >> 16) & 0xff) as f32 * f) as u32;
+    let g = (((c0 >> 8) & 0xff) as f32 * (1.0 - f) + ((c1 >> 8) & 0xff) as f32 * f) as u32;
+    let b = ((c0 & 0xff) as f32 * (1.0 - f) + (c1 & 0xff) as f32 * f) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+// Viền bo góc nhiều màu kiểu conic (viền thẻ đang chọn trong khay Thẻ): màu
+// tại mỗi điểm trên viền suy ra từ góc so với tâm thẻ, nội suy giữa các mốc
+// (góc độ, màu); mốc đầu tiên phải ở 0 độ, góc quay theo chiều kim đồng hồ
+// (0° = bên phải, 90° = phía dưới).
+fn rrect_ring_conic(x: i32, y: i32, w: i32, h: i32, r: i32, t: i32, stops: &[(f32, u32)]) {
     let pix = unsafe { nvx_pixels() };
-    if pix.is_null() {
+    if pix.is_null() || stops.is_empty() || w <= 0 || h <= 0 || t <= 0 {
         return;
     }
-    let r1 = (c1 >> 16) & 0xff;
-    let g1 = (c1 >> 8) & 0xff;
-    let b1 = c1 & 0xff;
-    let r2 = (c2 >> 16) & 0xff;
-    let g2 = (c2 >> 8) & 0xff;
-    let b2 = c2 & 0xff;
+    let cx = x as f32 + w as f32 / 2.0;
+    let cy = y as f32 + h as f32 / 2.0;
+    let n = stops.len();
     for py in y..y + h {
         if py < 0 || py >= SH {
             continue;
@@ -434,15 +701,92 @@ fn rrect_outline_gradient(
             if px < 0 || px >= SW {
                 continue;
             }
-            let outer = in_rrect(px, py, x, y, w, h, r);
-            let inner = in_rrect(px, py, x + t, y + t, w - 2 * t, h - 2 * t, (r - t).max(0));
-            if outer && !inner {
-                let k = ((px - x) as u32 * 1000 / w.max(1) as u32) as u32;
-                let rr = (r1 * (1000 - k) + r2 * k) / 1000;
-                let gg = (g1 * (1000 - k) + g2 * k) / 1000;
-                let bb = (b1 * (1000 - k) + b2 * k) / 1000;
+            if !in_rrect(px, py, x, y, w, h, r) {
+                continue;
+            }
+            if in_rrect(px, py, x + t, y + t, w - 2 * t, h - 2 * t, (r - t).max(0)) {
+                continue;
+            }
+            let mut ang = (py as f32 - cy).atan2(px as f32 - cx).to_degrees();
+            if ang < 0.0 {
+                ang += 360.0;
+            }
+            let mut c = stops[0].1;
+            for k in 0..n {
+                let (a0, c0) = stops[k];
+                let (a1, c1) = if k + 1 < n {
+                    stops[k + 1]
+                } else {
+                    (stops[0].0 + 360.0, stops[0].1)
+                };
+                let a = if ang >= a0 { ang } else { ang + 360.0 };
+                if a >= a0 && a <= a1 {
+                    let f = if a1 > a0 { (a - a0) / (a1 - a0) } else { 0.0 };
+                    c = lerp_rgb(c0, c1, f);
+                    break;
+                }
+            }
+            unsafe {
+                *pix.add((py * SW + px) as usize) = c;
+            }
+        }
+    }
+}
+
+// Hình chữ nhật bo góc tô gradient dọc (trên -> dưới), nội suy theo căn bậc
+// hai của tỉ lệ chiều cao để sáng nhanh ở nửa trên rồi chững lại (giống thẻ
+// thông báo cập nhật trong ảnh Trang chủ thu nhỏ).
+fn vgrad_rrect(x: i32, y: i32, w: i32, h: i32, r: i32, c0: u32, c1: u32) {
+    let pix = unsafe { nvx_pixels() };
+    if pix.is_null() || w <= 0 || h <= 1 {
+        return;
+    }
+    for py in y..y + h {
+        if py < 0 || py >= SH {
+            continue;
+        }
+        let f = ((py - y) as f32 / (h - 1) as f32).sqrt();
+        let c = lerp_rgb(c0, c1, f);
+        for px in x..x + w {
+            if px < 0 || px >= SW || !in_rrect(px, py, x, y, w, h, r) {
+                continue;
+            }
+            unsafe {
+                *pix.add((py * SW + px) as usize) = c;
+            }
+        }
+    }
+}
+
+// Đoạn thẳng dày có đầu bo tròn: tô mọi pixel cách đoạn ≤ r.
+fn thick_seg(x0: i32, y0: i32, x1: i32, y1: i32, r: f32, c: u32) {
+    let pix = unsafe { nvx_pixels() };
+    if pix.is_null() {
+        return;
+    }
+    let (fx0, fy0, fx1, fy1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+    let dx = fx1 - fx0;
+    let dy = fy1 - fy0;
+    let l2 = (dx * dx + dy * dy).max(1e-3);
+    let xa = (fx0.min(fx1) - r).floor() as i32;
+    let xb = (fx0.max(fx1) + r).ceil() as i32;
+    let ya = (fy0.min(fy1) - r).floor() as i32;
+    let yb = (fy0.max(fy1) + r).ceil() as i32;
+    for py in ya..=yb {
+        if py < 0 || py >= SH {
+            continue;
+        }
+        for px in xa..=xb {
+            if px < 0 || px >= SW {
+                continue;
+            }
+            let (qx, qy) = (px as f32 - fx0, py as f32 - fy0);
+            let t = ((qx * dx + qy * dy) / l2).clamp(0.0, 1.0);
+            let ex = qx - t * dx;
+            let ey = qy - t * dy;
+            if ex * ex + ey * ey <= r * r {
                 unsafe {
-                    *pix.add((py * SW + px) as usize) = (rr << 16) | (gg << 8) | bb;
+                    *pix.add((py * SW + px) as usize) = c;
                 }
             }
         }
@@ -454,6 +798,84 @@ fn draw_tabs_badge(cx: i32, cy: i32, color: u32, count: usize) {
     let s = count.max(1).to_string();
     let w = textw(2, &s);
     text(cx - w / 2, cy - 16, 2, color, &s);
+}
+
+// ---- biểu tượng nét mảnh (tự vẽ) cho giao diện Tải xuống ----
+
+/// Cung tròn nét dày (góc theo màn hình: 0° = phải, 90° = xuống, 180° = trái).
+fn arc_seg(cx: i32, cy: i32, rad: f32, r: f32, a0: f32, a1: f32, c: u32) {
+    let steps = (((a1 - a0).abs() / 9.0).ceil() as i32).max(2);
+    let mut prev: Option<(i32, i32)> = None;
+    for k in 0..=steps {
+        let a = (a0 + (a1 - a0) * k as f32 / steps as f32).to_radians();
+        let px = cx + (rad * a.cos()).round() as i32;
+        let py = cy + (rad * a.sin()).round() as i32;
+        if let Some((qx, qy)) = prev {
+            thick_seg(qx, qy, px, py, r, c);
+        }
+        prev = Some((px, py));
+    }
+}
+
+/// Biểu tượng tải xuống nét mảnh: mũi tên chỉ xuống + khay cong bên dưới
+/// (cùng kiểu với biểu tượng trong ảnh tham chiếu). Tâm (cx,cy); s = 1.0 cho
+/// vùng mực ~44x48 px.
+fn icon_download_outline(cx: i32, cy: i32, s: f32, c: u32) {
+    let r = 2.6 * s;
+    let v = |d: f32| (d * s).round() as i32;
+    // Thân mũi tên (dọc) + đầu mũi tên chữ V.
+    thick_seg(cx, cy - v(22.0), cx, cy + v(4.0), r, c);
+    thick_seg(cx - v(16.0), cy - v(9.0), cx, cy + v(6.0), r, c);
+    thick_seg(cx + v(16.0), cy - v(9.0), cx, cy + v(6.0), r, c);
+    // Khay cong (cung tròn hướng xuống, hai đầu hơi hếch lên).
+    arc_seg(cx, cy - v(2.0), 23.5 * s, r, 40.0, 140.0, c);
+}
+
+/// Biểu tượng sách mở nét mảnh: hai trang bo góc ở phía ngoài, gáy ở giữa,
+/// trang trái có 3 dòng chữ.
+fn icon_book_outline(cx: i32, cy: i32, w: i32, h: i32, c: u32) {
+    let r = 1.7;
+    let xl = cx - w / 2;
+    let xr = cx + w / 2 - 1;
+    let xs = cx - 2;
+    let xt = cx + 2;
+    let y0 = cy - h / 2 + 1;
+    let y1 = cy + h / 2 - 1;
+    let cr = 7.0;
+    let ci = cr as i32;
+    // Trang trái (bo hai góc ngoài bên trái).
+    thick_seg(xl + ci, y0, xs, y0, r, c);
+    thick_seg(xl, y0 + ci, xl, y1 - ci, r, c);
+    thick_seg(xl + ci, y1, xs, y1, r, c);
+    thick_seg(xs, y0, xs, y1, r, c);
+    arc_seg(xl + ci, y0 + ci, cr, r, 270.0, 180.0, c);
+    arc_seg(xl + ci, y1 - ci, cr, r, 180.0, 90.0, c);
+    // Trang phải (bo hai góc ngoài bên phải).
+    thick_seg(xt, y0, xr - ci, y0, r, c);
+    thick_seg(xr, y0 + ci, xr, y1 - ci, r, c);
+    thick_seg(xt, y1, xr - ci, y1, r, c);
+    thick_seg(xt, y0, xt, y1, r, c);
+    arc_seg(xr - ci, y0 + ci, cr, r, 270.0, 360.0, c);
+    arc_seg(xr - ci, y1 - ci, cr, r, 0.0, 90.0, c);
+    // Ba dòng chữ trên trang trái.
+    for k in 0..3 {
+        fill(xl + 5, y0 + 10 + k * 9, (xs - xl - 10).max(6), 3, c);
+    }
+}
+
+/// Biểu tượng tờ tệp nét mảnh: khung chữ nhật, góc trên-phải gấp (nếp gấp
+/// hình tam giác vuông cạnh `fold`).
+fn icon_doc_outline(x0: i32, y0: i32, w: i32, h: i32, fold: i32, c: u32) {
+    let r = 1.6;
+    let x1 = x0 + w - 1;
+    let y1 = y0 + h - 1;
+    thick_seg(x0, y0, x0, y1, r, c); // cạnh trái
+    thick_seg(x0, y1, x1, y1, r, c); // cạnh dưới
+    thick_seg(x1, y0 + fold, x1, y1, r, c); // cạnh phải (dưới nếp gấp)
+    thick_seg(x0, y0, x1 - fold, y0, r, c); // cạnh trên (tới nếp gấp)
+    thick_seg(x1 - fold, y0, x1, y0 + fold, r, c); // cạnh chéo của nếp gấp
+    thick_seg(x1 - fold, y0, x1 - fold, y0 + fold, r, c); // nếp gấp dọc
+    thick_seg(x1 - fold, y0 + fold, x1, y0 + fold, r, c); // nếp gấp ngang
 }
 
 fn domain_of(url: &str) -> String {
@@ -479,6 +901,27 @@ fn is_home_url(url: &str) -> bool {
     let u = url.trim();
     u.is_empty() || u == "about:blank" || u == "about:newtab" || u == "about:home"
 }
+
+// URL Firefox báo về đã tới đích chưa (bỏ khác biệt hoa/thường, dấu / cuối,
+// đường dẫn/tham số thêm sau host, vd. https://www.youtube.com -> /watch?...).
+fn same_page(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        let mut t = s.trim().to_lowercase();
+        while t.ends_with('/') {
+            t.pop();
+        }
+        t
+    }
+    let x = norm(a);
+    let y = norm(b);
+    if x.is_empty() || y.is_empty() {
+        return false;
+    }
+    x == y || x.starts_with(&format!("{}/", y)) || y.starts_with(&format!("{}/", x))
+}
+
+// Thời gian tối đa giữ đích đến trên UI khi Firefox chưa kịp rời trang cũ.
+const NAV_PENDING_MS: u64 = 6000;
 
 // ---------------- Marionette client ----------------
 
@@ -618,6 +1061,24 @@ impl Marionette {
         extract_value_string(&resp)
     }
 
+    fn set_ctx(&mut self, name: &str) -> bool {
+        self.cmd_raw(
+            "Marionette:SetContext",
+            &format!("{{\"value\":\"{}\"}}", name),
+        )
+        .is_some()
+    }
+
+    // Chạy script trong ngữ cảnh trang (content) rồi trả lại chrome.
+    fn eval_content(&mut self, script: &str) -> Option<String> {
+        if !self.set_ctx("content") {
+            return None;
+        }
+        let r = self.eval(script);
+        self.set_ctx("chrome");
+        r
+    }
+
     fn navigate(&mut self, url: &str) -> bool {
         let script = format!(
             "var u=Services.io.newURI({}); gBrowser.selectedBrowser.loadURI(u,{{triggeringPrincipal:Services.scriptSecurityManager.getSystemPrincipal()}}); return \"ok\";",
@@ -645,9 +1106,135 @@ impl Marionette {
     fn reload(&mut self) -> bool {
         self.eval("gBrowser.selectedBrowser.reload(); return \"ok\";").is_some()
     }
+    fn eval_async(&mut self, script: &str) -> (Option<String>, String) {
+        self.eval_async_t(script, 5000)
+    }
+    fn eval_async_t(&mut self, script: &str, timeout_ms: u64) -> (Option<String>, String) {
+        let params = format!(
+            "{{\"script\":{},\"args\":[],\"scriptTimeout\":{}}}",
+            json_str(script),
+            timeout_ms
+        );
+        let msg = format!("[0,{},\"WebDriver:ExecuteAsyncScript\",{}]", self.mid, params);
+        self.mid += 1;
+        let frame = format!("{}:{}", msg.len(), msg);
+        if self.s.write_all(frame.as_bytes()).is_err() {
+            return (None, "write_err".into());
+        }
+        let resp = match read_msg(&mut self.s) {
+            Some(r) => r,
+            None => return (None, "read_err".into()),
+        };
+        if resp.contains("\"error\":") {
+            return (None, resp);
+        }
+        let v = extract_value_string(&resp);
+        (v, resp)
+    }
 }
 
 const JS_STATE: &str = "var b=gBrowser.selectedBrowser; var tabs=Array.from(gBrowser.tabs).map(t=>((t.label||'')+String.fromCharCode(28)+(t.linkedBrowser&&t.linkedBrowser.currentURI?t.linkedBrowser.currentURI.spec:''))); var head=[gBrowser.tabs.length,gBrowser.tabContainer.selectedIndex,b.currentURI?b.currentURI.spec:'',b.contentTitle||'',gBrowser.canGoBack?1:0,gBrowser.canGoForward?1:0].join(String.fromCharCode(31)); return head+String.fromCharCode(30)+tabs.join(String.fromCharCode(29));";
+
+// Danh sách Dấu trang / Lịch sử: truy vấn Places (SQLite của Firefox) qua
+// Marionette ExecuteAsyncScript, trả "<title>\u001c<url>\u001d..." về Rust vẽ.
+const JS_LIST_BOOKMARKS: &str = "var cb=arguments[arguments.length-1]; var out=[]; try { var M=ChromeUtils.importESModule(\"resource://gre/modules/PlacesUtils.sys.mjs\"); var PU=M.PlacesUtils||M.default||M; PU.promiseDBConnection().then(function(db){ return db.execute(\"SELECT COALESCE(NULLIF(b.title,''), p.url) AS t, p.url AS u FROM moz_bookmarks b JOIN moz_places p ON b.fk=p.id WHERE b.type=1 AND p.url IS NOT NULL ORDER BY b.dateAdded DESC LIMIT 24\"); }).then(function(rows){ for (var i=0;i<rows.length;i++){ out.push(rows[i].getResultByName('t')+String.fromCharCode(28)+rows[i].getResultByName('u')); } cb(out.join(String.fromCharCode(29))); }, function(e){ cb('ERR:'+(e&&e.message?e.message:e)); }); } catch(e) { cb('EXC:'+(e&&e.message?e.message:e)); }";
+const JS_LIST_HISTORY: &str = "var cb=arguments[arguments.length-1]; var out=[]; try { var M=ChromeUtils.importESModule(\"resource://gre/modules/PlacesUtils.sys.mjs\"); var PU=M.PlacesUtils||M.default||M; PU.promiseDBConnection().then(function(db){ return db.execute(\"SELECT COALESCE(NULLIF(p.title,''), p.url) AS t, p.url AS u FROM moz_places p WHERE p.hidden=0 AND p.last_visit_date>0 ORDER BY p.last_visit_date DESC LIMIT 24\"); }).then(function(rows){ for (var i=0;i<rows.length;i++){ out.push(rows[i].getResultByName('t')+String.fromCharCode(28)+rows[i].getResultByName('u')); } cb(out.join(String.fromCharCode(29))); }, function(e){ cb('ERR:'+(e&&e.message?e.message:e)); }); } catch(e) { cb('EXC:'+(e&&e.message?e.message:e)); }";
+
+// Danh sách tải xuống của Gecko (Downloads.PUBLIC): mỗi dòng
+// "<path>\u001c<leafName>\u001c<url>\u001c<state>\u001c<cur>\u001c<total>\u001c<ok>\u001c<error>\u001c<canceled>".
+const JS_DL_LIST: &str = "var cb=arguments[arguments.length-1];(async function(){try{var M=ChromeUtils.importESModule(\"resource://gre/modules/Downloads.sys.mjs\");var D=M.Downloads||M.default||M;var list=await D.getList(D.PUBLIC);var items=await list.getAll();var out=[];for(var i=0;i<items.length;i++){var d=items[i];var p='',n='',u='',st='',cur=0,tot=0,ok=0,er='',can=0;try{p=d.target.path||'';}catch(e){}try{n=d.target.leafName||'';}catch(e){}try{u=d.source.url||'';}catch(e){}try{st=String(d.state);}catch(e){}try{cur=d.currentBytes||0;}catch(e){}try{tot=d.totalBytes||0;}catch(e){}try{ok=d.succeeded?1:0;}catch(e){}try{er=d.error?String(d.error):'';}catch(e){}try{can=d.canceled?1:0;}catch(e){}out.push([p,n,u,st,cur,tot,ok,er,can].join(String.fromCharCode(28)));}cb(out.join(String.fromCharCode(29)));}catch(e){cb('ERR:'+(e&&e.message?e.message:String(e)));}})();";
+
+// Huỷ một tải xuống theo đường đích (__PATH__ được thay bằng chuỗi JSON).
+const JS_DL_CANCEL: &str = "var cb=arguments[arguments.length-1];var P=__PATH__;(async function(){try{var M=ChromeUtils.importESModule(\"resource://gre/modules/Downloads.sys.mjs\");var D=M.Downloads||M.default||M;var list=await D.getList(D.PUBLIC);var items=await list.getAll();var hit=0;for(var i=0;i<items.length;i++){var d=items[i];try{if(d.target&&d.target.path===P){if(d.cancel)d.cancel();hit++;}}catch(e){}}cb('ok:'+hit);}catch(e){cb('ERR:'+(e&&e.message?e.message:String(e)));}})();";
+
+// Móc bắt liên kết tải xuống trong trang (cài một lần cho mỗi trang, giữ lại
+// sau khi điều hướng trong cùng tài liệu). Trả "inst:"/"has:" + JSON của
+// window.__ffxDl (nếu người dùng vừa bấm một liên kết tải xuống).
+const JS_DL_HOOK: &str = "(function(){function cur(){return window.__ffxDl?JSON.stringify(window.__ffxDl):'';}if(window.__ffxDlInstalled)return 'has:'+cur();window.__ffxDlInstalled=true;var EXTS=/\\.(qeapp|vqea|apk|zip|7z|rar|tar|gz|xz|bz2|pdf|png|jpg|jpeg|gif|webp|svg|mp3|mp4|mkv|mov|avi|wav|ogg|flac|epub|doc|docx|xls|xlsx|ppt|pptx|txt|csv|json|xml|bin|img|iso|exe|msi|deb|rpm|sh|py|js|html|htm)$/i;function isDl(a){if(!a||!a.href)return false;if(a.hasAttribute('download'))return true;var h=a.getAttribute('href')||'';if(h.indexOf('blob:')===0||h.indexOf('data:')===0||h.indexOf('javascript:')===0||h.indexOf('#')===0)return false;var p=a.pathname||'';try{p=decodeURIComponent(p);}catch(e){}return EXTS.test(p);}window.__ffxDlAllow=false;document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!a||!isDl(a))return;if(window.__ffxDlAllow){window.__ffxDlAllow=false;return;}ev.preventDefault();ev.stopPropagation();var u=a.href;var name=(a.getAttribute('download')||'').trim();if(!name){try{name=decodeURIComponent(new URL(u,location.href).pathname.split('/').pop()||'');}catch(e){}}if(!name)name='download';window.__ffxDl={url:u,name:name,size:-1,attr:1,ts:Date.now()};window.__ffxDlGo=function(){var na=document.createElement('a');na.href=u;na.setAttribute('download',window.__ffxDl?window.__ffxDl.name:name);window.__ffxDlAllow=true;(document.body||document.documentElement).appendChild(na);na.click();na.remove();};try{fetch(u,{method:'HEAD',credentials:'include'}).then(function(r){var n=parseInt(r.headers.get('content-length')||'-1',10);if(window.__ffxDl&&window.__ffxDl.url===u)window.__ffxDl.size=(isNaN(n)?-1:n);}).catch(function(){});}catch(e){}},true);return 'inst:'+cur();})()";
+
+const LIST_Y0: i32 = TOP_Y + TOP_H + 24;
+const LIST_ROW_H: i32 = 136;
+const LIST_MAX_ROWS: usize = 14;
+
+// Màn hình Tải xuống + thẻ thông báo tải xuống trong trình duyệt.
+const DL_MAX_CARDS: usize = 9;
+const DL_ROW_Y0: i32 = 561;
+const DL_ROW_H: i32 = 175;
+const DL_CARD_X: i32 = 60;
+const DL_CARD_Y: i32 = 1796;
+const DL_CARD_W: i32 = 956;
+const DL_CARD_H: i32 = 154;
+const DL_CARD_R: i32 = 37;
+const DL_CARD_BG: u32 = 0xbcbdc1;
+const DL_CARD_PROG: u32 = 0x956eff;
+const DL_CARD_INK: u32 = 0x141216;
+// Thẻ "đã tải xong" thấp hơn thẻ đang tải (một dòng tên), đáy trùng nhau;
+// bên phải là nút viền tím «Tải xuống» (chữ tím đậm, nền trong suốt).
+const DL_DONE_Y: i32 = 1811;
+const DL_DONE_H: i32 = 137;
+const DL_DONE_PILL_X: i32 = 742;
+const DL_DONE_PILL_Y: i32 = 1820;
+const DL_DONE_PILL_W: i32 = 261;
+const DL_DONE_PILL_H: i32 = 110;
+const DL_DONE_PILL_R: i32 = 26;
+const DL_DONE_PILL_BORDER: u32 = 0x40348c;
+const DL_DONE_PILL_INK: u32 = 0x372b7e;
+
+// Khay Thẻ: lưới 2 cột x 3 hàng (6 thẻ mỗi trang), mỗi thẻ 473x504 kèm logo +
+// tên thẻ canh giữa ngay bên dưới; chọn thẻ thì vẽ viền gradient quanh thẻ.
+const TAB_COLS: usize = 2;
+const TAB_ROWS: usize = 3;
+const TAB_PAGE: usize = TAB_COLS * TAB_ROWS;
+const TAB_CARD_X0: i32 = 46;
+const TAB_CARD_Y0: i32 = 168;
+const TAB_CARD_W: i32 = 473;
+const TAB_CARD_H: i32 = 504;
+const TAB_COL_PITCH: i32 = 515; // 473 + 42
+const TAB_ROW_PITCH: i32 = 596; // 504 + 92 (logo + tên thẻ)
+const TAB_SEG_Y: i32 = 1968;
+const TAB_SEG_H: i32 = 115;
+const TAB_PILL_X: i32 = 477;
+const TAB_PILL_W: i32 = 124;
+const TAB_BTN_Y: i32 = 2208;
+const TAB_BTN_R: i32 = 62;
+const TAB_TRASH_X: i32 = 131;
+const TAB_ADD_X: i32 = 539;
+const TAB_CHECK_X: i32 = 948;
+// Nút × đóng từng thẻ ở góc trên-phải mỗi thẻ (tâm cách mép phải/trên).
+const TAB_CLOSE_DX: i32 = 54;
+const TAB_CLOSE_DY: i32 = 54;
+const TAB_CLOSE_R: i32 = 30;
+const TAB_CLOSE_HIT: i32 = 46;
+
+// Mốc màu viền thẻ đang chọn: góc theo chiều kim đồng hồ (0° = phải,
+// 90° = dưới, 180° = trái, 270° = trên). Đo từ ảnh tham chiếu: tím mờ ở
+// đỉnh, tím oải hương sườn phải, cam san hô chéo dưới-phải, hồng đào cạnh
+// dưới và cạnh trái, chuyển tím sẫm ở góc trên.
+const TAB_RING_STOPS: [(f32, u32); 23] = [
+    (0.0, 0xbc8ad1),
+    (22.0, 0xb68ed7),
+    (38.0, 0xb490de),
+    (48.0, 0xe79375),
+    (67.0, 0xea9476),
+    (82.0, 0xe79184),
+    (97.0, 0xe29099),
+    (112.0, 0xdd90a3),
+    (127.0, 0xd390b5),
+    (142.0, 0xcb8eaa),
+    (157.0, 0xd58e9b),
+    (172.0, 0xda8e92),
+    (187.0, 0xe38b8c),
+    (202.0, 0xe58b7b),
+    (217.0, 0xbd7965),
+    (228.0, 0x6c5478),
+    (245.0, 0x6b5679),
+    (265.0, 0x6f5976),
+    (285.0, 0x765c72),
+    (305.0, 0x6a5766),
+    (321.0, 0xb4788a),
+    (338.0, 0xc98dab),
+    (352.0, 0xc78ac3),
+];
 
 struct State {
     tabs: Vec<Tab>,
@@ -694,13 +1281,44 @@ fn parse_state(s: &str) -> Option<State> {
 
 // ---------------- app ----------------
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Screen {
     Home,
     Browser,
     Menu,
     Settings,
     Tabs,
+    List,
+    Downloads,
+    DlSheet,
+}
+
+// Một tệp đã tải xong trong /opt/state/Downloads (dùng cho màn hình Tải xuống).
+#[derive(Clone)]
+struct DlEntry {
+    name: String,
+    size: u64,
+    mtime: u64,
+}
+
+// Lời mời tải xuống từ một liên kết trong trang (sheet xác nhận).
+#[derive(Clone)]
+struct DlOffer {
+    url: String,
+    name: String,
+    domain: String,
+    size: i64,
+}
+
+// Thẻ thông báo tải xuống trong trình duyệt (tiến độ hoặc đã xong).
+#[derive(Clone)]
+struct DlCard {
+    path: String,
+    name: String,
+    cur: u64,
+    total: u64,
+    active: bool,
+    shown_until: u64,
 }
 
 struct App {
@@ -732,6 +1350,8 @@ struct App {
     last_poll: u64,
     last_status: u64,
     dirty: bool,
+    volume_until: u64,
+    volume_visible: bool,
     ff_seen: bool,
     log_path: String,
     stopfile: String,
@@ -739,9 +1359,37 @@ struct App {
     preview_w: i32,
     preview_h: i32,
     preview_ok: bool,
+    // URL của thẻ đã chụp vào `preview` (để chỉ dùng ảnh chụp cho đúng thẻ đó).
+    preview_url: String,
     menu_page: bool,
     pending_until: u64,
+    // Điều hướng đang chờ: đích đến, URL cũ (để phát hiện Firefox đã rời trang
+    // cũ), URL chưa gửi được lệnh (Marionette chưa nối / lệnh lỗi).
+    pending_url: Option<String>,
+    pending_from: String,
+    nav_pending: Option<String>,
+    nav_try: u64,
+    dbg_t: u64,
     voice_t: u64,
+    dl_seen: Option<HashSet<String>>,
+    dl_last: u64,
+    list_kind: u8,
+    list_title: String,
+    list_items: Vec<Tab>,
+    list_from: Screen,
+    downloads_from: Screen,
+    dl_entries: Vec<DlEntry>,
+    dl_entries_t: u64,
+    dl_offer: Option<DlOffer>,
+    dl_offer_ts: u64,
+    dl_card: Option<DlCard>,
+    dl_card_on: bool,
+    dl_js_t: u64,
+    dl_link_t: u64,
+    dl_gecko_raw: String,
+    // Đường đích của tải xuống đã hiện thẻ "đã xong" (để không hiện lại thẻ
+    // đó mỗi lần hết hạn — Gecko vẫn trả mục đã hoàn tất trong danh sách).
+    dl_done_path: String,
 }
 
 fn now_ms() -> u64 {
@@ -786,6 +1434,8 @@ impl App {
             last_poll: 0,
             last_status: now_ms(),
             dirty: true,
+            volume_until: 0,
+            volume_visible: false,
             ff_seen: false,
             log_path: logfile.to_string(),
             stopfile: stopfile.to_string(),
@@ -793,9 +1443,32 @@ impl App {
             preview_w: 0,
             preview_h: 0,
             preview_ok: false,
+            preview_url: String::new(),
             menu_page: false,
             pending_until: 0,
+            pending_url: None,
+            pending_from: String::new(),
+            nav_pending: None,
+            nav_try: 0,
+            dbg_t: 0,
             voice_t: 0,
+            dl_seen: None,
+            dl_last: 0,
+            list_kind: 0,
+            list_title: String::new(),
+            list_items: Vec::new(),
+            list_from: Screen::Home,
+            downloads_from: Screen::Home,
+            dl_entries: Vec::new(),
+            dl_entries_t: 0,
+            dl_offer: None,
+            dl_offer_ts: 0,
+            dl_card: None,
+            dl_card_on: false,
+            dl_js_t: 0,
+            dl_link_t: 0,
+            dl_gecko_raw: String::new(),
+            dl_done_path: String::new(),
         }
     }
 
@@ -813,9 +1486,460 @@ impl App {
     }
 
     fn toast(&mut self, msg: &str) {
+        self.log(&format!("toast [{}]", msg));
         self.kmsg = msg.to_string();
         self.kmsg_until = now_ms() + 2200;
         self.dirty = true;
+    }
+
+    // ---- downloads: toast + shell badge + shared Files folder ----
+
+    fn clear_download_badge(&self) {
+        let _ = std::fs::remove_file(format!("{NOTIF_DIR}/{FIREFOX_APP_ID}"));
+    }
+
+    fn init_downloads(&mut self, now: u64) {
+        let mut seen = HashSet::new();
+        let _ = scan_download_dir(std::path::Path::new(DOWNLOADS_DIR), &mut seen);
+        self.dl_seen = Some(seen);
+        self.dl_last = now;
+    }
+
+    fn notify_download(&mut self, fresh: &[String], now: u64) {
+        if fresh.is_empty() {
+            return;
+        }
+        self.log(&format!("download [{}]", fresh.join(", ")));
+        let msg = if fresh.len() == 1 {
+            format!("Đã tải xuống: {}", fresh[0])
+        } else {
+            format!("Đã tải xuống {} tệp", fresh.len())
+        };
+        self.kmsg = msg;
+        self.kmsg_until = now + 4500;
+        self.dirty = true;
+        // Unread badge trên icon Firefox ở Home (shell đọc
+        // /opt/state/notif/<app-id>), tự xoá khi mở lại Firefox/Tải xuống.
+        let _ = std::fs::create_dir_all(NOTIF_DIR);
+        let path = format!("{NOTIF_DIR}/{FIREFOX_APP_ID}");
+        let n = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let _ = std::fs::write(
+            &path,
+            format!("{}\n", n.saturating_add(fresh.len() as u32)),
+        );
+    }
+
+    fn download_tick(&mut self, now: u64) {
+        if now.wrapping_sub(self.dl_last) < 400 {
+            return;
+        }
+        self.dl_last = now;
+        let dir = std::path::Path::new(DOWNLOADS_DIR);
+        if self.dl_seen.is_none() {
+            let mut seen = HashSet::new();
+            let _ = scan_download_dir(dir, &mut seen);
+            self.dl_seen = Some(seen);
+            return;
+        }
+        let mut fresh = Vec::new();
+        if let Some(seen) = self.dl_seen.as_mut() {
+            fresh = scan_download_dir(dir, seen);
+        }
+        if !fresh.is_empty() {
+            self.notify_download(&fresh, now);
+        }
+    }
+
+    // ---- UI tải xuống: danh sách, sheet xác nhận, thẻ thông báo trong trình duyệt ----
+
+    fn dl_card_visible(&self) -> bool {
+        self.scr == Screen::Browser && !self.kbd_visible && self.dl_card.is_some()
+    }
+
+    /// Đọc lại /opt/state/Downloads (bỏ tệp đang tải dở), sắp xếp mới nhất trước.
+    fn load_dl_entries(&mut self) -> bool {
+        let mut v = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(DOWNLOADS_DIR) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = e.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if is_partial_download(&name) {
+                    continue;
+                }
+                let md = e.metadata().ok();
+                let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime = md
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                v.push(DlEntry { name, size, mtime });
+            }
+        }
+        v.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
+        let changed = v.len() != self.dl_entries.len()
+            || v.iter()
+                .zip(self.dl_entries.iter())
+                .any(|(a, b)| a.name != b.name || a.size != b.size || a.mtime != b.mtime);
+        self.dl_entries = v;
+        self.dl_entries_t = now_ms();
+        changed
+    }
+
+    fn open_downloads(&mut self, from: Screen) {
+        self.downloads_from = from;
+        self.log(&format!("open downloads from={:?}", from));
+        self.scr = Screen::Downloads;
+        self.edit_mode = false;
+        self.page_input = false;
+        self.hide_kbd();
+        self.clear_download_badge();
+        self.load_dl_entries();
+        self.sync_windows();
+        self.dirty = true;
+    }
+
+    fn close_downloads(&mut self) {
+        let dest = self.downloads_from;
+        self.log(&format!("downloads close -> {:?}", dest));
+        self.scr = dest;
+        self.sync_windows();
+        self.dirty = true;
+    }
+
+    fn tap_downloads(&mut self, ax: i32, ay: i32) {
+        if ax >= 824 && ax <= 1064 && ay >= 150 && ay <= 285 {
+            self.close_downloads();
+            return;
+        }
+        if ay >= DL_ROW_Y0 && ax >= 51 && ax <= 1027 {
+            let idx = ((ay - DL_ROW_Y0) / DL_ROW_H) as usize;
+            if idx < self.dl_entries.len() && idx < DL_MAX_CARDS {
+                let name = trunc(&self.dl_entries[idx].name, 1, 60);
+                let size = fmt_size_vn(self.dl_entries[idx].size);
+                self.toast(&format!("{} ({})", name, size));
+            }
+        }
+    }
+
+    fn open_dl_sheet(&mut self, o: DlOffer) {
+        self.menu_page = false;
+        if self.scr == Screen::Browser && !self.kbd_visible {
+            let (pw, ph) = (540, 906);
+            let mut buf = vec![0u32; (pw * ph) as usize];
+            if unsafe { ffx_capture(buf.as_mut_ptr(), pw, ph) } != 0 {
+                self.preview = buf;
+                self.preview_w = pw;
+                self.preview_h = ph;
+                self.preview_ok = true;
+                self.preview_url = self.url.clone();
+                self.menu_page = true;
+            }
+        }
+        self.log(&format!(
+            "dl sheet offer name=[{}] size={} domain=[{}] url=[{}] page={}",
+            o.name,
+            o.size,
+            o.domain,
+            trunc(&o.url, 1, 160),
+            self.menu_page
+        ));
+        self.dl_offer = Some(o);
+        self.scr = Screen::DlSheet;
+        self.edit_mode = false;
+        self.page_input = false;
+        self.hide_kbd();
+        self.sync_windows();
+        self.dirty = true;
+    }
+
+    fn close_dl_sheet(&mut self) {
+        self.log("dl sheet close -> Browser");
+        self.dl_offer = None;
+        self.scr = Screen::Browser;
+        self.sync_windows();
+        self.dirty = true;
+    }
+
+    fn dl_sheet_cancel(&mut self) {
+        let r = if let Some(ref mut m) = self.mar {
+            m.eval_content("window.__ffxDl=null; return 'x';")
+        } else {
+            None
+        };
+        self.log(&format!("dl sheet cancel js=[{}]", r.unwrap_or_default()));
+        self.close_dl_sheet();
+    }
+
+    fn dl_sheet_confirm(&mut self) {
+        let r = if let Some(ref mut m) = self.mar {
+            m.eval_content(
+                "if(window.__ffxDlGo){window.__ffxDlGo(); window.__ffxDl=null; return 'go';} window.__ffxDl=null; return 'no';",
+            )
+        } else {
+            None
+        };
+        self.log(&format!("dl sheet confirm js=[{}]", r.unwrap_or_default()));
+        self.dl_js_t = 0;
+        self.close_dl_sheet();
+    }
+
+    fn tap_dl_sheet(&mut self, _ax: i32, ay: i32) {
+        if ay >= 2085 {
+            self.dl_sheet_cancel();
+        } else if ay >= 1965 {
+            self.dl_sheet_confirm();
+        } else if ay < 1641 {
+            self.dl_sheet_cancel();
+        }
+    }
+
+    /// Cài móc bắt liên kết tải xuống trong trang rồi đọc lời mời mới (nếu có).
+    fn dl_link_poll(&mut self) {
+        // WebDriver:ExecuteScript chạy mã như THÂN hàm → phải có `return` thì
+        // giá trị của IIFE (JS_DL_HOOK) mới được trả về (trước đây thiếu nên
+        // bấm liên kết tải xuống không mở được sheet xác nhận).
+        let res = if let Some(ref mut m) = self.mar {
+            m.eval_content(&format!("return {}", JS_DL_HOOK))
+        } else {
+            None
+        };
+        let Some(s) = res else {
+            return;
+        };
+        let json = if let Some(r) = s.strip_prefix("inst:") {
+            r
+        } else if let Some(r) = s.strip_prefix("has:") {
+            r
+        } else {
+            if !s.is_empty() {
+                self.log(&format!("dl hook odd=[{}]", trunc(&s, 1, 120)));
+            }
+            return;
+        };
+        if json.is_empty() {
+            return;
+        }
+        let url = json_field_str(json, "url").unwrap_or_default();
+        let name = json_field_str(json, "name").unwrap_or_else(|| "download".into());
+        let size = json_field_num(json, "size").unwrap_or(-1);
+        let ts = json_field_num(json, "ts").unwrap_or(0).max(0) as u64;
+        if url.is_empty() || ts == 0 || ts == self.dl_offer_ts {
+            return;
+        }
+        self.dl_offer_ts = ts;
+        let mut size = size;
+        // Trang không đọc được Content-Length (CORS) → hỏi HEAD từ tiến trình
+        // chrome (system principal, không bị CORS); chờ tối đa 0,9 s để sheet
+        // vẫn mở nhanh khi mạng chậm.
+        if size < 0 && (url.starts_with("http://") || url.starts_with("https://")) {
+            let script = format!(
+                "var cb=arguments[arguments.length-1];try{{fetch({},{{method:\"HEAD\"}}).then(function(r){{cb(String(r.headers.get(\"content-length\")||\"\"));}}).catch(function(e){{cb(\"\");}});}}catch(e){{cb(\"\");}}",
+                json_str(&url)
+            );
+            if let Some(ref mut m) = self.mar {
+                let (v, _) = m.eval_async_t(&script, 900);
+                if let Some(t) = v {
+                    let n: i64 = t.trim().parse().unwrap_or(-1);
+                    if n > 0 {
+                        size = n;
+                    }
+                }
+            }
+        }
+        let domain = domain_of(&url);
+        self.open_dl_sheet(DlOffer {
+            url,
+            name,
+            domain,
+            size,
+        });
+    }
+
+    /// Hỏi Gecko danh sách tải xuống (Downloads.PUBLIC) -> cập nhật thẻ thông báo.
+    fn dl_gecko_poll(&mut self, now: u64) {
+        let res = match self.mar {
+            Some(ref mut m) => m.eval_async(JS_DL_LIST),
+            None => return,
+        };
+        let (val, raw) = res;
+        let Some(s) = val else {
+            if !raw.contains("read_err") && !raw.contains("write_err") {
+                self.log(&format!(
+                    "dl list no-val [{}]",
+                    trunc(&raw.replace('\n', " "), 1, 160)
+                ));
+            }
+            return;
+        };
+        if s.starts_with("ERR:") || s.starts_with("EXC:") {
+            if self.dl_gecko_raw != s {
+                self.dl_gecko_raw = s.clone();
+                self.log(&format!("dl list error [{}]", trunc(&s, 1, 200)));
+            }
+            return;
+        }
+        // Dòng cuối cùng có đường đích = tải xuống mới nhất.
+        let mut last: Option<(String, String, u64, u64, bool, bool)> = None;
+        for row in s.split('\u{1d}') {
+            if row.is_empty() {
+                continue;
+            }
+            let c: Vec<&str> = row.split('\u{1c}').collect();
+            if c.len() < 9 || c[0].is_empty() {
+                continue;
+            }
+            let path = c[0].to_string();
+            let name = if c[1].is_empty() {
+                path.rsplit('/').next().unwrap_or("download").to_string()
+            } else {
+                c[1].to_string()
+            };
+            let cur: u64 = c[4].trim().parse().unwrap_or(0);
+            let tot: u64 = c[5].trim().parse().unwrap_or(0);
+            let ok = c[6].trim() == "1";
+            let can = c[8].trim() == "1";
+            let failed = !ok && (!c[7].is_empty() || can);
+            last = Some((path, name, cur, tot, ok, failed));
+        }
+        match last {
+            None => {
+                if self.dl_card.is_some() {
+                    self.log("dl card clear (list empty)");
+                    self.dl_card = None;
+                    self.dirty = true;
+                }
+            }
+            Some((path, name, cur, tot, ok, failed)) => {
+                if failed {
+                    if self.dl_card.as_ref().map(|c| c.path == path).unwrap_or(false) {
+                        self.log(&format!("dl card clear failed name=[{}]", name));
+                        self.dl_card = None;
+                        self.dirty = true;
+                    }
+                } else if !ok {
+                    let changed = match self.dl_card {
+                        Some(ref c) => {
+                            c.path != path
+                                || !c.active
+                                || c.cur != cur
+                                || c.total != tot
+                                || c.name != name
+                        }
+                        None => true,
+                    };
+                    if changed {
+                        self.log(&format!(
+                            "dl card progress name=[{}] cur={} total={}",
+                            name, cur, tot
+                        ));
+                        // Tải lại cùng đường đích (người dùng tải lại tệp): cho
+                        // phép hiện thẻ "đã xong" một lần nữa khi hoàn tất.
+                        if self.dl_done_path == path {
+                            self.dl_done_path.clear();
+                        }
+                        self.dl_card = Some(DlCard {
+                            path,
+                            name,
+                            cur,
+                            total: tot,
+                            active: true,
+                            shown_until: 0,
+                        });
+                        self.dirty = true;
+                    }
+                } else {
+                    let is_new = match self.dl_card {
+                        Some(ref c) => c.path != path || c.active,
+                        None => self.dl_done_path != path,
+                    };
+                    if is_new {
+                        self.log(&format!("dl card done name=[{}] size={}", name, cur));
+                        self.dl_done_path = path.clone();
+                        self.dl_card = Some(DlCard {
+                            path,
+                            name,
+                            cur,
+                            total: tot,
+                            active: false,
+                            shown_until: now + 12000,
+                        });
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn tap_dl_card(&mut self, ax: i32, ay: i32) {
+        let Some(c) = self.dl_card.clone() else {
+            return;
+        };
+        if ay < DL_CARD_Y
+            || ay >= DL_CARD_Y + DL_CARD_H
+            || ax < DL_CARD_X
+            || ax >= DL_CARD_X + DL_CARD_W
+        {
+            return;
+        }
+        if c.active && ax >= 900 {
+            self.log(&format!("dl card cancel name=[{}]", c.name));
+            let script = JS_DL_CANCEL.replace("__PATH__", &json_str(&c.path));
+            let (r, _) = match self.mar {
+                Some(ref mut m) => m.eval_async(&script),
+                None => (None, String::new()),
+            };
+            self.log(&format!("dl cancel js=[{}]", r.unwrap_or_default()));
+            self.dl_card = None;
+            self.dl_js_t = 0;
+            self.sync_windows();
+            self.dirty = true;
+        } else {
+            self.log(&format!("dl card open downloads name=[{}]", c.name));
+            self.dl_card = None;
+            self.dl_link_t = 0;
+            self.open_downloads(Screen::Browser);
+        }
+    }
+
+    /// Gọi mỗi vòng lặp chính: hết hạn thẻ, làm mới danh sách, hỏi Gecko.
+    fn dl_tick(&mut self, now: u64) {
+        if let Some(ref c) = self.dl_card {
+            if !c.active && now >= c.shown_until {
+                self.log("dl card expire");
+                self.dl_card = None;
+                self.dirty = true;
+            }
+        }
+        if self.scr == Screen::Downloads && now.wrapping_sub(self.dl_entries_t) >= 700 {
+            if self.load_dl_entries() {
+                self.dirty = true;
+            }
+        }
+        if self.scr == Screen::Browser && self.mar.is_some() && !self.kbd_visible {
+            if now.wrapping_sub(self.dl_js_t) >= 550 {
+                self.dl_js_t = now;
+                self.dl_gecko_poll(now);
+            }
+            if now.wrapping_sub(self.dl_link_t) >= 450 {
+                self.dl_link_t = now;
+                self.dl_link_poll();
+            }
+        }
+        let v = self.dl_card_visible();
+        if v != self.dl_card_on {
+            self.sync_windows();
+            self.dirty = true;
+        }
     }
 
     // ---- text buffer ----
@@ -935,6 +2059,8 @@ impl App {
 
     fn sync_windows(&mut self) {
         let browser = self.scr == Screen::Browser;
+        let show_card = self.dl_card_visible();
+        self.dl_card_on = show_card;
         if browser {
             unsafe {
                 ffx_unmap(2);
@@ -959,11 +2085,18 @@ impl App {
                     ffx_raise(3);
                     ffx_raise(4);
                 }
+                if show_card {
+                    ffx_map(7);
+                    ffx_raise(7);
+                } else {
+                    ffx_unmap(7);
+                }
             }
         } else {
             unsafe {
                 ffx_unmap(3);
                 ffx_unmap(4);
+                ffx_unmap(7);
                 ffx_map(2);
                 ffx_raise(2);
                 ffx_firefox_fit(0, TOP_Y + TOP_H, SW, BROWSER_BOT_Y - (TOP_Y + TOP_H));
@@ -975,6 +2108,30 @@ impl App {
                 ffx_raise(5);
             } else {
                 ffx_unmap(5);
+            }
+            if self.volume_visible {
+                ffx_map(6);
+                ffx_raise(6);
+            }
+        }
+    }
+
+    /// Đưa cửa sổ trình duyệt (thanh trên/dưới, bàn phím, thẻ thông báo tải
+    /// xuống) lên trên cửa sổ Firefox sau khi cửa sổ Firefox được map lại.
+    fn raise_browser_windows(&self) {
+        unsafe {
+            if self.kbd_visible {
+                ffx_raise(5);
+            } else {
+                ffx_raise(3);
+                ffx_raise(4);
+                if self.dl_card_visible() {
+                    ffx_map(7);
+                    ffx_raise(7);
+                }
+            }
+            if self.volume_visible {
+                ffx_raise(6);
             }
         }
     }
@@ -1254,6 +2411,46 @@ impl App {
         match res {
             Some(s) => {
                 if let Some(st) = parse_state(&s) {
+                    let now = now_ms();
+                    if let Some(target) = self.pending_url.clone() {
+                        let reached = same_page(&st.url, &target);
+                        let moved = st.url != self.pending_from
+                            && !st.url.is_empty()
+                            && !is_home_url(&st.url);
+                        if reached || moved || now > self.pending_until {
+                            self.log(&format!(
+                                "nav settled target=[{}] url=[{}] reached={} moved={}",
+                                target, st.url, reached, moved
+                            ));
+                            self.pending_url = None;
+                        }
+                    }
+                    if self.pending_url.is_some() {
+                        // Firefox còn đang hiển thị trang cũ (vd. tab khởi động):
+                        // giữ đích đến trên thanh địa chỉ + khay Thẻ, không để
+                        // URL/tiêu đề cũ (Wikipedia) nhảy ngược lên UI.
+                        if st.tabs.len() != self.tabs.len() || st.sel != self.sel {
+                            self.tabs = st.tabs;
+                            self.sel = st.sel;
+                            if self.tabs.is_empty() {
+                                self.tabs.push(Tab {
+                                    title: "Trang chủ".into(),
+                                    url: "about:blank".into(),
+                                });
+                            }
+                            if self.sel >= self.tabs.len() {
+                                self.sel = 0;
+                            }
+                            self.dirty = true;
+                        }
+                        let tgt = self.pending_url.clone().unwrap_or_default();
+                        let lbl = self.title.clone();
+                        if self.sel < self.tabs.len() {
+                            self.tabs[self.sel].url = tgt;
+                            self.tabs[self.sel].title = lbl;
+                        }
+                        return;
+                    }
                     let changed = st.url != self.url
                         || st.title != self.title
                         || st.sel != self.sel
@@ -1278,7 +2475,7 @@ impl App {
                     if self.scr == Screen::Browser
                         && is_home_url(&self.url)
                         && !self.can_back
-                        && now_ms() > self.pending_until
+                        && now > self.pending_until
                     {
                         // Quay lại tab trống (vd. Back từ trang đầu tiên) -> Trang chủ.
                         self.log(&format!(
@@ -1303,30 +2500,138 @@ impl App {
         }
     }
 
+    // Gửi lệnh điều hướng đang chờ khi Marionette đã sẵn sàng.
+    fn flush_nav(&mut self) {
+        let url = match self.nav_pending.clone() {
+            Some(u) => u,
+            None => return,
+        };
+        let now = now_ms();
+        if now.wrapping_sub(self.nav_try) < 800 {
+            return;
+        }
+        self.nav_try = now;
+        let ok = match self.mar {
+            Some(ref mut m) => m.navigate(&url),
+            None => return,
+        };
+        self.log(&format!("navigate [{}] ok={}", url, ok));
+        if ok {
+            self.nav_pending = None;
+            self.pending_until = now + NAV_PENDING_MS;
+            self.last_poll = 0;
+        }
+    }
+
     fn open_url(&mut self, url: &str) {
         let u = url.to_string();
+        if u == "about:downloads" {
+            self.clear_download_badge();
+        }
         self.edit_mode = false;
         self.page_input = false;
         self.hide_kbd();
         self.scr = Screen::Browser;
-        self.pending_until = now_ms() + 2500;
-        self.url = u.clone();
-        self.title = String::new();
+        self.pending_until = now_ms() + NAV_PENDING_MS;
+        self.pending_from = std::mem::replace(&mut self.url, u.clone());
+        self.pending_url = Some(u.clone());
+        self.nav_pending = Some(u.clone());
+        self.title = "Đang tải…".into();
         self.can_back = false;
         self.can_fwd = false;
+        if self.sel < self.tabs.len() {
+            self.tabs[self.sel].url = u.clone();
+            self.tabs[self.sel].title = self.title.clone();
+        }
         self.ensure_mar();
-        let ok = if let Some(ref mut m) = self.mar {
-            m.navigate(&u)
-        } else {
-            false
-        };
-        self.log(&format!("navigate [{}] ok={}", u, ok));
+        self.nav_try = 0;
+        self.flush_nav();
         self.sync_windows();
         self.last_poll = 0;
         self.dirty = true;
     }
 
+    // Kênh gỡ lỗi đơn giản: ghi một dòng vào $BASE/dbg.cmd rồi đọc kết quả
+    // trong gesture.log. Lệnh: text | eval <js trang> | chrome <js chrome> |
+    // open <url>.
+    fn debug_channel(&mut self) {
+        let p = "/opt/state/novabrowser-gecko/dbg.cmd";
+        let txt = match std::fs::read_to_string(p) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let _ = std::fs::remove_file(p);
+        let line = txt.trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        self.log(&format!("dbg cmd=[{}]", line));
+        if line == "text" {
+            let out = match self.mar {
+                Some(ref mut m) => m.eval_content(
+                    "return document.body?document.body.innerText.replace(/\\s+/g,' ').slice(0,1200):'';",
+                ),
+                None => None,
+            };
+            self.log(&format!("dbg text=[{}]", out.unwrap_or_default()));
+        } else if let Some(rest) = line.strip_prefix("eval ") {
+            let out = match self.mar {
+                Some(ref mut m) => m.eval_content(rest),
+                None => None,
+            };
+            self.log(&format!("dbg eval=[{}]", out.unwrap_or_default()));
+        } else if let Some(rest) = line.strip_prefix("chrome ") {
+            let out = match self.mar {
+                Some(ref mut m) => m.eval(rest),
+                None => None,
+            };
+            self.log(&format!("dbg chrome=[{}]", out.unwrap_or_default()));
+        } else if let Some(rest) = line.strip_prefix("chromeasync ") {
+            let (out, dbg) = match self.mar {
+                Some(ref mut m) => m.eval_async(rest),
+                None => (None, String::new()),
+            };
+            self.log(&format!(
+                "dbg chromeasync=[{}] {}",
+                out.unwrap_or_default(),
+                trunc(&dbg.replace('\n', " "), 1, 160)
+            ));
+        } else if line == "dl" {
+            let (out, dbg) = match self.mar {
+                Some(ref mut m) => m.eval_async(JS_DL_LIST),
+                None => (None, String::new()),
+            };
+            self.log(&format!(
+                "dbg dl=[{}] {}",
+                out.unwrap_or_default().replace('\u{1c}', "|").replace('\u{1d}', " || "),
+                trunc(&dbg.replace('\n', " "), 1, 160)
+            ));
+        } else if let Some(rest) = line.strip_prefix("offer ") {
+            // Thử sheet tải xuống mà không cần mạng: offer <url>
+            let u = rest.trim().to_string();
+            let name = u
+                .rsplit('/')
+                .next()
+                .unwrap_or("download")
+                .split('?')
+                .next()
+                .unwrap_or("download")
+                .to_string();
+            let domain = domain_of(&u);
+            self.open_dl_sheet(DlOffer {
+                url: u,
+                name,
+                domain,
+                size: 7123456,
+            });
+        } else if let Some(rest) = line.strip_prefix("open ") {
+            let u = normalize_input(rest);
+            self.open_url(&u);
+        }
+    }
+
     fn start_address_edit(&mut self, from: Screen) {
+        self.log(&format!("edit from={:?}", from));
         self.edit_from = from;
         self.edit_mode = true;
         self.page_input = false;
@@ -1350,6 +2655,7 @@ impl App {
             return;
         }
         let url = normalize_input(&s);
+        self.log(&format!("commit [{}] -> [{}]", s, url));
         self.open_url(&url);
     }
 
@@ -1366,9 +2672,11 @@ impl App {
                 self.preview_w = pw;
                 self.preview_h = ph;
                 self.preview_ok = true;
+                self.preview_url = self.url.clone();
                 self.menu_page = true;
             }
         }
+        self.log(&format!("open menu from={:?} page_preview={}", self.menu_from, self.menu_page));
         self.scr = Screen::Menu;
         self.edit_mode = false;
         self.hide_kbd();
@@ -1377,6 +2685,7 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        self.log(&format!("open settings from={:?}", self.menu_from));
         self.settings_from = self.menu_from;
         self.scr = Screen::Settings;
         self.sync_windows();
@@ -1387,7 +2696,7 @@ impl App {
         let from = self.scr;
         let home_tab = is_home_url(&self.url);
         if from == Screen::Browser && !home_tab {
-            // Giữ đúng tỉ lệ cửa sổ Firefox 1080x1812 (0,596) trong thẻ 464x504.
+            // Giữ đúng tỉ lệ cửa sổ Firefox 1080x1812 (0,596) khi thu vào thẻ.
             let w = 300;
             let h = 504;
             let mut buf = vec![0u32; (w * h) as usize];
@@ -1397,12 +2706,30 @@ impl App {
                 self.preview_w = w;
                 self.preview_h = h;
                 self.preview_ok = true;
+                self.preview_url = self.url.clone();
             } else {
                 self.preview_ok = false;
             }
         } else {
             self.preview_ok = false;
         }
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab {
+                title: "Trang chủ".into(),
+                url: "about:blank".into(),
+            });
+        }
+        if self.sel >= self.tabs.len() {
+            self.sel = 0;
+        }
+        self.log(&format!(
+            "open tabs from={:?} n={} sel={} home={} preview={}",
+            from,
+            self.tabs.len(),
+            self.sel,
+            home_tab,
+            self.preview_ok
+        ));
         self.scr = Screen::Tabs;
         self.edit_mode = false;
         self.hide_kbd();
@@ -1410,7 +2737,46 @@ impl App {
         self.dirty = true;
     }
 
+    fn open_list(&mut self, kind: u8) {
+        self.list_from = self.menu_from;
+        self.list_kind = kind;
+        self.list_title = if kind == 0 { "Dấu trang".into() } else { "Lịch sử".into() };
+        self.list_items.clear();
+        self.scr = Screen::List;
+        self.edit_mode = false;
+        self.page_input = false;
+        self.hide_kbd();
+        self.ensure_mar();
+        let script = if kind == 0 { JS_LIST_BOOKMARKS } else { JS_LIST_HISTORY };
+        let (res, dbg) = if let Some(ref mut m) = self.mar {
+            m.eval_async(script)
+        } else {
+            (None, String::new())
+        };
+        self.log(&format!(
+            "open list kind={} from={:?} raw_len={} resp=[{}]",
+            kind,
+            self.list_from,
+            res.as_ref().map(|s| s.len()).unwrap_or(0),
+            trunc(&dbg.replace('\n', " "), 1, 300)
+        ));
+        if let Some(s) = res {
+            for row in s.split('\u{1d}') {
+                let mut it = row.splitn(2, '\u{1c}');
+                let t = it.next().unwrap_or("").to_string();
+                let u = it.next().unwrap_or("").to_string();
+                if !u.is_empty() && !u.starts_with("place:") && !u.starts_with("javascript:") {
+                    self.list_items.push(Tab { title: t, url: u });
+                }
+            }
+        }
+        self.log(&format!("list items={}", self.list_items.len()));
+        self.sync_windows();
+        self.dirty = true;
+    }
+
     fn new_tab(&mut self) {
+        self.log(&format!("new tab from={:?} n={}", self.scr, self.tabs.len()));
         self.ensure_mar();
         if let Some(ref mut m) = self.mar {
             m.new_tab();
@@ -1418,6 +2784,8 @@ impl App {
         self.url = "about:blank".into();
         self.title = "Trang chủ".into();
         self.pending_until = now_ms() + 1500;
+        self.pending_url = None;
+        self.nav_pending = None;
         self.can_back = false;
         self.can_fwd = false;
         self.scr = Screen::Home;
@@ -1433,9 +2801,22 @@ impl App {
     fn close_current_tab(&mut self) {
         self.ensure_mar();
         let multi = self.tabs.len() > 1;
+        self.log(&format!("close tab sel={} n={} multi={}", self.sel, self.tabs.len(), multi));
         if multi {
             if let Some(ref mut m) = self.mar {
                 m.close_tab(self.sel);
+            }
+            // Bỏ thẻ khỏi lưới ngay để khay Thẻ cập nhật tức thì (vòng poll
+            // Marionette sau đó sẽ đồng bộ lại danh sách thật).
+            if self.sel < self.tabs.len() {
+                self.tabs.remove(self.sel);
+            }
+            if self.sel >= self.tabs.len() {
+                self.sel = self.tabs.len().saturating_sub(1);
+            }
+            if let Some(t) = self.tabs.get(self.sel) {
+                self.url = t.url.clone();
+                self.title = t.title.clone();
             }
         } else {
             if let Some(ref mut m) = self.mar {
@@ -1444,11 +2825,14 @@ impl App {
             self.url = "about:blank".into();
             self.title = "Trang chủ".into();
         }
+        self.pending_url = None;
+        self.nav_pending = None;
         self.last_poll = 0;
         self.dirty = true;
     }
 
     fn go_home(&mut self) {
+        self.log("go home");
         self.scr = Screen::Home;
         self.edit_mode = false;
         self.page_input = false;
@@ -1466,10 +2850,16 @@ impl App {
             3 => y + TOP_Y,
             4 => y + BROWSER_BOT_Y,
             5 => y + KB_Y,
+            7 => y + DL_CARD_Y,
             _ => y,
         };
         if which == 5 && self.kbd_visible {
             self.kbd_tap(ax, ay);
+            return;
+        }
+        if which == 7 {
+            self.tap_dl_card(ax, ay);
+            self.dirty = true;
             return;
         }
         match self.scr {
@@ -1478,6 +2868,9 @@ impl App {
             Screen::Menu => self.tap_menu(ax, ay),
             Screen::Settings => self.tap_settings(ax, ay),
             Screen::Tabs => self.tap_tabs(ax, ay),
+            Screen::List => self.tap_list(ax, ay),
+            Screen::Downloads => self.tap_downloads(ax, ay),
+            Screen::DlSheet => self.tap_dl_sheet(ax, ay),
         }
         self.dirty = true;
     }
@@ -1551,9 +2944,12 @@ impl App {
                     unsafe { ffx_clip_add_text(c.as_ptr()) };
                     self.toast("Đã sao chép địa chỉ");
                 } else if ax >= 940 {
-                    if let Some(ref mut m) = self.mar {
-                        m.reload();
-                    }
+                    let ok = if let Some(ref mut m) = self.mar {
+                        m.reload()
+                    } else {
+                        false
+                    };
+                    self.log(&format!("reload ok={}", ok));
                     self.toast("Đang tải lại…");
                 } else if !self.edit_mode {
                     self.start_address_edit(Screen::Browser);
@@ -1563,11 +2959,13 @@ impl App {
                     if let Some(ref mut m) = self.mar {
                         m.go_back();
                     }
+                    self.log("back");
                     self.last_poll = 0;
                 } else if ax < 432 {
                     if let Some(ref mut m) = self.mar {
                         m.go_forward();
                     }
+                    self.log("forward");
                     self.last_poll = 0;
                 } else if ax < 648 {
                     self.new_tab();
@@ -1583,26 +2981,30 @@ impl App {
     fn tap_menu(&mut self, ax: i32, ay: i32) {
         if ay < 1236 {
             let dest = self.menu_from;
+            self.log(&format!("menu close -> {:?}", dest));
             self.scr = dest;
             self.sync_windows();
             return;
         }
         if ax >= 950 && ax <= 1040 && ay >= 1290 && ay <= 1370 {
             let dest = self.menu_from;
+            self.log(&format!("menu close -> {:?}", dest));
             self.scr = dest;
             self.sync_windows();
             return;
         }
         if ay >= 1506 && ay <= 1682 && ax >= 48 && ax <= 1032 {
             let col = ((ax - 48) / 246).clamp(0, 3);
-            let urls = [
-                "about:bookmarks",
-                "about:history",
-                "about:downloads",
-                "about:logins",
-            ];
             self.log(&format!("menu shortcut col={}", col));
-            self.open_url(urls[col as usize]);
+            match col {
+                0 => self.open_list(0), // Dấu trang
+                1 => self.open_list(1), // Lịch sử
+                2 => {
+                    let from = self.menu_from;
+                    self.open_downloads(from);
+                }
+                _ => self.open_url("about:logins"),
+            }
             return;
         }
         if ay >= 1718 && ay <= 1888 && ax >= 48 && ax <= 1032 {
@@ -1625,6 +3027,7 @@ impl App {
             } else {
                 Screen::Home
             };
+            self.log(&format!("settings done -> {:?}", dest));
             self.scr = dest;
             self.sync_windows();
             return;
@@ -1632,38 +3035,164 @@ impl App {
         self.toast("Tính năng đang được phát triển");
     }
 
-    fn tap_tabs(&mut self, ax: i32, ay: i32) {
-        if ax >= 24 && ax <= 504 && ay >= 210 && ay <= 730 {
-            if is_home_url(&self.url) {
-                self.go_home();
-            } else {
-                self.scr = Screen::Browser;
-                self.sync_windows();
-            }
+    // Thẻ đầu tiên của trang lưới đang hiển thị (mỗi trang 2x3 = 6 thẻ, luôn
+    // chứa thẻ đang chọn).
+    fn tab_page_start(&self, n: usize) -> usize {
+        if n <= TAB_PAGE {
+            0
+        } else {
+            (self.sel.min(n - 1) / TAB_PAGE) * TAB_PAGE
+        }
+    }
+
+    // Đóng riêng thẻ `idx` (nút × trên thẻ trong khay Thẻ). Thẻ khác vẫn
+    // giữ nguyên; nếu thẻ đang chọn bị đóng thì chọn sang thẻ kế bên.
+    fn close_tab_idx(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
             return;
         }
-        if ay >= 1928 && ay <= 2032 {
-            if ax >= 430 && ax <= 650 {
+        let n = self.tabs.len();
+        self.log(&format!(
+            "close tab idx={} sel={} n={} url=[{}]",
+            idx, self.sel, n, self.tabs[idx].url
+        ));
+        if n <= 1 {
+            // Thẻ cuối cùng: Firefox tạo thẻ trắng mới sau khi đóng -> về Home.
+            self.ensure_mar();
+            if let Some(ref mut m) = self.mar {
+                m.navigate("about:blank");
+            }
+            self.sel = 0;
+            self.url = "about:blank".into();
+            self.title = "Trang chủ".into();
+            self.pending_url = None;
+            self.nav_pending = None;
+            self.pending_until = 0;
+            self.last_poll = 0;
+            self.go_home();
+            return;
+        }
+        self.ensure_mar();
+        if let Some(ref mut m) = self.mar {
+            m.close_tab(idx);
+        }
+        // Cập nhật lưới ngay; vòng poll Marionette sau sẽ đồng bộ lại.
+        self.tabs.remove(idx);
+        if idx < self.sel {
+            self.sel -= 1;
+        } else if idx == self.sel {
+            if self.sel >= self.tabs.len() {
+                self.sel = self.tabs.len() - 1;
+            }
+            // removeTab của Gecko tự chọn thẻ khác: ép chọn đúng thẻ `sel`.
+            if let Some(ref mut m) = self.mar {
+                m.select_tab(self.sel);
+            }
+            self.can_back = false;
+            self.can_fwd = false;
+        }
+        if let Some(t) = self.tabs.get(self.sel) {
+            self.url = t.url.clone();
+            self.title = t.title.clone();
+        }
+        self.pending_url = None;
+        self.nav_pending = None;
+        self.pending_until = 0;
+        self.last_poll = 0;
+        self.dirty = true;
+    }
+
+    // Chọn thẻ `idx` rồi rời khay Thẻ để xem thẻ đó (Trang chủ nếu là tab trống).
+    fn select_tab_idx(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if idx != self.sel {
+            self.ensure_mar();
+            self.log(&format!(
+                "select tab idx={} from={} url=[{}]",
+                idx, self.sel, self.tabs[idx].url
+            ));
+            if let Some(ref mut m) = self.mar {
+                m.select_tab(idx);
+            }
+            self.sel = idx;
+            self.url = self.tabs[idx].url.clone();
+            self.title = self.tabs[idx].title.clone();
+            self.pending_url = None;
+            self.nav_pending = None;
+            self.pending_until = 0;
+            self.can_back = false;
+            self.can_fwd = false;
+            self.last_poll = 0;
+        } else {
+            self.log(&format!("select tab idx={} (current)", idx));
+        }
+        if is_home_url(&self.url) {
+            self.go_home();
+        } else {
+            self.scr = Screen::Browser;
+            self.edit_mode = false;
+            self.page_input = false;
+            self.hide_kbd();
+            self.sync_windows();
+            self.dirty = true;
+        }
+    }
+
+    fn tap_tabs(&mut self, ax: i32, ay: i32) {
+        let n = self.tabs.len();
+        if n == 0 {
+            return;
+        }
+        let ws = self.tab_page_start(n);
+        let vis = (n - ws).min(TAB_PAGE);
+        for i in 0..vis {
+            let col = (i % TAB_COLS) as i32;
+            let row = (i / TAB_COLS) as i32;
+            let x = TAB_CARD_X0 + col * TAB_COL_PITCH;
+            let y = TAB_CARD_Y0 + row * TAB_ROW_PITCH;
+            // Gồm cả viền gradient (nới 8px) và nhãn logo + tên dưới thẻ.
+            if ax >= x - 8
+                && ax <= x + TAB_CARD_W + 8
+                && ay >= y - 8
+                && ay <= y + TAB_CARD_H + 86
+            {
+                // Nút × (góc trên-phải) đóng riêng thẻ này, ưu tiên trước
+                // vùng chọn thẻ.
+                let bx = x + TAB_CARD_W - TAB_CLOSE_DX;
+                let by = y + TAB_CLOSE_DY;
+                if (ax - bx).abs() <= TAB_CLOSE_HIT && (ay - by).abs() <= TAB_CLOSE_HIT {
+                    self.close_tab_idx(ws + i);
+                    return;
+                }
+                self.select_tab_idx(ws + i);
+                return;
+            }
+        }
+        // Thanh phân đoạn «Riêng tư | Thẻ | Đồng bộ hóa».
+        if ay >= TAB_SEG_Y && ay <= TAB_SEG_Y + TAB_SEG_H {
+            if ax >= 470 && ax <= 610 {
                 return;
             }
             self.toast("Chỉ hỗ trợ thẻ thường");
             return;
         }
-        if ay >= 2100 && ay <= 2240 {
-            if ax < 300 {
-                self.close_current_tab();
-                if self.tabs.len() <= 1 {
-                    self.scr = Screen::Home;
-                    self.sync_windows();
-                }
-            } else if ax < 760 {
-                self.new_tab();
-            } else if is_home_url(&self.url) {
-                self.go_home();
-            } else {
-                self.scr = Screen::Browser;
+        // 3 nút tròn: thùng rác (đóng thẻ đang chọn), «+» (thẻ mới), dấu tích tím.
+        let near = |cx: i32| ax >= cx - 70 && ax <= cx + 70 && (ay - TAB_BTN_Y).abs() <= 70;
+        if near(TAB_TRASH_X) {
+            let multi = self.tabs.len() > 1;
+            self.close_current_tab();
+            if !multi {
+                self.scr = Screen::Home;
                 self.sync_windows();
+                self.dirty = true;
             }
+        } else if near(TAB_ADD_X) {
+            self.new_tab();
+        } else if near(TAB_CHECK_X) {
+            let idx = self.sel;
+            self.select_tab_idx(idx);
         }
     }
 
@@ -1693,6 +3222,29 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn tap_list(&mut self, ax: i32, ay: i32) {
+        if ay < TOP_Y + TOP_H {
+            if ax < 140 {
+                let dest = self.list_from;
+                self.log(&format!("list close -> {:?}", dest));
+                self.scr = dest;
+                self.sync_windows();
+            }
+            return;
+        }
+        if ay >= LIST_Y0 {
+            let idx = (ay - LIST_Y0) / LIST_ROW_H;
+            if idx >= 0
+                && (idx as usize) < self.list_items.len()
+                && (idx as usize) < LIST_MAX_ROWS
+            {
+                let u = self.list_items[idx as usize].url.clone();
+                self.log(&format!("list open idx={} url=[{}]", idx, u));
+                self.open_url(&u);
+            }
         }
     }
 
@@ -1737,12 +3289,28 @@ impl App {
                 self.draw_tabs();
                 unsafe { ffx_put(2) };
             }
+            Screen::List => {
+                self.draw_list();
+                unsafe { ffx_put(2) };
+            }
+            Screen::Downloads => {
+                self.draw_downloads();
+                unsafe { ffx_put(2) };
+            }
+            Screen::DlSheet => {
+                self.draw_dl_sheet();
+                unsafe { ffx_put(2) };
+            }
             Screen::Browser => {
                 self.draw_browser_top();
                 unsafe { ffx_put(3) };
                 if !self.kbd_visible {
                     self.draw_browser_bottom();
                     unsafe { ffx_put(4) };
+                }
+                if self.dl_card_visible() {
+                    self.draw_dl_card();
+                    unsafe { ffx_put(7) };
                 }
             }
         }
@@ -1760,6 +3328,24 @@ impl App {
             }
         }
         self.dirty = false;
+    }
+
+    fn draw_volume_hud(&self) {
+        // The OS volume HUD, rendered by the shared nova-volume-hud.h code
+        // (exactly the same geometry/colors/state as the DRM framebuffer path).
+        // Window 6 is shaped to the pill + mute silhouette, so the pixels
+        // around the rounded shapes reveal the underlying Firefox content.
+        unsafe {
+            nvx_volume_hud_draw(0);
+            ffx_put(6);
+        }
+    }
+
+    fn volume_hud_tick(&mut self, now: u64) {
+        if self.volume_visible && now >= self.volume_until {
+            unsafe { ffx_unmap(6) };
+            self.volume_visible = false;
+        }
     }
 
     fn draw_toast(&self) {
@@ -1913,75 +3499,372 @@ impl App {
 
     fn draw_tabs(&self) {
         fill(0, TOP_Y, SW, SH - STATUS_H - SAFE_BOTTOM, BG);
-        let (cx, cy, cw, ch) = (24, 210, 480, 520);
-        rrect_outline_gradient(cx, cy, cw, ch, 32, 6, 0xe88ab4, 0xb69df8);
-        rrect(cx + 6, cy + 6, cw - 12, ch - 12, 26, BG);
-        if is_home_url(&self.url) {
-            self.draw_mini_home(cx + 8, cy + 8, cw - 16, ch - 16);
-        } else if self.preview_ok && !self.preview.is_empty() {
-            let pw = self.preview_w.max(1);
-            let ph = self.preview_h.max(1);
-            let iw = cw - 16;
-            let ih = ch - 16;
-            let (dw, dh) = if pw * ih > ph * iw {
-                (iw, (ph * iw / pw).max(1))
-            } else {
-                ((pw * ih / ph).max(1), ih)
-            };
-            let dx = cx + 8 + (iw - dw) / 2;
-            let dy = cy + 8 + (ih - dh) / 2;
-            fill(cx + 8, cy + 8, iw, ih, BG);
-            blit_u32(&self.preview, pw, ph, dx, dy, dw, dh);
-        } else {
-            fill(cx + 8, cy + 8, cw - 16, ch - 16, 0x2a2930);
-            let d = domain_of(&self.url);
-            text_c(cx + cw / 2, cy + ch / 2 - 20, 2, DIM, &trunc(&d, 2, 420));
+        let n = self.tabs.len();
+        if n == 0 {
+            return;
         }
-        blit_rgba(FF_LOGO, 128, 128, 52, 752, 48, 48);
-        let label = if is_home_url(&self.url) {
-            "Trang chủ".to_string()
-        } else if self.title.is_empty() {
-            domain_of(&self.url)
-        } else {
-            self.title.clone()
-        };
-        text(118, 764, 2, TEXT, &trunc(&label, 2, 880));
-        rrect(24, 1928, 1032, 104, 52, 0x1b1a1f);
-        rrect_outline(24, 1928, 1032, 104, 52, 2, DIVIDER);
-        rrect(478, 1938, 124, 84, 42, 0x3a3942);
-        text_c(318, 1962, 2, DIM, "Riêng tư");
-        text_c(540, 1962, 2, TEXT, "Thẻ");
-        text_c(762, 1962, 2, DIM, "Đồng bộ hóa");
-        let by = 2168;
-        rrect(100 - 54, by - 54, 108, 108, 54, CARD2);
-        icon(100, by, 44, TEXT, I_TRASH);
-        rrect(540 - 54, by - 54, 108, 108, 54, CARD2);
-        icon(540, by, 52, TEXT, I_ADD);
-        rrect(980 - 54, by - 54, 108, 108, 54, 0xb69df8);
-        icon(980, by, 48, 0x1c1b1f, I_CHECK);
+        // Lưới thẻ: 2 cột x 3 hàng, trang chứa thẻ đang chọn.
+        let ws = self.tab_page_start(n);
+        let vis = (n - ws).min(TAB_PAGE);
+        for i in 0..vis {
+            let idx = ws + i;
+            let col = (i % TAB_COLS) as i32;
+            let row = (i / TAB_COLS) as i32;
+            let x = TAB_CARD_X0 + col * TAB_COL_PITCH;
+            let y = TAB_CARD_Y0 + row * TAB_ROW_PITCH;
+            if idx == self.sel {
+                // Thẻ đang chọn: viền gradient dày 9px nới ra ngoài thân thẻ.
+                rrect_ring_conic(
+                    x - 9,
+                    y - 9,
+                    TAB_CARD_W + 18,
+                    TAB_CARD_H + 18,
+                    38,
+                    9,
+                    &TAB_RING_STOPS,
+                );
+                rrect(x - 1, y - 1, TAB_CARD_W + 2, TAB_CARD_H + 2, 30, BG);
+            } else {
+                // Thẻ thường: viền mỏng màu xám.
+                rrect_outline(x, y, TAB_CARD_W, TAB_CARD_H, 28, 3, 0x413e48);
+                rrect(x + 3, y + 3, TAB_CARD_W - 6, TAB_CARD_H - 6, 25, BG);
+            }
+            let (px, py, pw, ph) = (x + 4, y + 4, TAB_CARD_W - 8, TAB_CARD_H - 8);
+            self.draw_tab_preview(idx, px, py, pw, ph);
+            // Nút × đóng riêng thẻ này ở góc trên-phải (cùng kiểu nút tròn
+            // nền tối viền mảnh của khay Thẻ).
+            let (bx, by) = (x + TAB_CARD_W - TAB_CLOSE_DX, y + TAB_CLOSE_DY);
+            rrect(
+                bx - TAB_CLOSE_R,
+                by - TAB_CLOSE_R,
+                TAB_CLOSE_R * 2,
+                TAB_CLOSE_R * 2,
+                TAB_CLOSE_R,
+                0x1d1b26,
+            );
+            rrect_outline(
+                bx - TAB_CLOSE_R,
+                by - TAB_CLOSE_R,
+                TAB_CLOSE_R * 2,
+                TAB_CLOSE_R * 2,
+                TAB_CLOSE_R - 1,
+                2,
+                0x3d3a49,
+            );
+            icon(bx, by, 34, 0xfafafc, I_CLOSE);
+            self.draw_tab_label(idx, x + TAB_CARD_W / 2, y + TAB_CARD_H);
+        }
+        // Thanh phân đoạn «Riêng tư | Thẻ | Đồng bộ hóa».
+        rrect(40, TAB_SEG_Y, 1000, TAB_SEG_H, 57, 0x1a1822);
+        rrect_outline(40, TAB_SEG_Y, 1000, TAB_SEG_H, 57, 2, 0x34323c);
+        rrect(TAB_PILL_X, TAB_SEG_Y + 12, TAB_PILL_W, 92, 46, 0x121214);
+        text_px_bold_c_sp(338, TAB_SEG_Y + 32, 50, DIM, "Riêng tư");
+        text_px_bold_c_sp(539, TAB_SEG_Y + 32, 50, TEXT, "Thẻ");
+        text_px_bold_c_sp(785, TAB_SEG_Y + 32, 50, DIM, "Đồng bộ hóa");
+        // 3 nút tròn: thùng rác, «+» (nền trong, viền mảnh, glyph trắng) và
+        // nút dấu tích tím đặc.
+        self.draw_tab_round_btn(TAB_TRASH_X, false);
+        self.draw_tab_round_btn(TAB_ADD_X, false);
+        self.draw_tab_round_btn(TAB_CHECK_X, true);
+        self.draw_trash_glyph(TAB_TRASH_X, TAB_BTN_Y);
+        icon(TAB_ADD_X + 2, TAB_BTN_Y + 2, 64, 0xfafafc, I_ADD);
+        self.draw_check_glyph(TAB_CHECK_X, TAB_BTN_Y);
     }
 
+    fn draw_tab_round_btn(&self, cx: i32, filled: bool) {
+        let r = TAB_BTN_R;
+        if filled {
+            rrect(cx - r, TAB_BTN_Y - r, r * 2, r * 2, r, 0xb194ff);
+        } else {
+            rrect(cx - r, TAB_BTN_Y - r, r * 2, r * 2, r, 0x1d1b26);
+            rrect_outline(cx - r, TAB_BTN_Y - r, r * 2, r * 2, r - 1, 2, 0x3d3a49);
+        }
+    }
+
+    // Glyph thùng rác nét mảnh (quai + nắp + thân bo góc + 2 vạch dọc) vẽ
+    // bằng hình khối để không phụ thuộc bộ icon (bộ icon OS chỉ có bản đặc).
+    fn draw_trash_glyph(&self, cx: i32, cy: i32) {
+        let c = 0xfafafc;
+        // Quai trên.
+        rrect_outline(cx - 10, cy - 25, 22, 18, 9, 5, c);
+        // Nắp.
+        rrect(cx - 23, cy - 15, 46, 6, 3, c);
+        // Thân.
+        rrect_outline(cx - 18, cy - 11, 41, 37, 10, 5, c);
+        // Hai vạch dọc bên trong.
+        fill(cx - 6, cy - 4, 5, 20, c);
+        fill(cx + 5, cy - 4, 5, 20, c);
+    }
+
+    // Dấu tích nét tròn dày kiểu ảnh thiết kế: nét gấp khúc 2 đoạn bo tròn
+    // đầu (icon «check» trong bộ Material Icons quá cao và mảnh so với ảnh).
+    fn draw_check_glyph(&self, cx: i32, cy: i32) {
+        let c = 0x1e1042;
+        thick_seg(cx - 16, cy + 1, cx - 1, cy + 10, 2.8, c);
+        thick_seg(cx - 1, cy + 10, cx + 20, cy - 9, 2.8, c);
+    }
+
+    // Ảnh xem trước bên trong thẻ: tab Trang chủ vẽ trang chủ thu nhỏ; tab
+    // thường dùng ảnh chụp cửa sổ Firefox nếu có, còn lại là khung giữ chỗ.
+    fn draw_tab_preview(&self, idx: usize, px: i32, py: i32, pw: i32, ph: i32) {
+        let t = &self.tabs[idx];
+        if is_home_url(&t.url) {
+            self.draw_mini_home(px, py, pw, ph);
+        } else if self.preview_ok
+            && !self.preview.is_empty()
+            && !self.preview_url.is_empty()
+            && same_page(&self.preview_url, &t.url)
+        {
+            fill(px, py, pw, ph, 0x232227);
+            let sw = self.preview_w.max(1);
+            let sh = self.preview_h.max(1);
+            let (dw, dh) = if sw * ph > sh * pw {
+                (pw, (sh * pw / sw).max(1))
+            } else {
+                ((sw * ph / sh).max(1), ph)
+            };
+            let dx = px + (pw - dw) / 2;
+            let dy = py + (ph - dh) / 2;
+            blit_u32(&self.preview, sw, sh, dx, dy, dw, dh);
+        } else {
+            fill(px, py, pw, ph, 0x26252b);
+            let label = if t.title.is_empty() {
+                domain_of(&t.url)
+            } else {
+                t.title.clone()
+            };
+            let l1 = trunc(&label, 2, pw - 48);
+            text_c(px + pw / 2, py + ph / 2 - 36, 2, DIM, &l1);
+            let d = domain_of(&t.url);
+            let l2 = trunc(&d, 1, pw - 48);
+            text_c(px + pw / 2, py + ph / 2 + 14, 1, MUTED, &l2);
+        }
+    }
+
+    // Logo Firefox + tên thẻ, canh giữa theo thẻ, nằm ngay dưới thẻ.
+    fn draw_tab_label(&self, idx: usize, ccx: i32, card_bottom: i32) {
+        let t = &self.tabs[idx];
+        let label = if is_home_url(&t.url) {
+            "Trang chủ".to_string()
+        } else if t.title.is_empty() {
+            domain_of(&t.url)
+        } else {
+            t.title.clone()
+        };
+        let lab = trunc_px(&label, 49, 400);
+        let tw = textw_px_bsp(49, &lab) + 2;
+        let (logo, gap) = (47, 8);
+        let gx = ccx - (logo + gap + tw) / 2;
+        blit_rgba(FF_LOGO, 128, 128, gx, card_bottom + 27, logo, logo);
+        text_px_bold_sp(gx + logo + gap - 1, card_bottom + 24, 49, TEXT, &lab);
+    }
+
+    fn draw_list(&self) {
+        fill(0, TOP_Y, SW, SH - STATUS_H - SAFE_BOTTOM, BG);
+        fill(0, TOP_Y, SW, TOP_H, BG_BAR);
+        icon(72, TOP_Y + 78, 50, TEXT, I_BACK);
+        text_bold(148, TOP_Y + 54, 3, TEXT, &self.list_title);
+        fill(0, TOP_Y + TOP_H, SW, 2, DIVIDER);
+        if self.list_items.is_empty() {
+            let msg = if self.list_kind == 0 {
+                "Chưa có dấu trang"
+            } else {
+                "Chưa có lịch sử duyệt web"
+            };
+            text_c(SW / 2, LIST_Y0 + 220, 2, MUTED, msg);
+            return;
+        }
+        let cp = if self.list_kind == 0 { I_STAR } else { I_HISTORY };
+        for (i, it) in self.list_items.iter().take(LIST_MAX_ROWS).enumerate() {
+            let ry = LIST_Y0 + i as i32 * LIST_ROW_H;
+            rrect(36, ry + 16, 104, 104, 30, CARD);
+            icon(88, ry + 68, 44, ACCENT, cp);
+            let t = trunc(&it.title, 2, 800);
+            text(164, ry + 30, 2, TEXT, &t);
+            let d = domain_of(&it.url);
+            let sub = trunc(&d, 1, 800);
+            text(164, ry + 78, 1, MUTED, &sub);
+            fill(164, ry + LIST_ROW_H - 1, 880, 2, DIVIDER);
+        }
+    }
+
+    fn draw_downloads(&self) {
+        fill(0, TOP_Y, SW, SH - STATUS_H - SAFE_BOTTOM, 0x1d1a21);
+        text_px_bold_c(540, 191, 70, TEXT, "Tải xuống");
+        // Nút «Xong» có viền bo tròn (chỉ viền, nền cùng màu màn hình).
+        rrect_outline(825, 168, 205, 112, 56, 2, 0x3a383c);
+        text_px(867, 191, 70, TEXT, "Xong");
+        // Dải lọc loại nội dung: ngôi sao + khay, đồng hồ, tải xuống, sách mở.
+        vgrad_rrect(37, 305, 1005, 103, 51, 0x3e3d43, 0x434248);
+        rrect(548, 312, 238, 90, 30, 0x515056);
+        icon(162, 349, 46, 0xfbfbfd, I_STAR);
+        arc_seg(162, 355, 21.5, 2.4, 42.0, 138.0, 0xfbfbfd);
+        icon(413, 358, 58, 0xfbfbfd, I_SCHEDULE);
+        icon_download_outline(665, 358, 1.05, 0xfbfbfd);
+        icon_book_outline(915, 358, 49, 46, 0xfbfbfd);
+        if self.dl_entries.is_empty() {
+            text_c(SW / 2, DL_ROW_Y0 + 220, 2, MUTED, "Chưa có tệp tải xuống");
+            return;
+        }
+        let now = now_ms() / 1000;
+        let newest = self.dl_entries[0].mtime;
+        let hdr = rel_time_vn(now.saturating_sub(newest));
+        text_px_bold(88, 467, 70, TEXT, &hdr);
+        for (i, e) in self.dl_entries.iter().take(DL_MAX_CARDS).enumerate() {
+            let cy = DL_ROW_Y0 + i as i32 * DL_ROW_H;
+            rrect(51, cy, 976, 175, 55, 0x312e35);
+            if i > 0 {
+                fill(205, cy, 822, 2, 0x403d44);
+            }
+            rrect_outline(91, cy + 53, 68, 69, 15, 3, 0x8c8991);
+            let ext = ext_label(&e.name);
+            if !ext.is_empty() {
+                text_px_c(126, cy + 77, 31, 0x9a97a0, &ext);
+            }
+            let nm = trunc_px(&e.name, 71, 783);
+            text_px(202, cy + 24, 71, 0xf2f0f6, &nm);
+            // Dòng cỡ tệp ngay dưới tên (xám nhạt, 68 px).
+            let sz = fmt_size_vn(e.size);
+            text_px(201, cy + 93, 68, 0xa3a0a8, &sz);
+        }
+    }
+
+    fn draw_dl_sheet(&self) {
+        fill(0, TOP_Y, SW, SH - STATUS_H - SAFE_BOTTOM, 0x141416);
+        if self.menu_page && self.preview_ok && !self.preview.is_empty() {
+            blit_u32(
+                &self.preview,
+                self.preview_w.max(1),
+                self.preview_h.max(1),
+                0,
+                TOP_Y + TOP_H,
+                SW,
+                BROWSER_BOT_Y - (TOP_Y + TOP_H),
+            );
+        }
+        blend_rect(0, TOP_Y, SW, SH - STATUS_H - SAFE_BOTTOM, 0x0c0b10, 145);
+        let Some(ref o) = self.dl_offer else {
+            return;
+        };
+        // Thẻ xác nhận: ba dải ngăn bởi hai đường kẻ mảnh; nút «Huỷ bỏ» là
+        // viên thuốc riêng nằm dưới thẻ.
+        rrect(33, 1641, 1012, 440, 37, 0x252525);
+        fill(33, 1756, 1012, 2, 0x2f2f31);
+        fill(33, 1954, 1012, 2, 0x3c3c3c);
+        let small = trunc_px(&o.name, 57, 900);
+        text_px(77, 1675, 57, 0xd9d9dc, &small);
+        let big = trunc_px(&o.name, 75, 830);
+        text_px_bold(71, 1784, 75, 0xffffff, &big);
+        let sub = if o.size >= 0 {
+            format!("{} — {}", fmt_size_vn(o.size as u64), o.domain)
+        } else {
+            o.domain.clone()
+        };
+        text_px(72, 1853, 57, 0xe8e8eb, &trunc_px(&sub, 57, 840));
+        // Biểu tượng tờ tệp (cạnh tên) và mũi tên tải xuống (cạnh CTA).
+        icon_doc_outline(956, 1816, 41, 53, 13, 0xf5f5f7);
+        text_px(73, 1988, 70, 0xffffff, "Tải xuống ngay");
+        icon_download_outline(976, 2024, 1.0, 0xf5f5f7);
+        vgrad_rrect(33, 2096, 1012, 143, 46, 0x343436, 0x29292b);
+        text_px_bold_c(540, 2138, 76, 0xb99ff6, "Huỷ bỏ");
+    }
+
+    fn draw_dl_card(&self) {
+        let Some(ref c) = self.dl_card else {
+            return;
+        };
+        if c.active {
+            rrect(DL_CARD_X, DL_CARD_Y, DL_CARD_W, DL_CARD_H, DL_CARD_R, DL_CARD_BG);
+            if c.total > 0 {
+                let frac = (c.cur as f64 / c.total as f64).clamp(0.0, 1.0);
+                let fw = ((DL_CARD_W as f64) * frac).round() as i32;
+                if fw > 0 {
+                    dl_card_fill(
+                        DL_CARD_X,
+                        DL_CARD_Y,
+                        DL_CARD_W,
+                        DL_CARD_H,
+                        DL_CARD_R,
+                        fw,
+                        DL_CARD_PROG,
+                    );
+                }
+            }
+            icon_download_outline(110, 1875, 1.05, DL_CARD_INK);
+            let nm = trunc_px(&c.name, 65, 720);
+            text_px(161, 1820, 65, DL_CARD_INK, &nm);
+            if c.total > 0 {
+                let prog = format!("{} MB/{} MB", fmt_mb_vn(c.cur), fmt_mb_vn(c.total));
+                text_px_bold(160, 1879, 54, DL_CARD_INK, &prog);
+            }
+            // Nút × nét mảnh.
+            thick_seg(938, 1864, 960, 1886, 2.0, DL_CARD_INK);
+            thick_seg(960, 1864, 938, 1886, 2.0, DL_CARD_INK);
+        } else {
+            rrect(DL_CARD_X, DL_DONE_Y, DL_CARD_W, DL_DONE_H, DL_CARD_R, DL_CARD_BG);
+            // Dấu tích nét mảnh.
+            thick_seg(93, 1878, 105, 1889, 2.0, DL_CARD_INK);
+            thick_seg(105, 1889, 131, 1867, 2.0, DL_CARD_INK);
+            let nm = trunc_px(&c.name, 65, 560);
+            text_px(162, 1851, 65, DL_CARD_INK, &nm);
+            // Nút «Tải xuống» viền tím, chữ tím đậm, nền trong suốt.
+            rrect_outline(
+                DL_DONE_PILL_X,
+                DL_DONE_PILL_Y,
+                DL_DONE_PILL_W,
+                DL_DONE_PILL_H,
+                DL_DONE_PILL_R,
+                3,
+                DL_DONE_PILL_BORDER,
+            );
+            text_px_r(979, 1845, 64, DL_DONE_PILL_INK, "Tải xuống");
+        }
+    }
+
+    // Trang chủ thu nhỏ trong ảnh xem trước của thẻ (vùng x,y,w,h ≈ 465x496):
+    // thẻ thông báo cập nhật (gradient dọc, nút ×, nút tím «Tìm hiểu thêm») ở
+    // trên, lưới 8 lối tắt 4 cột x 2 hàng có favicon và tên bên dưới.
     fn draw_mini_home(&self, x: i32, y: i32, w: i32, h: i32) {
         fill(x, y, w, h, BG);
-        blit_rgba(FF_LOGO, 128, 128, x + w / 2 - 20, y + 34, 40, 40);
-        text_bold_c(x + w / 2 + 26, y + 44, 1, TEXT, "Firefox");
-        let tiles = [
-            0xffffff, 0x1f7ae0, 0xffffff, 0x1877f2, 0x2b2a2f, 0xffffff, 0xffffff, 0x2e2d33,
-        ];
+        let bx = x + 12;
+        let bw = w - 24;
+        // Thẻ thông báo cập nhật: nền gradient dọc, bo góc 24.
+        vgrad_rrect(bx, y, bw, 176, 24, 0x3c3b41, 0x56545c);
+        let tx = bx + 20;
+        text_px(tx, y + 16, 24, 0xcfcdd6, "Chúng tôi đã cập nhật trình duyệt");
+        text_px(tx, y + 38, 24, 0xcfcdd6, "Firefox để cung cấp các tính năng mới nhất");
+        text_px(tx, y + 62, 24, 0xcfcdd6, "trong Firefox.");
+        // Nút × đóng thông báo ở góc trên phải.
+        icon(bx + bw - 33, y + 44, 44, 0xd9d7de, I_CLOSE);
+        // Nút tím «Tìm hiểu thêm».
+        let btw = bw - 36;
+        rrect(tx, y + 104, btw, 52, 26, 0xb194ff);
+        let btn = "Tìm hiểu thêm";
+        let lw = textw(2, btn);
+        text_bold(tx + (btw - lw) / 2, y + 115, 2, 0x1b1035, btn);
+        // Lưới lối tắt 4 cột x 2 hàng.
         for i in 0..8 {
             let col = i % 4;
             let row = i / 4;
-            let tx = x + 30 + col * 104;
-            let ty = y + 128 + row * 104;
-            rrect(tx, ty, 76, 76, 18, tiles[i as usize]);
-            if i == 7 {
-                icon(tx + 38, ty + 38, 34, TEXT, I_ADD);
+            let ccx = x + 62 + col * 114;
+            let ty = y + 217 + row * 138;
+            if i < 7 {
+                let s = &SHORTCUTS[i as usize];
+                rrect(ccx - 35, ty, 70, 70, 18, s.tile);
+                blit_rgba(s.icon, 96, 96, ccx - 25, ty + 10, 50, 50);
+                let name = trunc_px(s.name, 24, 112);
+                text_px_c(ccx, ty + 75, 24, 0xe6e4ec, &name);
+                if !s.sub.is_empty() {
+                    let sub = trunc_px(s.sub, 24, 112);
+                    text_px_c(ccx, ty + 99, 24, 0x8f8d96, &sub);
+                }
+            } else {
+                rrect(ccx - 35, ty, 70, 70, 18, CARD);
+                icon(ccx, ty + 35, 32, TEXT, I_ADD);
+                let name = trunc_px("Thêm lối tắt", 24, 112);
+                text_px_c(ccx, ty + 75, 24, 0xe6e4ec, &name);
             }
         }
-        rrect(x + w / 2 - 96, y + 372, 192, 38, 19, CARD);
-        icon(x + w / 2 - 64, y + 391, 22, ACCENT, I_SHIELD);
-        text_c(x + w / 2 + 16, y + 381, 1, TEXT, "Theo dõi: 1");
-        rrect(x + 24, h + y - 70, w - 48, 46, 23, CARD2);
     }
 
     fn draw_menu(&self) {
@@ -2203,11 +4086,37 @@ pub extern "C" fn firefox_ui_main(argc: c_int, argv: *const *const c_char) -> c_
         let mut kg = KbGeo::default();
         kb_layout(0, SAFE_BOTTOM, 1, &mut kg);
         ffx_create(5, 0, kg.y, SW, kg.h, cstr("firefox-keyboard").as_ptr(), 1);
+        let mut hx = 0;
+        let mut hy = 0;
+        let mut hw = 0;
+        let mut hh = 0;
+        unsafe { nvx_volume_hud_bounds(0, &mut hx, &mut hy, &mut hw, &mut hh) };
+        ffx_create(
+            6,
+            hx,
+            hy,
+            hw,
+            hh,
+            cstr("nova-volume-hud").as_ptr(),
+            0,
+        );
+        unsafe { ffx_shape_hud(6, 0) };
+        ffx_create(
+            7,
+            0,
+            DL_CARD_Y,
+            SW,
+            DL_CARD_H,
+            cstr("firefox-dlcard").as_ptr(),
+            1,
+        );
         ffx_map(0);
         ffx_map(1);
     }
 
     let mut app = App::new(&stopfile, &logfile);
+    app.clear_download_badge();
+    app.init_downloads(now_ms());
     app.log(&format!(
         "start {}x{} status={} bottom={} vi={}",
         SW,
@@ -2245,6 +4154,10 @@ pub extern "C" fn firefox_ui_main(argc: c_int, argv: *const *const c_char) -> c_
                         unsafe { ffx_draw_status() };
                     } else if ev.which == 1 {
                         unsafe { ffx_draw_bottom() };
+                    } else if ev.which == 6 {
+                        if app.volume_visible {
+                            app.draw_volume_hud();
+                        }
                     } else {
                         app.dirty = true;
                     }
@@ -2252,27 +4165,41 @@ pub extern "C" fn firefox_ui_main(argc: c_int, argv: *const *const c_char) -> c_
                 4 => {
                     app.sync_windows();
                     if app.scr == Screen::Browser {
-                        unsafe {
-                            if app.kbd_visible {
-                                ffx_raise(5);
-                            } else {
-                                ffx_raise(3);
-                                ffx_raise(4);
-                            }
-                        }
+                        app.raise_browser_windows();
                     }
                     app.dirty = true;
+                }
+                5 => {
+                    if ev.x > 0 {
+                        app.volume_until = now_ms() + 1600;
+                        app.volume_visible = true;
+                        unsafe {
+                            ffx_map(6);
+                            ffx_raise(6);
+                        }
+                        app.draw_volume_hud();
+                    }
                 }
                 _ => {}
             }
         }
         let t = now_ms();
+        app.volume_hud_tick(t);
+        app.download_tick(t);
+        app.dl_tick(t);
         if app.mar.is_none() {
             app.ensure_mar();
+        }
+        if app.mar.is_some() && app.nav_pending.is_some() {
+            app.flush_nav();
         }
         if app.mar.is_some() && t.wrapping_sub(app.last_poll) >= 260 {
             app.last_poll = t;
             app.poll_mar();
+        }
+        if t.wrapping_sub(app.dbg_t) >= 400 {
+            app.dbg_t = t;
+            app.debug_channel();
         }
         if app.page_input || app.edit_mode {
             if t.wrapping_sub(app.voice_t) >= 400 {
@@ -2297,7 +4224,9 @@ pub extern "C" fn firefox_ui_main(argc: c_int, argv: *const *const c_char) -> c_
                 }
             }
         }
-        if t.wrapping_sub(app.last_status) >= 5000 {
+        // Vẽ lại thanh trạng thái mỗi giây để đồng hồ nhảy đúng phút như
+        // thanh mặc định của OS (trước đây 5 giây -> hiển thị trễ).
+        if t.wrapping_sub(app.last_status) >= 1000 {
             app.last_status = t;
             unsafe { ffx_draw_status() };
         }

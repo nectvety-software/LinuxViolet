@@ -50,13 +50,14 @@ pub fn mountinfo() -> io::Result<Vec<MountEntry>> {
 
 pub fn is_mounted(path: &str) -> bool {
     let want = path.trim_end_matches('/');
-    mountinfo().map(|v| {
-        v.iter().any(|m| {
-            let mp = m.mount_point.trim_end_matches('/');
-            mp == want
+    mountinfo()
+        .map(|v| {
+            v.iter().any(|m| {
+                let mp = m.mount_point.trim_end_matches('/');
+                mp == want
+            })
         })
-    })
-    .unwrap_or(false)
+        .unwrap_or(false)
 }
 
 /// `mount(2)` wrapper. The kernel copies the strings, so they may be

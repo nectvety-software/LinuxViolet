@@ -11,10 +11,10 @@ OS**.
   `docs/qeaf.md`; `qeaf-run`, `qen_loader`, `qeaf-verify` và `qeaf-install`
   đọc cùng bộ header này.
 - **Nguồn sự thật:** `D:\desktop-webapps\VQEAFEngine`
-  - `framework/application_api/*.h` — 34 header ABI/thư viện
+  - `framework/application_api/*.h` — 40 header ABI/thư viện
   - `framework/render/*.h` — 3 header render backend
   - `libs/qeafjson/include/qeaf_json.h` — 1 header JSON
-  - Tổng: **38 header**, mirror byte-for-byte, không vá nội dung.
+  - Tổng: **44 header**, mirror byte-for-byte, không vá nội dung.
 - **Đóng gói SDK:** VQEAFEngine phát hành các thư viện trên thành package
   `.vqe` (`org.vqeafengine.*`, kind `header`) trong `dist/vqe/`; bundle
   `vqeafengine-libraries-0.1.0.vqe` gom các gói này cùng VQGraphies và OS UI
@@ -26,10 +26,10 @@ OS**.
 ```sh
 cd tools/qeaf
 bash check-headers.sh
-# header mirror: 38 files match .../VQEAFEngine SDK header dirs
-# header compile (x86_64): 38 headers OK
-# header compile (arm64): 38 headers OK
-# HEADERS_OK (38 headers, x86_64 + arm64)
+# header mirror: 44 files match .../VQEAFEngine SDK header dirs
+# header compile (x86_64): 44 headers OK
+# header compile (arm64): 44 headers OK
+# HEADERS_OK (44 headers, x86_64 + arm64)
 ```
 
 `check-headers.sh` so từng file bằng `cmp` với 3 thư mục nguồn của VQEAFEngine
@@ -45,7 +45,8 @@ app.
 
 | Package SDK (`org.vqeafengine.*`) | Header trong `tools/qeaf/include/` | Vai trò |
 |---|---|---|
-| `qeaf` | `qeaf_api.h`, `qeaf_native_abi.h`, `qeaf_drives_api.h` | Bảng ABI v1–v9, kiểu module/input/permission, host drives API |
+| `qeaf` | `qeaf_api.h`, `qeaf_native_abi.h`, `qeaf_drives_api.h` | Bảng ABI v1–v10, kiểu module/input/permission, host drives API |
+| `responsive` | `qeaf_responsive.h` | Layout theo kích thước, xoay, insets, input và nhịp khung hình |
 | `material` | `qeaf_material.h` | Helper Material trên bảng v6 |
 | `button-effects` | `qeaf_button_effects.h` | State layer, ripple/splash, hiệu ứng nút Material 3 |
 | `box-shadow` | `qeaf_box_shadow.h` | 96 preset box-shadow RGB565 |
@@ -163,6 +164,42 @@ tự mở phần cứng, không tự gọi service OS và không thay đổi ABI
 - `qeaf-run`/`qeaf_host.c` vẫn chỉ vẽ glyph ASCII 8×8 và không đọc
   `manifest.font`; muốn font thật app phải tự render từ `qeaf_fonts.h` hoặc
   file font riêng.
+
+### `qeaf_date_picker.h`, `qeaf_time_picker.h`, `qeaf_menu.h` (VQEAFEngine `.vqe`)
+
+- Ba thư viện header-only C11 freestanding lấy từ
+  `D:\desktop-webapps\VQEAFEngine\dist\vqe`:
+  `vqeafengine-date-picker-0.1.0.vqe`, `vqeafengine-time-picker-0.1.0.vqe`,
+  `vqeafengine-menu-0.1.0.vqe`; header được mirror byte-for-byte vào
+  `tools/qeaf/include/` (khớp `framework/application_api/` của SDK).
+  Bản nâng cấp 2026-12-22 của date-picker (`580d71b9…`, 30.733 B) và
+  time-picker (`95f938c8…`, 34.399 B) thêm `ime_active`,
+  `qeaf_cal_edit_start/set_text/key` và `qeaf_tp_edit_start/set_text/key`
+  (nhập ngày/giờ cục bộ không cần OS IME, bút chì vẽ lại); `qeaf_menu.h`
+  (`a593bc0f…`) giữ nguyên API.
+- Chỉ cần hai callback của `qeaf_app_api_v6`: `fill_rounded_rect` và
+  `blit_pixels` (font outline Inter nhúng trong `qeaf_fonts.h` vẽ từng dải
+  pixel qua `blit_pixels`).
+- Shell VQE dùng qua `tools/shell-vq/datetime_vq.c` (`datetime_vq.h`):
+  dialog vẽ vào canvas RGBA 672×960 (hệ toạ độ tham chiếu của thư viện), đặt
+  lên màn hình bằng node ảnh VQE co giãn theo màn hình, tap được ánh xạ ngược
+  về toạ độ 672×960 rồi gọi `qeaf_cal_touch_api` / `qeaf_tp_touch_api` /
+  `qeaf_menu_touch`; back gesture đóng hoặc quay lại trang menu con. Theme
+  lấy từ palette shell (sáng/tối). Khi bút chì mở chế độ nhập, dialog hiển thị
+  `edit_text` + con trỏ, dùng shared OS numeric keypad (`vq_kb_draw_geo`,
+  `kb_layout`, trang số + trang `ABC` cho A/P/M, backspace/enter) và gọi
+  `qeaf_*_edit_key` để commit vào model. Menu **Phông chữ** (Cài đặt → Hiển
+  thị → Tùy chỉnh) dùng cùng `qeaf_menu.h` (`vq_dt_open_font`).
+- Vị trí: Cài đặt → Ngày & giờ (xem `docs/ui.md` §15.35, §15.40) và
+  Cài đặt → Hiển thị → Tùy chỉnh → Phông chữ. Preview host:
+  `SHELL_SCREEN=datetime`, `datetime-date`, `datetime-date-edit`,
+  `datetime-time`, `datetime-time-edit`, `datetime-time-wheel`,
+  `datetime-tz`, `datetime-tz-more`, `datetime-font`, `font-menu`; test tương
+  tác host: `SHELL_DT_TEST=1` → `DATETIME_PICKER_TEST_PASS`.
+- Lưu ý kích thước: `qeaf_fonts.h` nhúng toàn bộ blob font (~7,8 MB header),
+  nên `nova-shell` tăng từ ~2,2 MB lên ~8,9 MB (xz ~2,58 MB so với ~0,62 MB).
+  Boot native còn dư nhiều so với trần bootloader; nếu build lại legacy
+  rootfs cần kiểm tra lại trần initramfs LZMA ~29,4 MB.
 
 ### `qeaf_render.h`, `backend_soft.h`, `backend_gpu.h` (`org.vqeafengine.render`)
 

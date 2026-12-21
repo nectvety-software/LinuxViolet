@@ -164,11 +164,23 @@ impl App {
                     let m = 24;
                     let gap = 16;
                     let w = (CW as i32 - 2 * m - gap) / 2;
-                    out.push(Card { x: *x, y: *y, w, h: 190, action: actions[i] });
+                    out.push(Card {
+                        x: *x,
+                        y: *y,
+                        w,
+                        h: 190,
+                        action: actions[i],
+                    });
                 }
             }
             Screen::Services | Screen::Log => {
-                out.push(Card { x: 24, y: CH as i32 - 140, w: CW as i32 - 48, h: 100, action: Action::Back });
+                out.push(Card {
+                    x: 24,
+                    y: CH as i32 - 140,
+                    w: CW as i32 - 48,
+                    h: 100,
+                    action: Action::Back,
+                });
             }
         }
         out
@@ -213,14 +225,25 @@ impl App {
         let colors = [ACCENT, GOOD, rgb(255, 190, 90), DANGER];
         for (i, card) in self.cards().iter().enumerate() {
             let pressed = self.pressed == Some(i);
-            c.rounded_rect(card.x, card.y, card.w, card.h, 24,
-                           if pressed { SURFACE_HI } else { SURFACE });
+            c.rounded_rect(
+                card.x,
+                card.y,
+                card.w,
+                card.h,
+                24,
+                if pressed { SURFACE_HI } else { SURFACE },
+            );
             c.rounded_rect(card.x + 20, card.y + 20, 72, 72, 20, colors[i]);
             c.text_centered(card.x + 56, card.y + 34, 6, BG, glyphs[i]);
             c.text(card.x + 20, card.y + 118, 3, INK, labels[i]);
         }
-        c.text(24, CH as i32 - 80, 2, INK2,
-               "Cham de mo - nova-ui tren /dev/fb0");
+        c.text(
+            24,
+            CH as i32 - 80,
+            2,
+            INK2,
+            "Cham de mo - nova-ui tren /dev/fb0",
+        );
     }
 
     fn draw_list(&self, c: &mut Canvas, title: &str, lines: &[String]) {

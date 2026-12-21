@@ -172,6 +172,8 @@ void shell_run_bg(const char *cmd);
  * debounce/throttle. Call once per main-loop iteration; never blocks. */
 void shell_async_tick(void);
 void shell_clock_adjust(int secs);
+void shell_clock_set_local(int year, int month, int day,
+                           int hour, int minute, int second);
 void shell_time_save(void);
 void shell_poweroff(void);
 void shell_reboot(void);

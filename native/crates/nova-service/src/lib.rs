@@ -313,7 +313,9 @@ impl Manager {
     }
 
     pub fn start(&mut self, name: &str) -> Result<(), String> {
-        let i = self.index(name).ok_or_else(|| format!("unknown service: {name}"))?;
+        let i = self
+            .index(name)
+            .ok_or_else(|| format!("unknown service: {name}"))?;
         if self.services[i].state == ServiceState::Running {
             return Err(format!("{name}: already running"));
         }
@@ -342,7 +344,9 @@ impl Manager {
 
     /// Sends SIGTERM, waits up to the shutdown timeout, then SIGKILLs.
     pub fn stop(&mut self, name: &str) -> Result<(), String> {
-        let i = self.index(name).ok_or_else(|| format!("unknown service: {name}"))?;
+        let i = self
+            .index(name)
+            .ok_or_else(|| format!("unknown service: {name}"))?;
         self.stop_index(i);
         Ok(())
     }
@@ -355,7 +359,8 @@ impl Manager {
         };
         let name = self.services[i].spec.name.clone();
         let pid = child.id() as libc::pid_t;
-        self.logger.info(&format!("service {name}: stopping pid={pid}"));
+        self.logger
+            .info(&format!("service {name}: stopping pid={pid}"));
         // SAFETY: pid was returned by spawn and we still own the child.
         unsafe {
             libc::kill(pid, libc::SIGTERM);
@@ -385,7 +390,9 @@ impl Manager {
     }
 
     pub fn restart(&mut self, name: &str) -> Result<(), String> {
-        let i = self.index(name).ok_or_else(|| format!("unknown service: {name}"))?;
+        let i = self
+            .index(name)
+            .ok_or_else(|| format!("unknown service: {name}"))?;
         if self.services[i].child.is_some() {
             self.stop_index(i);
         }
@@ -410,7 +417,8 @@ impl Manager {
         }
         self.services[i].restarts += 1;
         if self.services[i].restarts > self.services[i].spec.max_restarts {
-            self.logger.warn(&format!("service {name}: restart limit reached"));
+            self.logger
+                .warn(&format!("service {name}: restart limit reached"));
             self.services[i].state = ServiceState::Failed;
             return;
         }
@@ -461,13 +469,16 @@ impl Manager {
                 && self.services[i].spec.timeout_ms > 0
                 && self.services[i]
                     .started_at
-                    .map(|t| now.duration_since(t).as_millis() as u64
-                        > self.services[i].spec.timeout_ms)
+                    .map(|t| {
+                        now.duration_since(t).as_millis() as u64 > self.services[i].spec.timeout_ms
+                    })
                     .unwrap_or(false)
             {
                 let pid = self.services[i].pid;
-                self.logger
-                    .warn(&format!("service {}: timeout, SIGTERM", self.services[i].spec.name));
+                self.logger.warn(&format!(
+                    "service {}: timeout, SIGTERM",
+                    self.services[i].spec.name
+                ));
                 // SAFETY: pid belongs to our child.
                 unsafe {
                     libc::kill(pid, libc::SIGTERM);
@@ -488,15 +499,20 @@ impl Manager {
                     self.on_exit(i, status);
                 }
                 Some(Err(e)) => {
-                    self.logger
-                        .error(&format!("service {}: wait failed: {e}", self.services[i].spec.name));
+                    self.logger.error(&format!(
+                        "service {}: wait failed: {e}",
+                        self.services[i].spec.name
+                    ));
                     self.services[i].child = None;
                     self.services[i].state = ServiceState::Failed;
                 }
                 None => {}
             }
             if self.services[i].state == ServiceState::Backoff
-                && self.services[i].backoff_at.map(|t| t <= now).unwrap_or(false)
+                && self.services[i]
+                    .backoff_at
+                    .map(|t| t <= now)
+                    .unwrap_or(false)
             {
                 self.spawn(i);
             }
@@ -578,7 +594,11 @@ mod tests {
 
     #[test]
     fn orders_dependencies() {
-        let specs = vec![spec("ui", "/bin/true", &["dbus"]), spec("dbus", "/bin/true", &[]), spec("shell", "/bin/true", &["ui"])];
+        let specs = vec![
+            spec("ui", "/bin/true", &["dbus"]),
+            spec("dbus", "/bin/true", &[]),
+            spec("shell", "/bin/true", &["ui"]),
+        ];
         let order = order(&specs).unwrap();
         let pos = |n: &str| order.iter().position(|&i| specs[i].name == n).unwrap();
         assert!(pos("dbus") < pos("ui"));
@@ -587,7 +607,11 @@ mod tests {
 
     #[test]
     fn rejects_cycles_unknown_and_duplicates() {
-        assert!(order(&[spec("a", "/bin/true", &["b"]), spec("b", "/bin/true", &["a"])]).is_err());
+        assert!(order(&[
+            spec("a", "/bin/true", &["b"]),
+            spec("b", "/bin/true", &["a"])
+        ])
+        .is_err());
         assert!(order(&[spec("a", "/bin/true", &["nope"])]).is_err());
         assert!(order(&[spec("a", "/bin/true", &[]), spec("a", "/bin/true", &[])]).is_err());
     }
@@ -605,7 +629,10 @@ mod tests {
 
     #[test]
     fn enforces_dependency_at_start() {
-        let mut m = manager(vec![spec("a", "/bin/sleep", &["b"]), spec("b", "/bin/sleep", &[])]);
+        let mut m = manager(vec![
+            spec("a", "/bin/sleep", &["b"]),
+            spec("b", "/bin/sleep", &[]),
+        ]);
         m.services[0].spec.args = vec!["0.4".into()];
         m.services[1].spec.args = vec!["0.4".into()];
         assert!(m.start("a").is_err());
