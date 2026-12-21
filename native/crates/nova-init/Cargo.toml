@@ -9,6 +9,9 @@ authors.workspace = true
 [dependencies]
 libc = { workspace = true }
 nova-config = { workspace = true }
+nova-device = { workspace = true }
 nova-logging = { workspace = true }
 nova-mount = { workspace = true }
 nova-process = { workspace = true }
+nova-storage = { workspace = true }
+nova-ui = { path = "../nova-ui" }

@@ -1,9 +1,11 @@
 # NovaLinux UI — lưới bố cục, status bar, Control Center và cử chỉ
 
 Launcher là chương trình trực tiếp DRM/KMS (`tools/launcher/launcher.c`), dùng
-bộ kit `tools/ui-kit/nova-ui.c` cho framebuffer, vẽ chữ 8×16, evdev và nhận
-diện cử chỉ. Toạ độ UI là pixel thật của màn hình **1080×2340** (không scale
-lớp UI); double buffer + page flip có chờ vblank sau mỗi lần flip nên không nháy.
+bộ kit `tools/ui-kit/nova-ui.c` cho framebuffer, vẽ chữ TTF outline (Roboto,
+fallback 8×16), evdev và nhận diện cử chỉ. Toạ độ UI là pixel thật của màn
+hình **1080×2340** (không scale lớp UI); double buffer + page flip có chờ
+vblank sau mỗi lần flip nên không nháy. Font/cỡ chữ theo cài đặt OS: xem
+[fonts.md](fonts.md).
 
 ## 0. Hệ thiết kế QEAFIVELS Fluent Minimal
 
@@ -2084,6 +2086,9 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
 
 ### 15.33 Tùy chỉnh phông chữ, cỡ chữ, độ đậm & chữ nghiêng (2026-12-19)
 
+- Quy tắc font, bảng file trạng thái và cách áp dụng cho từng tầng: xem
+  [fonts.md](fonts.md) (cập nhật 2026-12-20); mục này ghi chi tiết triển khai
+  shell/nova-ui.
 - **Vị trí:** Cài đặt → Hiển thị → **Tùy chỉnh hiển thị** (`A_DISPLAY_CUSTOM`
   → `vq_settings_sub = 17`, `vq_build_display_custom()` trong
   `screens_system.c`). Trang gồm card **Thu phóng màn hình**, card xem trước

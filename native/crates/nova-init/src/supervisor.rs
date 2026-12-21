@@ -41,6 +41,7 @@ pub struct ServiceSpec {
     pub name: String,
     pub exec: String,
     pub args: Vec<String>,
+    pub env: Vec<String>,
     pub after: Vec<String>,
     pub restart: RestartPolicy,
     pub critical: bool,
@@ -74,6 +75,7 @@ impl ServiceSpec {
             name: name.to_string(),
             exec,
             args: c.get(&section, "args").map(split_list).unwrap_or_default(),
+            env: c.get(&section, "env").map(split_list).unwrap_or_default(),
             after: c.get(&section, "after").map(split_list).unwrap_or_default(),
             restart,
             critical: c.get_bool(&section, "critical").unwrap_or(false),
@@ -208,7 +210,10 @@ impl Supervisor {
     }
 
     fn start(&mut self, i: usize) {
-        if !matches!(self.services[i].state, State::Pending | State::Backoff { .. }) {
+        if !matches!(
+            self.services[i].state,
+            State::Pending | State::Backoff { .. }
+        ) {
             return;
         }
         let name = self.services[i].spec.name.clone();
@@ -216,6 +221,29 @@ impl Supervisor {
         let args = self.services[i].spec.args.clone();
         let mut cmd = Command::new(&exec);
         cmd.args(&args);
+        for pair in &self.services[i].spec.env {
+            if let Some((k, v)) = pair.split_once('=') {
+                cmd.env(k, v);
+            }
+        }
+        // Persist service output where it survives a reboot/hang: /opt when
+        // userdata is mounted, otherwise the ramfs log directory.
+        let logdir = if std::path::Path::new("/opt/state").is_dir() {
+            "/opt/state/services"
+        } else {
+            "/var/log/services"
+        };
+        let _ = std::fs::create_dir_all(logdir);
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{logdir}/{name}.log"))
+        {
+            if let Ok(clone) = f.try_clone() {
+                cmd.stdout(std::process::Stdio::from(clone));
+            }
+            cmd.stderr(std::process::Stdio::from(f));
+        }
         match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id() as libc::pid_t;
@@ -223,10 +251,12 @@ impl Supervisor {
                 self.services[i].child = Some(child);
                 self.services[i].state = State::Running;
                 self.services[i].started_at = Some(Instant::now());
-                self.logger.info(&format!("service {name}: start pid={pid} exec={exec}"));
+                self.logger
+                    .info(&format!("service {name}: start pid={pid} exec={exec}"));
             }
             Err(e) => {
-                self.logger.error(&format!("service {name}: spawn failed: {e}"));
+                self.logger
+                    .error(&format!("service {name}: spawn failed: {e}"));
                 self.services[i].state = State::Failed;
                 if self.services[i].spec.critical {
                     self.recovery(&format!("{name}: spawn failed"));
@@ -242,14 +272,13 @@ impl Supervisor {
                     .error(&format!("critical failure ({reason}) -> recovery {cmd}"));
                 match Command::new(&cmd).spawn() {
                     Ok(child) => self.recovery_child = Some(child),
-                    Err(e) => self
-                        .logger
-                        .error(&format!("recovery spawn failed: {e}")),
+                    Err(e) => self.logger.error(&format!("recovery spawn failed: {e}")),
                 }
             }
         } else {
-            self.logger
-                .error(&format!("critical failure ({reason}) without recovery command"));
+            self.logger.error(&format!(
+                "critical failure ({reason}) without recovery command"
+            ));
         }
     }
 
@@ -262,7 +291,10 @@ impl Supervisor {
             if pid <= 0 {
                 break;
             }
-            if let Some(i) = self.services.iter().position(|s| s.pid == pid && s.child.is_some())
+            if let Some(i) = self
+                .services
+                .iter()
+                .position(|s| s.pid == pid && s.child.is_some())
             {
                 if let Some(child) = self.services[i].child.take() {
                     // waitpid already reaped it: forget the handle so std can
@@ -336,7 +368,10 @@ impl Supervisor {
         }
         let count = self.services[i].restarts;
         let delay = Duration::from_millis(
-            self.services[i].spec.restart_delay_ms.saturating_mul(count as u64),
+            self.services[i]
+                .spec
+                .restart_delay_ms
+                .saturating_mul(count as u64),
         );
         self.logger.info(&format!(
             "service {name}: restart #{count} in {} ms",
@@ -376,7 +411,8 @@ impl Supervisor {
 
     fn stop_all(&mut self) {
         self.stopping = true;
-        self.logger.info(&format!("stopping {} service(s)", self.running()));
+        self.logger
+            .info(&format!("stopping {} service(s)", self.running()));
         for s in &self.services {
             if matches!(s.state, State::Running) && s.pid > 0 {
                 // SAFETY: kill with a pid we spawned and still own.
@@ -418,9 +454,10 @@ impl Supervisor {
     /// Returns the process exit code; never reboots when not PID 1.
     pub fn run(&mut self, exit_after: Option<Duration>) -> i32 {
         let start = Instant::now();
-        self.logger
-            .info(&format!("Nova Init supervising {} services",
-                           self.service_count()));
+        self.logger.info(&format!(
+            "Nova Init supervising {} services",
+            self.service_count()
+        ));
         for i in self.order.clone() {
             self.start(i);
         }
@@ -466,6 +503,7 @@ mod tests {
             name: name.into(),
             exec: "/bin/true".into(),
             args: vec![],
+            env: vec![],
             after: after.iter().map(|s| s.to_string()).collect(),
             restart: RestartPolicy::Never,
             critical: false,
@@ -476,7 +514,11 @@ mod tests {
 
     #[test]
     fn orders_dependencies() {
-        let specs = vec![spec("ui", &["dbus"]), spec("dbus", &[]), spec("shell", &["ui"])];
+        let specs = vec![
+            spec("ui", &["dbus"]),
+            spec("dbus", &[]),
+            spec("shell", &["ui"]),
+        ];
         let order = order(&specs).unwrap();
         let pos = |n: &str| order.iter().position(|&i| specs[i].name == n).unwrap();
         assert!(pos("dbus") < pos("ui"));

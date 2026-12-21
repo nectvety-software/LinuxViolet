@@ -5,11 +5,19 @@
 log = "/var/log/nova-init.log"
 hostname = "violet-linux"
 mount = true
+userdata = true
 shutdown_timeout_ms = 3000
 recovery = ""
 # Draw a status band on /dev/fb0 and expose the USB ACM console.
 splash = true
 usb_console = true
+usb_mode = "tether"
+boot_log = true
+boot_logo_ms = 0
+boot_log_char_ms = 1
+boot_log_line_ms = 25
+boot_log_ms = 1200
+hardware = true
 
 [service.serviced]
 exec = "/usr/bin/nova-serviced"
@@ -17,9 +25,25 @@ args = "--config /etc/nova/services --socket /run/nova/service.sock --log /run/n
 restart = "always"
 critical = false
 
+[service.netd]
+exec = "/usr/bin/nova-netd"
+args = "--serve"
+after = "serviced"
+restart = "on-failure"
+
 [service.console]
 exec = "/usr/bin/nova-console"
 args = "/dev/ttyGS0"
+after = "serviced"
+restart = "on-failure"
+
+[service.klog]
+exec = "/usr/bin/nova-klog"
+after = "serviced"
+restart = "always"
+
+[service.watchdog]
+exec = "/usr/bin/nova-watchdog"
 after = "serviced"
 restart = "on-failure"
 

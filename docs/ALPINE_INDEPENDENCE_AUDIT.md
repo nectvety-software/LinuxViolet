@@ -14,20 +14,21 @@ kernel/DTB/firmware/boot image, không flash thiết bị.**
 
 ## 0. Tóm tắt
 
-LinuxViolet hiện là **Alpine 3.25.0 aarch64 minirootfs + overlay NovaLinux**.
-Toàn bộ userspace C (shell, QEAF runtime, ui-kit) link động hoặc tĩnh trên
-**musl** lấy từ Alpine; PID 1 và hầu hết service là **shell script chạy bằng
-BusyBox ash**; Bluetooth/âm thanh/mạng dùng các daemon Alpine/BlueZ/BlueALSA.
+LinuxViolet hiện là **Alpine 3.25.0 aarch64 minirootfs + overlay NovaLinux**
+trên nhánh legacy. Từ 2026-12-20, nhánh `feature/rust-native-userspace` đã
+boot **Nova Native Userspace** (Rust) trên máy thật **không có file Alpine
+nào**: `nova-init` là PID 1, service manager, userdata mount bằng GPT Rust,
+Dropbear tự build từ upstream với musl/zig, và shell VQGraphies chạy trên nền
+đó. Nhánh legacy vẫn được giữ làm mặc định để rollback.
 
 Điểm mạnh đã có: `nova-drives` (Rust), `nova-music-player`/`nova-video`/
 `nova-livewall` (Rust), `nova-ui-rs`, `firefox-rs` đã là thành phần native
 Rust, build bằng Cargo cho `aarch64-unknown-linux-musl`.
 
-Kết luận: **chưa có thành phần Alpine nào được thay thế hoàn toàn trong giai
-đoạn này**; các thành phần Rust hiện có vẫn chạy trên nền rootfs do Alpine
-lắp ghép. Các mục có thể giữ an toàn dưới dạng `LEGACY_DEPENDENCY` là daemon
-bên ngoài (Dropbear, BlueZ, BlueALSA, ALSA, eSpeak, wpa_supplicant) cho tới
-khi có thay thế Rust được kiểm chứng.
+Kết luận: nhánh native **đã loại bỏ Alpine khỏi initramfs đang boot**; các
+daemon còn thiếu (BlueZ, ALSA/BlueALSA, eSpeak, wpa_supplicant) chưa có bản
+Rust và được giữ `LEGACY_DEPENDENCY` hoặc phải build từ source upstream với
+musl của dự án. Nhánh legacy chỉ còn để rollback.
 
 ## 1. Phương pháp
 
@@ -236,19 +237,19 @@ Mỗi bước phải dừng và báo cáo trước khi làm thay đổi lớn.
 
 | # | Hạng mục | Trạng thái |
 |---|---|---|
-| 1 | Alpine minirootfs base | NOT_STARTED |
-| 2 | Alpine repository / apk-tools | NOT_STARTED |
-| 3 | PID 1 `nova-init` | NOT_STARTED |
-| 4 | `nova-service` manager | NOT_STARTED |
-| 5 | `nova-mount` / `nova-device` | NOT_STARTED |
-| 6 | `nova-network` | NOT_STARTED |
-| 7 | `nova-storage` | NOT_STARTED |
-| 8 | `nova-pkg` | NOT_STARTED |
-| 9 | `nova-recovery` | NOT_STARTED |
-| 10 | BusyBox thay thế | NOT_STARTED (giữ trong giai đoạn chuyển tiếp) |
-| 11 | musl tự quản lý | IN_PROGRESS (Rust static đã chạy; C toolchain còn Alpine musl) |
-| 12 | Dropbear / BlueZ / BlueALSA / ALSA / eSpeak / wpa_supplicant | LEGACY_DEPENDENCY |
-| 13 | Rust components hiện có (`nova-drives`, `media-rs`, `nova-ui-rs`, `firefox-rs`) | TESTED (không giảm phụ thuộc base) |
+| 1 | Alpine minirootfs base | MIGRATED trên nhánh native (initramfs Rust không minirootfs); legacy vẫn là mặc định rollback |
+| 2 | Alpine repository / apk-tools | MIGRATED trên nhánh native (`build_native_*` không dùng apk/repo) |
+| 3 | PID 1 `nova-init` | MIGRATED - boot thật trên Redmi Note 7 Pro 2026-12-20 |
+| 4 | `nova-service` manager | MIGRATED - `nova-serviced` + CLI, smoke test pass |
+| 5 | `nova-mount` / `nova-device` | TESTED - GPT userdata mount thật, uevent netlink, USB modes; gadget MTP còn thiếu |
+| 6 | `nova-network` | IN_PROGRESS - DHCP Rust + rtnetlink; Wi-Fi vẫn cần wpa_supplicant |
+| 7 | `nova-storage` | TESTED - statvfs/mount/IO stats/sync; fsck còn thiếu |
+| 8 | `nova-pkg` + `nova-app` | TESTED trên host - chưa nối vào boot |
+| 9 | `nova-recovery` | IN_PROGRESS - backup/restore/verify Rust; UI recovery Alpine hiện tại vẫn giữ |
+| 10 | BusyBox thay thế | MIGRATED trên nhánh native (không BusyBox trong ảnh); legacy giữ |
+| 11 | musl tự quản lý | IN_PROGRESS - Rust static dùng musl self-contained; binary C legacy static (glibc) là bước chuyển tiếp |
+| 12 | Dropbear / BlueZ / BlueALSA / ALSA / eSpeak / wpa_supplicant | Dropbear: MIGRATED (upstream 2026.95 build musl/zig); còn lại LEGACY_DEPENDENCY |
+| 13 | Rust components hiện có (`nova-drives`, `media-rs`, `nova-ui-rs`, `firefox-rs`) | TESTED |
 
 ## 11. Rollback
 

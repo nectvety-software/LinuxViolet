@@ -43,8 +43,19 @@ void nv_ui_release(void) { }
 
 const struct nv_fb *nv_fb(void) { return &FB; }
 
+#ifdef NOVA_HOST_SDL
+/* host_sdl.c: interactive window backend (SDL2). */
+void nv_present_sdl(void);
+int  nv_poll_sdl(int *x, int *y);
+void nv_wait_sdl(int ms);
+#endif
+
 void nv_present(void)
 {
+#ifdef NOVA_HOST_SDL
+    nv_present_sdl();
+    return;
+#else
     if(FB.mem && FB.w > 0 && FB.h > 0) {
         nv_hi_config_t hc;
         nv_hi_config_default(&hc);
@@ -76,16 +87,31 @@ void nv_present(void)
     }
     fclose(f);
     exit(0);
+#endif
 }
 
 void nv_backlight(int level) { (void)level; }
 
-int nv_poll(int *x, int *y) { (void)x; (void)y; return 0; }
+int nv_poll(int *x, int *y)
+{
+#ifdef NOVA_HOST_SDL
+    return nv_poll_sdl(x, y);
+#else
+    (void)x;
+    (void)y;
+    return 0;
+#endif
+}
 
 int nv_wait(int ms)
 {
+#ifdef NOVA_HOST_SDL
+    nv_wait_sdl(ms);
+    return 0;
+#else
     usleep((useconds_t)ms * 1000);
     return 0;
+#endif
 }
 
 int nv_gesture_kind(void) { return NV_GESTURE_NONE; }

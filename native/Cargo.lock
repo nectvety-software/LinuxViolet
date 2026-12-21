@@ -25,9 +25,12 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nova-config",
+ "nova-device",
  "nova-logging",
  "nova-mount",
  "nova-process",
+ "nova-storage",
+ "nova-ui",
 ]
 
 [[package]]
@@ -90,6 +93,7 @@ name = "nova-storage"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "nova-device",
  "nova-mount",
 ]
 

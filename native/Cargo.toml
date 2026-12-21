@@ -32,6 +32,7 @@ nova-logging = { path = "crates/nova-logging" }
 nova-mount = { path = "crates/nova-mount" }
 nova-package = { path = "crates/nova-package" }
 nova-process = { path = "crates/nova-process" }
+nova-storage = { path = "crates/nova-storage" }
 
 [profile.release]
 opt-level = "z"

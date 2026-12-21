@@ -1,8 +1,9 @@
 # NOVA_INIT
 
 `nova-init` là PID 1 viết bằng Rust cho LinuxViolet, nguồn ở
-`native/crates/nova-init`. Giai đoạn C hoàn thiện phần lõi nhưng **chưa** thay
-`/init` Alpine đang chạy trên máy.
+`native/crates/nova-init`. Giai đoạn C hoàn thiện phần lõi và đã boot thật
+trong initramfs `nova-native` (2026-12-20); nhánh legacy Alpine vẫn là mặc
+định để rollback.
 
 ## 1. Chế độ chạy
 
@@ -127,6 +128,22 @@ Cross build ARM64:
 ```sh
 bash build/build_native_userspace.sh
 ```
+
+## 7.1 Màn hình logo → log → home
+
+Khi `[init] boot_log = true` (mặc định trong initramfs native), `nova-init` vẽ
+lên DRM trước khi chạy service:
+
+1. **Logo** (`boot_logo_ms`, mặc định 500 ms): badge “N”, `NovaLinux`,
+   `Nova Native Userspace`.
+2. **Log kiểu terminal** (`boot_log_ms`, mặc định 1200 ms): các dòng thật của
+   lần boot - mount API fs, userdata `/opt`, USB mode/cable, trạng thái các
+   subsystem Qualcomm (adsp/modem/cdsp…), danh sách service theo thứ tự.
+3. **Handoff**: `nova-init` nhả DRM master và đóng framebuffer, sau đó shell
+   VQGraphies tiếp quản màn hình → home.
+
+Nếu không có display, bước này chỉ ghi cảnh báo vào log và boot tiếp. Đặt
+`boot_log = false` để quay lại chỉ có dải màu `splash`.
 
 ## 8. An toàn & rollback
 

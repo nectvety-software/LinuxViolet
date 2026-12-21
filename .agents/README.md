@@ -9,6 +9,20 @@ NovaLinux/LinuxViolet.
   nguyên tắc an toàn phân vùng, cách xác minh `VERIFIED`.
 - [`prompts/ghi-changelog.md`](prompts/ghi-changelog.md) — **prompt bắt buộc**
   đọc CHANGELOG trước khi sửa đổi lớn và ghi entry mới sau khi kiểm thử.
+- [`prompts/nova-native-no-alpine.md`](prompts/nova-native-no-alpine.md) —
+  **quy tắc bắt buộc** cho mọi việc trên Nova Native Userspace: không thêm
+  Alpine (minirootfs/apk/BusyBox/musl từ APK), daemon ngoài phải build từ
+  source upstream với musl/zig của dự án, giữ ABI QEAF và khả năng boot cũ.
+- [`prompts/nova-drivers-firmware.md`](prompts/nova-drivers-firmware.md) —
+  prompt cập nhật driver/firmware cho OS mới: ánh xạ feature phần cứng sang
+  giao diện kernel, nguồn driver/firmware, quy trình test và tiêu chí nghiệm thu.
+- [`prompts/font-no-pixel-prompt.md`](prompts/font-no-pixel-prompt.md) —
+  **quy tắc font mới (2026-12-20):** mặc định dùng font outline/TrueType cho
+  giao diện ứng dụng; **không dùng font pixel/bitmap/8×8/8×16 khi thiết kế**
+  trừ khi nhà phát triển yêu cầu rõ ràng (ghi rõ phạm vi ngoại lệ); UI phải
+  theo cài đặt OS LinuxViolet (`font_family`, `font_scale`, `font_weight`,
+  `font_italic` — xem `docs/fonts.md`), QEAF chỉ nhận cỡ chữ qua
+  `qeaf_font_scale_percent()` (85–150).
 
 ## Luật CHANGELOG (bắt buộc với sửa đổi lớn)
 

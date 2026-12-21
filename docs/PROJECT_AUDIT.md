@@ -1,5 +1,11 @@
 # PROJECT AUDIT — NovaLinux (violet)
 
+> **Trạng thái chuyển đổi (2026-12-20):** nhánh `feature/rust-native-userspace`
+> đã boot **Nova Native Userspace** (Rust) trên Redmi Note 7 Pro **không có
+> Alpine** - xem `NOVA_NATIVE_ARCHITECTURE.md`. Bản audit dưới đây mô tả nhánh
+> legacy Alpine vẫn được giữ để rollback; **mọi phát triển mới phải theo**
+> `.agents/prompts/nova-native-no-alpine.md`.
+
 > **Cập nhật 2026-12-16:** đã kiểm toán lại phần cứng bằng kernel tree thật,
 > `.config` đầy đủ, Device Tree violet và runtime qua SSH. Báo cáo mới:
 > `HARDWARE_AUDIT.md` (tổng), `KERNEL_DRIVER_MATRIX.md`, `DEVICE_TREE_AUDIT.md`,

@@ -102,15 +102,30 @@ bash build/build_native_boot.sh        # -> out/boot-nova-native.img (có verify
 - Nhánh legacy vẫn là mặc định: `build/make_rootfs.sh` + `build/build_boot.sh`
   không bị sửa; chỉ chạy script `build_native_*` khi muốn thử nhánh mới.
 
-Artifact của lần chạy ghi nhận:
+Artifact của lần chạy: hash và kích thước thay đổi mỗi lần build, nên tài
+liệu không chép hash cố định. Đọc `out/native/*.sha256`, `*.manifest.txt` và
+entry CHANGELOG tương ứng để tra bản đã dựng.
 
-```
-initramfs-nova-native.cpio.lzma  436.631 B  sha256 c69a4efa87bd384bbfceb452ba5e0559cdc27acfe0bc3cd0fc8efd7251940d8d
-boot-nova-native.img         20.004.864 B  sha256 7f8e44dff1e95efc6f41687257f770faa5bc5062010b20eb33199d19978eb0e7
-embedded ramdisk sha256     c69a4efa87bd384bbfceb452ba5e0559cdc27acfe0bc3cd0fc8efd7251940d8d
+### 4.1.1 Bản GUI: shell VQGraphies + QEAF runtime
+
+`NATIVE_GUI=1` đóng thêm `nova-shell`, `qeaf-run`, `qeaf-verify`, font hệ
+thống, store preload và chạy shell thay cho launcher tối giản. Không có file
+Alpine nào trong ảnh; các binary C là static (kiểm tra `readelf` không có
+interpreter) nhưng hiện do pipeline legacy build - đây là bước chuyển tiếp
+trước khi tự quản lý musl.
+
+```sh
+NATIVE_GUI=1 bash build/build_native_initramfs.sh
+NATIVE_INITRAMFS=$PWD/out/native/initramfs-nova-native-gui.cpio.lzma \
+NATIVE_BOOT_OUT=$PWD/out/boot-nova-native-gui.img \
+    bash build/build_native_boot.sh
 ```
 
-(Hash đổi mỗi lần build; manifest cạnh artifact ghi bản mới nhất.)
+Lần chạy: xem `out/native/initramfs-nova-native-gui*.sha256` và CHANGELOG
+(hash thay đổi mỗi build).
+
+Chưa mount userdata `/opt` trong ảnh test nên app/state của shell dùng mặc
+định; ảnh thật sẽ mount `/opt` ở giai đoạn storage.
 
 ## 4.2 Boot rehearsal và boot thử thiết bị (giai đoạn G)
 

@@ -3,6 +3,16 @@
 Bộ tài liệu cho bản Linux chạy trực tiếp trên Redmi Note 7 Pro ("violet",
 Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 
+> **Quy tắc không dùng Alpine (bắt buộc):** mọi việc phát triển mới trên
+> **Nova Native Userspace** phải theo
+> [`.agents/prompts/nova-native-no-alpine.md`](../.agents/prompts/nova-native-no-alpine.md):
+> không thêm minirootfs/`apk`/BusyBox/musl từ Alpine vào nhánh native; daemon
+> ngoài phải build từ source upstream với musl/zig của dự án và khai báo
+> manifest. Nhánh legacy Alpine chỉ còn để rollback. Điểm bắt đầu:
+> [NOVA_NATIVE_ARCHITECTURE.md](NOVA_NATIVE_ARCHITECTURE.md),
+> [ALPINE_INDEPENDENCE_AUDIT.md](ALPINE_INDEPENDENCE_AUDIT.md),
+> [NATIVE_BUILD_GUIDE.md](NATIVE_BUILD_GUIDE.md).
+
 | Tài liệu | Nội dung |
 |---|---|
 | [CHANGELOG.md](../CHANGELOG.md) | Nhật ký thay đổi theo phiên bản ABI/SDK QEAF (v9/v8/v7/v6…) và các đợt UI Browser, Gallery, Music, download manager; bản build mới nhất |
@@ -19,6 +29,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [HARDWARE_DIAGNOSTICS.md](HARDWARE_DIAGNOSTICS.md) | Bộ script chỉ-đọc `tools/diagnostics/`: cách chạy trên máy/WSL, quy tắc an toàn, đọc kết quả |
 | [HARDWARE_TEST_PLAN.md](HARDWARE_TEST_PLAN.md) | Kế hoạch test thủ công theo subsystem, tiêu chí pass, mẫu báo cáo |
 | [clipboard.md](clipboard.md) | Clipboard hệ thống nhiều mục, định dạng lưu, API `nv_clip_*`, điểm nối UI, cỡ chữ hệ thống 85–150% |
+| [fonts.md](fonts.md) | Font & cỡ chữ hệ thống: quy tắc outline/không pixel, cài đặt Hiển thị → Tùy chỉnh hiển thị (phông chữ, cỡ chữ, độ đậm, nghiêng, thu phóng), file `/opt/state/font_*`, cách nova-ui/shell/QEAF áp dụng và giới hạn |
 | [keyboard.md](keyboard.md) | Một bàn phím hệ thống cho toàn OS: nguồn sự thật, quy ước, overlay bàn phím QEAF, picker clipboard Wi-Fi/thư mục, prompt không tự vẽ bàn phím |
 | [BUILD_SYSTEM.md](BUILD_SYSTEM.md) | Quy trình build, artifact/hash, khoảng trống và CLI `nova` đề xuất |
 | [ALPINE_INDEPENDENCE_AUDIT.md](ALPINE_INDEPENDENCE_AUDIT.md) | Kiểm toán phụ thuộc Alpine (build-time, runtime, BusyBox, musl, daemon), hợp đồng hành vi, đề xuất thay thế Rust và trạng thái từng hạng mục |
@@ -27,10 +38,19 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [NOVA_INIT.md](NOVA_INIT.md) | `nova-init` PID 1: chế độ chạy, cấu hình service, vòng đời/restart, signal/reap/shutdown, mount API fs, kiểm thử host/namespace và giới hạn |
 | [NOVA_SERVICE_MANAGER.md](NOVA_SERVICE_MANAGER.md) | `nova-serviced`/`nova-service-cli`: IPC Unix socket, cấu hình TOML, vòng đời service, CLI, cùng các lớp syscall mount/device/network/storage đã thêm ở giai đoạn D |
 | [NOVA_PACKAGE_MANAGER.md](NOVA_PACKAGE_MANAGER.md) | `.nvpkg` + `nova-pkg`: format ustar, chữ ký HMAC-SHA256, keyring, package DB, install/remove/upgrade/rollback/verify, và công cụ `nova-recovery` an toàn (giai đoạn E) |
+| [USB_DEBUGGING.md](USB_DEBUGGING.md) | Chế độ USB (`charge/tether/debug`), gadget configfs, DHCP Rust trên RNDIS, SSH Dropbear tự build từ upstream với musl/zig, console quản trị và bảo mật |
+| [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md) | Đối chiếu 25 tính năng phần cứng Redmi Note 7 Pro (màn hình, cảm ứng, GPU, sạc/pin/USB, bộ nhớ, cảm biến, xoay, đèn pin, phím, BT, Wi-Fi, rung, âm thanh, camera, ngủ sâu, GPS, IR, tai nghe, gọi/SMS, CPU, vân tay, FM) trên Nova Native |
+| [GPU_ACCELERATION_AUDIT.md](GPU_ACCELERATION_AUDIT.md) | Audit GPU Adreno 612: KGSL vs drm/msm, vì sao Mesa/Freedreno/Turnip không chạy trên kernel 4.14 KGSL, các lựa chọn, lệnh đo `gpu` và lộ trình |
+| [MESA_SOFTPIPE_AARCH64.md](MESA_SOFTPIPE_AARCH64.md) | Cross-build Mesa softpipe + EGL + GLES2 cho aarch64 musl bằng zig (libdrm sysroot, workaround meson/lld), artifact thật và phần còn chặn (musl động) |
+| [FLASH_WORKFLOW.md](FLASH_WORKFLOW.md) | Quy trình build rootfs/boot image (legacy + native), vào recovery, nạp ảnh có sha256/read-back, tự động hoá qua MCP (`exec`, `flash_image`), tự cập nhật từ native và rollback |
+| [UEFI_BOOT_CHAIN.md](UEFI_BOOT_CHAIN.md) | Chuỗi boot PBL→XBL→ABL (UEFI Qualcomm) trên violet, tầng nào thay được, đường EDK2/edk2-msm cho SM6150, rủi ro và lộ trình UEFI cho NovaLinux |
+| [UEFI_SM6150_SURVEY.md](UEFI_SM6150_SURVEY.md) | Khảo sát port EDK2 cho SM6150/violet: phần cứng ↔ DXE driver, chiến lược tái dùng binary XBL, build plan, rủi ro và cổng nghiệm thu |
+| [OOBE.md](OOBE.md) | Chuỗi thiết lập ban đầu 12 bước (ngôn ngữ/khu vực/bàn phím/múi giờ, mạng, license, tài khoản, PIN, restore, quyền riêng tư), state files, cách chạy lại và đối chiếu với mô tả OOBE kiểu Windows |
+| [HOST_GUI.md](HOST_GUI.md) | Cửa sổ SDL2 tương tác chạy shell VQE trên PC (`SDL=1 preview.sh`), cách input chuột/phím thành touch, và giới hạn |
 | [SECURITY_DESIGN.md](SECURITY_DESIGN.md) | Hiện trạng bảo mật và thiết kế đích (quyền, sandbox, chữ ký, OTA) |
 | [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | Lộ trình 7 milestone, điều kiện nghiệm thu và thứ tự công việc |
 | [novalinux.md](novalinux.md) | Tổng quan hệ thống: phần cứng, chuỗi boot, initramfs, phân vùng, USB networking, store, recovery, build, flash, hạn chế đã biết |
-| [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, bàn phím ảo + Telex tiếng Việt, OOBE/PIN, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy |
+| [ui.md](ui.md) | Launcher: hệ lưới 4 cột (16 dp margin/gutter), status bar, các màn hình, Control Center, bàn phím ảo + Telex tiếng Việt, OOBE/PIN, cử chỉ điều hướng, recent apps, preview trên host, build và test trực tiếp trên máy; font/cỡ chữ theo cài đặt OS xem `fonts.md` §15.33 |
 | [camera.md](camera.md) | Ứng dụng camera UVC (`nova-camera`): V4L2 trên `/dev/video*`, preview, chụp JPEG, quay AVI MJPG/YUY2, lưu `/opt/state/DCIM`, build/test và giới hạn |
 | [GECKO_BROWSER_ROADMAP.md](GECKO_BROWSER_ROADMAP.md) | Lộ trình trình duyệt NovaBrowser theo mã nguồn mở Firefox (Fork Gecko/Firefox, quyết định 2026-12-19): display bridge, 4 phase có Exit Gate, mức fork L1/L2/L3, cấu trúc `tools/gecko` + `tools/display-bridge`, prompt Phase 0, 5 câu hỏi chốt cấu hình |
 | [gecko-decisions.md](gecko-decisions.md) | 5 quyết định cấu hình chốt (mức fork L1, backend Xorg+fbdev+libinput, ESR mới nhất, UI stock + branding/policies, codec mở không DRM + OSK uinput/XTest) kèm kết quả Phase 0 điền vào và 4 quyết định tiếp theo |

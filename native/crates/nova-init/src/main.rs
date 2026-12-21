@@ -13,7 +13,9 @@
 //!                                      exit after --exit-after MS
 //!   nova-init --allow-pid1 ...         real PID 1 (mounts, power off on exit)
 
+mod bootlog;
 mod fb;
+mod hardware;
 mod mount;
 mod signals;
 mod supervisor;
@@ -165,7 +167,7 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         .get("logging", "level")
         .and_then(Level::parse)
         .unwrap_or(Level::Info);
-    let logger = match cfg.get("init", "log") {
+    let mut logger = match cfg.get("init", "log") {
         Some(path) => Logger::to_file(level, path).unwrap_or_else(|_| Logger::new(level)),
         None => Logger::new(level),
     };
@@ -188,13 +190,64 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         logger.info("API filesystem mounts skipped");
     }
 
+    /* Boot logo + terminal log, like the old nova-boot screen. */
+    let boot_log_on = cfg.get_bool("init", "boot_log").unwrap_or(false);
+    let mut blog = if boot_log_on {
+        Some(bootlog::BootLog::open(&logger))
+    } else {
+        None
+    };
+    if let Some(b) = blog.as_mut() {
+        let logo_ms = cfg
+            .get_i64("init", "boot_logo_ms")
+            .unwrap_or(0)
+            .clamp(0, 5000) as u64;
+        if logo_ms > 0 {
+            b.logo();
+            b.present();
+            bootlog::BootLog::hold(logo_ms);
+        }
+        if mount_failed > 0 {
+            b.warn(&format!("{mount_failed} API filesystem mount(s) failed"));
+        } else {
+            b.ok("mount /proc /sys /dev /dev/pts /run /tmp");
+        }
+    }
+
+    if cfg.get_bool("init", "userdata").unwrap_or(false) {
+        match nova_storage::mount_userdata() {
+            Ok(Some(dev)) => {
+                logger.info(&format!("userdata mounted at /opt ({dev})"));
+                if let Some(b) = blog.as_mut() {
+                    b.ok(&format!("userdata /opt ({dev})"));
+                }
+                match logger.set_file("/opt/state/nova-init.log") {
+                    Ok(()) => logger.info("boot log now persisted on /opt"),
+                    Err(e) => logger.warn(&format!("cannot persist boot log: {e}")),
+                }
+            }
+            Ok(None) => {
+                logger.info("userdata already mounted at /opt");
+                if let Some(b) = blog.as_mut() {
+                    b.info("userdata already mounted");
+                }
+            }
+            Err(e) => {
+                logger.warn(&format!("userdata mount failed: {e}"));
+                if let Some(b) = blog.as_mut() {
+                    b.fail(&format!("userdata: {e}"));
+                }
+            }
+        }
+    }
+
     if let Some(host) = cfg.get("init", "hostname") {
         if !host.is_empty() {
             set_hostname(host, &logger);
         }
     }
 
-    if cfg.get_bool("init", "splash").unwrap_or(false) {
+    if cfg.get_bool("init", "splash").unwrap_or(false) && !boot_log_on {
         fb::splash(
             if mount_failed > 0 {
                 fb::Status::Degraded
@@ -205,8 +258,110 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         );
     }
     if cfg.get_bool("init", "usb_console").unwrap_or(false) {
-        if let Err(e) = usb::acm_console(&logger) {
-            logger.warn(&format!("usb console: {e}"));
+        let mode = cfg
+            .get("init", "usb_mode")
+            .and_then(nova_device::usb::UsbMode::parse)
+            .unwrap_or(nova_device::usb::UsbMode::Tether);
+        usb::apply_mode(mode, true, &logger);
+        if let Some(b) = blog.as_mut() {
+            b.ok(&format!(
+                "usb {} cable={}",
+                mode.as_str(),
+                if nova_device::usb::cable_present() { "yes" } else { "no" }
+            ));
+        }
+    }
+    if cfg.get_bool("init", "hardware").unwrap_or(false) {
+        let lines = hardware::bringup(&logger, "/dev/mmcblk0");
+        if let Some(b) = blog.as_mut() {
+            for l in lines {
+                match l.status {
+                    hardware::Status::Ok => b.ok(&l.text),
+                    hardware::Status::Warn => b.warn(&l.text),
+                    hardware::Status::Info => b.info(&l.text),
+                }
+            }
+        }
+    }
+    if let Some(b) = blog.as_mut() {
+        for (ok, line) in bootlog::subsystem_lines() {
+            if ok {
+                b.ok(&line);
+            } else {
+                b.deferred(&line);
+            }
+        }
+        // Driver/firmware census from the Rust HAL, like the old boot
+        // terminal's driver check lines.
+        if std::path::Path::new("/usr/bin/nova-drives").exists() {
+            match std::process::Command::new("/usr/bin/nova-drives")
+                .arg("hal")
+                .output()
+            {
+                Ok(o) if o.status.success() => {
+                    for l in String::from_utf8_lossy(&o.stdout).lines().take(30) {
+                        let f: Vec<&str> = l.split('\t').collect();
+                        if f.len() < 4 {
+                            continue;
+                        }
+                        match f[2] {
+                            "READY" => b.ok(&format!("{} {}", f[0], f[3])),
+                            "FAILED" => b.warn(&format!("{} FAILED {}", f[0], f[3])),
+                            s => b.info(&format!("{} {} {}", f[0], s, f[3])),
+                        }
+                    }
+                }
+                _ => b.info("hal: nova-drives không chạy được"),
+            }
+        }
+        // Firmware presence, like the old boot terminal's firmware check.
+        for (file, label) in [
+            ("adsp.mdt", "ADSP"),
+            ("modem.mdt", "modem"),
+            ("cdsp.mdt", "CDSP"),
+            ("wlanmdsp.mbn", "WLAN"),
+            ("bdwlan.bin", "WLAN BDF"),
+            ("tas2563_uCDSP.bin", "TAS2563"),
+            ("a612_zap.mdt", "ZAP"),
+            ("ipa_fws.mdt", "IPA"),
+            ("CAMERA_ICP.elf", "Camera ICP"),
+        ] {
+            if std::path::Path::new(&format!("/lib/firmware/{file}")).exists() {
+                b.ok(&format!("firmware {label}"));
+            } else {
+                b.warn(&format!("firmware {label} missing"));
+            }
+        }
+        let qca = std::fs::read_dir("/lib/firmware/qca")
+            .map(|d| d.filter_map(Result::ok).count())
+            .unwrap_or(0);
+        if qca > 0 {
+            b.ok(&format!("firmware Bluetooth QCA ({qca} file)"));
+        } else {
+            b.warn("firmware Bluetooth QCA missing");
+        }
+    }
+
+    // States shown in the boot terminal footer (like /run/boot-st.* of the
+    // old nova-boot: mobile, wifi, firmware).
+    {
+        let mut modem = false;
+        for i in 0..8 {
+            let base = format!("/sys/bus/msm_subsys/devices/subsys{i}");
+            let name = std::fs::read_to_string(format!("{base}/name")).unwrap_or_default();
+            let state = std::fs::read_to_string(format!("{base}/state")).unwrap_or_default();
+            if name.trim() == "modem" && state.trim() == "ONLINE" {
+                modem = true;
+            }
+        }
+        let wifi = std::path::Path::new("/sys/class/net/wlan0").exists();
+        let fw = std::path::Path::new("/lib/firmware/modem.mdt").exists();
+        let _ = std::fs::create_dir_all("/run");
+        for (name, ok) in [("mobile", modem), ("wifi", wifi), ("fw", fw)] {
+            let _ = std::fs::write(
+                format!("/run/boot-st.{name}"),
+                if ok { "ok\n" } else { "warn\n" },
+            );
         }
     }
 
@@ -218,6 +373,30 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         "service order: {:?}",
         order.iter().map(|&i| specs[i].name.clone()).collect::<Vec<_>>()
     ));
+    if let Some(b) = blog.as_mut() {
+        let names = order
+            .iter()
+            .map(|&i| specs[i].name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        b.info(&format!("services: {names}"));
+        b.log_screen_animated(
+            cfg.get_i64("init", "boot_log_char_ms")
+                .unwrap_or(1)
+                .clamp(0, 100) as u64,
+            cfg.get_i64("init", "boot_log_line_ms")
+                .unwrap_or(25)
+                .clamp(0, 1000) as u64,
+        );
+        bootlog::BootLog::hold(
+            cfg.get_i64("init", "boot_log_ms")
+                .unwrap_or(1200)
+                .clamp(0, 10000) as u64,
+        );
+        // The shell service takes over the panel next.
+        b.handoff();
+    }
+    drop(blog);
     let recovery = cfg
         .get("init", "recovery")
         .filter(|s| !s.is_empty())

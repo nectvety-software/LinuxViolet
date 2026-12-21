@@ -1,12 +1,27 @@
 ---
 name: NovaLinux UI
-description: Work on the NovaLinux phone UI (launcher, Control Center, on-screen keyboard, browser app): layout grid, gesture contract, host preview, aarch64 build and flashing over recovery.
+description: Work on the NovaLinux phone UI (launcher, Control Center, on-screen keyboard, browser app): layout grid, gesture contract, outline-font-only UI rule, OS font family/size/weight/italic settings, host preview, aarch64 build and flashing over recovery.
 ---
 
 # NovaLinux UI skill
 
 Reusable workflow for changing the user interface of NovaLinux, the Linux
 phone OS for the Redmi Note 7 Pro (violet, 1080x2340) in this repo.
+
+> **No-Alpine rule (2026-12-20):** the native branch
+> (`feature/rust-native-userspace`) runs the same VQGraphies UI on an
+> Alpine-free userspace. Any new work must follow
+> `.agents/prompts/nova-native-no-alpine.md`: never add Alpine packages,
+> minirootfs, `apk`, BusyBox or Alpine musl to the native tree. The legacy
+> Alpine build steps below are kept only for rollback.
+>
+> **Font rule (2026-12-20):** default to outline/TrueType fonts for every app
+> UI; **never design with pixel/bitmap/dot-matrix/8×8/8×16 fonts unless the
+> developer explicitly requests it** and the exception scope is recorded.
+> UI text must follow the OS font settings (family, size, weight, italic); see
+> the Font contract below and `docs/fonts.md`. Canonical rule:
+> `.agents/prompts/font-no-pixel-prompt.md`. For the same rule in QEAPP SDK
+> projects see `D:\desktop-webapps\VQEAFEngine\ai\prompts\font-no-pixel-prompt.md`.
 
 Read `docs/ui.md` for the full specification and `docs/ui-prompt.md` for the
 short constraint list before editing.
@@ -22,6 +37,7 @@ short constraint list before editing.
 | `tools/mtp/` | MTP responder for USB file transfer (FunctionFS) |
 | `tools/ssh-exec.py` | run/put/get over SSH to the phone (needs `D:\Program\Python\python.exe`) |
 | `docs/ui.md` | UI specification (screens, geometry, gestures, sleep, build) |
+| `docs/fonts.md` | Font & text settings contract: outline-font rule, `/opt/state/font_*`, family/scale/weight/italic, display zoom, per-layer behavior |
 
 ## Layout contract
 
@@ -60,12 +76,82 @@ short constraint list before editing.
   sheets) are the copy/paste entry points; Rust browser uses the
   `vui_clip_*` FFI. Spec: `docs/clipboard.md`. Password/PIN content
   never goes to the clipboard.
-- **One font size.** Settings → Accessibility cycles 85/100/115/130/150%
-  in `/opt/state/font_scale`; `nv_text`/`nv_textw` and `shell_font`
-  scale by it. Apps keep using their usual size parameter for geometry —
-  do not hard-code a second zoom factor. QEAF apps follow
-  `qeaf_font_scale_percent()` once implemented (see
-  `D:\desktop-webapps\VQEAFEngine\docs\OS_SERVICES_PROMPT.md`).
+- **One font size.** Settings → Accessibility and Settings → Display → Customize
+  display cycle 85/100/115/130/150% in `/opt/state/font_scale`; `nv_text`/
+  `nv_textw` and `shell_font` scale by it. Apps keep using their usual size
+  parameter for geometry — do not hard-code a second zoom factor. QEAF apps
+  follow `qeaf_font_scale_percent()` (ABI v8, read once at startup, runtime
+  clamps 85–150; v6/v7 return 100); they do not receive `font_family`/`weight`/
+  `italic` yet. Spec: `docs/fonts.md`,
+  `D:\desktop-webapps\VQEAFEngine\docs\OS_SERVICES_PROMPT.md`.
+
+## Font contract (outline/TrueType + OS settings)
+
+Full spec: `docs/fonts.md`. Canonical prompt:
+`.agents/prompts/font-no-pixel-prompt.md`.
+
+**Outline font only by default**
+
+- **Use outline/TrueType fonts for app UI** — Roboto via `nv_text`/`nv_textw`
+  (and the VQGraphies/shell TTF path); user-selectable families live in
+  `/opt/state/font_family` (Roboto, Montserrat, Ubuntu, DejaVu Mono). Material
+  Icons go through `nv_icon`/`nv_iconw`, not hand-drawn pixel icons.
+- **Do not design with pixel/bitmap fonts:** no `font8x16.h`/`font8x8` UI
+  glyphs, no hand-drawn dot-matrix text, no text baked into bitmaps, no
+  pixel-style display faces (`bitcount-single`) as body/UI font. The 8×16
+  bitmap face in `nova-ui` is a last-resort technical fallback when no TTF is
+  present, not a design choice. `tools/ui-kit/gen_font_roboto.py` only
+  regenerates that fallback; it is not a way to pick a UI font.
+- **Exception:** only when the developer explicitly asks for a pixel/bitmap
+  font. State the scope (whole app vs one decorative element), family and
+  minimum size in the README/changelog; do not spread it to other screens.
+
+**Follow OS font settings (source of truth: `docs/fonts.md`)**
+
+| State file `/opt/state/` | Values | Default | Effect |
+|---|---|---|---|
+| `font_family` | `0..3` | `0` Roboto | 0 Roboto, 1 Montserrat, 2 Ubuntu, 3 DejaVu Mono |
+| `font_scale` | `70..200`; presets 85/100/115/130/150 | `100` | System text size |
+| `font_weight` | `0..2` | `0` | Chuẩn / Đậm vừa / Đậm (synthetic ink 1–2 px) |
+| `font_italic` | `0/1` | `0` | Italic (synthetic shear ~22%) |
+| `display_scale` | `85..130`; presets 100/110/120 | `100` | Shell layout zoom only (`SDP()`), not app text size |
+
+- **Native apps (nova-ui/shell):** call `nv_text`/`nv_textw` (or
+  `shell_font(px)`) with the unscaled base `s`; the toolkit automatically
+  applies scale + family + weight + italic. Do **not** multiply the scale
+  again, do **not** read/write `/opt/state/font_*` in a normal app (use
+  `nv_font_*()` if needed; the `*_set()`/`nv_font_reset()` APIs are for OS
+  Settings only), and do **not** apply `display_scale` in apps. Values are
+  cached per process: a running nova-ui app picks changes up after relaunch;
+  shell redraws immediately.
+- **Custom VQGraphies TTF code:** read `nv_font_family_path(
+  nv_font_family_index())`, `nv_font_weight()`, `nv_font_italic()`,
+  `nv_font_scale_percent()` and pass them to `vqe_font_open_style()`; never
+  hard-code a `.ttf` path.
+- **Glyph coverage:** no auto per-glyph fallback in `nova-ui`; pick a family
+  with Vietnamese glyphs (Roboto is the safe default). Ubuntu lacks many
+  Vietnamese marks and may show `?`. Bitmap fallback scales but ignores
+  weight/italic/family; Material icons keep their style.
+- **Reset:** “Đặt lại mặc định” clears `font_family`/`font_weight`/`font_italic`
+  and sets `font_scale` to 100; it does not reset `display_scale`.
+- **QEAF apps:** only `qeaf_font_scale_percent()` (ABI v8) is exposed — read
+  once at startup (clamped 85–150, 100 on v6/v7) and scale every text size via
+  `qeaf_fonts_scaled_size()`/`fonts::scaled_size` or the 8 px equivalent.
+  ABI v8/v9 has no `font_family`/`font_weight`/`font_italic` API; never claim
+  those OS settings apply to a `.qeapp` and never read `/opt/state/font_*`
+  directly (use the app's outline font library).
+- **Keep text live:** truncate by measured width (`trunc()` / `nv_textw` /
+  `vqe_font_width()` / `measure()`), keep Vietnamese diacritics, never convert
+  to ASCII, and test layout at 85/100/150% (70–200% if using state directly)
+  without clipping.
+- **Verification:** preview/device screenshot must show outline strokes with
+  full Vietnamese diacritics at 85/100/150% without clipping; check family ↔
+  weight ↔ italic changes on shell/reopened native app; grep the UI path for
+  `font8x16`/`font8x8` to ensure it is only a fallback. Host preview can set
+  `NOVA_FONT_DIR`/`NOVA_FONT_FILE` and `NOVA_FONT_FAMILY`/`NOVA_FONT_WEIGHT`/
+  `NOVA_FONT_ITALIC` (shell shim) to render the chosen style.
+- Full rule: `.agents/prompts/font-no-pixel-prompt.md`; OS settings:
+  `docs/fonts.md`.
 
 ## Gesture contract
 

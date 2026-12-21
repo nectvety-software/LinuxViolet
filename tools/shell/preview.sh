@@ -18,6 +18,15 @@ cp "$VQG/engine/fonts/Montserrat-Medium.ttf" "$FONTDIR/"
 cp "$ROOT/tools/bootui/fonts/Ubuntu.ttf" "$FONTDIR/"
 cp "$ROOT/tools/bootui/fonts/DejaVuSansMono.ttf" "$FONTDIR/"
 CC="gcc -std=gnu99 -O2 -Wall -Wextra -Wno-unused-parameter"
+# SDL=1 builds the interactive window backend (tools/shell/host_sdl.c)
+# instead of the PPM screenshot loop.
+SDL_BUILD=${SDL:-0}
+EXTRA_CFLAGS=""
+EXTRA_LIBS=""
+if [ "$SDL_BUILD" = "1" ]; then
+    EXTRA_CFLAGS="-DNOVA_HOST_SDL $(sdl2-config --cflags)"
+    EXTRA_LIBS="$(sdl2-config --libs)"
+fi
 INC="-I$VQG/include -I$VQG/engine -I$VQG -I$ROOT/tools/shell -I$ROOT/tools/shell-vq -I$ROOT/tools -I$ROOT/tools/ui-kit -I$ROOT/tools/qeaf/include"
 FONT="-DNOVA_FONT_FILE=\"$ROOT/tools/ui-kit/fonts/Roboto-wd75.ttf\""
 IFONT="-DNOVA_ICON_FONT_FILE=\"$ROOT/tools/ui-kit/fonts/MaterialIcons-Regular.ttf\""
@@ -28,7 +37,7 @@ done
 for s in vqe vqe_draw vqe_font vqe_display vqe_path; do
     $CC $INC -c "$VQG/engine/$s.c" -o "$B/$s.o"
 done
-for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe screens_faceid screens_phone keypad_ui feedback_vq folders shell_core shell_icons; do
+for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe screens_faceid screens_phone keypad_ui feedback_vq datetime_vq folders shell_core shell_icons; do
     src="$ROOT/tools/shell-vq/$s.c"
     [ -f "$src" ] || src="$ROOT/tools/shell/$s.c"
     $CC $INC -DNOVA_SHELL_HOST $FONT $IFONT $WALL -c "$src" -o "$B/$s.o"
@@ -45,8 +54,16 @@ $CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
     -c "$ROOT/tools/ui-kit/nova-home-indicator.c" -o "$B/nova-home-indicator.o"
 $CC -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/shell" -I"$ROOT/tools" \
     -c "$ROOT/tools/ui-kit/nova-flashlight.c" -o "$B/nova-flashlight.o"
-$CC $INC -c "$ROOT/tools/shell/host_shim.c" -o "$B/host_shim.o"
-gcc -O2 "$B"/*.o -lm -o "$B/nova-shell"
+$CC $INC $EXTRA_CFLAGS -c "$ROOT/tools/shell/host_shim.c" -o "$B/host_shim.o"
+if [ "$SDL_BUILD" = "1" ]; then
+    $CC $INC $EXTRA_CFLAGS -c "$ROOT/tools/shell/host_sdl.c" -o "$B/host_sdl.o"
+fi
+gcc -O2 "$B"/*.o -lm $EXTRA_LIBS -o "$B/nova-shell"
+if [ "$SDL_BUILD" = "1" ]; then
+    echo "interactive host window - close it or press Esc to quit"
+    NOVA_FONT_DIR="$FONTDIR" "$B/nova-shell"
+    exit 0
+fi
 for sc in lock home apps control recents settings phone phone-dial font shield shield-pin; do
     NOVA_FONT_DIR="$FONTDIR" \
     NOVA_SHOT="$ROOT/out/vqg-demo/shell-$sc.ppm" SHELL_SCREEN=$sc \

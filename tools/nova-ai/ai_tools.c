@@ -825,6 +825,89 @@ static int t_datetime(const struct aj_val *args, struct aj_buf *out)
 	return 0;
 }
 
+/* ---------- tool: flash_image (confirm) ---------- */
+
+static int safe_image_path(const char *p)
+{
+	if (strncmp(p, "/opt/state/", 11) != 0 && strncmp(p, "/tmp/", 5) != 0)
+		return 0;
+	for (const char *c = p; *c; c++) {
+		if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+		      (*c >= '0' && *c <= '9') || *c == '/' || *c == '.' ||
+		      *c == '_' || *c == '-'))
+			return 0;
+	}
+	return 1;
+}
+
+static int t_flash_image(const struct aj_val *args, struct aj_buf *out)
+{
+	const char *img = arg_str(args, "image", "");
+	const char *part = arg_str(args, "partition", "");
+	const char *want = arg_str(args, "sha256", "");
+	if (!img[0] || !want[0] ||
+	    (strcmp(part, "boot") && strcmp(part, "recovery"))) {
+		aj_b_puts(out, "Cần image, sha256 và partition=boot|recovery.");
+		return -1;
+	}
+	if (!safe_image_path(img)) {
+		aj_b_puts(out, "Ảnh phải nằm trong /opt/state/ hoặc /tmp/ với ký tự [A-Za-z0-9._/-].");
+		return -1;
+	}
+	if (strlen(want) != 64) {
+		aj_b_puts(out, "sha256 phải là 64 ký tự hex thường.");
+		return -1;
+	}
+	for (const char *c = want; *c; c++) {
+		if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f'))) {
+			aj_b_puts(out, "sha256 phải là 64 ký tự hex thường.");
+			return -1;
+		}
+	}
+
+	char cmd[768];
+	struct aj_buf raw;
+	aj_b_init(&raw);
+	snprintf(cmd, sizeof(cmd), "sha256sum '%s' | cut -d' ' -f1", img);
+	if (ai_tool_run_cmd(cmd, &raw, 8000) != 0) {
+		aj_b_puts(out, "Không đọc được ảnh.");
+		aj_b_free(&raw);
+		return -1;
+	}
+	if (strncmp(raw.s ? raw.s : "", want, 64) != 0) {
+		aj_b_printf(out, "SHA-256 không khớp (ảnh: %.64s).", raw.s ? raw.s : "?");
+		aj_b_free(&raw);
+		return -1;
+	}
+	aj_b_free(&raw);
+	aj_b_init(&raw);
+	snprintf(cmd, sizeof(cmd), "gptnames | awk '$1==\"%s\"{print $2; exit}'", part);
+	ai_tool_run_cmd(cmd, &raw, 5000);
+	int pn = atoi(raw.s ? raw.s : "");
+	if (pn <= 0) {
+		aj_b_printf(out, "Không thấy phân vùng %s.", part);
+		aj_b_free(&raw);
+		return -1;
+	}
+	aj_b_free(&raw);
+	aj_b_init(&raw);
+	snprintf(cmd, sizeof(cmd),
+		 "dd if='%s' of=/dev/mmcblk0p%d bs=1M conv=fsync 2>/dev/null && "
+		 "sync && head -c $(stat -c %%s '%s') /dev/mmcblk0p%d | sha256sum | cut -d' ' -f1",
+		 img, pn, img, pn);
+	int rc = ai_tool_run_cmd(cmd, &raw, 120000);
+	const char *got = raw.s ? raw.s : "";
+	if (rc != 0 || strncmp(got, want, 64) != 0) {
+		aj_b_printf(out, "Nạp thất bại hoặc đọc lại không khớp (rc=%d, %.64s).", rc, got);
+		aj_b_free(&raw);
+		return -1;
+	}
+	aj_b_printf(out, "Đã nạp và xác minh %s vào /dev/mmcblk0p%d (sha256 %.64s).",
+		    img, pn, want);
+	aj_b_free(&raw);
+	return 0;
+}
+
 /* ---------- registry ---------- */
 
 static const struct ai_tool TOOLS[] = {
@@ -857,6 +940,10 @@ static const struct ai_tool TOOLS[] = {
 	  "Chạy một lệnh shell trên thiết bị và trả về đầu ra. Cần người dùng xác nhận.",
 	  "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Lệnh shell, ví dụ uname -a\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Thời gian chờ tối đa tính bằng ms (mặc định 8000)\"}},\"required\":[\"command\"]}",
 	  1, "Chạy lệnh shell", t_exec },
+	{ "flash_image",
+	  "Ghi ảnh ROM vào phân vùng boot/recovery và đọc lại xác minh. Cần người dùng xác nhận; bắt buộc sha256.",
+	  "{\"type\":\"object\",\"properties\":{\"image\":{\"type\":\"string\",\"description\":\"Ảnh trong /opt/state/ hoặc /tmp/\"},\"partition\":{\"type\":\"string\",\"enum\":[\"boot\",\"recovery\"]},\"sha256\":{\"type\":\"string\",\"description\":\"SHA-256 mong đợi (64 hex thường)\"}},\"required\":[\"image\",\"partition\",\"sha256\"]}",
+	  1, "Nạp ảnh ROM", t_flash_image },
 	{ "apps", "Liệt kê ứng dụng đã cài và ứng dụng hệ thống của NovaLinux.",
 	  "{\"type\":\"object\",\"properties\":{}}", 0, "Liệt kê ứng dụng",
 	  t_apps },

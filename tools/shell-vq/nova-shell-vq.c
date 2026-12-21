@@ -2028,6 +2028,25 @@ int main(void)
         if(cw > 0 && ch > 0)
             vq_cc_long_press(gx + cw / 2, gy + ch / 2);
     }
+
+    const char *ctx = getenv("SHELL_CTX");
+    if(ctx && *ctx && (shell_screen == S_HOME || shell_screen == S_APPS)) {
+        /* Host-preview helper: open the long-press menu at x,y. The optional
+         * third field "empty" forces the empty-space menu. */
+        int cx = 0, cy = 0;
+        char mode[16] = "";
+        sscanf(ctx, "%d,%d,%15s", &cx, &cy, mode);
+        shell_rebuild();
+        if(!strcmp(mode, "empty")) {
+            vq_ctx_empty_open(cx, cy);
+        } else {
+            int ai = vq_icon_at(cx, cy);
+            if(ai >= 0)
+                vq_ctx_open_at(ai, cx, cy);
+            else
+                vq_ctx_empty_open(cx, cy);
+        }
+    }
 #endif
 
     const char *fbtap = getenv("SHELL_FEEDBACK_TAP");
