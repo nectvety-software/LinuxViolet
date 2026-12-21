@@ -317,7 +317,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | hw | gpu | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | tail <path> [lines] | usbmode [charge|tether|debug|mtp|ptp] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
+                    "help | status | ps | hw | gpu | mixer list|get|set | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | tail <path> [lines] | usbmode [charge|tether|debug|mtp|ptp] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -337,6 +337,64 @@ fn main() {
             "ps" => ps(&mut out),
             "hw" => hw(&mut out),
             "gpu" => gpu(&mut out),
+            "mixer" => match it.next() {
+                Some("list") => match nova_device::audio::Mixer::open_default() {
+                    Ok(m) => match m.controls() {
+                        Ok(cs) => {
+                            for c in cs {
+                                let _ = writeln!(
+                                    out,
+                                    "{:<32} type={} count={} range={}..{}",
+                                    c.name, c.type_, c.count, c.min, c.max
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "mixer: {e}");
+                        }
+                    },
+                    Err(e) => {
+                        let _ = writeln!(out, "mixer: {e}");
+                    }
+                },
+                Some("get") => {
+                    let name = it.next().unwrap_or("");
+                    match nova_device::audio::Mixer::open_default().and_then(|m| m.get(name)) {
+                        Ok(v) => {
+                            let _ = writeln!(out, "{name} = {v:?}");
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "mixer: {e}");
+                        }
+                    }
+                }
+                Some("set") => {
+                    let name = it.next().unwrap_or("");
+                    let values: Option<Vec<i32>> = it.next().map(|s| {
+                        s.split(',').filter_map(|x| x.trim().parse().ok()).collect()
+                    });
+                    match values {
+                        Some(v) if !name.is_empty() && !v.is_empty() => {
+                            match nova_device::audio::Mixer::open_default()
+                                .and_then(|m| m.set(name, &v))
+                            {
+                                Ok(()) => {
+                                    let _ = writeln!(out, "set {name} = {v:?}");
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(out, "mixer: {e}");
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = writeln!(out, "usage: mixer set <NAME> <VALUE[,VALUE]>");
+                        }
+                    }
+                }
+                _ => {
+                    let _ = writeln!(out, "usage: mixer list | get <NAME> | set <NAME> <VALUE[,VALUE]>");
+                }
+            },
             "log" => {
                 let n = it.next().and_then(|s| s.parse().ok()).unwrap_or(12);
                 for line in tail(log_path(), n) {
