@@ -353,7 +353,7 @@ if [ "$MESA" = "1" ]; then
 [service.glestest]
 exec = "/usr/bin/gles_backend_test"
 args = "/tmp/gles.ppm"
-env = "VQG_BACKEND=gles LD_PRELOAD=/usr/lib/libcompat.so"
+env = "VQG_BACKEND=gles"
 restart = "never"
 EOF
     fi
