@@ -44,8 +44,103 @@ fn gpu(out: &mut impl Write) {
     }
 }
 
-fn hw(out: &mut impl Write) {
-    let _ = writeln!(out, "=== hardware ===");
+fn bt(
+    cmd: Option<&str>,
+    arg: Option<&str>,
+    out: &mut impl Write,
+) {
+    use nova_device::bt::{
+        parse_device_found, parse_mac, parse_user_confirm, Mgmt, MGMT_EV_DEVICE_FOUND,
+        MGMT_EV_USER_CONFIRM_REQUEST, MGMT_SETTING_POWERED,
+    };
+    let mgmt = match Mgmt::open() {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = writeln!(out, "bt: {e}");
+            return;
+        }
+    };
+    let indexes = match mgmt.index_list() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(out, "bt: {e}");
+            return;
+        }
+    };
+    let Some(index) = indexes.first().copied() else {
+        let _ = writeln!(out, "bt: no controller");
+        return;
+    };
+    match cmd {
+        Some("power") => {
+            let on = arg == Some("on");
+            match mgmt.set_powered(index, on) {
+                Ok(i) => {
+                    let _ = writeln!(
+                        out,
+                        "bt powered={}",
+                        i.current_settings & MGMT_SETTING_POWERED != 0
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "bt: {e}");
+                }
+            }
+        }
+        Some("scan") => {
+            let secs: u64 = arg.and_then(|s| s.parse().ok()).unwrap_or(8);
+            if let Err(e) = mgmt.start_discovery(index) {
+                let _ = writeln!(out, "bt: {e}");
+                return;
+            }
+            let _ = writeln!(out, "bt scan {secs}s...");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                match mgmt.recv(500) {
+                    Ok(Some(ev)) if ev.opcode == MGMT_EV_DEVICE_FOUND => {
+                        if let Some(d) = parse_device_found(&ev.data) {
+                            let _ = writeln!(
+                                out,
+                                "{} rssi={} type={}",
+                                d.address, d.rssi, d.address_type
+                            );
+                        }
+                    }
+                    Ok(Some(ev)) if ev.opcode == MGMT_EV_USER_CONFIRM_REQUEST => {
+                        if let Some((addr, _, value)) = parse_user_confirm(&ev.data) {
+                            let _ = writeln!(out, "pair confirm {addr} value={value} -> yes");
+                            if let Some(raw) = parse_mac(&addr) {
+                                let _ = mgmt.confirm(index, &raw, true);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = writeln!(out, "bt: {e}");
+                        break;
+                    }
+                }
+            }
+            let _ = mgmt.stop_discovery(index);
+        }
+        _ => match mgmt.info(index) {
+            Ok(i) => {
+                let _ = writeln!(
+                    out,
+                    "bt index={index} addr={} powered={} supported=0x{:x}",
+                    i.address,
+                    i.current_settings & MGMT_SETTING_POWERED != 0,
+                    i.supported_settings
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(out, "bt: {e}");
+            }
+        },
+    }
+}
+
+fn hw(out: &mut impl Write) {    let _ = writeln!(out, "=== hardware ===");
     for (label, path) in [
         ("display", "/sys/class/drm/card0-DSI-1/status"),
         // Keep the raw gauge value separate from the UI's OCV-corrected SOC.
@@ -317,7 +412,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | hw | gpu | mixer list|get|set | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | tail <path> [lines] | usbmode [charge|tether|debug|mtp|ptp] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
+                    "help | status | ps | hw | gpu | mixer list|get|set | bt [info|power on|off|scan [s]] | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | tail <path> [lines] | usbmode [charge|tether|debug|mtp|ptp] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -337,6 +432,7 @@ fn main() {
             "ps" => ps(&mut out),
             "hw" => hw(&mut out),
             "gpu" => gpu(&mut out),
+            "bt" => bt(it.next().as_deref(), it.next().as_deref(), &mut out),
             "mixer" => match it.next() {
                 Some("list") => match nova_device::audio::Mixer::open_default() {
                     Ok(m) => match m.controls() {
