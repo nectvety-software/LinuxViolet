@@ -19,11 +19,13 @@ SSH=${NATIVE_SSH:-0}
 HW=${NATIVE_HW:-0}
 WIFI=${NATIVE_WIFI:-0}
 MESA=${NATIVE_MESA:-0}
+MEDIA=${NATIVE_MEDIA:-0}
 SSH_DIR=$ROOT/out/native/ssh
 DRV_DIR=$ROOT/out/native/drivers
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
 MUSL_DYN=${MUSL_DYN_ROOT:-/root/build/musl-dyn/root}
 MESA_STAGE=${MESA_STAGE:-/root/build/mesa/stage}
+FFMPEG_STAGE=${FFMPEG_STAGE:-/root/build/ffmpeg/root}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
 BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set)
@@ -357,6 +359,51 @@ env = "VQG_BACKEND=gles"
 restart = "never"
 EOF
     fi
+fi
+
+if [ "$MEDIA" = "1" ]; then
+    FF_LIB=$FFMPEG_STAGE/usr/lib
+    [ -d "$FF_LIB" ] || {
+        echo "missing $FF_LIB - run build/build_ffmpeg.sh first" >&2
+        exit 1
+    }
+    if [ ! -f "$STAGE/usr/lib/libc.so" ]; then
+        [ -f "$MUSL_DYN/usr/lib/libc.so" ] || {
+            echo "missing dynamic musl" >&2
+            exit 1
+        }
+        mkdir -p "$STAGE/lib" "$STAGE/usr/lib"
+        install -m 0755 "$MUSL_DYN/usr/lib/libc.so" "$STAGE/usr/lib/libc.so"
+        ln -sf /usr/lib/libc.so "$STAGE/lib/ld-musl-aarch64.so.1"
+    fi
+    # Legacy player binaries ask for the Alpine-style SONAME.
+    ln -sf libc.so "$STAGE/usr/lib/libc.musl-aarch64.so.1"
+    # Self-built FFmpeg (project musl), bind-mounted over /opt/ffmpeg/lib by
+    # nova-init so the players dlopen this instead of the old Alpine copy.
+    mkdir -p "$STAGE/usr/lib/ffmpeg"
+    for f in "$FF_LIB"/lib*.so.*; do
+        [ -f "$f" ] || continue
+        [ -L "$f" ] && continue
+        install -m 0755 "$f" "$STAGE/usr/lib/ffmpeg/$(basename "$f")"
+    done
+    for l in "$FF_LIB"/lib*.so.*; do
+        [ -L "$l" ] || continue
+        name=$(basename "$l")
+        real=$(basename "$(readlink -f "$l")")
+        [ -f "$STAGE/usr/lib/ffmpeg/$real" ] && ln -sf "$real" "$STAGE/usr/lib/ffmpeg/$name"
+    done
+    for b in nova-music-player nova-video-bin nova-livewall-bin nova-media \
+             mediactl nova-video nova-livewall; do
+        [ -x "$LEGACY_RF/usr/bin/$b" ] && \
+            install -m 0755 "$LEGACY_RF/usr/bin/$b" "$STAGE/usr/bin/$b"
+    done
+    cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.media]
+exec = "/usr/bin/nova-media"
+args = "--state /opt/state --quiet"
+restart = "on-failure"
+EOF
 fi
 
 # Offline structure checks before packing.
