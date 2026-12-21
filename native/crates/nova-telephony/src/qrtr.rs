@@ -38,7 +38,21 @@ impl Qrtr {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let addr = sockaddr(QRTR_NODE_BCAST, 0);
+            // The kernel assigns the local node id at socket creation; bind
+            // must use it (binding with QRTR_NODE_BCAST returns EINVAL).
+            let mut local: SockaddrQrtr = std::mem::zeroed();
+            let mut len = std::mem::size_of::<SockaddrQrtr>() as libc::socklen_t;
+            if libc::getsockname(
+                fd,
+                &mut local as *mut SockaddrQrtr as *mut libc::sockaddr,
+                &mut len,
+            ) != 0
+            {
+                let e = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(e);
+            }
+            let addr = sockaddr(local.node, 0);
             if libc::bind(
                 fd,
                 &addr as *const SockaddrQrtr as *const libc::sockaddr,

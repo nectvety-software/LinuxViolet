@@ -19,7 +19,7 @@ pub const NAS_GET_SERVING_SYSTEM: u16 = 0x0024;
 pub const TLV_SERVING_SYSTEM: u8 = 0x01;
 pub const TLV_CURRENT_PLMN: u8 = 0x12;
 pub const TLV_CARD_STATUS: u8 = 0x10;
-pub const TLV_IMEI: u8 = 0x12;
+pub const TLV_IMEI: u8 = 0x11;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardStatus {
