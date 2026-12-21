@@ -9,7 +9,8 @@ cho blit CPU) mà không cần GPU thật trên điện thoại.
   (`GL_UNSIGNED_SHORT_5_6_5`) làm texture, vẽ một quad fullscreen bằng shader
   tối giản, đọc lại bằng `glReadPixels` ra PPM. Đây đúng là hình dạng backend
   tương lai: VQE vẫn tạo canvas RGB565, backend chỉ thay bước blit.
-- `build_probe.sh`: build + chạy trên host.
+- `build_probe.sh`: build + chạy trên host, gồm cả backend `vqg_gles.c`
+  (`-DVQG_ENABLE_GLES`) và kiểm tra hợp đồng fallback CPU.
 
 Đã chạy trên WSL (Mesa 26.2.4, llvmpipe LLVM 22):
 
