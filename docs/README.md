@@ -40,6 +40,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [NOVA_PACKAGE_MANAGER.md](NOVA_PACKAGE_MANAGER.md) | `.nvpkg` + `nova-pkg`: format ustar, chữ ký HMAC-SHA256, keyring, package DB, install/remove/upgrade/rollback/verify, và công cụ `nova-recovery` an toàn (giai đoạn E) |
 | [USB_DEBUGGING.md](USB_DEBUGGING.md) | Chế độ USB (`charge/tether/debug`), gadget configfs, DHCP Rust trên RNDIS, SSH Dropbear tự build từ upstream với musl/zig, console quản trị và bảo mật |
 | [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md) | Đối chiếu 25 tính năng phần cứng Redmi Note 7 Pro (màn hình, cảm ứng, GPU, sạc/pin/USB, bộ nhớ, cảm biến, xoay, đèn pin, phím, BT, Wi-Fi, rung, âm thanh, camera, ngủ sâu, GPS, IR, tai nghe, gọi/SMS, CPU, vân tay, FM) trên Nova Native |
+| [GPU_ACCELERATION_AUDIT.md](GPU_ACCELERATION_AUDIT.md) | Audit GPU Adreno 612: KGSL vs drm/msm, vì sao Mesa/Freedreno/Turnip không chạy trên kernel 4.14 KGSL, các lựa chọn, lệnh đo `gpu` và lộ trình |
 | [FLASH_WORKFLOW.md](FLASH_WORKFLOW.md) | Quy trình build rootfs/boot image (legacy + native), vào recovery, nạp ảnh có sha256/read-back, tự động hoá qua MCP (`exec`, `flash_image`), tự cập nhật từ native và rollback |
 | [UEFI_BOOT_CHAIN.md](UEFI_BOOT_CHAIN.md) | Chuỗi boot PBL→XBL→ABL (UEFI Qualcomm) trên violet, tầng nào thay được, đường EDK2/edk2-msm cho SM6150, rủi ro và lộ trình UEFI cho NovaLinux |
 | [UEFI_SM6150_SURVEY.md](UEFI_SM6150_SURVEY.md) | Khảo sát port EDK2 cho SM6150/violet: phần cứng ↔ DXE driver, chiến lược tái dùng binary XBL, build plan, rủi ro và cổng nghiệm thu |

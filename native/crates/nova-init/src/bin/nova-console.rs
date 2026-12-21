@@ -27,18 +27,51 @@ fn log_path() -> &'static str {
     "/var/log/nova-init.log"
 }
 
+fn gpu(out: &mut impl Write) {
+    let _ = writeln!(out, "=== gpu (kgsl) ===");
+    for (label, path) in [
+        ("model", "/sys/class/kgsl/kgsl-3d0/gpu_model"),
+        ("busy", "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"),
+        ("freq", "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"),
+        ("max", "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq"),
+        ("governor", "/sys/class/kgsl/kgsl-3d0/devfreq/governor"),
+        ("temp", "/sys/class/kgsl/kgsl-3d0/temp"),
+        ("gpubusy", "/sys/class/kgsl/kgsl-3d0/gpubusy"),
+    ] {
+        let v = std::fs::read_to_string(path).unwrap_or_else(|_| "n/a".into());
+        let v: String = v.trim().chars().take(48).collect();
+        let _ = writeln!(out, "{label:>9}: {v}");
+    }
+}
+
 fn hw(out: &mut impl Write) {
     let _ = writeln!(out, "=== hardware ===");
     for (label, path) in [
         ("display", "/sys/class/drm/card0-DSI-1/status"),
-        ("battery", "/sys/class/power_supply/battery/capacity"),
+        // Keep the raw gauge value separate from the UI's OCV-corrected SOC.
+        // On violet the QG can stay at 2% while pack voltage is near 4.4 V;
+        // reporting that lone value as "battery" made a healthy/full pack
+        // look like a virtual or dead battery in diagnostics.
+        ("battery-gauge", "/sys/class/power_supply/battery/capacity"),
+        ("battery-status", "/sys/class/power_supply/battery/status"),
+        ("battery-mV", "/sys/class/power_supply/battery/voltage_now"),
+        ("battery-uA", "/sys/class/power_supply/battery/current_now"),
+        ("battery-uAh", "/sys/class/power_supply/battery/charge_counter"),
+        ("battery-full", "/sys/class/power_supply/battery/charge_full"),
         ("charger", "/sys/class/power_supply/usb/online"),
+        ("usb-max-uA", "/sys/class/power_supply/usb/current_max"),
         ("usb-mode", "/opt/state/usb_mode"),
         ("wifi", "/sys/class/net/wlan0/operstate"),
         ("bt", "/sys/class/bluetooth/hci0/address"),
         ("gpu", "/sys/class/kgsl/kgsl-3d0/gpu_model"),
-        ("cpu-gov", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-        ("backlight", "/sys/class/backlight/panel0-backlight/brightness"),
+        (
+            "cpu-gov",
+            "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+        ),
+        (
+            "backlight",
+            "/sys/class/backlight/panel0-backlight/brightness",
+        ),
     ] {
         let v = std::fs::read_to_string(path).unwrap_or_else(|_| "n/a".into());
         let v = v.trim();
@@ -55,11 +88,14 @@ fn hw(out: &mut impl Write) {
     }
 }
 
-fn ps(out: &mut impl Write) {    let mut rows = Vec::new();
+fn ps(out: &mut impl Write) {
+    let mut rows = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.filter_map(Result::ok) {
             let name = e.file_name().to_string_lossy().into_owned();
-            let Ok(pid) = name.parse::<u32>() else { continue };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
             let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
                 .unwrap_or_default()
                 .trim()
@@ -152,7 +188,11 @@ fn flash_partition(file: &str, name: &str) -> Result<String, String> {
     }
     let capacity = part.sectors() * 512;
     if data.len() as u64 > capacity {
-        return Err(format!("ảnh {} B lớn hơn phân vùng {} B", data.len(), capacity));
+        return Err(format!(
+            "ảnh {} B lớn hơn phân vùng {} B",
+            data.len(),
+            capacity
+        ));
     }
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -166,7 +206,10 @@ fn flash_partition(file: &str, name: &str) -> Result<String, String> {
     if back != data {
         return Err("read-back không khớp".into());
     }
-    Ok(format!("đã ghi + verify {} B vào {dev} ({name})", data.len()))
+    Ok(format!(
+        "đã ghi + verify {} B vào {dev} ({name})",
+        data.len()
+    ))
 }
 
 fn arm_bootloader(out: &mut impl Write) {
@@ -182,7 +225,11 @@ fn arm_bootloader(out: &mut impl Write) {
             b"bootloader\0".as_ptr() as *const libc::c_void,
         );
     }
-    let _ = writeln!(out, "không vào được bootloader: {}", std::io::Error::last_os_error());
+    let _ = writeln!(
+        out,
+        "không vào được bootloader: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 fn uptime_s() -> f64 {
@@ -202,15 +249,39 @@ fn power(action: libc::c_int, out: &mut impl Write) {
     let _ = writeln!(
         out,
         "không thể {}: {}",
-        if action == libc::RB_POWER_OFF { "tắt máy" } else { "khởi động lại" },
+        if action == libc::RB_POWER_OFF {
+            "tắt máy"
+        } else {
+            "khởi động lại"
+        },
         std::io::Error::last_os_error()
     );
 }
 
 fn main() {
+    // Dropbear runs the passwd shell as `nova-console -c "<command>"` for
+    // non-interactive SSH/scp. Hand that form to /bin/sh so root keeps the
+    // same scripting contract as the legacy image; interactive sessions (no
+    // arguments) stay on the minimal rescue console below.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("-c") {
+        let cmd = args.get(1).map(String::as_str).unwrap_or("");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .status();
+        let code = match status {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("nova-console: /bin/sh: {e}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     // With a tty path: write to that tty (the USB ACM console service).
     // Without an argument: use stdin/stdout (SSH session, root's shell).
-    let arg = std::env::args().nth(1);
+    let arg = args.first().cloned();
     let (input, mut out): (Box<dyn BufRead>, Box<dyn Write>) = match arg {
         Some(path) => {
             let tty = match OpenOptions::new().read(true).write(true).open(&path) {
@@ -246,7 +317,7 @@ fn main() {
             "help" => {
                 let _ = writeln!(
                     out,
-                    "help | status | ps | hw | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | tail <path> [lines] | usbmode [charge|tether|debug] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
+                    "help | status | ps | hw | gpu | torch on|off | vibrate [ms] | fm <MHz|status> | oobe [reset] | write <path> <value> | log [n] | mounts | ls [path] | cat <path> [max] | tail <path> [lines] | usbmode [charge|tether|debug|mtp|ptp] | flash <img> <boot|recovery> --yes | recovery | fastboot | poweroff | reboot | exit"
                 );
             }
             "status" => {
@@ -265,6 +336,7 @@ fn main() {
             }
             "ps" => ps(&mut out),
             "hw" => hw(&mut out),
+            "gpu" => gpu(&mut out),
             "log" => {
                 let n = it.next().and_then(|s| s.parse().ok()).unwrap_or(12);
                 for line in tail(log_path(), n) {
@@ -382,16 +454,14 @@ fn main() {
                 }
             },
             "flash" => match (it.next(), it.next(), it.next()) {
-                (Some(file), Some(part), Some("--yes")) => {
-                    match flash_partition(&file, &part) {
-                        Ok(msg) => {
-                            let _ = writeln!(out, "{msg}");
-                        }
-                        Err(e) => {
-                            let _ = writeln!(out, "flash lỗi: {e}");
-                        }
+                (Some(file), Some(part), Some("--yes")) => match flash_partition(&file, &part) {
+                    Ok(msg) => {
+                        let _ = writeln!(out, "{msg}");
                     }
-                }
+                    Err(e) => {
+                        let _ = writeln!(out, "flash lỗi: {e}");
+                    }
+                },
                 _ => {
                     let _ = writeln!(out, "usage: flash <image> <boot|recovery> --yes");
                 }
@@ -414,7 +484,11 @@ fn main() {
                     let _ = writeln!(
                         out,
                         "oobe: {} (dùng 'oobe reset' để chạy lại)",
-                        if done { "đã hoàn tất" } else { "chưa hoàn tất" }
+                        if done {
+                            "đã hoàn tất"
+                        } else {
+                            "chưa hoàn tất"
+                        }
                     );
                 }
             },
@@ -447,20 +521,37 @@ fn main() {
                         out,
                         "usb mode: {} (cáp: {})",
                         cur.as_str(),
-                        if nova_device::usb::cable_present() { "có" } else { "không" }
+                        if nova_device::usb::cable_present() {
+                            "có"
+                        } else {
+                            "không"
+                        }
                     );
                 }
                 Some(name) => match nova_device::usb::UsbMode::parse(name) {
-                    Some(mode) => match nova_device::usb::apply(mode, false) {
-                        Ok(m) => {
-                            let _ = writeln!(out, "usb mode: {}", m.as_str());
+                    Some(mode) => {
+                        let via_helper = std::process::Command::new("/usr/bin/usb-mode")
+                            .arg(mode.as_str())
+                            .status();
+                        match via_helper {
+                            Ok(st) if st.success() => {
+                                let _ = writeln!(out, "usb mode: {}", mode.as_str());
+                            }
+                            Ok(_) => {
+                                let _ = writeln!(out, "usb mode lỗi: usb-mode failed");
+                            }
+                            Err(_) => match nova_device::usb::apply(mode, false) {
+                                Ok(m) => {
+                                    let _ = writeln!(out, "usb mode: {}", m.as_str());
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(out, "usb mode lỗi: {e}");
+                                }
+                            },
                         }
-                        Err(e) => {
-                            let _ = writeln!(out, "usb mode lỗi: {e}");
-                        }
-                    },
+                    }
                     None => {
-                        let _ = writeln!(out, "usage: usbmode [charge|tether|debug]");
+                        let _ = writeln!(out, "usage: usbmode [charge|tether|debug|mtp|ptp]");
                     }
                 },
             },
