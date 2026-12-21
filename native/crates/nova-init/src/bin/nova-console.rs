@@ -173,6 +173,17 @@ fn hw(out: &mut impl Write) {    let _ = writeln!(out, "=== hardware ===");
         let v: String = v.chars().take(40).collect();
         let _ = writeln!(out, "{label:>10}: {v}");
     }
+    if let Ok(b) = nova_device::battery::read() {
+        let _ = writeln!(
+            out,
+            "{:>10}: {}% (gauge {}%, {} mV, {} uA)",
+            "battery",
+            nova_device::battery::display_percent(&b),
+            b.gauge_pct,
+            b.voltage_uv / 1000,
+            b.current_ua
+        );
+    }
     for i in 0..8 {
         let base = format!("/sys/bus/msm_subsys/devices/subsys{i}");
         let name = std::fs::read_to_string(format!("{base}/name")).unwrap_or_default();

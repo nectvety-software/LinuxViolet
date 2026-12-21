@@ -1,0 +1,10 @@
+[package]
+name = "nova-telephony"
+description = "QMI/QRTR telephony skeleton for the Nova Native modem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+libc = { workspace = true }

@@ -25,9 +25,11 @@ chạy trên runtime QEAF (ABI v2–v9; hiện hành v9, thêm socket TCP/UDP `n
   charger/xoay/cpufreq/storage), C ABI `libnova_drives.a` và
   `qeaf_drives_api()` cho language runtime/dịch vụ phân tán; tài liệu
   `docs/drives.md`.
-- **Trình duyệt NovaBrowser** (`/opt/apps/novabrowser`): Firefox ESR/Gecko
+- **Trình duyệt Firefox** (`/opt/apps/org.mozilla.firefox`, package `org.mozilla.firefox`): Firefox ESR/Gecko
   (mức fork L1) qua display bridge Xorg modesetting + uinput/XTest; xem
-  `docs/gecko-phase0-report.md`.
+  `docs/gecko-phase0-report.md`. Trên Nova Native Userspace (không Alpine) launcher là
+  ELF tĩnh Rust `nova-firefox` (`tools/firefox-harness-rs`: mount/chroot(2)/Xorg/UI chạy
+  trong `/opt/geckoroot`, `app.conf` `EXEC=/opt/state/novabrowser-gecko/nova-firefox`).
 - **Trình duyệt C dự phòng** (`tools/browser`): engine WML/HTML port từ Qeafbrowser
   v1.7 + QuickJS (không Chromium), tải trang bằng `wget`; binary `nova-browser-c`.
 - **Media** (`tools/media`, `tools/media-rs`, `tools/music`, `tools/gallery`):
@@ -39,6 +41,27 @@ chạy trên runtime QEAF (ABI v2–v9; hiện hành v9, thêm socket TCP/UDP `n
 - **Bluetooth** (`tools/bt`): `btattach`, HAL HCI thô, chẩn đoán WCN3990.
 - **Recovery** (`rootfs-overlay-recovery`): flash boot/recovery với xác minh
   SHA-256 và đọc lại.
+
+## Trạng thái phần cứng (đo trên máy 2026-12-21)
+
+Chi tiết từng mục và bằng chứng: [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md).
+
+| Nhóm tính năng | Trạng thái thực đo |
+|---|---|
+| Màn hình, cảm ứng, phím nguồn/âm lượng, tần số CPU | **OK** |
+| Wi-Fi | **OK** - `wlan0` WPA2, DHCP `192.168.0.7`, NTP; SSH qua Wi-Fi hoạt động |
+| Đèn pin, rung | **OK** (console `torch`/`vibrate`) |
+| Bộ nhớ / userdata `/opt` | **OK** - đọc GPT bằng Rust, mount ext4 |
+| Âm thanh | **PARTIAL** - PCM + mixer ALSA Rust chạy; route/UI còn thiếu |
+| Bluetooth | **PARTIAL** - `hci0` có nhưng MGMT không có controller (WCN3990) |
+| GPU (Adreno 612) | **BLOCKED** - kernel chỉ có KGSL, Mesa cần `drm/msm`; CPU renderer là fallback |
+| Cảm biến, xoay tự động | **BLOCKED** - SSC chưa deploy (IIO chỉ VADC) |
+| Camera, GPS, tai nghe, cuộc gọi/SMS/data, vân tay, ngủ sâu | **MISSING** - cần daemon userspace |
+| Đài FM | **MISSING** - kernel không có node V4L2 radio |
+| Sạc / mức pin | **PARTIAL** - sạc chạy, gauge báo sai ~2% |
+
+Ghi chú: lỗi tự khởi động lại sau ~1 phút chưa tái diễn khi kiểm tra
+(`uptime` 522 s), nghi liên quan bất ổn USB/sạc hơn là lỗi init.
 
 ## Build và nạp
 

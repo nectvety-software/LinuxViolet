@@ -11,7 +11,7 @@ NATIVE=$ROOT/native
 OUT=${NATIVE_OUT:-$ROOT/out/native}
 TARGET=${NATIVE_TARGET:-aarch64-unknown-linux-musl}
 PROFILE=${NATIVE_PROFILE:-release}
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app nova-pkg nova-recovery)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set)
 
 need() {
     command -v "$1" >/dev/null 2>&1 || {
@@ -48,6 +48,7 @@ for b in "${BINS[@]}"; do
     [ -x "$SRC/$b" ] || { echo "missing binary: $SRC/$b" >&2; exit 1; }
     install -m 0755 "$SRC/$b" "$DEST/$b"
 done
+
 
 {
     echo "# Nova Native userspace build manifest"
