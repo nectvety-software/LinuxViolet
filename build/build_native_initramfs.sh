@@ -406,6 +406,53 @@ restart = "on-failure"
 EOF
 fi
 
+# Offline voice stack for Nova AI + keyboard dictation: static whisper-cli /
+# nova-kb-voice plus the legacy espeak-ng runtime (LEGACY_DEPENDENCY; copied
+# from the legacy rootfs, no apk/package manager). The static STT binaries
+# have no libc dependency; the dynamic espeak-ng binary uses the dynamic musl
+# staged by NATIVE_MESA/NATIVE_MEDIA plus its private libs/data.
+if [ "$GUI" = "1" ]; then
+    for b in whisper-cli nova-kb-voice; do
+        if [ -x "$LEGACY_RF/usr/bin/$b" ]; then
+            install -m 0755 "$LEGACY_RF/usr/bin/$b" "$STAGE/usr/bin/$b"
+        else
+            echo "warning: $b missing from legacy rootfs" >&2
+        fi
+    done
+    if [ -x "$LEGACY_RF/usr/bin/espeak-ng" ] && \
+       [ -f "$LEGACY_RF/usr/lib/libespeak-ng.so.1.52.0" ] && \
+       [ -f "$STAGE/usr/lib/libc.so" ]; then
+        mkdir -p "$STAGE/usr/lib/nova-voice" "$STAGE/usr/share"
+        install -m 0755 "$LEGACY_RF/usr/bin/espeak-ng" \
+            "$STAGE/usr/lib/nova-voice/espeak-ng"
+        install -m 0755 "$LEGACY_RF/usr/lib/libespeak-ng.so.1.52.0" \
+            "$STAGE/usr/lib/nova-voice/libespeak-ng.so.1"
+        install -m 0755 "$LEGACY_RF/usr/lib/libpcaudio.so.0.0.1" \
+            "$STAGE/usr/lib/nova-voice/libpcaudio.so.0"
+        install -m 0755 "$LEGACY_RF/usr/lib/libasound.so.2.0.0" \
+            "$STAGE/usr/lib/nova-voice/libasound.so.2"
+        install -m 0755 "$LEGACY_RF/usr/lib/libstdc++.so.6.0.34" \
+            "$STAGE/usr/lib/nova-voice/libstdc++.so.6"
+        install -m 0755 "$LEGACY_RF/usr/lib/libgcc_s.so.1" \
+            "$STAGE/usr/lib/nova-voice/libgcc_s.so.1"
+        cp -a "$LEGACY_RF/usr/share/espeak-ng-data" "$STAGE/usr/share/"
+        if [ ! -e "$STAGE/usr/lib/libc.musl-aarch64.so.1" ]; then
+            ln -sf libc.so "$STAGE/usr/lib/libc.musl-aarch64.so.1"
+        fi
+        cat > "$STAGE/usr/bin/espeak-ng" <<'EOF'
+#!/bin/sh
+LD_LIBRARY_PATH="/usr/lib/nova-voice${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+ESPEAK_DATA_PATH="/usr/share"
+export ESPEAK_DATA_PATH
+exec /usr/lib/nova-voice/espeak-ng "$@"
+EOF
+        chmod 0755 "$STAGE/usr/bin/espeak-ng"
+    else
+        echo "warning: legacy espeak-ng runtime or dynamic musl missing; offline TTS disabled" >&2
+    fi
+fi
+
 # Offline structure checks before packing.
 for b in "${BINS[@]}"; do
     bin="$STAGE/usr/bin/$b"
@@ -439,6 +486,37 @@ if [ "$GUI" = "1" ]; then
             echo "llama-server.bin is dynamic (must be static)" >&2
             exit 1
         fi
+    fi
+    for b in whisper-cli nova-kb-voice; do
+        bin="$STAGE/usr/bin/$b"
+        [ -x "$bin" ] || continue
+        file "$bin" | grep -q 'ARM aarch64' || {
+            echo "not an aarch64 binary: $b" >&2
+            exit 1
+        }
+        if readelf -l "$bin" 2>/dev/null | grep -q 'interpreter'; then
+            echo "dynamic interpreter in $b (offline STT helper must be static)" >&2
+            exit 1
+        fi
+    done
+    if [ -x "$STAGE/usr/lib/nova-voice/espeak-ng" ]; then
+        file "$STAGE/usr/lib/nova-voice/espeak-ng" | grep -q 'ARM aarch64' || {
+            echo "not an aarch64 binary: espeak-ng" >&2
+            exit 1
+        }
+        if [ ! -e "$STAGE/lib/ld-musl-aarch64.so.1" ] && \
+           [ ! -L "$STAGE/lib/ld-musl-aarch64.so.1" ]; then
+            echo "missing dynamic musl loader for espeak-ng" >&2
+            exit 1
+        fi
+        [ -e "$STAGE/usr/lib/libc.musl-aarch64.so.1" ] || {
+            echo "missing libc.musl-aarch64.so.1 for espeak-ng" >&2
+            exit 1
+        }
+        [ -d "$STAGE/usr/share/espeak-ng-data" ] || {
+            echo "missing espeak-ng-data" >&2
+            exit 1
+        }
     fi
 fi
 if [ "$SSH" = "1" ]; then
@@ -489,6 +567,22 @@ MUSL_LIBC=$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/sel
             echo "  $b sha256=$(sha256sum "$STAGE/usr/bin/$b" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/$b")"
         done
         echo "gui_fonts=Roboto.ttf,MaterialIcons.ttf"
+    fi
+    if [ -x "$STAGE/usr/bin/whisper-cli" ] || \
+       [ -x "$STAGE/usr/bin/nova-kb-voice" ] || \
+       [ -x "$STAGE/usr/lib/nova-voice/espeak-ng" ]; then
+        echo "offline_voice:"
+        for b in whisper-cli nova-kb-voice; do
+            [ -x "$STAGE/usr/bin/$b" ] || continue
+            echo "  $b sha256=$(sha256sum "$STAGE/usr/bin/$b" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/$b") source=legacy-static"
+        done
+        if [ -x "$STAGE/usr/lib/nova-voice/espeak-ng" ]; then
+            echo "  espeak-ng sha256=$(sha256sum "$STAGE/usr/lib/nova-voice/espeak-ng" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/lib/nova-voice/espeak-ng") legacy_dependency=espeak-ng-1.52.0-r1"
+            echo "  libespeak-ng.so.1 sha256=$(sha256sum "$STAGE/usr/lib/nova-voice/libespeak-ng.so.1" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/lib/nova-voice/libespeak-ng.so.1") legacy_dependency=espeak-ng-1.52.0-r1"
+            echo "  libpcaudio.so.0 sha256=$(sha256sum "$STAGE/usr/lib/nova-voice/libpcaudio.so.0" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/lib/nova-voice/libpcaudio.so.0") legacy_dependency=pcaudiolib-1.3-r0"
+            echo "  libasound.so.2 sha256=$(sha256sum "$STAGE/usr/lib/nova-voice/libasound.so.2" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/lib/nova-voice/libasound.so.2") legacy_dependency=alsa-lib"
+            echo "  espeak-ng-data=trimmed vi+en"
+        fi
     fi
     if [ -f "$STAGE/usr/bin/llama-server.bin" ]; then
         echo "ai_runtime:"
