@@ -10,6 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub mod audio;
+pub mod battery;
 pub mod bt;
 pub mod fm;
 pub mod ir;
@@ -209,9 +210,7 @@ impl UEventSocket {
         }
         let mut buf = [0u8; 4096];
         // SAFETY: buffer is valid for its length.
-        let n = unsafe {
-            libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-        };
+        let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -262,15 +261,24 @@ fn utf16le_name(raw: &[u8]) -> String {
 /// Parses a GPT header (LBA 1) and its partition entry array.
 pub fn parse_gpt(header: &[u8], entries: &[u8]) -> io::Result<Vec<GptPartition>> {
     if header.len() < 92 || &header[0..8] != b"EFI PART" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a GPT header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a GPT header",
+        ));
     }
     let count = u32::from_le_bytes(header[80..84].try_into().unwrap());
     let esize = u32::from_le_bytes(header[84..88].try_into().unwrap());
     if esize < 128 || count == 0 || count > 256 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad GPT entry layout"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad GPT entry layout",
+        ));
     }
     if entries.len() < count as usize * esize as usize {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short GPT entries"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "short GPT entries",
+        ));
     }
     let mut out = Vec::new();
     for i in 0..count {
@@ -298,7 +306,10 @@ pub fn read_gpt(disk: &str) -> io::Result<Vec<GptPartition>> {
     let count = u32::from_le_bytes(header[80..84].try_into().unwrap());
     let esize = u32::from_le_bytes(header[84..88].try_into().unwrap());
     if esize < 128 || count == 0 || count > 256 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad GPT entry layout"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad GPT entry layout",
+        ));
     }
     let mut entries = vec![0u8; count as usize * esize as usize];
     f.seek(SeekFrom::Start(entry_lba * 512))?;
@@ -392,7 +403,9 @@ mod tests {
         assert_eq!(parts[1].device("/dev/mmcblk0"), "/dev/mmcblk0p2");
         let found = find_partition(path.to_str().unwrap(), "userdata").unwrap();
         assert_eq!(found.unwrap().index, 2);
-        assert!(find_partition(path.to_str().unwrap(), "missing").unwrap().is_none());
+        assert!(find_partition(path.to_str().unwrap(), "missing")
+            .unwrap()
+            .is_none());
         let _ = std::fs::remove_file(path);
     }
 }
