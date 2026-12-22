@@ -2167,17 +2167,35 @@ void qeaf_host_present(void)
     if (!one_to_one && present_maps_dirty(fb, vw, vh))
         present_maps_build(fb, vw, vh);
     const int *map_x = one_to_one ? NULL : g_map_x;
+    /* Vertical upscaling reuses each source row for several output rows:
+     * convert once and memcpy the repeats (no visual change). */
+    static uint32_t row_cache_x[2048];
+    static uint16_t row_cache_565[2048];
+    int cached_sy = -1;
+    int cache_ok = vw > 0 && vw <= (int)(sizeof(row_cache_x) / sizeof(row_cache_x[0]));
     for (int dy = 0; dy < vh; dy++) {
         int sy = one_to_one ? dy : g_map_y[dy];
-        const uint16_t *src = g_canvas + (size_t)sy * g_canvas_w;
         uint8_t *row = fb->mem + (size_t)(oy + dy) * fb->stride;
+        if (cache_ok && sy == cached_sy) {
+            if (fb->rgb565)
+                memcpy((uint16_t *)row + ox, row_cache_565, (size_t)vw * 2);
+            else
+                memcpy((uint32_t *)row + ox, row_cache_x, (size_t)vw * 4);
+            continue;
+        }
+        const uint16_t *src = g_canvas + (size_t)sy * g_canvas_w;
         if (fb->rgb565) {
             uint16_t *dst = (uint16_t *)row + ox;
             for (int dx = 0; dx < vw; dx++)
                 dst[dx] = src[map_x != NULL ? map_x[dx] : dx];
+            if (cache_ok)
+                memcpy(row_cache_565, dst, (size_t)vw * 2);
         } else {
             present_row_xrgb((uint32_t *)row + ox, src, vw, map_x);
+            if (cache_ok)
+                memcpy(row_cache_x, (uint32_t *)row + ox, (size_t)vw * 4);
         }
+        cached_sy = sy;
     }
     if (draw_overlay) overlay_restore_canvas();
     qeaf_pm_add(&pm_host[2], qeaf_perf_us() - t0);
