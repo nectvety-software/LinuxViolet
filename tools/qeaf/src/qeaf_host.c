@@ -19,6 +19,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define QEAF_PRESENT_NEON 1
+#else
+#define QEAF_PRESENT_NEON 0
+#endif
+
 #include "nova-clipboard.h"
 #include "nova-kb.h"
 #include "nova-kb-voice.h"
@@ -2011,6 +2018,129 @@ static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
     *oy = (fh - *vh) / 2;
 }
 
+/* Largest side the canvas or the panel can take (2340 on violet). */
+#define PRESENT_MAX_DIM 2400
+
+/* dx -> source column, dy -> source row. Rebuilt only when the canvas or the
+ * panel geometry changes, so the 1.5x path costs one table lookup per pixel
+ * instead of a 64-bit division. */
+static int g_map_x[PRESENT_MAX_DIM];
+static int g_map_y[PRESENT_MAX_DIM];
+static int g_map_vw, g_map_vh, g_map_cw, g_map_ch, g_map_fw, g_map_fh;
+
+static int present_maps_dirty(const struct nv_fb *fb, int vw, int vh)
+{
+    return g_map_vw != vw || g_map_vh != vh || g_map_cw != g_canvas_w ||
+           g_map_ch != g_canvas_h || g_map_fw != fb->w || g_map_fh != fb->h;
+}
+
+static void present_maps_build(const struct nv_fb *fb, int vw, int vh)
+{
+    for (int dx = 0; dx < vw; dx++) {
+        int sx = (int)((int64_t)dx * g_canvas_w / vw);
+        g_map_x[dx] = sx >= g_canvas_w ? g_canvas_w - 1 : sx;
+    }
+    for (int dy = 0; dy < vh; dy++) {
+        int sy = (int)((int64_t)dy * g_canvas_h / vh);
+        g_map_y[dy] = sy >= g_canvas_h ? g_canvas_h - 1 : sy;
+    }
+    g_map_vw = vw;
+    g_map_vh = vh;
+    g_map_cw = g_canvas_w;
+    g_map_ch = g_canvas_h;
+    g_map_fw = fb->w;
+    g_map_fh = fb->h;
+}
+
+/* The letterbox bands are the only pixels present() has to erase: the scaled
+ * canvas overwrites every other pixel. Erasing them again on a buffer that
+ * already holds them is wasted bandwidth, and a second scanout buffer (page
+ * flip) needs its own erase, so both are remembered per buffer pointer. */
+struct present_clear {
+    uint8_t *mem;
+    int w, h, vw, vh, ox, oy;
+};
+static struct present_clear g_clear[2];
+static int g_clear_next;
+
+static void present_clear_borders(const struct nv_fb *fb, int ox, int oy,
+                                  int vw, int vh)
+{
+    if (ox <= 0 && oy <= 0 && vw >= fb->w && vh >= fb->h) return;
+    for (int i = 0; i < 2; i++) {
+        const struct present_clear *c = &g_clear[i];
+        if (c->mem == fb->mem && c->w == fb->w && c->h == fb->h &&
+            c->vw == vw && c->vh == vh && c->ox == ox && c->oy == oy)
+            return;
+    }
+    size_t bpp = fb->rgb565 ? 2 : 4;
+    for (int dy = 0; dy < fb->h; dy++) {
+        uint8_t *row = fb->mem + (size_t)dy * fb->stride;
+        if (dy >= oy && dy < oy + vh) {
+            if (ox > 0) memset(row, 0, (size_t)ox * bpp);
+            int right = fb->w - (ox + vw);
+            if (right > 0)
+                memset(row + (size_t)(ox + vw) * bpp, 0, (size_t)right * bpp);
+        } else {
+            memset(row, 0, (size_t)fb->w * bpp);
+        }
+    }
+    g_clear[g_clear_next & 1] =
+        (struct present_clear){ fb->mem, fb->w, fb->h, vw, vh, ox, oy };
+    g_clear_next++;
+}
+
+#if QEAF_PRESENT_NEON
+/* Eight RGB565 pixels -> eight XRGB8888 pixels in one go. */
+static inline void present_xrgb8(uint32_t *dst, uint16x8_t v)
+{
+    uint16x8_t r5 = vshrq_n_u16(v, 11);
+    uint16x8_t g6 = vandq_u16(vshrq_n_u16(v, 5), vdupq_n_u16(0x3F));
+    uint16x8_t b5 = vandq_u16(v, vdupq_n_u16(0x1F));
+    uint32x4_t r8[2], g8[2], b8[2];
+    for (int h = 0; h < 2; h++) {
+        uint16x4_t r = h ? vget_high_u16(r5) : vget_low_u16(r5);
+        uint16x4_t g = h ? vget_high_u16(g6) : vget_low_u16(g6);
+        uint16x4_t b = h ? vget_high_u16(b5) : vget_low_u16(b5);
+        r8[h] = vorrq_u32(vshll_n_u16(r, 3), vshrq_n_u32(vmovl_u16(r), 2));
+        g8[h] = vorrq_u32(vshll_n_u16(g, 2), vshrq_n_u32(vmovl_u16(g), 4));
+        b8[h] = vorrq_u32(vshll_n_u16(b, 3), vshrq_n_u32(vmovl_u16(b), 2));
+        vst1q_u32(dst + h * 4,
+                  vorrq_u32(vdupq_n_u32(0xFF000000u),
+                            vorrq_u32(vorrq_u32(vshlq_n_u32(r8[h], 16),
+                                                vshlq_n_u32(g8[h], 8)),
+                                      b8[h])));
+    }
+}
+#endif
+
+/* One canvas row -> `n` XRGB8888 pixels. `map` is NULL when the canvas is
+ * already 1:1 with the panel, which lets the loader read the row directly. */
+static void present_row_xrgb(uint32_t *dst, const uint16_t *src, int n,
+                             const int *map)
+{
+    int i = 0;
+#if QEAF_PRESENT_NEON
+    for (; i + 8 <= n; i += 8) {
+        uint16x8_t v;
+        if (map != NULL) {
+            uint16_t gather[8];
+            for (int k = 0; k < 8; k++) gather[k] = src[map[i + k]];
+            v = vld1q_u16(gather);
+        } else {
+            v = vld1q_u16(src + i);
+        }
+        present_xrgb8(dst + i, v);
+    }
+#endif
+    for (; i < n; i++) {
+        uint16_t v = src[map != NULL ? map[i] : i];
+        uint32_t r5 = (v >> 11) & 0x1F, g6 = (v >> 5) & 0x3F, b5 = v & 0x1F;
+        dst[i] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) |
+                 (((g6 << 2) | (g6 >> 4)) << 8) | ((b5 << 3) | (b5 >> 2));
+    }
+}
+
 void qeaf_host_present(void)
 {
     uint64_t t_all = qeaf_perf_us();
@@ -2022,35 +2152,24 @@ void qeaf_host_present(void)
     int draw_overlay = !qeaf_host_ime_active();
     if (draw_overlay) overlay_draw_canvas(1);
     uint64_t t0 = qeaf_perf_us();
-    for (int dy = 0; dy < fb->h; dy++)
-        memset(fb->mem + (size_t)dy * fb->stride, 0,
-               (size_t)fb->w * (fb->rgb565 ? 2 : 4));
+    present_clear_borders(fb, ox, oy, vw, vh);
     qeaf_pm_add(&pm_host[1], qeaf_perf_us() - t0);
+
     t0 = qeaf_perf_us();
+    int one_to_one = (vw == g_canvas_w && vh == g_canvas_h);
+    if (!one_to_one && present_maps_dirty(fb, vw, vh))
+        present_maps_build(fb, vw, vh);
+    const int *map_x = one_to_one ? NULL : g_map_x;
     for (int dy = 0; dy < vh; dy++) {
-        int sy = (int)((int64_t)dy * g_canvas_h / vh);
-        if (sy >= g_canvas_h) sy = g_canvas_h - 1;
+        int sy = one_to_one ? dy : g_map_y[dy];
         const uint16_t *src = g_canvas + (size_t)sy * g_canvas_w;
         uint8_t *row = fb->mem + (size_t)(oy + dy) * fb->stride;
         if (fb->rgb565) {
-            uint16_t *dst = (uint16_t *)row;
-            for (int dx = 0; dx < vw; dx++) {
-                int sx = (int)((int64_t)dx * g_canvas_w / vw);
-                if (sx >= g_canvas_w) sx = g_canvas_w - 1;
-                dst[ox + dx] = src[sx];
-            }
+            uint16_t *dst = (uint16_t *)row + ox;
+            for (int dx = 0; dx < vw; dx++)
+                dst[dx] = src[map_x != NULL ? map_x[dx] : dx];
         } else {
-            uint32_t *dst = (uint32_t *)row;
-            for (int dx = 0; dx < vw; dx++) {
-                int sx = (int)((int64_t)dx * g_canvas_w / vw);
-                if (sx >= g_canvas_w) sx = g_canvas_w - 1;
-                uint16_t v = src[sx];
-                uint32_t r5 = (v >> 11) & 0x1F, g6 = (v >> 5) & 0x3F, b5 = v & 0x1F;
-                uint32_t r8 = (r5 << 3) | (r5 >> 2);
-                uint32_t g8 = (g6 << 2) | (g6 >> 4);
-                uint32_t b8 = (b5 << 3) | (b5 >> 2);
-                dst[ox + dx] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
-            }
+            present_row_xrgb((uint32_t *)row + ox, src, vw, map_x);
         }
     }
     if (draw_overlay) overlay_restore_canvas();
