@@ -83,6 +83,12 @@ void nv_ui_release(void);
 const struct nv_fb *nv_fb(void);
 void nv_present(void);
 
+/* Interval between the last two vblanks, in microseconds, measured from the
+ * timestamps DRM_IOCTL_WAIT_VBLANK returns (0 until the first flip waits on
+ * one). Use it to pace app ticks to the panel instead of assuming 60.00 Hz:
+ * 16 ms ticks against a 60 Hz panel drift a whole frame every ~24 frames. */
+int nv_vblank_interval_us(void);
+
 /* Cheap first-frame launch splash: call immediately after nv_ui_init()
  * before expensive loading/drawing. Fills the theme background, draws a
  * rounded app badge (Material icon `icon_cp`, or a neutral N mark when 0),

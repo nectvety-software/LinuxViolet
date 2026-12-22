@@ -49,6 +49,13 @@ static uint64_t monotonic_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+static uint64_t monotonic_us(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
 static void on_signal(int sig)
 {
     (void)sig;
@@ -1361,14 +1368,24 @@ static int run_app(const char *dir)
     } else {
         struct input_ctx ctx = { handle, on_input, 0 };
         int last_min = -1;
-        uint64_t last_tick = monotonic_ms();
         int tick_ms = QEAF_DEFAULT_TICK_MS;
         const char *tick_env = getenv("QEAF_TICK_MS");
-        if (tick_env != NULL && atoi(tick_env) > 0) tick_ms = atoi(tick_env);
+        int tick_forced = tick_env != NULL && atoi(tick_env) > 0;
+        if (tick_forced) tick_ms = atoi(tick_env);
         if (tick_ms < 1) tick_ms = 1;
         if (tick_ms > 999) tick_ms = 999;
+        /* Pace to the panel, not to a guess: the splash present above already
+         * waited on a flip, so the measured vblank interval is known. A fixed
+         * 16 ms tick against a 60.00 Hz panel (16.67 ms) slips a whole frame
+         * every ~24 frames — that beat is visible as periodic judder. */
+        uint64_t tick_us = (uint64_t)tick_ms * 1000u;
+        if (!tick_forced) {
+            int iv = nv_vblank_interval_us();
+            tick_us = (iv >= 4000 && iv <= 40000) ? (uint64_t)iv : 16667u;
+        }
         input_open();
-        uint64_t deadline = last_tick + (uint64_t)tick_ms;
+        uint64_t last_tick_us = monotonic_us();
+        uint64_t deadline_us = last_tick_us + tick_us;
         uint64_t last_wall = 0;
         while (!g_exit) {
             fd_set rf;
@@ -1382,10 +1399,17 @@ static int run_app(const char *dir)
              * belong to the frame, so a fixed tick_ms timeout turns every
              * cycle into tick_ms + work; deadlines keep the cadence at
              * tick_ms whether the frame took 2 ms or 12 ms. */
-            uint64_t loop_ms = monotonic_ms();
+            uint64_t loop_us = monotonic_us();
             int wait_ms = 250;
-            if (on_tick != NULL)
-                wait_ms = deadline > loop_ms ? (int)(deadline - loop_ms) : 0;
+            if (on_tick != NULL) {
+                if (!tick_forced) {
+                    int iv = nv_vblank_interval_us();
+                    if (iv >= 4000 && iv <= 40000) tick_us = (uint64_t)iv;
+                }
+                wait_ms = deadline_us > loop_us
+                              ? (int)((deadline_us - loop_us + 999u) / 1000u)
+                              : 0;
+            }
             /* Bottom hold needs a short timeout so 350 ms fires promptly. */
             if (g_touch_seen && g_touch_active && g_sys_touch &&
                 !g_nav_fired && g_sys_zone == NG_ZONE_BOTTOM && wait_ms > 20)
@@ -1464,8 +1488,8 @@ static int run_app(const char *dir)
                     input_reset_gesture_state();
                     input_open();
                     nv_volume_set_active(NV_VOL_STREAM_MEDIA, 1);
-                    last_tick = monotonic_ms();
-                    deadline = last_tick + (uint64_t)tick_ms;
+                    last_tick_us = monotonic_us();
+                    deadline_us = last_tick_us + tick_us;
                     if (qeaf_host_has_frame())
                         qeaf_host_present();
                     else
@@ -1473,11 +1497,12 @@ static int run_app(const char *dir)
                 }
             }
 
-            uint64_t now = monotonic_ms();
-            if (on_tick != NULL && now >= deadline) {
-                uint64_t delta = now - last_tick;
+            uint64_t now_us = monotonic_us();
+            uint64_t now = now_us / 1000u;
+            if (on_tick != NULL && now_us >= deadline_us) {
+                uint64_t delta = (now_us - last_tick_us + 500u) / 1000u;
                 if (delta > 100) delta = 100;
-                qeaf_pm_add(&pm_run[3], now - deadline);
+                qeaf_pm_add(&pm_run[3], now_us - deadline_us);
                 uint64_t tick0 = qeaf_perf_us();
                 (void)on_tick(handle, now, (uint32_t)delta);
                 qeaf_pm_add(&pm_run[0], qeaf_perf_us() - tick0);
@@ -1485,11 +1510,11 @@ static int run_app(const char *dir)
                  * stretched by however long this one took, but never fire the
                  * frames missed while stalled (suspend, a slow frame) back to
                  * back: restart the schedule from now when we are behind. */
-                last_tick = deadline;
-                deadline = last_tick + (uint64_t)tick_ms;
-                if (deadline <= now) {
-                    last_tick = now;
-                    deadline = now + (uint64_t)tick_ms;
+                last_tick_us = deadline_us;
+                deadline_us = last_tick_us + tick_us;
+                if (deadline_us <= now_us) {
+                    last_tick_us = now_us;
+                    deadline_us = now_us + tick_us;
                 }
             }
 

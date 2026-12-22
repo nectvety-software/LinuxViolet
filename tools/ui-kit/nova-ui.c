@@ -1425,13 +1425,40 @@ static int page_flip(uint32_t fb_id)
 	return rc;
 }
 
+/* Measured display cadence, from the timestamps DRM_IOCTL_WAIT_VBLANK
+ * returns. Smoothed so one late wakeup does not redefine the frame rate. */
+static int vb_interval_us;
+static uint64_t vb_last_us;
+
+static void vblank_mark(const union drm_wait_vblank *vbl)
+{
+	uint64_t t = (uint64_t)vbl->reply.tval_sec * 1000000u +
+		     (uint64_t)vbl->reply.tval_usec;
+	if (vb_last_us != 0 && t > vb_last_us) {
+		uint64_t d = t - vb_last_us;
+		if (d >= 4000 && d <= 60000) {
+			int di = (int)d;
+			vb_interval_us = vb_interval_us
+						 ? (vb_interval_us * 7 + di) / 8
+						 : di;
+		}
+	}
+	vb_last_us = t;
+}
+
+int nv_vblank_interval_us(void)
+{
+	return vb_interval_us;
+}
+
 static void wait_vblank(void)
 {
 	union drm_wait_vblank vbl;
 	memset(&vbl, 0, sizeof(vbl));
 	vbl.request.type = _DRM_VBLANK_RELATIVE;
 	vbl.request.sequence = 1;
-	ioctl(fb.fd, DRM_IOCTL_WAIT_VBLANK, &vbl);
+	if (ioctl(fb.fd, DRM_IOCTL_WAIT_VBLANK, &vbl) == 0)
+		vblank_mark(&vbl);
 }
 
 static void nv_present_impl(void)
@@ -1518,11 +1545,7 @@ static void nv_present_impl(void)
 			 * drawing into what is still the displayed buffer, or a
 			 * fast redraw shows half-updated frames (flicker). */
 			uint64_t t_vbl = qeaf_perf_us();
-			union drm_wait_vblank vbl;
-			memset(&vbl, 0, sizeof(vbl));
-			vbl.request.type = _DRM_VBLANK_RELATIVE;
-			vbl.request.sequence = 1;
-			ioctl(fb.fd, DRM_IOCTL_WAIT_VBLANK, &vbl);
+			wait_vblank();
 			qeaf_pm_add(&pm_ui[2], qeaf_perf_us() - t_vbl);
 			return;
 		}
