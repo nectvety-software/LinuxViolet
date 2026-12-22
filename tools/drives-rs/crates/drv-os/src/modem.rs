@@ -120,6 +120,75 @@ pub fn announce(wait: Duration) -> Result<Vec<(u32, u32, Server)>, Error> {
     Ok(found)
 }
 
+
+/// Iterate the TLVs of a QMI response body.
+pub fn tlvs(msg: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    if msg.len() < 7 {
+        return out;
+    }
+    let body = &msg[7..];
+    let mut at = 0;
+    while at + 3 <= body.len() {
+        let kind = body[at];
+        let len = u16::from_le_bytes([body[at + 1], body[at + 2]]) as usize;
+        let start = at + 3;
+        let end = start + len;
+        if end > body.len() {
+            break;
+        }
+        out.push((kind, body[start..end].to_vec()));
+        at = end;
+    }
+    out
+}
+
+/// Decode the printable strings a DMS GET_DEVICE_INFO response carries.
+pub fn device_info_strings(msg: &[u8]) -> Vec<(u8, String)> {
+    let mut out = Vec::new();
+    for (kind, value) in tlvs(msg) {
+        if kind == 0x02 {
+            continue;
+        }
+        if value.is_empty() || value.len() > 64 {
+            continue;
+        }
+        if value.iter().all(|b| *b == 0 || (*b >= 0x20 && *b < 0x7f)) {
+            let text: String = value
+                .iter()
+                .copied()
+                .take_while(|b| *b != 0)
+                .map(|b| b as char)
+                .collect();
+            if text.len() >= 3 {
+                out.push((kind, text));
+            }
+        }
+    }
+    out
+}
+
+/// NAS GET_SERVING_SYSTEM (0x0024).
+pub fn serving_system() -> Result<(bool, u16, Vec<(u8, Vec<u8>)>), Error> {
+    let mut client = Client::open(NAS, 1, Duration::from_millis(500))?;
+    let response = client.request(0x0024, &[])?;
+    let (ok, error) = response_result(&response).unwrap_or((false, 0xffff));
+    Ok((ok, error, tlvs(&response)))
+}
+
+/// Human wording for the NAS registration state byte.
+pub fn registration_state_name(state: u8) -> &'static str {
+    match state {
+        0 => "not-registered",
+        1 => "registered-home",
+        2 => "searching",
+        3 => "denied",
+        4 => "unknown",
+        5 => "registered-roaming",
+        _ => "other",
+    }
+}
+
 /// DMS GET_DEVICE_INFO (0x0025): the first request that proves a modem bind.
 pub fn device_info() -> Result<(Server, bool, u16), Error> {
     let mut client = Client::open(DMS, 1, Duration::from_millis(500))?;

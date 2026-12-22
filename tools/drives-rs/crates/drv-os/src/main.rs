@@ -577,17 +577,39 @@ fn modem_cmd(parts: &[String]) -> Result<(String, String), String> {
             Ok((text, format!("{{\"services\":{json}}}")))
         }
         "dms" => {
-            let (server, ok, error) = modem::device_info().map_err(|e| format!("dms: {e:?}"))?;
-            Ok((
-                format!(
-                    "DMS node={} port={} get_device_info ok={ok} error=0x{error:04x}\n",
-                    server.node, server.port
-                ),
-                format!(
-                    "{{\"node\":{},\"port\":{},\"ok\":{},\"error\":{error}}}",
-                    server.node, server.port, ok
-                ),
-            ))
+            use nova_drives::modem::{Client, DMS};
+            let mut client =
+                Client::open(DMS, 1, Duration::from_millis(500)).map_err(|e| format!("dms: {e:?}"))?;
+            let server = client.server();
+            let response = client.request(0x0025, &[]).map_err(|e| format!("dms: {e:?}"))?;
+            let (ok, error) = nova_drives::modem::response_result(&response).unwrap_or((false, 0xffff));
+            let mut text = format!(
+                "DMS node={} port={} get_device_info ok={ok} error=0x{error:04x}\n",
+                server.node, server.port
+            );
+            for (kind, value) in nova_drives::modem::device_info_strings(&response) {
+                text.push_str(&format!("  tlv 0x{kind:02x}: {value}\n"));
+            }
+            Ok((text, format!("{{\"ok\":{ok},\"error\":{error}}}")))
+        }
+        "nas" => {
+            let (ok, error, tlvs) = modem::serving_system().map_err(|e| format!("nas: {e:?}"))?;
+            let mut text = format!("NAS get_serving_system ok={ok} error=0x{error:04x}\n");
+            for (kind, value) in &tlvs {
+                if *kind == 0x01 && value.len() >= 4 {
+                    text.push_str(&format!(
+                        "  registration={} cs={} ps={} selected={} radio_ifaces={}\n",
+                        modem::registration_state_name(value[0]),
+                        value[1],
+                        value[2],
+                        value[3],
+                        value.get(4).copied().unwrap_or(0)
+                    ));
+                } else {
+                    text.push_str(&format!("  tlv 0x{kind:02x} len={}\n", value.len()));
+                }
+            }
+            Ok((text, format!("{{\"ok\":{ok},\"error\":{error}}}")))
         }
         other => Err(format!("unknown modem subcommand: {other} (services|dms)")),
     }
