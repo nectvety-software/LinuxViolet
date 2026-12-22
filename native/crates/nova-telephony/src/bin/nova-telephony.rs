@@ -72,7 +72,7 @@ fn main() {
         }
     };
     println!("=== Nova telephony (QMI skeleton) ===");
-    for (name, svc) in [("DMS", DMS), ("NAS", NAS), ("UIM", UIM)] {
+    for (name, svc) in [("DMS", DMS), ("NAS", NAS), ("UIM", UIM), ("LOC", 0x10)] {
         match q.lookup(svc, 1) {
             Ok(Some((node, port))) => println!("{name:>3}: node={node} port={port}"),
             Ok(None) => println!("{name:>3}: không tìm thấy"),

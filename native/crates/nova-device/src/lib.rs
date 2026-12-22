@@ -10,10 +10,12 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub mod audio;
+pub mod audio_service;
 pub mod battery;
 pub mod bt;
 pub mod fm;
 pub mod ir;
+pub mod input;
 pub mod led;
 pub mod usb;
 

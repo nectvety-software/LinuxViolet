@@ -18,7 +18,9 @@ fn usage() -> &'static str {
        vibrate [ms]            vibrator pulse (default 120)\n\
        ir nec <addr> <cmd>     send NEC frame over /dev/lirc0\n\
        fm <MHz|status>         tune or read the FM radio\n\
-       leds                    list LED class devices\n"
+       leds                    list LED class devices\n\
+       jack                    headset jack switches (evdev EV_SW)\n\
+       sleep [suspend --yes]   power states / suspend\n"
 }
 
 fn parse_u8(v: Option<&String>) -> Result<u8, String> {
@@ -92,6 +94,31 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("leds") => {
             for name in led::list_leds().map_err(|e| e.to_string())? {
                 println!("{name}");
+            }
+        }
+        Some("jack") => {
+            let devices = nova_device::input::switch_devices().map_err(|e| e.to_string())?;
+            if devices.is_empty() {
+                println!("no EV_SW input devices");
+            }
+            for d in devices {
+                println!(
+                    "{}: {:?} (0x{:x})",
+                    d.name,
+                    nova_device::input::switch_names(d.bits),
+                    d.bits
+                );
+            }
+        }
+        Some("sleep") => {
+            let states = nova_device::input::power_states().map_err(|e| e.to_string())?;
+            println!("power states: {states:?}");
+            if args.get(1).map(String::as_str) == Some("suspend") {
+                if args.get(2).map(String::as_str) != Some("--yes") {
+                    return Err("suspend blanks the device; pass --yes".into());
+                }
+                std::fs::write("/sys/power/state", "mem").map_err(|e| e.to_string())?;
+                println!("resumed");
             }
         }
         _ => print!("{}", usage()),
