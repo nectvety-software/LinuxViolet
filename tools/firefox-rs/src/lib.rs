@@ -2551,6 +2551,91 @@ impl App {
         self.dirty = true;
     }
 
+
+/// Self-test of the `nova-selection` crate linked into the browser binary.
+/// Exercised by the debug channel (`selftest`) so the standalone selection
+/// pipeline (long press -> word selection -> overlay -> Copy/Cut/Paste with a
+/// Vietnamese clipboard) can be verified on the device without a page.
+fn selection_selftest() -> String {
+    use nova_selection::*;
+
+    // 1. Long press inside "chào" on a simple page: word selection + toolbar.
+    let mut doc = Document::new();
+    let body = doc.add_element(None, 0, ElementData::new("body"));
+    doc.add_text(
+        Some(body),
+        0,
+        TextData::wrapped("Xin chào thế giới Việt Nam", Point::new(40.0, 300.0), 900.0, 60.0, 30.0),
+    );
+    let mut vp = Viewport::new(Rect::new(0.0, 228.0, 1080.0, 1812.0));
+    let mut ctl = SelectionController::new();
+    let p = Point::new(200.0, 330.0 + 228.0);
+    let mut haptic = false;
+    for o in ctl.on_touch(&doc, &mut vp, TouchInput::down(p, 1000)) {
+        if matches!(o, GestureOutput::Haptic { kind: HapticKind::Light }) {
+            haptic = true;
+        }
+    }
+    for o in ctl.on_tick(&doc, &mut vp, 1420) {
+        if matches!(o, GestureOutput::Haptic { kind: HapticKind::Light }) {
+            haptic = true;
+        }
+    }
+    ctl.on_touch(&doc, &mut vp, TouchInput::up(p, 1450));
+    let selected = ctl.sel.selected_text(&doc);
+    let mut clip = ClipboardService::new(MemoryClipboard::new());
+    let copied = matches!(
+        ctl.run_action(ToolbarAction::Copy, &mut doc, &mut clip, 1500),
+        Ok(ToolbarOutcome::Copied(Some(_)))
+    );
+    let ov = ctl.overlay(&doc, &vp, false, 1500);
+    let tb = match ov.toolbar {
+        Some(ref t) => format!("{:.0},{:.0},{:.0}x{:.0}", t.rect.x, t.rect.y, t.rect.w, t.rect.h),
+        None => "none".into(),
+    };
+    let pass_text = selected == "chào" && haptic && copied && !ov.highlights.is_empty() && ov.toolbar.is_some();
+
+    // 2. Editable textarea: Cut then Paste Vietnamese multi-line restores text.
+    let mut doc2 = Document::new();
+    let host = doc2.add_element(None, 0, ElementData::textarea(Rect::new(40.0, 400.0, 900.0, 400.0)));
+    let child = doc2.add_text(
+        Some(host),
+        0,
+        TextData::single_line("Xin chào thế giới", Rect::new(60.0, 420.0, 510.0, 60.0), 30.0),
+    );
+    let mut ctl2 = SelectionController::new();
+    let p2 = Point::new(220.0, 450.0 + 228.0);
+    ctl2.on_touch(&doc2, &mut vp, TouchInput::down(p2, 0));
+    ctl2.on_tick(&doc2, &mut vp, 420);
+    ctl2.on_touch(&doc2, &mut vp, TouchInput::up(p2, 450));
+    let mut clip2 = ClipboardService::new(MemoryClipboard::new());
+    let cut_ok = matches!(
+        ctl2.run_action(ToolbarAction::Cut, &mut doc2, &mut clip2, 500),
+        Ok(ToolbarOutcome::Cut(Some(ref t))) if t == "chào"
+    );
+    let after_cut = doc2.text(child).map(|t| t.text.clone()).unwrap_or_default();
+    let paste_ok = matches!(
+        ctl2.run_action(ToolbarAction::Paste, &mut doc2, &mut clip2, 600),
+        Ok(ToolbarOutcome::Pasted(Some(_)))
+    );
+    let after_paste = doc2.text(child).map(|t| t.text.clone()).unwrap_or_default();
+    let pass_edit = cut_ok && paste_ok && after_cut == "Xin  thế giới" && after_paste == "Xin chào thế giới";
+
+    format!(
+        "sel={} haptic={} hl={} tb={} copied={} cut={} paste={} cut_text=[{}] pasted=[{}] => {}",
+        selected,
+        haptic,
+        ov.highlights.len(),
+        tb,
+        copied,
+        cut_ok,
+        paste_ok,
+        after_cut,
+        after_paste,
+        if pass_text && pass_edit { "PASS" } else { "FAIL" }
+    )
+}
+
     // Kênh gỡ lỗi đơn giản: ghi một dòng vào $BASE/dbg.cmd rồi đọc kết quả
     // trong gesture.log. Lệnh: text | eval <js trang> | chrome <js chrome> |
     // open <url>.
@@ -2596,6 +2681,9 @@ impl App {
                 out.unwrap_or_default(),
                 trunc(&dbg.replace('\n', " "), 1, 160)
             ));
+        } else if line == "selftest" {
+            let msg = Self::selection_selftest();
+            self.log(&format!("dbg selftest=[{}]", msg));
         } else if line == "dl" {
             let (out, dbg) = match self.mar {
                 Some(ref mut m) => m.eval_async(JS_DL_LIST),

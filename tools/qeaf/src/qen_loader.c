@@ -2,7 +2,7 @@
  *   magic "QEAF-QEN1", version 1, abi, arch, flags, header 64,
  *   section_count, module_size, code/rodata/data/bss/entry/imports/exports
  *   sizes, FNV-1a payload hash, min_api, reserved.
- * Supports native ABI v2-v9 (each version has its own frozen API table import).
+ * Supports native ABI v2-v11 (each version has its own frozen API table import).
  * The loader refuses anything it cannot map exactly: wrong magic/abi/arch,
  * bad sizes, table overflow, hash mismatch, or a missing capability import. */
 #include <errno.h>
@@ -64,6 +64,7 @@ static const char *import_for_abi(uint32_t abi)
     case 8: return "qeaf_app_api_v8";
     case 9: return "qeaf_app_api_v9";
     case 10: return "qeaf_app_api_v10";
+    case 11: return "qeaf_app_api_v11";
     default: return NULL;
     }
 }
@@ -144,7 +145,7 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
         size_t n = (size_t)(nul - (const uint8_t *)name);
         if (n == 0) { set_err(err, errlen, "empty import name"); goto bad; }
         if (strcmp(name, want_import) == 0) seen_import = 1;
-        for (uint32_t other = 2; other <= 10; other++) {
+        for (uint32_t other = 2; other <= 11; other++) {
             const char *oname = import_for_abi(other);
             if (other != abi && oname != NULL && n == strlen(oname) &&
                 memcmp(name, oname, n) == 0) {

@@ -22,6 +22,9 @@
 #include "nova-home-indicator.h"
 #include "nova-xlit.h"
 #include "nova-volume-hud.h"
+#ifdef NOVA_UI_GLES
+#include "vqg_gles.h"
+#endif
 
 #ifndef NOVA_UI_NO_TTF
 #ifndef NOVA_FONT_FILE
@@ -1323,6 +1326,15 @@ void nv_present(void)
 	 * without wiring anything; apps may still call nv_volume_draw()
 	 * explicitly beforehand (same pixels, drawn twice in that case). */
 	nv_volume_draw();
+#ifdef NOVA_UI_GLES
+	/* Optional GPU composition/present backend: upload the finished logical
+	 * canvas to Zink/Turnip and read it back. Falls back to the CPU pixels
+	 * unchanged when VQG_BACKEND!=gles or EGL/GLES initialization fails. */
+	if (fb.mem && fb.w > 0 && fb.h > 0 && fb.bpp == 32 && !fb.rgb565 &&
+	    (fb.stride % 4) == 0)
+		(void)vqg_gles_blit_frame((uint32_t *)fb.mem, fb.w, fb.h,
+					 fb.stride / 4);
+#endif
 	if (fb.rot) {
 		if (!fb.scan[0])
 			return;

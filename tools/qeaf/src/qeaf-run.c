@@ -1,4 +1,4 @@
-/* qeaf-run: QEAF native ABI v2-v9 runtime for NovaLinux (aarch64).
+/* qeaf-run: QEAF native ABI v2-v11 runtime for NovaLinux (aarch64).
  *
  *   qeaf-run <app-dir>            run an extracted app directory
  *   qeaf-run <file.qeapp|.vqea>   unpack (busybox unzip) and run
@@ -1221,7 +1221,9 @@ static int run_app(const char *dir)
     /* Headless host preview has no system keyboard: qeaf_ime_request fails. */
     qeaf_host_ime_set_ui(!headless);
 
-    const void *api = mod.abi_version >= 10
+    const void *api = mod.abi_version >= 11
+                          ? (const void *)qeaf_host_api_v11()
+                          : mod.abi_version >= 10
                           ? (const void *)qeaf_host_api_v10()
                           : mod.abi_version >= 9
                           ? (const void *)qeaf_host_api_v9()
@@ -1343,6 +1345,7 @@ static int run_app(const char *dir)
                     fclose(af);
                 }
                 sync();
+                qeaf_host_audio_reset();
                 nv_volume_set_active(NV_VOL_STREAM_MEDIA, 0);
                 input_close();
                 nv_ui_release();
@@ -1413,6 +1416,7 @@ static int run_app(const char *dir)
 
     if (stop != NULL) stop(handle);
     destroy(handle);
+    qeaf_host_audio_reset();
     qeaf_host_overlay_reset();
     qeaf_host_ime_set_ui(0);
     qen_unload(&mod);

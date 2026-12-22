@@ -132,6 +132,8 @@ void vqe_node_delete(vqe_node_t * node)
         child = next;
     }
 
+    vqe_path_free(node->path);
+    node->path = NULL;
     detach(node);
     free(node);
 }
@@ -366,12 +368,11 @@ vqe_node_t * vqe_image_rgba(vqe_node_t * parent, const uint32_t * pixels,
     return n;
 }
 
-vqe_node_t * vqe_image_rgba_opaque(vqe_node_t * parent,
-                                   const uint32_t * pixels,
-                                   int32_t w, int32_t h, int32_t scale)
+vqe_node_t * vqe_image_opaque(vqe_node_t * parent, const uint32_t * pixels,
+                              int32_t w, int32_t h)
 {
-    vqe_node_t * n = vqe_image_rgba(parent, pixels, w, h, scale);
-    if(n) n->img_opaque = 1;
+    vqe_node_t * n = vqe_image_rgba(parent, pixels, w, h, 1);
+    if(n) n->img_mode = 3;
     return n;
 }
 
@@ -408,6 +409,29 @@ void vqe_node_set_pos(vqe_node_t * n, int16_t x, int16_t y)
 void vqe_node_set_opa(vqe_node_t * n, uint8_t opa)
 {
     if(n) n->style.opa = opa;
+}
+
+void vqe_node_set_path(vqe_node_t * n, vqe_path_t * path,
+                       int32_t view_w, int32_t view_h)
+{
+    if(!n) return;
+    if(n->path && n->path != path) vqe_path_free(n->path);
+    n->kind = VQE_NODE_PATH;
+    n->path = path;
+    n->path_w = view_w;
+    n->path_h = view_h;
+}
+
+vqe_node_t * vqe_path_node(vqe_node_t * parent, vqe_path_t * path,
+                           int32_t view_w, int32_t view_h, vqe_color_t tint)
+{
+    vqe_node_t * n = vqe_node_new(parent);
+    if(!n) return NULL;
+    /* The fill colour lives in bg, but the node itself draws no box. */
+    n->style.bg = tint;
+    n->style.bg_opa = 0;
+    vqe_node_set_path(n, path, view_w, view_h);
+    return n;
 }
 
 void vqe_node_set_multiline(vqe_node_t * n, bool on)
@@ -593,6 +617,8 @@ static int32_t natural_h_raw(vqe_node_t * n, int32_t w)
             int32_t sc = n->img_scale > 0 ? n->img_scale : 1;
             return n->img_h * sc + vertical_pad(s);
         }
+        case VQE_NODE_PATH:
+            return (n->path_h > 0 ? n->path_h : 24) + vertical_pad(s);
         default: break;
     }
 
@@ -667,6 +693,8 @@ static int32_t natural_w(vqe_node_t * n, int32_t avail_w)
             int32_t sc = n->img_scale > 0 ? n->img_scale : 1;
             return n->img_w * sc + horizontal_pad(s);
         }
+        case VQE_NODE_PATH:
+            return (n->path_w > 0 ? n->path_w : 24) + horizontal_pad(s);
         default:
             break;
     }
@@ -749,7 +777,16 @@ static void place(vqe_node_t * n, int32_t x, int32_t y, int32_t w, int32_t h)
             place(c, cx + c->style.margin_left, cy + c->style.margin_top, cw, ch);
         }
         place_abs(n, box);
-        n->content_h = content_h;
+        /* Scrollable absolute layouts (e.g. settings rows) need the real
+         * bounds of their children, not just the viewport height. */
+        int32_t mh = content_h;
+        if(n->flags & VQE_FLAG_SCROLL) {
+            for(vqe_node_t * c = n->first; c; c = c->next) {
+                if(c->flags & VQE_FLAG_HIDDEN) continue;
+                if(c->y + c->h - box.y1 > mh) mh = c->y + c->h - box.y1;
+            }
+        }
+        n->content_h = mh;
         return;
     }
 

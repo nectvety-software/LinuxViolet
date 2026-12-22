@@ -7,6 +7,7 @@
  */
 
 #include "vqe_internal.h"
+#include "vqg_gles.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +17,7 @@
 #include "vendor/stb_truetype.h"
 
 #define VQE_MAX_GLYPHS 1024
-#define VQE_FONT_CACHE 8
+#define VQE_FONT_CACHE 32
 
 typedef struct {
     int32_t  advance;
@@ -33,6 +34,8 @@ typedef struct {
 struct vqe_font {
     char              path[192];
     int32_t           px;
+    uint8_t           weight;      /* 0 regular, 1 medium, 2 bold */
+    uint8_t           italic;
     unsigned char *   data;
     stbtt_fontinfo    info;
     float             scale;
@@ -112,6 +115,14 @@ static void bake_glyph(vqe_font_t * f, uint32_t cp, glyph_t * g)
     int advance = 0, lsb = 0;
     stbtt_GetCodepointHMetrics(&f->info, (int)cp, &advance, &lsb);
     g->advance = (int32_t)(advance * f->scale + 0.5f);
+    /* Synthetic weight widens the cell like a real bold face; italic adds
+     * the shear overhang so the next glyph does not collide. */
+    if(f->weight == 1)
+        g->advance += (f->px + 12) / 24;
+    else if(f->weight >= 2)
+        g->advance += (f->px + 6) / 12;
+    if(f->italic)
+        g->advance += (f->px + 8) / 16;
 
     int w = 0, h = 0, xoff = 0, yoff = 0;
     unsigned char * bmp = stbtt_GetCodepointBitmap(&f->info, f->scale,
@@ -148,10 +159,19 @@ static void add_glyph(vqe_font_t * f, uint32_t cp)
 
 vqe_font_t * vqe_font_open(const char * ttf_path, int32_t px)
 {
+    return vqe_font_open_style(ttf_path, px, 0, 0);
+}
+
+vqe_font_t * vqe_font_open_style(const char * ttf_path, int32_t px,
+                                uint8_t weight, uint8_t italic)
+{
     if(!ttf_path || px <= 0) return NULL;
+    if(weight > 2) weight = 2;
+    italic = italic ? 1 : 0;
 
     for(vqe_font_t * f = s_fonts; f; f = f->next) {
-        if(f->px == px && strcmp(f->path, ttf_path) == 0) return f;
+        if(f->px == px && f->weight == weight && f->italic == italic &&
+           strcmp(f->path, ttf_path) == 0) return f;
     }
 
     if(px > 256) px = 256;
@@ -161,6 +181,8 @@ vqe_font_t * vqe_font_open(const char * ttf_path, int32_t px)
 
     snprintf(f->path, sizeof(f->path), "%s", ttf_path);
     f->px = px;
+    f->weight = weight;
+    f->italic = italic;
 
     size_t size = 0;
     f->data = read_file(ttf_path, &size);
@@ -385,11 +407,38 @@ void vqe__font_blit(vqe_canvas_t * c, vqe_font_t * font, uint32_t cp,
     }
     if(!g || !g->bitmap || g->w <= 0 || g->h <= 0) return;
 
+    /* Synthetic weight adds horizontal ink copies; italic shears each row
+     * so the top of the glyph leans right. Both are baked here because the
+     * engine owns the final pixel blend. */
+    int shear = font->italic ? (font->px * 22 + 50) / 100 : 0;
+    if(c->gpu) {
+        uint32_t argb = 0xFF000000u | ((uint32_t)colour.r << 16) |
+                        ((uint32_t)colour.g << 8) | (uint32_t)colour.b;
+        int32_t gx = pen_x + g->xoff;
+        int32_t gy = baseline_y + g->yoff;
+        vqg_gles_set_state(c->clip.x1, c->clip.y1, c->clip.x2, c->clip.y2,
+                           c->clip_radius, c->opa);
+        if(shear)
+            vqg_gles_draw_a8_shear(gx, gy, g->w, g->h, g->bitmap, argb, shear);
+        else
+            vqg_gles_draw_a8(gx, gy, g->w, g->h, g->bitmap, argb);
+        if(font->weight > 0)
+            vqg_gles_draw_a8(gx + 1, gy, g->w, g->h, g->bitmap, argb);
+        if(font->weight > 1)
+            vqg_gles_draw_a8(gx + 2, gy, g->w, g->h, g->bitmap, argb);
+        return;
+    }
+    int denom = g->h > 1 ? g->h - 1 : 1;
     for(int32_t row = 0; row < g->h; row++) {
+        int32_t sx = shear ? (g->h - 1 - row) * shear / denom : 0;
         for(int32_t col = 0; col < g->w; col++) {
             uint8_t a = g->bitmap[(size_t)row * (size_t)g->w + (size_t)col];
-            if(a) vqe__put_px(c, pen_x + g->xoff + col,
-                              baseline_y + g->yoff + row, colour, a);
+            if(!a) continue;
+            int32_t px = pen_x + g->xoff + col + sx;
+            int32_t py = baseline_y + g->yoff + row;
+            vqe__put_px(c, px, py, colour, a);
+            if(font->weight > 0) vqe__put_px(c, px + 1, py, colour, a);
+            if(font->weight > 1) vqe__put_px(c, px + 2, py, colour, a);
         }
     }
 }
@@ -408,30 +457,4 @@ int32_t vqe_font_width(vqe_font_t * font, const char * text, int32_t max_w)
         if(w > widest) widest = w;
     }
     return widest;
-}
-
-int32_t vqe_font_ascent(vqe_font_t * font)
-{
-    return vqe__font_ascent(font);
-}
-
-bool vqe_font_glyph_box(vqe_font_t * font, uint32_t cp,
-                        int32_t * xoff, int32_t * yoff,
-                        int32_t * w, int32_t * h)
-{
-    if(!font) return false;
-
-    vqe__font_cp_advance(font, cp);   /* bakes the glyph on first use */
-
-    for(int32_t i = 0; i < font->glyph_count; i++) {
-        if(font->glyphs[i].cp != cp) continue;
-        glyph_t * g = &font->glyphs[i].g;
-        if(g->w <= 0 || g->h <= 0) return false;
-        if(xoff) *xoff = g->xoff;
-        if(yoff) *yoff = g->yoff;
-        if(w) *w = g->w;
-        if(h) *h = g->h;
-        return true;
-    }
-    return false;
 }

@@ -2,20 +2,21 @@
  *
  * LinuxViolet grants a QEAPP only the permissions its manifest declares:
  * tools/qeaf's qeaf_host_permissions() turns the manifest array into a
- * bitmask and request_permission() answers from it. ABI v10 exposes seven
+ * bitmask and request_permission() answers from it. ABI v11 exposes nine
  * capabilities:
  *
  *   ui.display  storage.read  storage.write.app  input.receive
  *   media.read  net.internet  ui.overlay
+ *   audio.playback  audio.capture
  *
  * The catalog below also models the permission classes a richer OS surface
  * uses, matching the install-time / runtime (dangerous) / special split:
  * camera, microphone, location, notifications, nearby devices, media
- * collections, contacts, calendar, phone and SMS. Those entries have bit 0
- * because ABI v9 has no service behind them: the helpers report
- * "unavailable" instead of pretending the permission exists.
+ * collections, contacts, calendar, phone and SMS. Entries without a service
+ * behind them have bit 0: the helpers report "unavailable" instead of
+ * pretending the permission exists.
  *
- * What ABI v9 does NOT implement (stated here so an app cannot assume it):
+ * What ABI v11 does NOT implement (stated here so an app cannot assume it):
  * per-permission dialogs, "only this time", auto-reset and privacy
  * indicators. `qeaf_perm_needs_dialog()`/`_is_one_time()`/`_shows_indicator()`
  * describe the policy table a settings UI would show; the current runtime
@@ -66,7 +67,7 @@ typedef struct {
     uint8_t indicator;     /* camera/mic privacy indicator */
 } qeaf_perm_info_t;
 
-/* The ABI v9 capabilities first (bit != 0), then the modelled catalog. */
+/* The ABI capabilities first (bit != 0), then the modelled catalog. */
 static const qeaf_perm_info_t qeaf_perm_catalog[] = {
     { "ui.display",        "Hiển thị",          QEAF_PERM_UI_DISPLAY,
       QEAF_PERM_GROUP_DISPLAY, QEAF_PERM_CLASS_INSTALL, 0, 0 },
@@ -82,8 +83,12 @@ static const qeaf_perm_info_t qeaf_perm_catalog[] = {
       QEAF_PERM_GROUP_NETWORK, QEAF_PERM_CLASS_RUNTIME, 0, 0 },
     { "ui.overlay",        "Lớp phủ hệ thống",  QEAF_PERM_UI_OVERLAY,
       QEAF_PERM_GROUP_DISPLAY, QEAF_PERM_CLASS_INSTALL, 0, 0 },
+    { "audio.playback",    "Phát âm thanh",     QEAF_PERM_AUDIO_PLAYBACK,
+      QEAF_PERM_GROUP_MEDIA, QEAF_PERM_CLASS_INSTALL, 0, 0 },
+    { "audio.capture",     "Ghi âm thanh",      QEAF_PERM_AUDIO_CAPTURE,
+      QEAF_PERM_GROUP_MICROPHONE, QEAF_PERM_CLASS_RUNTIME, 0, 0 },
 
-    /* Modelled for a future OS surface; bit 0 means ABI v9 cannot grant it. */
+    /* Modelled for a future OS surface; bit 0 means this ABI cannot grant it. */
     { "camera",            "Máy ảnh",            0u,
       QEAF_PERM_GROUP_CAMERA, QEAF_PERM_CLASS_RUNTIME, 1, 1 },
     { "record_audio",      "Micrô",              0u,
@@ -157,7 +162,7 @@ static inline int qeaf_perm_granted(uint32_t granted, const char *name)
     return (granted & info->bit) != 0u;
 }
 
-/* 1 when ABI v9 has a runtime service that can grant the permission. */
+/* 1 when this ABI has a runtime service that can grant the permission. */
 static inline int qeaf_perm_available(const char *name)
 {
     const qeaf_perm_info_t *info = qeaf_perm_info(name);

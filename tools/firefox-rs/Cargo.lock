@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "firefox-ui"
 version = "0.1.0"
+dependencies = [
+ "nova-selection",
+]
+
+[[package]]
+name = "nova-selection"
+version = "0.1.0"

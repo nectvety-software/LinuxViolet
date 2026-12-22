@@ -308,3 +308,91 @@ grep -q "V10-SHOW1 -2" test/abi10-deny.log
 grep -q "V10-STOP 1" test/abi10-deny.log
 echo "ABI10_PERMISSION_OK"
 
+# ABI v11: OS-brokered PCM audio service (nova-audiod mock backend). The
+# probe opens playback/capture, writes/reads S16_LE frames, sets media volume
+# and route, and reads status; the daemon uses the real audio_service crate.
+echo "== ABI v11 audio service"
+V11SRC=/mnt/d/desktop-webapps/VQEAFEngine/examples/abi11-audio-qeapp-native
+ABI11_SOCK=/tmp/qeaf-abi11-audio.sock
+ABI11_STATE=/tmp/qeaf-abi11-audio-state
+rm -rf test/abi11 test/abi11-deny "$ABI11_STATE" "$ABI11_SOCK"
+mkdir -p test/abi11/native/x86_64 test/abi11-deny/native/x86_64 "$ABI11_STATE"
+python3 - <<'EOF'
+import json
+src = "/mnt/d/desktop-webapps/VQEAFEngine/examples/abi11-audio-qeapp-native/manifest.json"
+m = json.load(open(src))
+m["entry"] = "native/x86_64/app.qen"
+m["architecture"] = ["x86_64"]
+open("test/abi11/manifest.json", "w").write(json.dumps(m, indent=2) + "\n")
+EOF
+python3 make-qen.py "$V11SRC/src" test/abi11/native/x86_64/app.qen --abi 11 --arch x86_64
+NATIVE_DIR=$(cd "$HERE/../../native" && pwd)
+CARGO_BIN=/root/.cargo/bin/cargo
+[ -x "$CARGO_BIN" ] || CARGO_BIN=$(command -v cargo)
+( cd "$NATIVE_DIR" && "$CARGO_BIN" build --quiet --target x86_64-unknown-linux-gnu --bin nova-audiod )
+cp "$NATIVE_DIR/target/x86_64-unknown-linux-gnu/debug/nova-audiod" test/nova-audiod-host
+./test/nova-audiod-host --mock --socket "$ABI11_SOCK" \
+    --state-dir "$ABI11_STATE" >test/abi11-audiod.log 2>&1 &
+AUDIOD_PID=$!
+sleep 0.3
+set +e
+NOVA_AUDIO_SOCKET="$ABI11_SOCK" QEAF_HEADLESS=1 \
+    ./qeaf-run-host test/abi11 >test/abi11.log 2>&1
+ABI11_RC=$?
+set -e
+kill "$AUDIOD_PID" 2>/dev/null || true
+wait "$AUDIOD_PID" 2>/dev/null || true
+rm -f "$ABI11_SOCK"
+if [ "$ABI11_RC" -ne 0 ]; then
+    cat test/abi11.log
+    cat test/abi11-audiod.log
+    exit 1
+fi
+grep -q "V11-CREATE abi=11" test/abi11.log
+grep -q "V11-SERVICE 1" test/abi11.log
+grep -q "V11-OPEN-BADRATE -3" test/abi11.log
+grep -q "V11-OPEN-BADDIR -3" test/abi11.log
+grep -q "V11-CLOSE-BAD -6" test/abi11.log
+grep -q "V11-OPEN 1" test/abi11.log
+grep -q "V11-BUSY -9" test/abi11.log
+grep -q "V11-WRITE 1920" test/abi11.log
+grep -q "V11-WRITE-ARG -3" test/abi11.log
+grep -q "V11-CLOSE 0" test/abi11.log
+grep -q "V11-CLOSE-TWICE -6" test/abi11.log
+grep -q "V11-CAP-OPEN 1" test/abi11.log
+grep -q "V11-READ 320" test/abi11.log
+grep -q "V11-CAP-CLOSE 0" test/abi11.log
+grep -q "V11-VOL-SET 0" test/abi11.log
+grep -q "V11-VOL-GET 60" test/abi11.log
+grep -q "V11-VOL-BAD -3" test/abi11.log
+grep -q "V11-ROUTE 0" test/abi11.log
+grep -q "V11-ROUTE-BAD -3" test/abi11.log
+grep -q "V11-STATUS-LEN-POS 1" test/abi11.log
+grep -q "V11-STATUS mock=1 card=0 playback=0 capture=0 route=speaker volume=60 muted=0" test/abi11.log
+grep -q "V11-STOP 1" test/abi11.log
+echo "ABI11_OK"
+
+# Same v11 module without audio.playback/audio.capture: every audio call is
+# denied with QEAF_AUDIO_ERR_PERM (-2).
+cp test/abi11/manifest.json test/abi11-deny/manifest.json
+python3 - <<'EOF'
+import json
+path = "test/abi11-deny/manifest.json"
+m = json.load(open(path))
+m["permissions"] = ["ui.display"]
+open(path, "w").write(json.dumps(m, indent=2) + "\n")
+EOF
+cp test/abi11/native/x86_64/app.qen test/abi11-deny/native/x86_64/app.qen
+QEAF_HEADLESS=1 ./qeaf-run-host test/abi11-deny >test/abi11-deny.log 2>&1
+grep -q "V11-CREATE abi=11" test/abi11-deny.log
+grep -q "V11-SERVICE 1" test/abi11-deny.log
+grep -q "V11-OPEN -2" test/abi11-deny.log
+grep -q "V11-CAP-OPEN -2" test/abi11-deny.log
+grep -q "V11-VOL-SET -2" test/abi11-deny.log
+grep -q "V11-VOL-GET -2" test/abi11-deny.log
+grep -q "V11-ROUTE -2" test/abi11-deny.log
+grep -q "V11-STATUS-LEN-POS 0" test/abi11-deny.log
+grep -q "V11-DENY-CLOSE -2" test/abi11-deny.log
+grep -q "V11-STOP 1" test/abi11-deny.log
+echo "ABI11_PERMISSION_OK"
+

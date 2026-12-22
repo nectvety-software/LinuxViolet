@@ -1,11 +1,13 @@
-/* QEAF native ABI v7-v9 host implementation for NovaLinux.
+/* QEAF native ABI v7-v11 host implementation for NovaLinux.
  *
  * The app canvas is 720x1560 RGB565 (the QEAF engine profile "violet"); it is
  * scaled 1.5x onto the phone's 1080x2340 XRGB8888 framebuffer at present time.
  * v2-v6 modules receive the frozen v6 table; v7 modules receive the v7 table
  * with storage and now_ms; v8 adds shared clipboard/IME/font scale; v9 adds
  * host-brokered TCP/UDP sockets gated on net.internet; v10 adds the OS-owned
- * system overlay gated on ui.overlay.
+ * system overlay gated on ui.overlay; v11 adds OS-brokered PCM playback and
+ * capture, media volume and WCD9375/LPASS/TAS2563 routing gated on
+ * audio.playback / audio.capture (backed by nova-audiod).
  */
 #ifndef QEAF_HOST_H
 #define QEAF_HOST_H
@@ -40,6 +42,11 @@ const qeaf_app_api_v7 *qeaf_host_api_v7(void);
 const qeaf_app_api_v8 *qeaf_host_api_v8(void);
 const qeaf_app_api_v9 *qeaf_host_api_v9(void);
 const qeaf_app_api_v10 *qeaf_host_api_v10(void);
+const qeaf_app_api_v11 *qeaf_host_api_v11(void);
+
+/* OS audio service streams (ABI v11). Closed when the app stops, crashes or
+ * hands off to the shell (SIGSTOP) so the next foreground app can play. */
+void qeaf_host_audio_reset(void);
 
 /* System overlay (ABI v10). The host owns the pill queue and pixels; the
  * runtime routes touches through qeaf_host_overlay_touch() first and calls

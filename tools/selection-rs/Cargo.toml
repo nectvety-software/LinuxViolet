@@ -1,0 +1,17 @@
+[package]
+name = "nova-selection"
+version = "0.1.0"
+edition = "2021"
+description = "Long-press text selection, handles, floating toolbar and clipboard bridge for the LinuxViolet browser layer"
+license = "MIT"
+
+[lib]
+name = "nova_selection"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -69,7 +69,7 @@ $CC -static -Os -s -I"$NAI" \
 # VQE shell (vendored VQGraphies + QEAF, TTF type, no LVGL)
 VQGDIR=$ROOT/tools/vqgraphies
 $CC -static -Os -s -std=gnu99 \
-    -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
+    -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" -I"$VQGDIR/src" \
     -I"$ROOT/tools/qeaf/include" \
     -I"$ROOT/tools/shell" -I"$ROOT/tools/shell-vq" -I"$ROOT/tools/ui-kit" \
     -I"$ROOT/tools/launcher/icons" -I"$ROOT/tools" \

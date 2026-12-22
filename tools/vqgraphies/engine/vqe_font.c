@@ -7,6 +7,7 @@
  */
 
 #include "vqe_internal.h"
+#include "vqg_gles.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -410,6 +411,23 @@ void vqe__font_blit(vqe_canvas_t * c, vqe_font_t * font, uint32_t cp,
      * so the top of the glyph leans right. Both are baked here because the
      * engine owns the final pixel blend. */
     int shear = font->italic ? (font->px * 22 + 50) / 100 : 0;
+    if(c->gpu) {
+        uint32_t argb = 0xFF000000u | ((uint32_t)colour.r << 16) |
+                        ((uint32_t)colour.g << 8) | (uint32_t)colour.b;
+        int32_t gx = pen_x + g->xoff;
+        int32_t gy = baseline_y + g->yoff;
+        vqg_gles_set_state(c->clip.x1, c->clip.y1, c->clip.x2, c->clip.y2,
+                           c->clip_radius, c->opa);
+        if(shear)
+            vqg_gles_draw_a8_shear(gx, gy, g->w, g->h, g->bitmap, argb, shear);
+        else
+            vqg_gles_draw_a8(gx, gy, g->w, g->h, g->bitmap, argb);
+        if(font->weight > 0)
+            vqg_gles_draw_a8(gx + 1, gy, g->w, g->h, g->bitmap, argb);
+        if(font->weight > 1)
+            vqg_gles_draw_a8(gx + 2, gy, g->w, g->h, g->bitmap, argb);
+        return;
+    }
     int denom = g->h > 1 ? g->h - 1 : 1;
     for(int32_t row = 0; row < g->h; row++) {
         int32_t sx = shear ? (g->h - 1 - row) * shear / denom : 0;

@@ -16,7 +16,7 @@ binary nào thay thế `/init` hay service đang chạy.
 | Firmware / ADSP / modem / Wi-Fi | Không | Firmware Qualcomm trên các phân vùng hiện có |
 | Init / service manager | **Có** | `/init` Alpine chỉ bị thay khi boot nhánh mới đạt nghiệm thu |
 | Userspace hệ thống | **Có** | QEAF ABI/runtime, Nova Shell, Nova UI Toolkit, app hệ thống |
-| Ứng dụng QEAF (.qeapp) | Không | Giữ nguyên ABI v2–v10 và `.qeapp` |
+| Ứng dụng QEAF (.qeapp) | Không | Giữ nguyên ABI v2–v11 và `.qeapp` |
 
 Nguyên tắc: mọi thứ gọi syscall được phép dùng Rust + Linux API; **không**
 viết lại kernel driver, không đổi firmware, không đổi phân vùng.
@@ -49,7 +49,7 @@ kernel
 | `nova-service` | lib + `nova-serviced`, `nova-service-cli` | Vòng đời service, dependency, restart policy, timeout, health, TOML | D |
 | `nova-process` | lib | Đọc `/proc`, theo dõi child/zombie, helper process | B→C |
 | `nova-mount` | lib | Parsing mountinfo, mount/umount syscall layer | C |
-| `nova-device` | lib + bins | Sysfs block/net/thermal, uevent netlink, configfs gadget (RNDIS/ACM/MTP/PTP FunctionFS), LED/audio/BT/FM/IR controls; `nova-aplay`, `aplay`, `arecord`, `volume-set`, `nova-audio-route`, `audio-route`, `nova-hwd`, `nova-bt`, `bluetoothctl`, `nova-btattach` | D |
+| `nova-device` | lib + bins | Sysfs block/net/thermal, uevent netlink, configfs gadget (RNDIS/ACM/MTP/PTP FunctionFS), LED/audio/BT/FM/IR controls; OS audio service `nova-audiod` (`/run/nova/audio.sock`, WCD9375/TAS2563 routes + PCM streams); `nova-aplay`, `aplay`, `arecord`, `volume-set`, `nova-audio-route`, `audio-route`, `nova-hwd`, `nova-bt`, `bluetoothctl`, `nova-btattach` | D |
 | `nova-ipc` | lib | Frame `kind|len|payload` giữa init, serviced và CLI | B |
 | `nova-network` | lib + bins | Interface, DHCP, route, DNS, QRTR name service + WLFW QMI, `usb-mode`, `nova-netd`/`nova-wifid`/`wifi-join`/`wpa_cli`; wpa_supplicant là ngoại vi upstream | D |
 | `nova-storage` | lib + bins | Partition, mount, ext4/vfat, userdata `/opt`, `nova-sdcard`, MTP/PTP `nova-mtp`, bảo vệ khi shutdown | D |
@@ -77,8 +77,9 @@ Quy ước phụ thuộc:
 - **ELF / libc**: target `aarch64-unknown-linux-musl`, static; không cần
   loader Alpine. Với binary động, interpreter vẫn là
   `/lib/ld-musl-aarch64.so.1` và musl do dự án tự quản lý.
-- **QEAF ABI v2–v10**: không sửa `qeaf_api.h`/`qeaf_native_abi.h` trong dự án
-  này; mirror ở `tools/qeaf/include` là nguồn đồng bộ.
+- **QEAF ABI v2–v11**: không sửa prefix `qeaf_api.h`/`qeaf_native_abi.h` đã
+  đóng băng; bổ sung revision mới (v11 audio service), mirror ở
+  `tools/qeaf/include` là nguồn đồng bộ.
 - **Dữ liệu người dùng**: không format, repartition hoặc ghi `/opt` trên máy
   thật trong phát triển; test dùng ảnh loopback.
 

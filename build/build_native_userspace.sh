@@ -11,7 +11,7 @@ NATIVE=$ROOT/native
 OUT=${NATIVE_OUT:-$ROOT/out/native}
 TARGET=${NATIVE_TARGET:-aarch64-unknown-linux-musl}
 PROFILE=${NATIVE_PROFILE:-release}
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set nova-telephony)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-audiod nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set nova-telephony)
 
 need() {
     command -v "$1" >/dev/null 2>&1 || {

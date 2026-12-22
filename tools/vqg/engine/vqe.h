@@ -2,7 +2,7 @@
  * @file vqe.h
  * @brief VQE — the standalone engine under VQGraphies.
  *
- * This header has no LVGL types. It provides a node tree, a small style
+ * This header provides a node tree, a small style
  * system, flex layout, a software renderer, bitmap text, widgets, a display
  * with timers and pointer input.
  *
@@ -151,8 +151,24 @@ typedef enum {
     VQE_NODE_CHART,
     VQE_NODE_TEXTAREA,
     VQE_NODE_PICKER,
-    VQE_NODE_IMAGE
+    VQE_NODE_IMAGE,
+    VQE_NODE_PATH
 } vqe_kind_t;
+
+/** Vector path. Build with vqe_path_parse() or the move/line/curve calls. */
+typedef struct vqe_path vqe_path_t;
+
+vqe_path_t *vqe_path_new(void);
+void        vqe_path_free(vqe_path_t * path);
+void        vqe_path_reset(vqe_path_t * path);
+bool        vqe_path_parse(vqe_path_t * path, const char * svg);
+void        vqe_path_move_to(vqe_path_t * path, float x, float y);
+void        vqe_path_line_to(vqe_path_t * path, float x, float y);
+void        vqe_path_quad_to(vqe_path_t * path, float cx, float cy,
+                             float x, float y);
+void        vqe_path_cubic_to(vqe_path_t * path, float c1x, float c1y,
+                              float c2x, float c2y, float x, float y);
+void        vqe_path_close(vqe_path_t * path);
 
 enum {
     VQE_FLAG_CLICKABLE = 1u << 0,
@@ -209,13 +225,17 @@ struct vqe_node {
     bool    masked;              /**< textarea password mode          */
 
     /* Image nodes. img_mode: 1 = RGB565 mask (0xFFFF transparent), the
-     * source colour is replaced by img_tint; 2 = 0xAARRGGBB pixels. */
+     * source colour is replaced by img_tint; 2 = 0xAARRGGBB pixels;
+     * 3 = opaque 0xAARRGGBB (alpha byte ignored, 1:1 blits use memcpy). */
     const void * img_data;
     int16_t     img_w, img_h;
     uint8_t     img_mode;
     uint8_t     img_scale;
-    uint8_t     img_opaque;   /**< every pixel has alpha 0xFF           */
     vqe_color_t img_tint;
+
+    /* Vector path nodes. The caller owns the path; the node only borrows it. */
+    vqe_path_t * path;
+    int32_t      path_w, path_h;   /**< viewbox, 0 = path bounds         */
 
     void * user;
     void (*on_tap)(vqe_node_t * node, void * user);
@@ -246,6 +266,12 @@ void vqe_node_set_opa(vqe_node_t * n, uint8_t opa);
 void vqe_node_set_multiline(vqe_node_t * n, bool on);
 
 /* Widgets. All take an existing parent and return the new node. */
+void vqe_node_set_path(vqe_node_t * n, vqe_path_t * path,
+                       int32_t view_w, int32_t view_h);
+/** Create a path node filled with @p tint. */
+vqe_node_t * vqe_path_node(vqe_node_t * parent, vqe_path_t * path,
+                           int32_t view_w, int32_t view_h, vqe_color_t tint);
+
 vqe_node_t * vqe_label(vqe_node_t * parent, const char * text,
                        vqe_font_t * font, vqe_color_t ink);
 vqe_node_t * vqe_bar(vqe_node_t * parent);
@@ -266,13 +292,9 @@ vqe_node_t * vqe_image_mask(vqe_node_t * parent, const uint16_t * mask,
 /** A 0xAARRGGBB bitmap drawn at scale (nearest neighbour). */
 vqe_node_t * vqe_image_rgba(vqe_node_t * parent, const uint32_t * pixels,
                             int32_t w, int32_t h, int32_t scale);
-/**
- * Same as vqe_image_rgba() but promises every pixel is opaque. At 1:1 size the
- * renderer then copies rows instead of blending per pixel.
- */
-vqe_node_t * vqe_image_rgba_opaque(vqe_node_t * parent,
-                                   const uint32_t * pixels,
-                                   int32_t w, int32_t h, int32_t scale);
+/** Fully opaque 0xAARRGGBB bitmap; 1:1 blits are a straight row copy. */
+vqe_node_t * vqe_image_opaque(vqe_node_t * parent, const uint32_t * pixels,
+                              int32_t w, int32_t h);
 
 /** Single-line field. "+" separated options become a picker. */
 vqe_node_t * vqe_textarea(vqe_node_t * parent, const char * placeholder,
@@ -316,22 +338,15 @@ vqe_node_t * vqe_node_hit(vqe_node_t * root, int32_t x, int32_t y);
 
 /** Load a TrueType font at a pixel size. Cached by path and size. */
 vqe_font_t * vqe_font_open(const char * ttf_path, int32_t px);
+/** Same, with synthetic weight (0 regular, 1 medium, 2 bold) and italic
+ *  shear. Cached by path, size and style. */
+vqe_font_t * vqe_font_open_style(const char * ttf_path, int32_t px,
+                                uint8_t weight, uint8_t italic);
 void         vqe_font_close_all(void);
 
 int32_t vqe_font_height(vqe_font_t * font);
 int32_t vqe_font_line_height(vqe_font_t * font);
 int32_t vqe_font_width(vqe_font_t * font, const char * text, int32_t max_w);
-
-/** Ascent in pixels: a label positions its baseline at box.y1 + ascent. */
-int32_t vqe_font_ascent(vqe_font_t * font);
-
-/**
- * Ink box of one glyph relative to the pen position and the baseline.
- * Lets callers centre icon-font glyphs optically instead of by advance.
- */
-bool vqe_font_glyph_box(vqe_font_t * font, uint32_t cp,
-                        int32_t * xoff, int32_t * yoff,
-                        int32_t * w, int32_t * h);
 
 /*============================================================================
  * DISPLAY
@@ -351,6 +366,9 @@ void            vqe_display_set_fb_stride(vqe_display_t * d, uint32_t * fb,
                                           int32_t stride);
 void            vqe_display_set_flush(vqe_display_t * d,
                                       vqe_flush_cb cb, void * user);
+/** A refresh normally clears/black-fills behind the root. Pass false when the
+ * caller's root paints every pixel (saves a full-screen pass per frame). */
+void            vqe_display_set_clear(vqe_display_t * d, bool on);
 /** Layout the root tree and draw it into the framebuffer. */
 void            vqe_display_refresh(vqe_display_t * d);
 
@@ -397,6 +415,21 @@ void vqe_anim_fade(vqe_node_t * n, uint8_t to, uint32_t ms);
 void vqe_anim_scroll(vqe_node_t * n, int32_t to, uint32_t ms);
 /** Stop every animation on a node. */
 void vqe_anim_stop(vqe_node_t * n);
+
+/*============================================================================
+ * PROFILER (debug)
+ *===========================================================================*/
+
+/** Enable/disable per-node-kind draw timing. */
+void vqe_prof_enable(int on);
+void vqe_prof_reset(void);
+/** Accumulated draw time and call count for one node kind. */
+void vqe_prof_get(int kind, int64_t * us, uint64_t * calls);
+/** Slowest single node draws (index 0..9, unsorted). img: node has a bitmap. */
+void vqe_prof_slow_get(int i, int64_t * us, int32_t * w, int32_t * h,
+                       int32_t * kind, int32_t * img);
+/** Extra fields for a slow entry: background opacity and corner radius. */
+void vqe_prof_slow_get2(int i, int32_t * opa, int32_t * radius);
 
 #ifdef __cplusplus
 }

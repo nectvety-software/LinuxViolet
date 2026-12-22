@@ -20,15 +20,17 @@ HW=${NATIVE_HW:-0}
 WIFI=${NATIVE_WIFI:-0}
 MESA=${NATIVE_MESA:-0}
 MEDIA=${NATIVE_MEDIA:-0}
+GPU=${NATIVE_GPU:-0}
 SSH_DIR=$ROOT/out/native/ssh
 DRV_DIR=$ROOT/out/native/drivers
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
 MUSL_DYN=${MUSL_DYN_ROOT:-/root/build/musl-dyn/root}
 MESA_STAGE=${MESA_STAGE:-/root/build/mesa/stage}
 FFMPEG_STAGE=${FFMPEG_STAGE:-/root/build/ffmpeg/root}
+GPU_STAGE=${GPU_STAGE:-/root/build/gpu-stage}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set nova-telephony)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-audiod nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set nova-telephony)
 GUI_BINS=(nova-shell qeaf-run qeaf-verify)
 
 for b in "${BINS[@]}"; do
@@ -54,6 +56,19 @@ fi
 if [ "$HW" = "1" ]; then
     [ -x "$DRV_DIR/nova-drives" ] || {
         echo "missing $DRV_DIR/nova-drives - run build/build_native_drivers.sh first" >&2
+        exit 1
+    }
+fi
+if [ "$GPU" = "1" ]; then
+    for f in libEGL.so.1.0.0 libGLESv2.so.2.0.0 libgallium-26.3.2.so \
+             libvulkan.so.1.4.363 libvulkan_freedreno.so libdrm.so.2.134.0; do
+        [ -f "$GPU_STAGE/usr/lib/$f" ] || {
+            echo "missing $GPU_STAGE/usr/lib/$f - stage the GPU runtime first" >&2
+            exit 1
+        }
+    done
+    [ -f "$GPU_STAGE/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json" ] || {
+        echo "missing GPU Vulkan ICD manifest in $GPU_STAGE" >&2
         exit 1
     }
 fi
@@ -159,11 +174,16 @@ args = "/dev/ttyHS0"
 after = "serviced"
 restart = "never"
 
-[service.audio-route]
-exec = "/usr/bin/audio-route"
+# nova-audiod owns the sm6150 LPASS/ADSP card: applies the WCD9375 headphone
+# and TAS2563 speaker routes at boot, then brokers PCM/volume/route over
+# /run/nova/audio.sock (QEAF ABI v11 and native clients). `audio-route`
+# remains in the image as a manual diagnostic helper.
+[service.audiod]
+exec = "/usr/bin/nova-audiod"
+args = "--socket /run/nova/audio.sock"
 after = "serviced"
-restart = "on-failure"
-max_restarts = 10
+restart = "always"
+max_restarts = 1000
 
 [service.sdcard]
 exec = "/usr/bin/nova-sdcard"
@@ -406,6 +426,38 @@ restart = "on-failure"
 EOF
 fi
 
+if [ "$GPU" = "1" ]; then
+    # Vulkan + OpenGL ES userspace for Adreno 612: Turnip KGSL ICD, Khronos
+    # Vulkan loader 1.4.363 and Mesa Zink/EGL/GLES2 (all aarch64 musl dynamic).
+    [ -f "$MUSL_DYN/usr/lib/libc.so" ] || {
+        echo "missing dynamic musl for GPU runtime" >&2
+        exit 1
+    }
+    mkdir -p "$STAGE/lib" "$STAGE/usr/lib" "$STAGE/usr/share/vulkan/icd.d"
+    if [ ! -f "$STAGE/usr/lib/libc.so" ]; then
+        install -m 0755 "$MUSL_DYN/usr/lib/libc.so" "$STAGE/usr/lib/libc.so"
+        ln -sf /usr/lib/libc.so "$STAGE/lib/ld-musl-aarch64.so.1"
+    fi
+    [ -e "$STAGE/lib/ld-musl-aarch64.so.1" ] || \
+        ln -sf /usr/lib/libc.so "$STAGE/lib/ld-musl-aarch64.so.1"
+    ln -sf libc.so "$STAGE/usr/lib/libc.musl-aarch64.so.1"
+    for lib in libEGL.so.1.0.0 libGLESv2.so.2.0.0 libgallium-26.3.2.so \
+               libvulkan.so.1.4.363 libvulkan_freedreno.so libdrm.so.2.134.0; do
+        install -m 0755 "$GPU_STAGE/usr/lib/$lib" "$STAGE/usr/lib/$lib"
+    done
+    ln -sf libEGL.so.1.0.0 "$STAGE/usr/lib/libEGL.so.1"
+    ln -sf libGLESv2.so.2.0.0 "$STAGE/usr/lib/libGLESv2.so.2"
+    ln -sf libvulkan.so.1.4.363 "$STAGE/usr/lib/libvulkan.so.1"
+    ln -sf libdrm.so.2.134.0 "$STAGE/usr/lib/libdrm.so.2"
+    install -m 0644 "$GPU_STAGE/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
+        "$STAGE/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    for b in vqg_gles_test gles_frame_test kgsl_vk_probe; do
+        if [ -x "$GPU_STAGE/usr/bin/$b" ]; then
+            install -m 0755 "$GPU_STAGE/usr/bin/$b" "$STAGE/usr/bin/$b"
+        fi
+    done
+fi
+
 # Offline voice stack for Nova AI + keyboard dictation: static whisper-cli /
 # nova-kb-voice plus the legacy espeak-ng runtime (LEGACY_DEPENDENCY; copied
 # from the legacy rootfs, no apk/package manager). The static STT binaries
@@ -608,6 +660,20 @@ MUSL_LIBC=$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/sel
         done
         echo "  musl_loader sha256=$(sha256sum "$STAGE/usr/lib/libc.so" | cut -d' ' -f1)"
         echo "  musl_source=upstream musl self-built dynamic"
+    fi
+    if [ "$GPU" = "1" ]; then
+        echo "gpu_runtime:"
+        for lib in libEGL.so.1.0.0 libGLESv2.so.2.0.0 libgallium-26.3.2.so \
+                   libvulkan.so.1.4.363 libvulkan_freedreno.so libdrm.so.2.134.0; do
+            echo "  $lib sha256=$(sha256sum "$STAGE/usr/lib/$lib" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/lib/$lib")"
+        done
+        echo "  icd_manifest=usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+        for b in vqg_gles_test gles_frame_test kgsl_vk_probe; do
+            [ -x "$STAGE/usr/bin/$b" ] && \
+                echo "  $b sha256=$(sha256sum "$STAGE/usr/bin/$b" | cut -d' ' -f1) size=$(stat -c %s "$STAGE/usr/bin/$b")"
+        done
+        echo "  backend=mesa-zink-egl-gles2 + vulkan-loader-1.4.363 + turnip-kgsl"
+        echo "  cpu_fallback=default (VQG_BACKEND=cpu); set VQG_BACKEND=gles to enable"
     fi
     echo "overlay_firmware:"
     while IFS= read -r f; do

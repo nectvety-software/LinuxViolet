@@ -759,6 +759,164 @@ static inline const qeaf_app_api_v10 *qeaf_api_v10(const qeaf_app_api_v6 *api)
     return qeaf_api_supports_v10(api) ? (const qeaf_app_api_v10 *)api : NULL;
 }
 
+/* Framework API v11: OS-brokered PCM audio service.
+ *
+ * Strict superset of v10; the v2-v10 prefix is byte-identical and old modules
+ * keep their frozen tables. A v11 module streams signed 16-bit little-endian
+ * interleaved PCM to/from the OS audio service (on LinuxViolet: nova-audiod,
+ * owning the sm6150 LPASS/ADSP sound card, WCD9375 codec and TAS2563 speaker
+ * amplifier). The module remains freestanding and never opens /dev/snd.
+ *
+ * Playback calls require the audio.playback permission; capture calls require
+ * audio.capture. Calls are non-blocking: an app drives them from on_tick().
+ * There is no decoder in this ABI - callers supply raw PCM frames or decode
+ * inside the module. Streams are released when closed, when the app exits,
+ * or when qeaf-run hands the foreground to the shell.
+ */
+#define VQEAF_APP_API_V11_VERSION 11u
+
+/* Maximum open stream handles per app (handles are 1..QEAF_AUDIO_MAX_STREAMS). */
+#define QEAF_AUDIO_MAX_STREAMS 2u
+/* Maximum PCM bytes accepted by one write/read call; longer buffers are clamped. */
+#define QEAF_AUDIO_MAX_IO 65536u
+#define QEAF_AUDIO_RATE_MIN 8000u
+#define QEAF_AUDIO_RATE_MAX 192000u
+#define QEAF_AUDIO_CHANNELS_MIN 1u
+#define QEAF_AUDIO_CHANNELS_MAX 8u
+
+typedef enum {
+    QEAF_AUDIO_PLAYBACK = 1,
+    QEAF_AUDIO_CAPTURE = 2
+} qeaf_audio_direction_t;
+
+/* Hardware routes owned by the OS service (WCD9375 + TAS2563 on violet):
+ * AUTO selects headphone + speaker, HEADPHONE the WCD9375 HP path, SPEAKER
+ * the TAS2563 PRI_MI2S amp, MIC the WCD9375 AMIC1 capture path and VOICE the
+ * speaker + microphone combination. */
+typedef enum {
+    QEAF_AUDIO_ROUTE_AUTO = 0,
+    QEAF_AUDIO_ROUTE_SPEAKER = 1,
+    QEAF_AUDIO_ROUTE_HEADPHONE = 2,
+    QEAF_AUDIO_ROUTE_MIC = 3,
+    QEAF_AUDIO_ROUTE_VOICE = 4
+} qeaf_audio_route_t;
+
+/* Negative results shared by the v11 audio calls. */
+#define QEAF_AUDIO_ERR_GENERIC (-1)
+#define QEAF_AUDIO_ERR_PERM    (-2)
+#define QEAF_AUDIO_ERR_ARG     (-3)
+#define QEAF_AUDIO_ERR_LIMIT   (-4)
+#define QEAF_AUDIO_ERR_STATE   (-5)
+#define QEAF_AUDIO_ERR_ID      (-6)
+#define QEAF_AUDIO_ERR_IO      (-7)
+#define QEAF_AUDIO_ERR_AGAIN   (-8)
+#define QEAF_AUDIO_ERR_BUSY    (-9)
+#define QEAF_AUDIO_ERR_NOT_READY (-10)
+
+/* Opens a stream at `rate` Hz and `channels` interleaved S16_LE channels.
+ * Returns a handle (1..QEAF_AUDIO_MAX_STREAMS) or a negative error. Requires
+ * audio.playback for playback and audio.capture for capture. The OS service
+ * allows one active playback and one active capture device; another opener
+ * gets QEAF_AUDIO_ERR_BUSY. */
+typedef int (QEAF_APP_CALL *qeaf_audio_open_fn)(uint32_t direction,
+                                                 uint32_t rate,
+                                                 uint32_t channels);
+/* Non-blocking write of PCM frames to a playback stream. `bytes` must be a
+ * multiple of the stream frame size (2 * channels) and is clamped to
+ * QEAF_AUDIO_MAX_IO. Returns bytes accepted (> 0), 0 for an empty request,
+ * QEAF_AUDIO_ERR_AGAIN when the host buffer is full, or another negative
+ * error. Requires audio.playback. */
+typedef int (QEAF_APP_CALL *qeaf_audio_write_fn)(int stream,
+                                                 const void *pcm,
+                                                 size_t bytes);
+/* Non-blocking read of PCM frames from a capture stream into `pcm`; `cap` is
+ * rounded down to a whole frame and clamped to QEAF_AUDIO_MAX_IO. Returns
+ * bytes read (> 0), QEAF_AUDIO_ERR_AGAIN when no capture data is buffered,
+ * or another negative error. Requires audio.capture. */
+typedef int (QEAF_APP_CALL *qeaf_audio_read_fn)(int stream, void *pcm,
+                                                size_t cap);
+/* Closes a stream handle. Safe to call once; returns 0 or QEAF_AUDIO_ERR_ID
+ * (or QEAF_AUDIO_ERR_PERM when the matching audio permission is missing). */
+typedef int (QEAF_APP_CALL *qeaf_audio_close_fn)(int stream);
+/* Sets the system Media volume (0..100), updating the OS central volume
+ * state so the shell HUD and volume keys stay in sync. Requires
+ * audio.playback. Returns 0 or a negative error. */
+typedef int (QEAF_APP_CALL *qeaf_audio_set_volume_fn)(uint32_t level);
+/* Returns the effective system Media volume (0..100, 0 while muted) or a
+ * negative error. Requires audio.playback. */
+typedef int (QEAF_APP_CALL *qeaf_audio_get_volume_fn)(void);
+/* Applies an OS hardware route (qeaf_audio_route_t). Requires
+ * audio.playback. Returns 0 or a negative error. */
+typedef int (QEAF_APP_CALL *qeaf_audio_set_route_fn)(uint32_t route);
+/* Copies a NUL-terminated status line (card/busy/route/volume) into `out`;
+ * returns its length or a negative error. Requires either audio permission. */
+typedef int (QEAF_APP_CALL *qeaf_audio_status_fn)(char *out, size_t cap);
+
+typedef struct {
+    /* v2-v10 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+    qeaf_net_resolve_fn net_resolve;
+    qeaf_net_open_fn net_open;
+    qeaf_net_state_fn net_state;
+    qeaf_net_send_fn net_send;
+    qeaf_net_recv_fn net_recv;
+    qeaf_net_close_fn net_close;
+    qeaf_overlay_show_fn overlay_show;
+    qeaf_overlay_update_fn overlay_update;
+    qeaf_overlay_hide_fn overlay_hide;
+    qeaf_overlay_poll_fn overlay_poll;
+    /* v11 OS-brokered PCM audio service. */
+    qeaf_audio_open_fn audio_open;
+    qeaf_audio_write_fn audio_write;
+    qeaf_audio_read_fn audio_read;
+    qeaf_audio_close_fn audio_close;
+    qeaf_audio_set_volume_fn audio_set_volume;
+    qeaf_audio_get_volume_fn audio_get_volume;
+    qeaf_audio_set_route_fn audio_set_route;
+    qeaf_audio_status_fn audio_status;
+} qeaf_app_api_v11;
+
+static inline int qeaf_api_supports_v11(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v11) &&
+           head[1] >= VQEAF_APP_API_V11_VERSION;
+}
+
+static inline const qeaf_app_api_v11 *qeaf_api_v11(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v11(api) ? (const qeaf_app_api_v11 *)api : NULL;
+}
+
 /* Lifecycle exports. create returns an app handle (NULL on failure);
  * start/pause/resume/stop return 0 on success; destroy returns void. */
 typedef void *(QEAF_APP_CALL *qeapp_create_fn)(const qeaf_app_api_v2 *api);

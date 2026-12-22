@@ -82,17 +82,22 @@ mục tiêu`; `SoC tương thích`; `Firmware đi kèm`; `License`; `Dependency`
   `qca_uart_setup_rome`, `rome_tlv_*`).
 - Khả năng port: **KHÔNG ĐỦ** một mình → phải backport từ 2.2.
 
-### 2.3 GPU Adreno 612 (Mesa freedreno)
+### 2.3 GPU Adreno 612 (Mesa Turnip KGSL + Zink + Vulkan loader)
 
-- Repo: https://gitlab.freedesktop.org/mesa/mesa (mirror GitHub có).
-- Tổ chức: Freedreno/Mesa. Nhánh: main. SHA **UNKNOWN**.
-- Kernel: cần `drm/msm` ABI hiện đại cho a6xx; A612 thuộc nhóm
-  `a6xx_gen1_low` (cùng A610/A702).
-- SoC tương thích: có A612. License: MIT.
-- Dependency: libdrm, kernel drm/msm (không phải kgsl downstream).
-- Khả năng port: **THẤP** trên kernel 4.14/kgsl; **CAO** nếu nâng kernel
-  (cần cân nhắc, ngoài phạm vi audit). Thay đổi: không khả thi đầy đủ trên
-  4.14; giữ CPU rendering.
+- Mesa 26.3.2 (`https://archive.mesa3d.org`): Turnip có backend **KGSL**
+  (`src/freedreno/vulkan/tu_knl_kgsl.cc`) dùng `/dev/kgsl-3d0`, không cần
+  `drm/msm` GPU. Gallium freedreno không hỗ trợ KGSL -> OpenGL ES qua
+  **Zink + Turnip**. License MIT.
+- Vulkan-Loader/Headers tag `vulkan-sdk-1.4.363.0` (Khronos, Apache-2.0);
+  ICD `freedreno_icd.aarch64.json` trỏ `libvulkan_freedreno.so`.
+- libdrm 2.4.134 (self-built musl) cho DRI screen probe của EGL surfaceless;
+  zlib 1.3.1 tĩnh PIC; đã build và kiểm tra trên máy thật 2026-12-22.
+- Firmware bắt buộc từ `vendor.img` **LineageOS 23.2**: `a630_sqe.fw` 32136 B
+  sha256 `36298bd5...`, `a612_zap.elf` `ed92b6f1...`, `a612_rgmu.bin`
+  `5021c4d0...`, `a612_zap.b00/.b01/.b02/.mdt`. Firmware MIUI cũ (`a630_sqe.fw`
+  31792 B `a1562943...`, `a612_zap.elf` `a96583ca...`) gây CP page fault.
+- Chi tiết build/tích hợp: `docs/GPU_ACCELERATION_AARCH64.md`; kết quả:
+  `docs/GPU_ACCELERATION_AUDIT.md`.
 
 ### 2.4 Camera CAMSS SM6150
 

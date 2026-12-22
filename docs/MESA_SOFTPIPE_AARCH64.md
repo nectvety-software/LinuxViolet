@@ -1,5 +1,9 @@
 # Mesa softpipe cho aarch64 musl (không Alpine)
 
+> **Cập nhật 2026-12-22:** softpipe chỉ còn là lịch sử/fallback phần mềm.
+> Adreno 612 đã chạy thật qua Mesa Zink + Turnip KGSL; xem
+> `GPU_ACCELERATION_AARCH64.md` và `GPU_ACCELERATION_AUDIT.md`.
+
 Mục tiêu: có driver Mesa thật cho Nova Native Userspace. Vì kernel violet chỉ có
 KGSL (không có `drm/msm` GPU), driver khả thi là **softpipe** (software
 rasterizer của Mesa, không cần LLVM) - nhưng đây là Mesa thật, build từ nguồn,

@@ -303,7 +303,7 @@ aarch64-linux-gnu-gcc-12 -static -O2 -s \
     /mnt/d/os-system/LinuxViolet/tools/bootui/nova-boot.c -lm
 VQGDIR=/mnt/d/os-system/LinuxViolet/tools/vqgraphies
 aarch64-linux-gnu-gcc-12 -static -Os -s \
-    -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
+    -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" -I"$VQGDIR/src" \
     -I/mnt/d/os-system/LinuxViolet/tools/shell \
     -I/mnt/d/os-system/LinuxViolet/tools/shell-vq \
     -I"$VQE_UI_INC" -I/mnt/d/os-system/LinuxViolet/tools/launcher/icons \

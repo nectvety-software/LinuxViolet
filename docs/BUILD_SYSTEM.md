@@ -631,3 +631,16 @@ Yêu cầu trước khi thêm CLI:
 
 Thiếu bất kỳ mục 2–4, script phải dừng rõ ràng; hiện WLAN thiếu thì chỉ cảnh
 báo — cần siết lại khi có firmware manager.
+
+
+## GPU runtime (2026-12-22)
+
+- `build/build_native_initramfs.sh` nhận `NATIVE_GPU=1`: đóng runtime
+  Turnip KGSL + Vulkan loader 1.4.363 + Mesa Zink/EGL/GLES2 + libdrm + ICD
+  JSON + test binaries từ `GPU_STAGE` (mặc định `/root/build/gpu-stage`,
+  stage bằng `tools/gpu/stage_gpu_runtime.sh`) và dynamic musl.
+- Build GPU test: `bash tools/gpu/build_vqg_gles.sh`.
+- Ảnh GPU dựng 2026-12-22: `out/native/initramfs-nova-native-gpu.cpio.lzma`
+  sha `2b6b9430...`, `out/boot-nova-native-gpu.img` sha `30096bb0...`
+  (46.518.272 B, `boot_verify=OK`, chưa flash).
+- Chi tiết: `docs/GPU_ACCELERATION_AARCH64.md`.

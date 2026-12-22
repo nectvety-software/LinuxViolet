@@ -1,5 +1,6 @@
-/* QEAF native ABI v2-v9 host: canvas drawing, frozen v6/v7/v8/v9 function
- * tables, app-private storage, shared OS services and host-brokered sockets. */
+/* QEAF native ABI v2-v11 host: canvas drawing, frozen v6-v11 function
+ * tables, app-private storage, shared OS services, host-brokered sockets,
+ * system overlay and the OS audio service (nova-audiod, PCM streams). */
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -13,6 +14,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -196,6 +198,7 @@ static void set_data_dir(const char *app_dir)
 void qeaf_host_init(const char *app_dir, uint32_t granted)
 {
     net_reset_all();
+    qeaf_host_audio_reset();
     snprintf(g_dir, sizeof(g_dir), "%s", app_dir ? app_dir : ".");
     set_data_dir(g_dir);
     g_granted = granted;
@@ -1423,6 +1426,329 @@ int qeaf_host_overlay_touch(int x, int y, int phase)
     return 1;
 }
 
+/* ---------- ABI v11: OS-brokered PCM audio service ----------
+ * A module is freestanding and never opens /dev/snd. nova-audiod owns the
+ * sm6150 LPASS/ADSP card (WCD9375 + TAS2563); each playback/capture stream is
+ * a non-blocking Unix socket to /run/nova/audio.sock and controls use short
+ * request/reply connections. Permission bits are checked on every call.
+ * Streams close on qeaf_host_audio_reset() at exit/handoff so the next app
+ * can open the device. */
+#define QEAF_AUDIO_SLOTS ((int)QEAF_AUDIO_MAX_STREAMS)
+
+typedef struct {
+    int used;
+    int fd;
+    uint32_t direction;
+    uint32_t rate;
+    uint32_t channels;
+    size_t frame_bytes;
+} qeaf_audio_slot_t;
+
+static qeaf_audio_slot_t g_audio[QEAF_AUDIO_SLOTS];
+
+static void audio_close_slot(qeaf_audio_slot_t *s)
+{
+    if (s == NULL) return;
+    if (s->used && s->fd >= 0) close(s->fd);
+    memset(s, 0, sizeof(*s));
+    s->fd = -1;
+}
+
+void qeaf_host_audio_reset(void)
+{
+    for (int i = 0; i < QEAF_AUDIO_SLOTS; i++)
+        audio_close_slot(&g_audio[i]);
+}
+
+static int audio_has_any_perm(void)
+{
+    return (g_granted & (QEAF_PERM_AUDIO_PLAYBACK | QEAF_PERM_AUDIO_CAPTURE))
+           != 0u;
+}
+
+static const char *audio_socket_path(void)
+{
+    const char *p = getenv("NOVA_AUDIO_SOCKET");
+    return (p != NULL && p[0] != 0) ? p : "/run/nova/audio.sock";
+}
+
+/* Connects to nova-audiod with a 10 s control timeout (routing can update
+ * dozens of mixer controls on the real WCD9375/LPASS card). */
+static int audio_connect(void)
+{
+    const char *path = audio_socket_path();
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(sa.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct timeval tv;
+    tv.tv_sec = 10;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+static int audio_send_all(int fd, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int audio_recv_line(int fd, char *out, size_t cap)
+{
+    if (out == NULL || cap < 2) return -1;
+    size_t n = 0;
+    for (;;) {
+        char c;
+        ssize_t r = recv(fd, &c, 1, 0);
+        if (r == 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (c == '\n') break;
+        if (c == '\r') continue;
+        if (n + 1 >= cap) return -1;
+        out[n++] = c;
+    }
+    out[n] = 0;
+    return n > 0 ? (int)n : -1;
+}
+
+/* Returns 0 for an OK line, the numeric ERR code, or -1 for a malformed
+ * line; sets *payload to the text after "OK " when non-NULL. */
+static int audio_reply_code(const char *line, const char **payload)
+{
+    if (strncmp(line, "OK", 2) == 0 && (line[2] == 0 || line[2] == ' ')) {
+        if (payload != NULL) {
+            const char *p = line + 2;
+            if (*p == ' ') p++;
+            *payload = p;
+        }
+        return 0;
+    }
+    if (strncmp(line, "ERR", 3) == 0) {
+        const char *p = line + 3;
+        while (*p == ' ') p++;
+        char *end = NULL;
+        long code = strtol(p, &end, 10);
+        if (end != p && code < 0 && code >= -64) return (int)code;
+        return QEAF_AUDIO_ERR_GENERIC;
+    }
+    return QEAF_AUDIO_ERR_GENERIC;
+}
+
+static int audio_control(const char *cmd, char *payload, size_t cap)
+{
+    int fd = audio_connect();
+    if (fd < 0) return QEAF_AUDIO_ERR_NOT_READY;
+    char line[512];
+    int rc = QEAF_AUDIO_ERR_IO;
+    if (audio_send_all(fd, cmd, strlen(cmd)) == 0 &&
+        audio_send_all(fd, "\n", 1) == 0 &&
+        audio_recv_line(fd, line, sizeof(line)) > 0) {
+        const char *p = NULL;
+        rc = audio_reply_code(line, &p);
+        if (rc == 0 && payload != NULL && cap > 0)
+            snprintf(payload, cap, "%s", p != NULL ? p : "");
+    }
+    close(fd);
+    return rc;
+}
+
+static int QEAF_APP_CALL api_audio_open(uint32_t direction, uint32_t rate,
+                                        uint32_t channels)
+{
+    if (direction == QEAF_AUDIO_PLAYBACK) {
+        if (!(g_granted & QEAF_PERM_AUDIO_PLAYBACK))
+            return QEAF_AUDIO_ERR_PERM;
+    } else if (direction == QEAF_AUDIO_CAPTURE) {
+        if (!(g_granted & QEAF_PERM_AUDIO_CAPTURE))
+            return QEAF_AUDIO_ERR_PERM;
+    } else {
+        return QEAF_AUDIO_ERR_ARG;
+    }
+    if (rate < QEAF_AUDIO_RATE_MIN || rate > QEAF_AUDIO_RATE_MAX ||
+        channels < QEAF_AUDIO_CHANNELS_MIN ||
+        channels > QEAF_AUDIO_CHANNELS_MAX)
+        return QEAF_AUDIO_ERR_ARG;
+
+    int slot = -1;
+    for (int i = 0; i < QEAF_AUDIO_SLOTS; i++) {
+        if (!g_audio[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return QEAF_AUDIO_ERR_LIMIT;
+
+    int fd = audio_connect();
+    if (fd < 0) return QEAF_AUDIO_ERR_NOT_READY;
+    char cmd[96];
+    snprintf(cmd, sizeof(cmd), "OPEN %s %u %u\n",
+             direction == QEAF_AUDIO_PLAYBACK ? "playback" : "capture",
+             rate, channels);
+    char line[128];
+    if (audio_send_all(fd, cmd, strlen(cmd)) != 0 ||
+        audio_recv_line(fd, line, sizeof(line)) <= 0) {
+        close(fd);
+        return QEAF_AUDIO_ERR_IO;
+    }
+    int rc = audio_reply_code(line, NULL);
+    if (rc != 0) {
+        close(fd);
+        return rc;
+    }
+    /* Stream I/O is non-blocking and must not inherit the control timeout. */
+    struct timeval zero;
+    memset(&zero, 0, sizeof(zero));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof(zero));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero, sizeof(zero));
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    qeaf_audio_slot_t *s = &g_audio[slot];
+    s->used = 1;
+    s->fd = fd;
+    s->direction = direction;
+    s->rate = rate;
+    s->channels = channels;
+    s->frame_bytes = (size_t)channels * 2u;
+    return slot + 1;
+}
+
+static int QEAF_APP_CALL api_audio_write(int stream, const void *pcm,
+                                         size_t bytes)
+{
+    if (!(g_granted & QEAF_PERM_AUDIO_PLAYBACK)) return QEAF_AUDIO_ERR_PERM;
+    if (stream < 1 || stream > QEAF_AUDIO_SLOTS) return QEAF_AUDIO_ERR_ID;
+    qeaf_audio_slot_t *s = &g_audio[stream - 1];
+    if (!s->used || s->direction != QEAF_AUDIO_PLAYBACK)
+        return QEAF_AUDIO_ERR_ID;
+    if (bytes == 0) return 0;
+    if (pcm == NULL) return QEAF_AUDIO_ERR_ARG;
+    size_t limit = (QEAF_AUDIO_MAX_IO / s->frame_bytes) * s->frame_bytes;
+    if (bytes > limit) bytes = limit;
+    if (bytes == 0 || bytes % s->frame_bytes != 0)
+        return QEAF_AUDIO_ERR_ARG;
+    ssize_t n = send(s->fd, pcm, bytes, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n >= 0) return (int)n;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return QEAF_AUDIO_ERR_AGAIN;
+    audio_close_slot(s);
+    return QEAF_AUDIO_ERR_IO;
+}
+
+static int QEAF_APP_CALL api_audio_read(int stream, void *pcm, size_t cap)
+{
+    if (!(g_granted & QEAF_PERM_AUDIO_CAPTURE)) return QEAF_AUDIO_ERR_PERM;
+    if (stream < 1 || stream > QEAF_AUDIO_SLOTS) return QEAF_AUDIO_ERR_ID;
+    qeaf_audio_slot_t *s = &g_audio[stream - 1];
+    if (!s->used || s->direction != QEAF_AUDIO_CAPTURE)
+        return QEAF_AUDIO_ERR_ID;
+    if (pcm == NULL) return QEAF_AUDIO_ERR_ARG;
+    cap = (cap / s->frame_bytes) * s->frame_bytes;
+    size_t limit = (QEAF_AUDIO_MAX_IO / s->frame_bytes) * s->frame_bytes;
+    if (cap > limit) cap = limit;
+    if (cap == 0) return QEAF_AUDIO_ERR_ARG;
+    ssize_t n = recv(s->fd, pcm, cap, MSG_DONTWAIT);
+    if (n > 0) return (int)n;
+    if (n == 0) {
+        audio_close_slot(s);
+        return QEAF_AUDIO_ERR_STATE;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return QEAF_AUDIO_ERR_AGAIN;
+    audio_close_slot(s);
+    return QEAF_AUDIO_ERR_IO;
+}
+
+static int QEAF_APP_CALL api_audio_close(int stream)
+{
+    if (!audio_has_any_perm()) return QEAF_AUDIO_ERR_PERM;
+    if (stream < 1 || stream > QEAF_AUDIO_SLOTS) return QEAF_AUDIO_ERR_ID;
+    qeaf_audio_slot_t *s = &g_audio[stream - 1];
+    if (!s->used) return QEAF_AUDIO_ERR_ID;
+    if (s->direction == QEAF_AUDIO_PLAYBACK &&
+        !(g_granted & QEAF_PERM_AUDIO_PLAYBACK))
+        return QEAF_AUDIO_ERR_PERM;
+    if (s->direction == QEAF_AUDIO_CAPTURE &&
+        !(g_granted & QEAF_PERM_AUDIO_CAPTURE))
+        return QEAF_AUDIO_ERR_PERM;
+    audio_close_slot(s);
+    return 0;
+}
+
+static int QEAF_APP_CALL api_audio_set_volume(uint32_t level)
+{
+    if (!(g_granted & QEAF_PERM_AUDIO_PLAYBACK)) return QEAF_AUDIO_ERR_PERM;
+    if (level > 100u) return QEAF_AUDIO_ERR_ARG;
+    char cmd[48];
+    snprintf(cmd, sizeof(cmd), "VOLUME SET %u", level);
+    return audio_control(cmd, NULL, 0);
+}
+
+static int QEAF_APP_CALL api_audio_get_volume(void)
+{
+    if (!(g_granted & QEAF_PERM_AUDIO_PLAYBACK)) return QEAF_AUDIO_ERR_PERM;
+    char payload[64];
+    int rc = audio_control("VOLUME GET", payload, sizeof(payload));
+    if (rc != 0) return rc;
+    char *end = NULL;
+    long v = strtol(payload, &end, 10);
+    if (end == payload || v < 0 || v > 100 || (end != NULL && *end != 0))
+        return QEAF_AUDIO_ERR_GENERIC;
+    return (int)v;
+}
+
+static int QEAF_APP_CALL api_audio_set_route(uint32_t route)
+{
+    if (!(g_granted & QEAF_PERM_AUDIO_PLAYBACK)) return QEAF_AUDIO_ERR_PERM;
+    static const char *names[] = { "auto", "speaker", "headphone", "mic",
+                                   "voice" };
+    if (route >= sizeof(names) / sizeof(names[0])) return QEAF_AUDIO_ERR_ARG;
+    char cmd[48];
+    snprintf(cmd, sizeof(cmd), "ROUTE %s", names[route]);
+    return audio_control(cmd, NULL, 0);
+}
+
+static int QEAF_APP_CALL api_audio_status(char *out, size_t cap)
+{
+    if (!audio_has_any_perm()) return QEAF_AUDIO_ERR_PERM;
+    if (out == NULL || cap == 0) return QEAF_AUDIO_ERR_ARG;
+    char payload[256];
+    int rc = audio_control("STATUS", payload, sizeof(payload));
+    if (rc != 0) return rc;
+    snprintf(out, cap, "%s", payload);
+    return (int)strlen(out);
+}
+
 static const qeaf_app_api_v6 g_api_v6 = {
     sizeof(qeaf_app_api_v6),
     VQEAF_APP_API_V6_VERSION,
@@ -1575,6 +1901,56 @@ static const qeaf_app_api_v10 g_api_v10 = {
     api_overlay_poll,
 };
 
+static const qeaf_app_api_v11 g_api_v11 = {
+    sizeof(qeaf_app_api_v11),
+    VQEAF_APP_API_V11_VERSION,
+    api_log_utf8,
+    api_draw_text,
+    api_request_permission,
+    api_read_file,
+    api_free,
+    api_blit_pixels,
+    api_read_file_part,
+    api_draw_text_weighted,
+    api_layout_split_weighted,
+    api_measure_text,
+    api_draw_text_ex,
+    api_fill_rounded_rect,
+    api_draw_elevation,
+    api_write_file,
+    api_list_dir,
+    api_remove_file,
+    api_now_ms,
+    api_clip_set_text,
+    api_clip_set_uri,
+    api_clip_set_file,
+    api_clip_peek,
+    api_clip_count,
+    api_clip_clear,
+    api_ime_request,
+    api_ime_poll,
+    api_ime_cancel,
+    api_font_scale_percent,
+    api_net_resolve,
+    api_net_open,
+    api_net_state,
+    api_net_send,
+    api_net_recv,
+    api_net_close,
+    api_overlay_show,
+    api_overlay_update,
+    api_overlay_hide,
+    api_overlay_poll,
+    api_audio_open,
+    api_audio_write,
+    api_audio_read,
+    api_audio_close,
+    api_audio_set_volume,
+    api_audio_get_volume,
+    api_audio_set_route,
+    api_audio_status,
+};
+
 const qeaf_app_api_v6 *qeaf_host_api_v6(void)
 {
     return &g_api_v6;
@@ -1598,6 +1974,11 @@ const qeaf_app_api_v9 *qeaf_host_api_v9(void)
 const qeaf_app_api_v10 *qeaf_host_api_v10(void)
 {
     return &g_api_v10;
+}
+
+const qeaf_app_api_v11 *qeaf_host_api_v11(void)
+{
+    return &g_api_v11;
 }
 
 /* ---------- presentation ---------- */

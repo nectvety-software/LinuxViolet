@@ -2342,3 +2342,33 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
   `76f739dab01dc9644e62113b8c67ad4c87fd09998c248881fb8cc2e84c408149`
   (41.979.904 B) — flash recovery **VERIFIED**, BCB p50 zero; backup p76 cũ
   (`a97bf975…`) tại `D:\backups\violet-before-flash-fontmenu-20261221\`.
+
+
+### 15.41 GPU rendering backend cho VQE / Nova UI (2026-12-22)
+
+- **VQE (`tools/vqgraphies` + `tools/vqg`):** `src/vqg_gles.{c,h}` triển khai
+  backend EGL surfaceless + GLES2 offscreen FBO qua Mesa Zink -> Vulkan loader
+  1.4.363 -> Turnip KGSL. Shader SDF vẽ rounded rect, border, gradient, circle,
+  line, arc; shader texture vẽ mask A8 (glyph/icon, có shear italic) và ảnh
+  mode 1/2/3; cache texture; state clip chữ nhật/bo góc + group opacity; đọc
+  FBO về canvas `0x00RRGGBB`.
+- **Chọn backend:** `VQG_BACKEND=cpu` (mặc định) hoặc `gles`; nếu EGL init,
+  present lỗi hoặc cây có `VQE_NODE_PATH` thì `vqe_display_refresh()` tự vẽ
+  CPU toàn frame. `vqe_draw.c` / `vqe_font.c` có nhánh `c->gpu` cho từng
+  primitive/glyph; `vqe_path.c` chưa có shader GPU nên fallback CPU.
+- **Nova UI C kit (`tools/ui-kit/nova-ui.c`):** build với `-DNOVA_UI_GLES`
+  để `nv_present()` gọi `vqg_gles_blit_frame()` (GPU upload canvas + shader +
+  readback); static build mặc định không bật macro = CPU fallback. Rust
+  `native/crates/nova-ui` tối giản vẫn CPU.
+- **Firmware:** dùng firmware `vendor.img` LineageOS 23.2 (`a630_sqe.fw`
+  32136 B `36298bd5...`, `a612_zap.elf` `ed92b6f1...`); firmware MIUI cũ gây
+  CP page fault. Runtime GPU được đóng vào initramfs khi `NATIVE_GPU=1`:
+  `libEGL`, `libGLESv2`, `libgallium-26.3.2`, `libvulkan.so.1.4.363`,
+  `libvulkan_freedreno`, `libdrm`, ICD JSON và test
+  `vqg_gles_test`/`gles_frame_test`/`kgsl_vk_probe`.
+- **Kiểm thử:** `vqg_gles_test` CPU vs GPU khớp ảnh (lệch 0.85% pixel >8/255,
+  mean_abs 0.37), GPU busy avg 28.4% (max 37%), clock 290 MHz, `gpu-usr`
+  34.4→36.3°C; CPU 24.9 FPS vs GPU 16.1 FPS (GPU chậm hơn do per-draw
+  Zink/Turnip + readback, CPU vẫn mặc định). Ảnh boot GPU dựng sẵn sha256
+  `30096bb0...` (chưa flash trong phiên này). Chi tiết:
+  `docs/GPU_ACCELERATION_AARCH64.md`, `docs/performance/GPU_ACCELERATION_REPORT.md`.

@@ -19,6 +19,7 @@ typedef struct {
     vqe_area_t clip;
     int16_t    clip_radius;   /**< rounded clip at the corners      */
     uint8_t    opa;           /**< group opacity for this subtree   */
+    int        gpu;           /**< render through vqg_gles when set */
 } vqe_canvas_t;
 
 void vqe__canvas_init(vqe_canvas_t * c, uint32_t * fb, int32_t w, int32_t h);

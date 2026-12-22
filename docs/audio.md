@@ -279,3 +279,83 @@ ADSP firmware (`adsp.*`) được copy từ dump stock như mô tả ở `wifi.m
   PCM raw `mediaplay` trả 0; PCM `state: RUNNING` với `hw_ptr` tiến.
 - **Giới hạn:** `nova-music` phát WAV tốt; MP3 cần `mpg123` chưa có trong ảnh
   native (port decoder/remote mpg123 là việc tiếp theo).
+
+## 12. Audio service OS/ABI — `nova-audiod` + QEAF ABI v11 (2026-12-22)
+
+- **OS service:** `nova-audiod` (`native/crates/nova-device/src/bin/nova-audiod.rs`,
+  logic trong `src/audio_service.rs`) là tiến trình duy nhất sở hữu soundcard
+  `sm6150-idp-snd-card` (LPASS/ADSP → Bolero → WCD9375 + TAS2563). Nó chờ card
+  đăng ký (tối đa 90 s), mở mixer uAPI `/dev/snd/controlC0`, áp route
+  `route_headphone()` (WCD9375 RX/HPH) + `route_speaker()` (TAS2563
+  `PRI_MI2S`) giống `audio-route` cũ, rồi phục vụ Unix socket
+  `/run/nova/audio.sock` (quyền 0666). `init.toml` chạy service `audiod` thay
+  cho one-shot `audio-route`; binary `audio-route`/`nova-audio-route` vẫn giữ
+  làm công cụ chẩn đoán tay.
+- **Giao thức socket:** dòng lệnh điều khiển `PING`, `STATUS`, `ROUTE
+  auto|headphone|speaker|mic|voice`, `VOLUME GET`, `VOLUME SET 0..100`; sau
+  `OPEN playback|capture <rate> <channels>` (S16_LE interleaved, 8–192 kHz,
+  1–8 kênh) kết nối chuyển sang luồng PCM thô. Mỗi lúc chỉ một playback và
+  một capture đang mở (hardware PCM độc quyền); người mở thứ hai nhận
+  `ERR -9 busy`, chưa có card nhận `ERR -10 not_ready`, stream đóng thì slot
+  được giải phóng. Lỗi dùng chung mã với QEAF (`-1` generic, `-2` perm, `-3`
+  arg, `-4` limit, `-5` state, `-6` id, `-7` I/O, `-8` again, `-9` busy,
+  `-10` not_ready).
+- **Route & volume:** mở capture lần đầu tự áp `route_mic(8, 84)` (WCD937x
+  AMIC1 `TX DEC0 MUX=SWR_MIC`, `TX SMIC MUX0=ADC0`, `TX_CDC_DMA_TX_3`).
+  Playback scale PCM S16 theo mức Media hiệu dụng trong
+  `/opt/state/volume_state` (tôn trọng `muted`, fallback
+  `/opt/state/volume`); `VOLUME SET` ghi nguyên tử `volume_state` dưới
+  `volume.lock` (giữ ring/alarm/call/selected/dnd, bump `seq`, xoá mute khi
+  tăng > 0) và mirror file `volume` cũ, nên HUD/phím âm lượng của shell thấy
+  ngay. `--state-dir`/`NV_VOLUME_STATE_DIR` dùng cho test cô lập.
+- **QEAF ABI v11:** `qeaf_app_api_v11` là superset byte-identical của v10,
+  thêm 8 entry: `audio_open`, `audio_write`, `audio_read`, `audio_close`,
+  `audio_set_volume`, `audio_get_volume`, `audio_set_route`, `audio_status`
+  (handler `tools/qeaf/src/qeaf_host.c`, wrapper header `qeaf_audio.h`, kiểu
+  module/input/permission trong `qeaf_native_abi.h`). Quyền mới:
+  `audio.playback` (1<<7) và `audio.capture` (1<<8); mọi call kiểm tra quyền,
+  stream non-blocking (write/read trả `-8 AGAIN` khi đầy), tối đa 2 handle/app.
+  Host mở socket tới `nova-audiod` (`NOVA_AUDIO_SOCKET` override cho test),
+  đóng stream khi app thoát hoặc `qeaf-run` handoff Home/Recents/Control để
+  app kế tiếp mở được thiết bị. App vẫn freestanding, không mở `/dev/snd`;
+  ABI không có decoder (app cung cấp PCM S16_LE). ABI v2–v10, loader,
+  `qeaf-verify`, `qeaf-verify` manifest và `nova-package` giữ nguyên, nhận
+  thêm `abi_version 11`, quyền `audio.playback`/`audio.capture` (và
+  `ui.overlay` trong verifier); SDK `qen.py` thêm import `qeaf_app_api_v11`.
+- **Kiểm thử:**
+  - Rust host: `cargo test -p nova-device --target x86_64-unknown-linux-gnu`
+    — 41 test pass, gồm protocol/stream mock, busy guard, volume state nguyên
+    tử nhiều trường.
+  - QEAF host (`tools/qeaf/test-host.sh`, `nova-audiod --mock`): ABI11_OK —
+    `V11-OPEN 1`, `V11-BUSY -9`, `V11-WRITE 1920`, `V11-CAP-OPEN 1`,
+    `V11-READ 320`, `V11-VOL-GET 60`, `V11-STATUS mock=1 ... route=speaker
+    volume=60`, `ABI11_PERMISSION_OK` (mọi call `-2` khi thiếu quyền).
+  - Máy thật violet (SSH, upload `/tmp` — **không flash**): `nova-audiod`
+    báo `sm6150 card ready (WCD9375/TAS2563 routes applied)`, probe ABI v11
+    qua `qeaf-run` arm64 chạy đủ: `V11-OPEN 1`, `V11-WRITE 1920`,
+    `V11-BUSY -9`, `V11-CAP-OPEN 1`, `V11-READ 320`, `V11-CLOSE 0`,
+    `V11-VOL-GET 60`, `V11-ROUTE 0`, status `mock=0 card=1 playback=0
+    capture=0 route=speaker volume=60 muted=0`; PCM playback/capture sau đó
+    `closed`. Test dùng `--state-dir /tmp/...` nên không đổi volume/state
+    thật trong `/opt/state`.
+  - **Đã flash qua recovery (2026-12-22 07:29 UTC+7):** build
+    `NATIVE_GUI=1 NATIVE_SSH=1 NATIVE_HW=1 NATIVE_WIFI=1 NATIVE_MEDIA=1
+    NATIVE_GPU=1` →
+    `out/native/initramfs-nova-native-audio.cpio.lzma` sha256
+    `78a220cfb9dcd40df9041ee80bae34986cb0c474458ed44517f05d3173d8bf3a`
+    (26.987.263 B) → `out/boot-nova-native-audio.img` sha256
+    `e5d1bdc49b4bb5da9e8cb442caf2bec85ebc85c8c9f6f834c6ba194997b34a1c`
+    (46.555.136 B, `boot_verify=OK`). Recovery backup p76
+    `D:\backups\violet-before-flash-audio-20261222\boot-p76-2f14746e.img`
+    (partition sha `2f14746e…`) + p50 `misc-p50-before.img`; `flash-image boot`
+    báo `VERIFIED`, p50 zero (`e5a00aa9…`), reboot lên `violet-linux`.
+    Sau flash: `nova-audiod` chạy (`/usr/bin` sha `8dccf824…`),
+    `qeaf-run` sha `a7f871d2…`, `qeaf-verify` sha `08fed69c…`, shell
+    `ad193019…`, soundcard `sm6150idpsndcar`, GPU firmware Lineage
+    `36298bd5…`; probe ABI v11 chạy lại trên ảnh thật qua `qeaf-run`
+    headless: tất cả check pass (`V11-OPEN 1`, `V11-WRITE 1920`,
+    `V11-CAP-OPEN 1`, `V11-READ 320`, `V11-VOL-GET 60`, `V11-ROUTE 0`,
+    `V11-STATUS mock=0 card=1 ...`), state volume được backup/restore sau
+    test; PCM sau đó `closed`. Lưu ý nhỏ: `STATUS` gọi ngay sau khi đóng
+    capture có thể còn `capture=1` ~một period ALSA cho tới khi thread daemon
+    thoát; app mở lại ngay nên chấp nhận `ERR -9 busy` và retry.

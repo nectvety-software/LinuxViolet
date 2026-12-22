@@ -7,14 +7,19 @@ kiểm thử host biên dịch được cùng bộ API với SDK. Các thư vi�
 app, **không thêm bảng hàm ABI, không thêm entry runtime và không thêm dịch vụ
 OS**.
 
-- **ABI runtime OS:** nay là **v2–v10** (v6/v7/v8/v9/v10), xem
-  `docs/qeaf.md`; `qeaf-run`, `qen_loader`, `qeaf-verify` và `qeaf-install`
-  đọc cùng bộ header này.
+- **ABI runtime OS:** nay là **v2–v11** (v6/v7/v8/v9/v10/v11), xem
+  `docs/qeaf.md`; v11 thêm OS audio service (`qeaf_audio.h`, `nova-audiod`,
+  quyền `audio.playback`/`audio.capture`) nhưng các thư viện header-only bên
+  dưới vẫn giữ giới hạn model/hook của chúng (ABI v11 chỉ có PCM sink/source,
+  chưa có decoder trong ABI). `qeaf-run`, `qen_loader`, `qeaf-verify` và
+  `qeaf-install` đọc cùng bộ header này.
 - **Nguồn sự thật:** `D:\desktop-webapps\VQEAFEngine`
-  - `framework/application_api/*.h` — 40 header ABI/thư viện
+  - `framework/application_api/*.h` — 41 header ABI/thư viện
   - `framework/render/*.h` — 3 header render backend
   - `libs/qeafjson/include/qeaf_json.h` — 1 header JSON
-  - Tổng: **44 header**, mirror byte-for-byte, không vá nội dung.
+  - Tổng: **45 header** trong mirror (SDK hiện có thêm `qeaf_sfx.h` chưa sync;
+    `check-headers.sh` báo drift upstream này), mirror byte-for-byte, không vá
+    nội dung.
 - **Đóng gói SDK:** VQEAFEngine phát hành các thư viện trên thành package
   `.vqe` (`org.vqeafengine.*`, kind `header`) trong `dist/vqe/`; bundle
   `vqeafengine-libraries-0.1.0.vqe` gom các gói này cùng VQGraphies và OS UI
@@ -45,7 +50,7 @@ app.
 
 | Package SDK (`org.vqeafengine.*`) | Header trong `tools/qeaf/include/` | Vai trò |
 |---|---|---|
-| `qeaf` | `qeaf_api.h`, `qeaf_native_abi.h`, `qeaf_drives_api.h` | Bảng ABI v1–v10, kiểu module/input/permission, host drives API |
+| `qeaf` | `qeaf_api.h`, `qeaf_native_abi.h`, `qeaf_audio.h`, `qeaf_drives_api.h` | Bảng ABI v1–v11, kiểu module/input/permission, wrapper audio service, host drives API |
 | `responsive` | `qeaf_responsive.h` | Layout theo kích thước, xoay, insets, input và nhịp khung hình |
 | `material` | `qeaf_material.h` | Helper Material trên bảng v6 |
 | `button-effects` | `qeaf_button_effects.h` | State layer, ripple/splash, hiệu ứng nút Material 3 |
@@ -84,10 +89,12 @@ mới và các thư viện SDK đã có trước đó nhưng OS chưa mirror).
   (`tools/drives-rs/crates/drv-os`): `count()=27` feature, `info()` trạng thái
   `READY/DEGRADED/FAILED/DEFERRED`, `report()` text; xem `docs/drives.md`.
 
-## 3. Thư viện mới — giới hạn thật trên ABI v9
+## 3. Thư viện mới — giới hạn thật trên ABI v9..v11
 
 Các thư viện dưới đây là **model/policy + hook do app tự gắn**. Chúng không
-tự mở phần cứng, không tự gọi service OS và không thay đổi ABI v9.
+tự mở phần cứng, không tự gọi service OS; ABI v11 bổ sung PCM sink/source qua
+`qeaf_audio.h` ở tầng runtime riêng, còn các model này vẫn không tự phát âm
+thanh hay thay đổi prefix ABI cũ.
 
 ### `qeaf_visual_feedback.h` (`org.vqeafengine.visual-feedback`)
 
@@ -112,8 +119,9 @@ tự mở phần cứng, không tự gọi service OS và không thay đổi ABI
   30 ms mỗi kênh, `reduced` chia đôi biên độ và tắt tiếng.
 - App gắn `qeaf_haptic_emit_fn` / `qeaf_audio_emit_fn`; không có emitter thì
   no-op, không crash. Mặc định touch sounds tắt (`sound_gain = 64`).
-- **ABI v9 không có vibrator/audio sink** cho app QEN: muốn rung/kêu thật cần
-  OS service hoặc ABI sau; hiện app chỉ mô hình hoá pattern.
+- **Không có vibrator trong ABI v9..v11, và không có audio sink ở v9/v10**:
+  ABI v11 có PCM sink/source non-blocking qua `qeaf_audio.h` (`nova-audiod`)
+  nhưng `qeaf_haptic.h` vẫn chỉ mô hình hoá pattern + emitter do app gắn.
 
 ### `qeaf_cellular.h` (`org.vqeafengine.cellular`)
 
@@ -122,8 +130,9 @@ tự mở phần cứng, không tự gọi service OS và không thay đổi ABI
   SMS, signal bars.
 - Bảng từ vựng/không gian trạng thái khớp driver bare-metal
   `drv-telephony` (QMI/GLINK/QRTR) và `drv-audio` (WCD9375/MBHC) trong
-  `REDMI-NOTE-7-PRO/drives`, nhưng **ABI v9 không có service modem, SIM,
-  telephony hay audio**: đây là model phía app, OS chưa expose dịch vụ này.
+  `REDMI-NOTE-7-PRO/drives`, nhưng **ABI v9..v11 không có service modem, SIM,
+  telephony hay thoại**: v11 chỉ có PCM audio service (`nova-audiod`), còn
+  cellular vẫn là model phía app.
 - Không log `Ki`/`OPc`; khi thử lab chỉ dùng PLMN test `001/01` và khoá SIM tự
   tạo.
 
@@ -133,20 +142,22 @@ tự mở phần cứng, không tự gọi service OS và không thay đổi ABI
   play/pause/stop/seek/next/prev/speed/repeat/shuffle, track
   audio/video/subtitle, focus/audio session, resize/touch-lock/equalizer,
   catalog định dạng + HLS/DASH/SmoothStreaming.
-- `QEAF_AFY_HAS_AUDIO = 0`: **không có decoder/audio sink trong ABI v9**;
-  `qeaf_afy_advance()` chỉ tiến đồng hồ theo `dt_ms` × speed. App dựng UI/model
-  trước, phát tiếng thật cần dịch vụ audio/ABI sau.
+- `QEAF_AFY_HAS_AUDIO = 0`: không có decoder trong ABI; `qeaf_afy_advance()`
+  chỉ tiến đồng hồ theo `dt_ms` × speed. ABI v11 đã có PCM sink/source
+  (`qeaf_audio_open/write/close`) để app tự decode rồi phát, nhưng header
+  audiofy vẫn là model/UI thuần, không tự nối vào audio service.
 
 ### `qeaf_permissions.h` (`org.vqeafengine.permissions`)
 
-- Catalog/policy quyền: 6 quyền ABI v9 thực sự cấp (`ui.display`,
+- Catalog/policy quyền: 9 quyền ABI v11 thực sự cấp (`ui.display`,
   `input.receive`, `storage.read`, `storage.write.app`, `media.read`,
-  `net.internet`) cộng danh mục mở rộng kiểu Android có `bit == 0` (camera,
-  mic, location, notification, ...).
+  `net.internet`, `ui.overlay`, `audio.playback`, `audio.capture`) cộng danh
+  mục mở rộng kiểu Android có `bit == 0` (camera, location, notification,
+  ...).
 - `qeaf_perm_available()` trả 0 cho quyền chưa có service; `qeaf_perm_granted`
-  không bao giờ giả cấp. ABI v9 chưa có hộp thoại từng quyền, "chỉ lần này",
+  không bao giờ giả cấp. ABI v11 chưa có hộp thoại từng quyền, "chỉ lần này",
   auto-reset hay privacy indicator — runtime vẫn cấp theo manifest lúc cài.
-- Đối chiếu OS: `qeaf_host_permissions()` và `qeaf-verify.c` dùng đúng 6 tên
+- Đối chiếu OS: `qeaf_host_permissions()` và `qeaf-verify.c` dùng đúng 9 tên
   quyền trên; manifest chứa quyền ngoài danh sách bị `qeaf-verify` từ chối.
 
 ### `qeaf_volume.h` (`org.vqeafengine.volume`)

@@ -4,6 +4,7 @@
  */
 
 #include "vqe_internal.h"
+#include "vqg_gles.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -74,17 +75,17 @@ void vqe_display_set_clear(vqe_display_t * d, bool on)
     if(d) d->no_background = !on;
 }
 
-void vqe_display_refresh(vqe_display_t * d)
+static int tree_has_path(const vqe_node_t * n)
 {
-    if(!d || !d->root) return;
+    if(!n) return 0;
+    if(n->kind == VQE_NODE_PATH) return 1;
+    for(const vqe_node_t * ch = n->first; ch; ch = ch->next)
+        if(tree_has_path(ch)) return 1;
+    return 0;
+}
 
-    anim_update();
-    vqe_layout(d->root, d->w, d->h);
-
-    vqe_canvas_t c;
-    vqe__canvas_init(&c, d->fb, d->w, d->h);
-    vqe__canvas_set_stride(&c, d->stride);
-
+static void draw_scene(vqe_display_t * d, vqe_canvas_t * c)
+{
     /* Clear only when the root cannot cover the screen opaquely. */
     vqe_node_t * r = d->root;
     const vqe_style_t * rs = &r->style;
@@ -94,10 +95,42 @@ void vqe_display_refresh(vqe_display_t * d)
                    rs->bg_opa >= 255 && !rs->gradient && rs->radius <= 0);
     if(!covers) {
         vqe_area_t all = { 0, 0, d->w - 1, d->h - 1 };
-        vqe__canvas_fill(&c, all, VQE_BLACK);
+        vqe__canvas_fill(c, all, VQE_BLACK);
+    }
+    vqe__draw_node(c, d->root);
+}
+
+void vqe_display_refresh(vqe_display_t * d)
+{
+    if(!d || !d->root) return;
+
+    anim_update();
+    vqe_layout(d->root, d->w, d->h);
+
+    int use_gpu = 0;
+    if(vqg_backend_requested() == VQG_BACKEND_GLES &&
+       !tree_has_path(d->root) &&
+       vqg_gles_init(d->w, d->h) == 0 && vqg_gles_ready()) {
+        use_gpu = 1;
     }
 
-    vqe__draw_node(&c, d->root);
+    if(use_gpu) {
+        vqg_gles_begin();
+        vqe_canvas_t c;
+        vqe__canvas_init(&c, d->fb, d->w, d->h);
+        vqe__canvas_set_stride(&c, d->stride);
+        c.gpu = 1;
+        draw_scene(d, &c);
+        if(vqg_gles_present(d->fb, d->stride) != 0)
+            use_gpu = 0;
+    }
+
+    if(!use_gpu) {
+        vqe_canvas_t c;
+        vqe__canvas_init(&c, d->fb, d->w, d->h);
+        vqe__canvas_set_stride(&c, d->stride);
+        draw_scene(d, &c);
+    }
 
     if(d->flush) {
         vqe_area_t screen = { 0, 0, d->w - 1, d->h - 1 };
