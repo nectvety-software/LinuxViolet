@@ -491,44 +491,49 @@ struct node {
 	int dev_major, dev_minor;
 };
 
+static int scan_one(const char *kind, int i, struct node *out)
+{
+	char base[128], path[192];
+
+	snprintf(base, sizeof(base), "/sys/class/video4linux/%s%d", kind, i);
+	if (access(base, F_OK) != 0)
+		return 0;
+	snprintf(path, sizeof(path), "%s/name", base);
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return 0;
+	if (!fgets(out->driver, sizeof(out->driver), f))
+		out->driver[0] = 0;
+	fclose(f);
+	out->driver[strcspn(out->driver, "\r\n")] = 0;
+	snprintf(out->name, sizeof(out->name), "%s%d", kind, i);
+	out->dev_major = out->dev_minor = -1;
+	snprintf(path, sizeof(path), "%s/dev", base);
+	f = fopen(path, "r");
+	if (f) {
+		int ma, mi;
+		if (fscanf(f, "%d:%d", &ma, &mi) == 2) {
+			out->dev_major = ma;
+			out->dev_minor = mi;
+		}
+		fclose(f);
+	}
+	return 1;
+}
+
 static int scan_nodes(struct node *out, int max)
 {
 	int n = 0;
-	for (int i = 0; i < 512 && n < max; i++) {
-		char base[128], path[192];
-		const char *kind = NULL;
-		if (access((snprintf(base, sizeof(base),
-				     "/sys/class/video4linux/v4l-subdev%d", i),
-			    base), F_OK) == 0)
-			kind = "v4l-subdev";
-		else if (access((snprintf(base, sizeof(base),
-					  "/sys/class/video4linux/video%d", i),
-				 base), F_OK) == 0)
-			kind = "video";
-		if (!kind)
-			continue;
-		snprintf(path, sizeof(path), "%s/name", base);
-		FILE *f = fopen(path, "r");
-		if (!f)
-			continue;
-		if (!fgets(out[n].driver, sizeof(out[n].driver), f))
-			out[n].driver[0] = 0;
-		fclose(f);
-		out[n].driver[strcspn(out[n].driver, "\r\n")] = 0;
-		snprintf(out[n].name, sizeof(out[n].name), "%s%d", kind, i);
-		out[n].dev_major = out[n].dev_minor = -1;
-		snprintf(path, sizeof(path), "%s/dev", base);
-		f = fopen(path, "r");
-		if (f) {
-			int ma, mi;
-			if (fscanf(f, "%d:%d", &ma, &mi) == 2) {
-				out[n].dev_major = ma;
-				out[n].dev_minor = mi;
-			}
-			fclose(f);
-		}
-		n++;
-	}
+
+	/* Subdev and video indices overlap (both start at 0), so scan each
+	 * class independently: otherwise v4l-subdevN hides videoN and the
+	 * cam_sync node (video1) was invisible to camctl. */
+	for (int i = 0; i < 512 && n < max; i++)
+		if (scan_one("v4l-subdev", i, &out[n]))
+			n++;
+	for (int i = 0; i < 512 && n < max; i++)
+		if (scan_one("video", i, &out[n]))
+			n++;
 	return n;
 }
 

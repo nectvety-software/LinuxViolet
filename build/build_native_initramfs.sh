@@ -288,6 +288,12 @@ EOF
     touch "$STAGE/opt/state/oobe_done"
 fi
 
+if [ "$GUI" = "1" ] && [ -x "$ROOT/out/native/camctl" ]; then
+    # Patched camctl: scans video and subdev classes independently so the
+    # cam_sync node (video1) is visible.
+    install -m 0755 "$ROOT/out/native/camctl" "$STAGE/usr/bin/camctl"
+fi
+
 if [ "$SSH" = "1" ]; then
     mkdir -p "$STAGE/usr/sbin" "$STAGE/etc/dropbear" "$STAGE/root"
     install -m 0755 "$SSH_DIR/dropbear" "$STAGE/usr/sbin/dropbear"
