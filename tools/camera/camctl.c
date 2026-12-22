@@ -1673,13 +1673,39 @@ static int cmd_capture(int argc, char **argv)
 		goto out;
 
 	int32_t devs[3] = { sdev_hdl, cdev_hdl, isp_hdl };
-	rc = crm_link(req_fd, sess, devs, 3, &link_hdl);
+	int nlink = 3;
+	if (getenv("CAMCTL_NO_CSIPHY_LINK")) {
+		/* The vendor kernel creates the CSIPHY handle with ops = NULL
+		 * (cam_csiphy_core.c), so CRM rejects it. CSIPHY is still
+		 * configured and started through its own fd. */
+		devs[1] = isp_hdl;
+		nlink = 2;
+	}
+	if (getenv("CAMCTL_LINK_DEBUG")) {
+		const char *nm[3] = { "sensor", "csiphy", "isp" };
+		printf("handles: sensor 0x%x csiphy 0x%x isp 0x%x\n",
+		       sdev_hdl, cdev_hdl, isp_hdl);
+		for (int a = 0; a < 3; a++) {
+			for (int b = a; b < 3; b++) {
+				int32_t h[2] = { devs[a], devs[b] };
+				int32_t lh = -1;
+				int rc2 = crm_link(req_fd, sess, h, a == b ? 1 : 2, &lh);
+				printf("link %s%s%s -> rc %d hdl 0x%x\n", nm[a],
+				       a == b ? "" : "+", a == b ? "" : nm[b],
+				       rc2, lh);
+				if (rc2 == 0)
+					crm_unlink(req_fd, sess, lh);
+			}
+		}
+	}
+	rc = crm_link(req_fd, sess, devs, nlink, &link_hdl);
 	if (rc < 0) {
 		printf("CRM LINK failed: %s\n", strerror(-rc));
 		goto out;
 	}
 	linked = 1;
-	printf("link 0x%x (sensor + csiphy + isp)\n", link_hdl);
+	printf("link 0x%x (%s)\n", link_hdl,
+	       nlink == 3 ? "sensor + csiphy + isp" : "sensor + isp");
 
 	if (cam_startstop(isp_fd, sess, isp_hdl, CAM_START_DEV) < 0) {
 		printf("isp START_DEV failed: %s\n", strerror(errno));
