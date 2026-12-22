@@ -1341,6 +1341,7 @@ static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 {
 	int rc = cam_alloc_ctl_map(req_fd, m, 0x8000,
 				   CAM_MEM_FLAG_CMD_BUF_TYPE |
+				   CAM_MEM_FLAG_HW_READ_WRITE |
 				   CAM_MEM_FLAG_KMD_ACCESS |
 				   CAM_MEM_FLAG_UMD_ACCESS, g_cdm_iommu);
 	if (rc < 0) {
@@ -1583,7 +1584,9 @@ static int cmd_capture(int argc, char **argv)
 	printf("slot %u -> %s, isp -> %s, %ux%u RAW10, csiphy slot %u\n",
 	       slot, sdev, ispdev, w, h, csiphy_slot);
 
-	const uint32_t stride = w * 10 / 8;
+	/* The ISP VFE port expects a 16-byte aligned RAW10 stride (5008 for
+	 * 4000 px); 5000 triggers a WM stride warning. */
+	const uint32_t stride = ALIGN_UP(w * 10 / 8, 16);
 	const size_t frame_bytes = (size_t)stride * h;
 
 	int req_fd = -1, sfd = -1, isp_fd = -1, cfd = -1, sync_fd = -1;
