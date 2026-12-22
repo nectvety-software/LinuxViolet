@@ -287,6 +287,10 @@ EOF
        "$STAGE/usr/share/fonts/Montserrat-Medium.ttf"
     cp "$ROOT/rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.qeapp" \
        "$STAGE/usr/share/qeaf/preload/vqeaf-store.qeapp"
+    if [ -f "$ROOT/out/native/gpulab.qeapp" ]; then
+        cp "$ROOT/out/native/gpulab.qeapp" \
+           "$STAGE/usr/share/qeaf/preload/gpulab.qeapp"
+    fi
     printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$STAGE/etc/nova-ui.conf"
     # No userdata mount in this test image: the shell would otherwise run the
     # first-boot wizard. A real image mounts /opt and uses the user's state.
