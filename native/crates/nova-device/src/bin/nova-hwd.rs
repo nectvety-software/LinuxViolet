@@ -109,10 +109,37 @@ fn run(args: &[String]) -> Result<(), String> {
                     d.bits
                 );
             }
+            // WCD937x MBHC also exposes the detected headset through mixer
+            // controls (HPH Type / impedances).
+            if let Ok(mixer) = nova_device::audio::Mixer::open_default() {
+                for name in ["HPH Type", "HPHL Impedance", "HPHR Impedance"] {
+                    if let Ok(values) = mixer.get(name) {
+                        println!("{name} = {values:?}");
+                    }
+                }
+            }
         }
         Some("sleep") => {
             let states = nova_device::input::power_states().map_err(|e| e.to_string())?;
             println!("power states: {states:?}");
+            if let Ok(entries) = std::fs::read_dir("/sys/class/wakeup") {
+                let mut armed = 0;
+                for e in entries.filter_map(Result::ok) {
+                    let name = std::fs::read_to_string(e.path().join("name"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let count = std::fs::read_to_string(e.path().join("event_count"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if !name.is_empty() {
+                        println!("wakeup {} events={count}", name);
+                        armed += 1;
+                    }
+                }
+                println!("wakeup sources: {armed}");
+            }
             if args.get(1).map(String::as_str) == Some("suspend") {
                 if args.get(2).map(String::as_str) != Some("--yes") {
                     return Err("suspend blanks the device; pass --yes".into());
