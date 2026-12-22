@@ -1287,9 +1287,15 @@ static int isp_acquire(int isp_fd, int32_t sess, uint32_t w, uint32_t h,
 	ip->res_type = CAM_ISP_IFE_IN_RES_PHY_0;
 	ip->lane_type = CAM_ISP_LANE_TYPE_DPHY;
 	ip->lane_num = 4;
-	ip->lane_cfg = 0x4321;
-	ip->vc = 0;
-	ip->dt = 0x2B;                  /* MIPI RAW10 */
+	{
+		/* Sweepable over env: lane mapping / virtual channel / data type. */
+		const char *lc = getenv("CAMCTL_ISP_LANE_CFG");
+		const char *vc = getenv("CAMCTL_ISP_VC");
+		const char *dt = getenv("CAMCTL_ISP_DT");
+		ip->lane_cfg = lc ? (uint32_t)strtoul(lc, NULL, 0) : 0x4321;
+		ip->vc = vc ? (uint32_t)strtoul(vc, NULL, 0) : 0;
+		ip->dt = dt ? (uint32_t)strtoul(dt, NULL, 0) : 0x2B; /* MIPI RAW10 */
+	}
 	ip->format = CAM_FORMAT_MIPI_RAW_10;
 	ip->test_pattern = 0;
 	ip->usage_type = 0;             /* single VFE */
