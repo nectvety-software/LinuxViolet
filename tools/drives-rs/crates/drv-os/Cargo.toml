@@ -26,3 +26,6 @@ drv-gnss = { workspace = true }
 drv-telephony = { workspace = true }
 drv-ir = { workspace = true }
 drv-hal = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

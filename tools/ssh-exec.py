@@ -21,11 +21,22 @@ PASS = os.environ.get("PHONE_PASS", "novalinux")
 
 
 def connect():
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(HOST, username=USER, password=PASS, timeout=15,
-                   banner_timeout=15, auth_timeout=15)
-    return client
+    boot = float(os.environ.get("PHONE_CONNECT_TIMEOUT", "15"))
+    tries = int(os.environ.get("PHONE_RETRIES", "4"))
+    last = None
+    for attempt in range(tries):
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            client.connect(HOST, username=USER, password=PASS, timeout=boot,
+                           banner_timeout=boot, auth_timeout=boot)
+            return client
+        except Exception as exc:
+            last = exc
+            client.close()
+            if attempt + 1 < tries:
+                time.sleep(3)
+    raise last
 
 
 def run(client, command):

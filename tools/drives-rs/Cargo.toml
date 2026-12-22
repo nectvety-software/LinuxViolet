@@ -49,6 +49,7 @@ drv-telephony = { path = "crates/drv-telephony" }
 drv-fingerprint = { path = "crates/drv-fingerprint" }
 drv-ir = { path = "crates/drv-ir" }
 drv-hal = { path = "crates/drv-hal" }
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

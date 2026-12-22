@@ -209,6 +209,16 @@ fn run(parts: &[String]) -> Result<(String, String), String> {
             let r = models::rotation_decide(gx, gy, auto);
             Ok((models::rotation_text(&r), models::rotation_json(&r)))
         }
+        "sensors" => {
+            #[cfg(unix)]
+            {
+                sensors_cmd(&parts)
+            }
+            #[cfg(not(unix))]
+            {
+                Err("sensors requires a Linux target".to_string())
+            }
+        }
         "cpufreq" => {
             if parts.len() < 3 {
                 return Err("cpufreq requires <big|little> <khz> [temp_c]".into());
@@ -266,6 +276,83 @@ fn serve() -> i32 {
         let _ = stdout.flush();
     }
     0
+}
+
+/// `sensors lookup|scan`: find the sensor service on the QRTR fabric.
+#[cfg(unix)]
+fn sensors_cmd(parts: &[String]) -> Result<(String, String), String> {
+    use nova_drives::qrtr::{Qrtr, Server};
+    use std::time::Duration;
+
+    let sub = parts.get(1).map(String::as_str).unwrap_or("scan");
+    let mut text = String::new();
+    let mut json_servers = String::from("[");
+    let mut first_item = true;
+
+    let mut push = |text: &mut String, json_servers: &mut String, first: &mut bool, s: Server| {
+        text.push_str(&format!(
+            "service=0x{:04x} instance=0x{:04x} node={} port={} (0x{:x})\n",
+            s.service, s.instance, s.node, s.port, s.port
+        ));
+        if !*first {
+            json_servers.push(',');
+        }
+        *first = false;
+        json_servers.push_str(&format!(
+            "{{\"service\":{},\"instance\":{},\"node\":{},\"port\":{}}}",
+            s.service, s.instance, s.node, s.port
+        ));
+    };
+
+    let socket = Qrtr::open().map_err(|e| format!("qrtr socket: {e:?}"))?;
+    let wait = Duration::from_millis(
+        parts
+            .last()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|_| parts.len() > 3)
+            .unwrap_or(150),
+    );
+
+    match sub {
+        "lookup" => {
+            let service = parse_u32(parts.get(2).ok_or("sensors lookup <service> [instance] [wait_ms]")?)?;
+            let instance = match parts.get(3).map(String::as_str) {
+                Some(v) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == 'x') => {
+                    parse_u32(v)?
+                }
+                _ => 0,
+            };
+            let servers = socket
+                .lookup(service, instance, wait)
+                .map_err(|e| format!("lookup: {e:?}"))?;
+            for s in servers {
+                push(&mut text, &mut json_servers, &mut first_item, s);
+            }
+            if text.is_empty() {
+                text.push_str("no service answered\n");
+            }
+        }
+        "scan" => {
+            let first = parts.get(2).map(|s| parse_u32(s)).transpose()?.unwrap_or(0x0001);
+            let last = parts.get(3).map(|s| parse_u32(s)).transpose()?.unwrap_or(0x0200);
+            for service in first..=last {
+                let servers = socket.lookup(service, 0, wait).unwrap_or_default();
+                for s in servers {
+                    push(&mut text, &mut json_servers, &mut first_item, s);
+                }
+            }
+            if text.is_empty() {
+                text.push_str("no services announced\n");
+            }
+        }
+        other => return Err(format!("unknown sensors subcommand: {other} (lookup|scan)")),
+    }
+
+    json_servers.push(']');
+    Ok((
+        text,
+        format!("{{\"servers\":{json_servers}}}"),
+    ))
 }
 
 fn main() {

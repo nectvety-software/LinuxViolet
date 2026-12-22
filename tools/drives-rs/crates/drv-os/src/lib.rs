@@ -16,6 +16,8 @@ pub mod firmware;
 pub mod hal;
 pub mod models;
 pub mod protocols;
+#[cfg(unix)]
+pub mod qrtr;
 
 pub mod json;
 
