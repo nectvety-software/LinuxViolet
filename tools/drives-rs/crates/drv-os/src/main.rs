@@ -209,6 +209,16 @@ fn run(parts: &[String]) -> Result<(String, String), String> {
             let r = models::rotation_decide(gx, gy, auto);
             Ok((models::rotation_text(&r), models::rotation_json(&r)))
         }
+        "modem" => {
+            #[cfg(unix)]
+            {
+                modem_cmd(&parts)
+            }
+            #[cfg(not(unix))]
+            {
+                Err("modem requires a Linux target".to_string())
+            }
+        }
         "sensors" => {
             #[cfg(unix)]
             {
@@ -532,6 +542,55 @@ fn sensors_cmd(parts: &[String]) -> Result<(String, String), String> {
         text,
         format!("{{\"servers\":{json_servers}}}"),
     ))
+}
+
+/// `modem services|dms`: bind the modem's QMI services over QRTR.
+#[cfg(unix)]
+fn modem_cmd(parts: &[String]) -> Result<(String, String), String> {
+    use nova_drives::modem;
+    use std::time::Duration;
+
+    let sub = parts.get(1).map(String::as_str).unwrap_or("services");
+    match sub {
+        "services" => {
+            let found = modem::announce(Duration::from_millis(250))
+                .map_err(|e| format!("qrtr: {e:?}"))?;
+            let mut text = String::new();
+            let mut json = String::from("[");
+            for (i, (service, instance, server)) in found.iter().enumerate() {
+                text.push_str(&format!(
+                    "svc=0x{service:02x} instance={instance} node={} port={}\n",
+                    server.node, server.port
+                ));
+                if i > 0 {
+                    json.push(',');
+                }
+                json.push_str(&format!(
+                    "{{\"service\":{service},\"instance\":{instance},\"node\":{},\"port\":{}}}",
+                    server.node, server.port
+                ));
+            }
+            if text.is_empty() {
+                text.push_str("no telephony service announced\n");
+            }
+            json.push(']');
+            Ok((text, format!("{{\"services\":{json}}}")))
+        }
+        "dms" => {
+            let (server, ok, error) = modem::device_info().map_err(|e| format!("dms: {e:?}"))?;
+            Ok((
+                format!(
+                    "DMS node={} port={} get_device_info ok={ok} error=0x{error:04x}\n",
+                    server.node, server.port
+                ),
+                format!(
+                    "{{\"node\":{},\"port\":{},\"ok\":{},\"error\":{error}}}",
+                    server.node, server.port, ok
+                ),
+            ))
+        }
+        other => Err(format!("unknown modem subcommand: {other} (services|dms)")),
+    }
 }
 
 fn main() {

@@ -1,0 +1,130 @@
+//! Modem QMI bring-up over QRTR.
+//!
+//! The HAL census reports voice/SMS/data as "QMI service not bound": the modem
+//! firmware is up but nothing in NovaLinux ever resolves its QMI services on
+//! the QRTR fabric.  This module does the binding half: find the modem's
+//! services, open one, and speak the first request of each so the census can
+//! prove the link works before SMS/WDS logic is built on top.
+
+use std::time::Duration;
+
+use drv_core::Error;
+use drv_sensors::ssc::SscTransport;
+
+use crate::qrtr::{Qrtr, Server};
+
+/// QMI ids of the telephony services we care about.
+pub const DMS: u32 = 0x02;
+pub const NAS: u32 = 0x03;
+pub const WDS: u32 = 0x01;
+pub const WMS: u32 = 0x05;
+pub const VOICE: u32 = 0x09;
+pub const UIM: u32 = 0x0b;
+
+/// One QMI request/response exchange on a resolved service.
+pub struct Client {
+    qrtr: Qrtr,
+    server: Server,
+    txn: u16,
+}
+
+impl Client {
+    pub fn open(service: u32, instance: u32, wait: Duration) -> Result<Self, Error> {
+        let qrtr = Qrtr::open()?;
+        let servers = qrtr.lookup(service, instance, wait)?;
+        let server = servers.first().copied().ok_or(Error::NotFound)?;
+        qrtr.connect(server)?;
+        Ok(Self {
+            qrtr,
+            server,
+            txn: 1,
+        })
+    }
+
+    pub fn server(&self) -> Server {
+        self.server
+    }
+
+    /// Send a request with no TLVs and return the raw response.
+    pub fn request(&mut self, message_id: u16, tlvs: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut frame = [0u8; 512];
+        let len = tlvs.len() as u16;
+        if frame.len() < 7 + tlvs.len() {
+            return Err(Error::Overflow);
+        }
+        frame[0] = 0x00;
+        frame[1..3].copy_from_slice(&self.txn.to_le_bytes());
+        frame[3..5].copy_from_slice(&message_id.to_le_bytes());
+        frame[5..7].copy_from_slice(&len.to_le_bytes());
+        frame[7..7 + tlvs.len()].copy_from_slice(tlvs);
+        self.txn = self.txn.wrapping_add(1).max(1);
+        self.qrtr.send(&frame[..7 + tlvs.len()])?;
+
+        let mut buf = [0u8; 4096];
+        for _ in 0..8 {
+            let n = self.qrtr.recv(&mut buf)?;
+            if n >= 7 {
+                return Ok(buf[..n].to_vec());
+            }
+        }
+        Err(Error::Timeout)
+    }
+}
+
+/// Parse the QMI result TLV (0x02) out of a response.
+pub fn response_result(msg: &[u8]) -> Option<(bool, u16)> {
+    if msg.len() < 7 {
+        return None;
+    }
+    let body = &msg[7..];
+    let mut at = 0;
+    while at + 3 <= body.len() {
+        let kind = body[at];
+        let len = u16::from_le_bytes([body[at + 1], body[at + 2]]) as usize;
+        let start = at + 3;
+        let end = start + len;
+        if end > body.len() {
+            return None;
+        }
+        if kind == 0x02 && len >= 4 {
+            let result = u16::from_le_bytes([body[start], body[start + 1]]);
+            let error = u16::from_le_bytes([body[start + 2], body[start + 3]]);
+            return Some((result == 0, error));
+        }
+        at = end;
+    }
+    None
+}
+
+/// List every telephony service the modem announces.
+pub fn announce(wait: Duration) -> Result<Vec<(u32, u32, Server)>, Error> {
+    let qrtr = Qrtr::open()?;
+    let mut found = Vec::new();
+    for (name, id) in [
+        ("WDS", WDS),
+        ("DMS", DMS),
+        ("NAS", NAS),
+        ("WMS", WMS),
+        ("VOICE", VOICE),
+        ("UIM", UIM),
+    ] {
+        for instance in [1u32, 0] {
+            if let Ok(servers) = qrtr.lookup(id, instance, wait) {
+                for server in servers {
+                    found.push((id, instance, server));
+                    let _ = name;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// DMS GET_DEVICE_INFO (0x0025): the first request that proves a modem bind.
+pub fn device_info() -> Result<(Server, bool, u16), Error> {
+    let mut client = Client::open(DMS, 1, Duration::from_millis(500))?;
+    let server = client.server();
+    let response = client.request(0x0025, &[])?;
+    let (ok, error) = response_result(&response).unwrap_or((false, 0xffff));
+    Ok((server, ok, error))
+}
