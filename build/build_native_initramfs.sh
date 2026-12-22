@@ -20,6 +20,7 @@ HW=${NATIVE_HW:-0}
 WIFI=${NATIVE_WIFI:-0}
 MESA=${NATIVE_MESA:-0}
 MEDIA=${NATIVE_MEDIA:-0}
+TURNIP=${NATIVE_TURNIP:-0}
 GPU=${NATIVE_GPU:-0}
 SSH_DIR=$ROOT/out/native/ssh
 DRV_DIR=$ROOT/out/native/drivers
@@ -439,6 +440,42 @@ exec = "/usr/bin/nova-media"
 args = "--state /opt/state --quiet"
 restart = "on-failure"
 EOF
+fi
+
+if [ "$TURNIP" = "1" ]; then
+    # Turnip Vulkan ICD (KGSL backend) built by build/build_mesa_turnip_kgsl.sh,
+    # plus the dynamic musl loader it needs and a loaderless probe.
+    TU_SO=/root/build/mesa/mesa-26.3.2/build-turnip/src/freedreno/vulkan/libvulkan_freedreno.so
+    [ -f "$TU_SO" ] || {
+        echo "missing $TU_SO - run build/build_mesa_turnip_kgsl.sh" >&2
+        exit 1
+    }
+    if [ ! -f "$STAGE/usr/lib/libc.so" ]; then
+        [ -f "$MUSL_DYN/usr/lib/libc.so" ] || {
+            echo "missing dynamic musl" >&2
+            exit 1
+        }
+        mkdir -p "$STAGE/lib" "$STAGE/usr/lib"
+        install -m 0755 "$MUSL_DYN/usr/lib/libc.so" "$STAGE/usr/lib/libc.so"
+        ln -sf /usr/lib/libc.so "$STAGE/lib/ld-musl-aarch64.so.1"
+    fi
+    aarch64-linux-gnu-strip -s -o "$STAGE/usr/lib/libvulkan_freedreno.so" "$TU_SO" \
+        || install -m 0755 "$TU_SO" "$STAGE/usr/lib/libvulkan_freedreno.so"
+    # Turnip links libdrm for buffer/device queries.
+    DRM_SYS=${MESA_SYSROOT:-/root/build/mesa/sysroot}
+    DRM_REAL=""
+    for f in "$DRM_SYS"/usr/lib/libdrm.so.2.*; do
+        if [ -f "$f" ]; then
+            install -m 0755 "$f" "$STAGE/usr/lib/$(basename "$f")"
+            DRM_REAL=$(basename "$f")
+        fi
+    done
+    if [ -n "$DRM_REAL" ]; then
+        ln -sf "$DRM_REAL" "$STAGE/usr/lib/libdrm.so.2"
+    fi
+    if [ -x "$ROOT/out/native/vk-probe" ]; then
+        install -m 0755 "$ROOT/out/native/vk-probe" "$STAGE/usr/bin/vk-probe"
+    fi
 fi
 
 if [ "$GPU" = "1" ]; then
