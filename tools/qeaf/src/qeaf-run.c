@@ -786,11 +786,13 @@ static int g_ime_touch;      /* swallowed because the shared keyboard took it */
 static int g_overlay_touch;  /* swallowed by the OS overlay pill (v10) */
 static int g_nav_fired;      /* live Recent Apps already triggered on hold */
 
-/* QEAF_PERF=1: on_tick cost, present cost and the real frame period. */
+/* QEAF_PERF=1: on_tick cost, present cost, the real frame period and how
+ * late each tick ran against its deadline. */
 static struct qeaf_pm pm_run[] = {
     { "on_tick", {0}, 0, 0 },
     { "period", {0}, 0, 0 },
     { "present", {0}, 0, 0 },
+    { "late", {0}, 0, 0 },
 };
 static uint64_t pm_last_ms;
 static uint64_t pm_last_present_us;
@@ -1055,6 +1057,21 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                         g_sys_zone = ng_zone();
                         if (g_sys_zone != NG_ZONE_NONE) {
                             g_sys_touch = 1;
+                            /* The bottom strip doubles as game controls:
+                             * deliver the press and forward moves to the app
+                             * until (unless) a navigation gesture fires. The
+                             * home-indicator band itself stays system-only. */
+                            if (g_sys_zone == NG_ZONE_BOTTOM) {
+                                const struct nv_fb *f = nv_fb();
+                                int ind_top = f->h - nv_hi_default_safe_bottom(f->w, f->h);
+                                if (g_ty < ind_top) {
+                                    emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                                               to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
+                                    g_sent_down = 1;
+                                    g_last_tx = g_tx;
+                                    g_last_ty = g_ty;
+                                }
+                            }
                         } else {
                             emit_event(ctx, QEAF_INPUT_TOUCH, 0,
                                        to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
@@ -1064,8 +1081,19 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                         }
                     }
                 } else if (g_sys_touch) {
-                    if (!g_nav_fired)
+                    if (!g_nav_fired) {
                         ng_move(g_tx, g_ty, now);
+                        /* Bottom-zone drags keep reaching the app while the
+                         * gesture is still ambiguous (no nav fired). */
+                        if (g_sys_zone == NG_ZONE_BOTTOM && g_sent_down &&
+                            ng_zone() == NG_ZONE_BOTTOM &&
+                            (g_tx != g_last_tx || g_ty != g_last_ty)) {
+                            emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                                       to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
+                            g_last_tx = g_tx;
+                            g_last_ty = g_ty;
+                        }
+                    }
                 } else if (g_overlay_touch) {
                     qeaf_host_overlay_touch(to_canvas_x(g_tx),
                                             to_canvas_y(g_ty), 2);
@@ -1087,6 +1115,11 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                 } else if (g_sys_touch) {
                     if (!g_nav_fired) {
                         int act = ng_end(g_tx, g_ty, now);
+                        /* Once the app owns the touch, a steering drag must
+                         * not turn into Home/Recents; the indicator band at
+                         * the very bottom still navigates. */
+                        if (g_sent_down && (act == NG_HOME || act == NG_RECENTS))
+                            act = NG_CANCEL;
                         if (act == NG_NOTIF) {
                             /* Keep the exact current frame as the opaque
                              * Control Center backdrop; app/game stays alive. */
@@ -1110,10 +1143,13 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                             emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 1u);
                             emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 0u);
                             fprintf(stderr, "qeaf-run: back gesture\n");
-                        } else {
+                        } else if (!g_sent_down) {
                             replay_touch_to_app(ctx);
                         }
                     }
+                    if (g_sent_down)
+                        emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                                   to_canvas_x(g_tx), to_canvas_y(g_ty), 0u);
                 } else if (g_sent_down) {
                     /* Report the release: a gesture must never leave the
                      * app holding a finger that is already gone. */
@@ -1305,6 +1341,8 @@ static int run_app(const char *dir)
         if (tick_ms < 1) tick_ms = 1;
         if (tick_ms > 999) tick_ms = 999;
         input_open();
+        uint64_t deadline = last_tick + (uint64_t)tick_ms;
+        uint64_t last_wall = 0;
         while (!g_exit) {
             fd_set rf;
             FD_ZERO(&rf);
@@ -1313,8 +1351,15 @@ static int run_app(const char *dir)
                 FD_SET(g_fd[i], &rf);
                 if (g_fd[i] > maxfd) maxfd = g_fd[i];
             }
+            /* Sleep only until the frame is due. The draw and present below
+             * belong to the frame, so a fixed tick_ms timeout turns every
+             * cycle into tick_ms + work; deadlines keep the cadence at
+             * tick_ms whether the frame took 2 ms or 12 ms. */
+            uint64_t loop_ms = monotonic_ms();
+            int wait_ms = 250;
+            if (on_tick != NULL)
+                wait_ms = deadline > loop_ms ? (int)(deadline - loop_ms) : 0;
             /* Bottom hold needs a short timeout so 350 ms fires promptly. */
-            int wait_ms = on_tick != NULL ? tick_ms : 250;
             if (g_touch_seen && g_touch_active && g_sys_touch &&
                 !g_nav_fired && g_sys_zone == NG_ZONE_BOTTOM && wait_ms > 20)
                 wait_ms = 20;
@@ -1393,6 +1438,7 @@ static int run_app(const char *dir)
                     input_open();
                     nv_volume_set_active(NV_VOL_STREAM_MEDIA, 1);
                     last_tick = monotonic_ms();
+                    deadline = last_tick + (uint64_t)tick_ms;
                     if (qeaf_host_has_frame())
                         qeaf_host_present();
                     else
@@ -1401,26 +1447,45 @@ static int run_app(const char *dir)
             }
 
             uint64_t now = monotonic_ms();
-            if (on_tick != NULL && now - last_tick >= (uint64_t)tick_ms) {
+            if (on_tick != NULL && now >= deadline) {
                 uint64_t delta = now - last_tick;
                 if (delta > 100) delta = 100;
+                qeaf_pm_add(&pm_run[3], now - deadline);
                 uint64_t tick0 = qeaf_perf_us();
                 (void)on_tick(handle, now, (uint32_t)delta);
                 qeaf_pm_add(&pm_run[0], qeaf_perf_us() - tick0);
-                last_tick = now;
+                /* Keep the cadence on the deadline so the next frame is not
+                 * stretched by however long this one took, but never fire the
+                 * frames missed while stalled (suspend, a slow frame) back to
+                 * back: restart the schedule from now when we are behind. */
+                last_tick = deadline;
+                deadline = last_tick + (uint64_t)tick_ms;
+                if (deadline <= now) {
+                    last_tick = now;
+                    deadline = now + (uint64_t)tick_ms;
+                }
             }
 
-            time_t wall = time(NULL);
-            struct tm tm;
-            localtime_r(&wall, &tm);
+            /* The status bar only shows minutes: read the clock at 1 Hz
+             * instead of once per loop iteration. */
+            int minute_changed = 0;
+            if (now - last_wall >= 1000) {
+                last_wall = now;
+                time_t wall = time(NULL);
+                struct tm tm;
+                localtime_r(&wall, &tm);
+                if (tm.tm_min != last_min) {
+                    last_min = tm.tm_min;
+                    minute_changed = 1;
+                }
+            }
             if (nv_volume_tick())
                 ctx.dirty = 1;
             if (qeaf_host_ime_tick())
                 ctx.dirty = 1;
             int dirty = ctx.dirty || qeaf_host_take_dirty();
-            if (dirty || tm.tm_min != last_min) {
+            if (dirty || minute_changed) {
                 ctx.dirty = 0;
-                last_min = tm.tm_min;
                 uint64_t p0 = qeaf_perf_us();
                 if (qeaf_host_has_frame())
                     qeaf_host_present();
@@ -1430,7 +1495,7 @@ static int run_app(const char *dir)
                     qeaf_pm_add(&pm_run[1], p1 - pm_last_present_us);
                 pm_last_present_us = p1;
             }
-            qeaf_pm_report("qeaf-run", &pm_last_ms, pm_run, 3);
+            qeaf_pm_report("qeaf-run", &pm_last_ms, pm_run, 4);
         }
         input_close();
     }
