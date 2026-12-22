@@ -1220,6 +1220,10 @@ static int isp_query_caps(int fd, struct cam_isp_query_cap_cmd *cap)
 	return 0;
 }
 
+/* CDM IOMMU handle from ISP QUERY_CAP; the command buffer must be mapped
+ * into it or cam_cdm_submit_bl fails with EINVAL. */
+static int32_t g_cdm_iommu = -1;
+
 /* Split acquire: CAM_ACQUIRE_DEV only creates the handle, the IFE
  * resources (CSID rx/rdi + VFE RDI WM) come from the input/output port
  * description in the CAM_ACQUIRE_HW blob. */
@@ -1235,6 +1239,7 @@ static int isp_acquire(int isp_fd, int32_t sess, uint32_t w, uint32_t h,
 		printf("isp QUERY_CAP failed: %s\n", strerror(-rc));
 		return -1;
 	}
+	g_cdm_iommu = cap.cdm_iommu.non_secure;
 	printf("isp iommu: img 0x%x sec 0x%x cdm 0x%x, ife %u.%u.%u\n",
 	       cap.device_iommu.non_secure, cap.device_iommu.secure,
 	       cap.cdm_iommu.non_secure, cap.dev_caps[0].hw_version.major,
@@ -1334,7 +1339,10 @@ static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 			 int32_t frame_handle, uint32_t w, uint32_t h,
 			 uint32_t stride, int32_t fence, struct membuf *m)
 {
-	int rc = cam_alloc_ctl(req_fd, m, 0x8000);
+	int rc = cam_alloc_ctl_map(req_fd, m, 0x8000,
+				   CAM_MEM_FLAG_CMD_BUF_TYPE |
+				   CAM_MEM_FLAG_KMD_ACCESS |
+				   CAM_MEM_FLAG_UMD_ACCESS, g_cdm_iommu);
 	if (rc < 0) {
 		printf("isp init cam_alloc failed: %s\n", strerror(-rc));
 		return -1;
