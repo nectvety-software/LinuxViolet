@@ -296,8 +296,13 @@ Canvas và font:
   Khi màn hình xoay ngang, canvas mặc định (không opt-in) vẫn 720×1560 và được
   **letterbox** giữa màn 2340×1080; `qeaf-run` đổi toạ độ chạm qua
   `nv_touch_map()` rồi trừ offset thư viện trước khi gửi `QEAF_INPUT_TOUCH`.
-- `qeaf_host_present()` xoá nền đen và blit canvas vào đúng khung
-  letterbox (tỉ lệ 720:1560 luôn giữ nguyên).
+- Manifest có thể đặt `"fullscreen": true` (khoá boolean tuỳ chọn, app cũ không
+  có khoá thì hành vi không đổi): canvas vẫn phủ kín panel nhưng status bar
+  **không** vẽ đè lên app. Home Indicator, vùng cử chỉ hệ thống, bàn phím, overlay
+  và volume HUD giữ nguyên. Log khởi động thêm `fullscreen`.
+- `qeaf_host_present()` chỉ xoá dải letterbox (mỗi scanout buffer một lần, không
+  xoá lại khi layout không đổi) rồi blit canvas vào đúng khung letterbox
+  (tỉ lệ 720:1560 luôn giữ nguyên).
 - Glyph 8×8 raster chỉ là fallback kỹ thuật: `size_px` được làm tròn xuống bội
   số 8 (`scale = size_px / 8`), ký tự không phải ASCII vẽ thành `?`. App UI
   phải tự render font outline (`qeaf_fonts.h`/VQGraphies) và theo cỡ chữ OS;

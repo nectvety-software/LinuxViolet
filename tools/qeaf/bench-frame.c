@@ -50,6 +50,12 @@ static void stat_line(const char *name)
     g_n = 0;
 }
 
+/* QEAF_BENCH_FULLSCREEN=1 mirrors a manifest with "fullscreen": true. */
+static void bench_apply_flags(void)
+{
+    if (getenv("QEAF_BENCH_FULLSCREEN") != NULL) qeaf_host_set_fullscreen(1);
+}
+
 static uint8_t *xalloc(size_t n)
 {
     void *p = NULL;
@@ -87,6 +93,7 @@ static void bench_present(int frames, int landscape, int rgb565)
     if (!bind_fb(w, h, rgb565)) { fprintf(stderr, "oom\n"); exit(2); }
     qeaf_host_init(".", 0);
     if (landscape) qeaf_host_set_canvas(QEAF_LANDSCAPE_W, QEAF_LANDSCAPE_H);
+    bench_apply_flags();
     /* A frame worth scaling: a diagonal gradient instead of one flat colour. */
     for (int y = 0; y < qeaf_host_canvas_h(); y++)
         for (int x = 0; x < qeaf_host_canvas_w(); x++)
@@ -172,6 +179,7 @@ static int bench_dump(const char *path, int landscape, int rgb565)
     if (!bind_fb(w, h, rgb565)) return 2;
     qeaf_host_init(".", 0);
     if (landscape) qeaf_host_set_canvas(QEAF_LANDSCAPE_W, QEAF_LANDSCAPE_H);
+    bench_apply_flags();
     for (int y = 0; y < qeaf_host_canvas_h(); y++)
         for (int x = 0; x < qeaf_host_canvas_w(); x++)
             ((uint16_t *)g_canvas)[(size_t)y * qeaf_host_canvas_w() + x] =

@@ -37,6 +37,11 @@ void qeaf_host_set_canvas(int width, int height);
 int qeaf_host_canvas_w(void);
 int qeaf_host_canvas_h(void);
 
+/* Manifest "fullscreen": true. The app canvas keeps the whole panel and the
+ * OS status bar is not painted over it. The Home Indicator, gesture zones,
+ * keyboard, overlays and volume HUD stay exactly as they are. Default off. */
+void qeaf_host_set_fullscreen(int on);
+
 const qeaf_app_api_v6 *qeaf_host_api_v6(void);
 const qeaf_app_api_v7 *qeaf_host_api_v7(void);
 const qeaf_app_api_v8 *qeaf_host_api_v8(void);

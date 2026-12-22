@@ -39,6 +39,7 @@
 static uint16_t g_canvas[720 * 1560];
 static int g_canvas_w = 720;
 static int g_canvas_h = 1560;
+static int g_fullscreen;
 static uint32_t g_granted;
 static char g_dir[512];
 static char g_data_dir[600];
@@ -223,6 +224,12 @@ void qeaf_host_init(const char *app_dir, uint32_t granted)
     g_canvas_h = QEAF_CANVAS_H;
     g_dirty = 1;
     qeaf_host_clear();
+}
+
+void qeaf_host_set_fullscreen(int on)
+{
+    g_fullscreen = on != 0;
+    g_dirty = 1;
 }
 
 int qeaf_host_take_dirty(void)
@@ -2175,22 +2182,27 @@ void qeaf_host_present(void)
     if (draw_overlay) overlay_restore_canvas();
     qeaf_pm_add(&pm_host[2], qeaf_perf_us() - t0);
 
-    /* System status bar lives in the reserved top band, above the app. */
+    /* System status bar lives in the reserved top band, above the app, unless
+     * the manifest asked for fullscreen: the app then owns those pixels and
+     * only the Home Indicator, HUD and IME are drawn over it. */
     t0 = qeaf_perf_us();
-    int top = nv_status_height();
+    int top = g_fullscreen ? 0 : nv_status_height();
     if (top > fb->h) top = fb->h;
-    nv_fill(0, 0, fb->w, top, NV_BG);
-    /* The status sources (battery, thermal, radios) change slowly, so sample
-     * them at most once a second and repaint the cached values every frame:
-     * the bar itself must still land on whichever buffer is being drawn. */
-    static struct nv_status_info g_si;
-    static uint64_t g_si_ms;
-    uint64_t si_now = qeaf_perf_us() / 1000u;
-    if (g_si_ms == 0 || si_now - g_si_ms >= 1000u) {
-        nv_status_collect(&g_si);
-        g_si_ms = si_now;
+    if (top > 0) {
+        nv_fill(0, 0, fb->w, top, NV_BG);
+        /* The status sources (battery, thermal, radios) change slowly, so
+         * sample them at most once a second and repaint the cached values
+         * every frame: the bar itself must still land on whichever buffer is
+         * being drawn. */
+        static struct nv_status_info g_si;
+        static uint64_t g_si_ms;
+        uint64_t si_now = qeaf_perf_us() / 1000u;
+        if (g_si_ms == 0 || si_now - g_si_ms >= 1000u) {
+            nv_status_collect(&g_si);
+            g_si_ms = si_now;
+        }
+        nv_status_bar(&g_si, NV_TEXT, NV_DIM);
     }
-    nv_status_bar(&g_si, NV_TEXT, NV_DIM);
     qeaf_pm_add(&pm_host[3], qeaf_perf_us() - t0);
 
     if (qeaf_host_ime_active()) {

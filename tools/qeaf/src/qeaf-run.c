@@ -142,6 +142,31 @@ static int manifest_landscape(const char *dir)
     return landscape;
 }
 
+/* Optional boolean manifest key. A missing key keeps the historical
+ * behaviour, so every existing app manifest stays valid unchanged. */
+static int manifest_flag(const char *dir, const char *key)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/manifest.json", dir);
+    char *json = read_whole_text(path, NULL);
+    if (json == NULL) return 0;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    int on = 0;
+    const char *p = strstr(json, pat);
+    if (p != NULL) {
+        p += strlen(pat);
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == ':') {
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            on = strncmp(p, "true", 4) == 0 || *p == '1';
+        }
+    }
+    free(json);
+    return on;
+}
+
 static void manifest_name(const char *dir, char *out, size_t out_len)
 {
     char path[600];
@@ -1198,11 +1223,13 @@ static int run_app(const char *dir)
     int landscape = manifest_landscape(dir);
     char app_name[128] = "";
     manifest_name(dir, app_name, sizeof(app_name));
+    int fullscreen = manifest_flag(dir, "fullscreen");
     qeaf_host_init(dir, granted);
     if (landscape) qeaf_host_set_canvas(QEAF_LANDSCAPE_W, QEAF_LANDSCAPE_H);
-    fprintf(stderr, "qeaf-run: dir=%s perms=0x%x entry=%s canvas=%dx%d%s\n",
+    qeaf_host_set_fullscreen(fullscreen);
+    fprintf(stderr, "qeaf-run: dir=%s perms=0x%x entry=%s canvas=%dx%d%s%s\n",
             dir, granted, entry, qeaf_host_canvas_w(), qeaf_host_canvas_h(),
-            landscape ? " landscape" : "");
+            landscape ? " landscape" : "", fullscreen ? " fullscreen" : "");
 
     int headless = getenv("QEAF_HEADLESS") != NULL;
     int previous_rotation = 0;
