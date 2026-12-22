@@ -158,6 +158,19 @@ impl Qrtr {
     /// The lookup stays registered (so later announcements reach this socket),
     /// but only the servers that answer within `wait` are returned.
     pub fn lookup(&self, service: u32, instance: u32, wait: Duration) -> Result<Vec<Server>, Error> {
+        self.lookup_at(QRTR_NODE_BCAST, service, instance, wait)
+    }
+
+    /// Look a service up through one node's name service (`node` may be the
+    /// broadcast id).  Asking the remote node directly avoids a relay that can
+    /// answer with a stale port.
+    pub fn lookup_at(
+        &self,
+        node: u32,
+        service: u32,
+        instance: u32,
+        wait: Duration,
+    ) -> Result<Vec<Server>, Error> {
         let query = Server {
             service,
             instance,
@@ -167,7 +180,7 @@ impl Qrtr {
         let ctrl = Server {
             service: 0,
             instance: 0,
-            node: QRTR_NODE_BCAST,
+            node,
             port: QRTR_PORT_CTRL,
         };
         self.send_to(&ctrl, &encode_ctrl(TYPE_NEW_LOOKUP, query))?;

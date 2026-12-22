@@ -29,8 +29,17 @@ impl Session {
     /// Open the service. The sensor core is announced with version 1.
     pub fn open(wait: Duration) -> Result<Self, Error> {
         let qrtr = Qrtr::open()?;
-        let servers = qrtr.lookup(SSC_SERVICE, 1, wait)?;
-        let server = servers.first().copied().ok_or(Error::NotFound)?;
+        let node = std::env::var("NOVA_QRTR_NODE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(crate::qrtr::QRTR_NODE_BCAST);
+        let servers = qrtr.lookup_at(node, SSC_SERVICE, 1, wait)?;
+        let mut server = servers.first().copied().ok_or(Error::NotFound)?;
+        /* NOVA_SSC_PORT pins the QRTR port, which the name service does not
+         * always report for every service instance. */
+        if let Some(port) = std::env::var("NOVA_SSC_PORT").ok().and_then(|v| v.parse::<u32>().ok()) {
+            server.port = port;
+        }
         let alternates = servers.iter().skip(1).copied().collect();
         qrtr.connect(server)?;
         Ok(Self {
@@ -107,7 +116,7 @@ impl Session {
             low: SUID_LOOKUP_LOW,
             high: SUID_LOOKUP_HIGH,
         };
-        let payload = ssc_proto::encode_suid_query(data_type, true, false);
+        let payload = ssc_proto::encode_suid_request(data_type);
         self.request(lookup, MSG_REQUEST_SUID, Some(&payload))?;
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -146,7 +155,7 @@ impl Session {
             low: SUID_LOOKUP_LOW,
             high: SUID_LOOKUP_HIGH,
         };
-        let payload = ssc_proto::encode_suid_query(data_type, true, false);
+        let payload = ssc_proto::encode_suid_request(data_type);
         self.request(lookup, MSG_REQUEST_SUID, Some(&payload))?;
         Ok(())
     }
