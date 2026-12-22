@@ -108,6 +108,35 @@ def source_specs():
             ],
         ),
         pkg(
+            "copy-paste",
+            "NovaLinux copy/paste selection library",
+            "Shared long-press text selection, sanitised paste and floating "
+            "Copy/Cut/Paste/Select-All toolbar for native apps, backed by the "
+            "OS clipboard and Nova UI font/geometry.",
+            ["nova-copypaste.h"],
+            [(UI / "nova-copypaste.c", ["-I", str(UI)]),
+             (UI / "nova-copypaste-ui.c", ["-I", str(UI), "-I", str(VQG)]),
+             ],
+            [
+                ("include/nova-copypaste.h", UI / "nova-copypaste.h"),
+                ("src/nova-copypaste.c", UI / "nova-copypaste.c"),
+                ("src/nova-copypaste-ui.c", UI / "nova-copypaste-ui.c"),
+            ],
+            ["docs/copy-paste.md"],
+            "lib/libnova-copypaste.a",
+            [
+                ("selection", "nv_cp_select_word", "include/nova-copypaste.h",
+                 "UTF-8 word/line selection, extend and range helpers"),
+                ("clipboard", "nv_cp_copy", "include/nova-copypaste.h",
+                 "Copy/cut/paste/apply over the shared OS clipboard"),
+                ("toolbar", "nv_cp_toolbar_plan", "include/nova-copypaste.h",
+                 "Floating toolbar layout, hit testing and drawing"),
+                ("hit", "nv_cp_hit_offset", "include/nova-copypaste.h",
+                 "Text-column hit testing and width measurement"),
+            ],
+            deps=("org.novalinux.clipboard", "org.novalinux.ui"),
+        ),
+        pkg(
             "gesture",
             "NovaLinux navigation gestures",
             "NovaGesture Core: rotation-aware Home/Recents/Back/Control "
@@ -488,9 +517,11 @@ def make_bundle(specs, out_dir):
         deps.append({"id": spec["id"], "version": "=" + VERSION})
     readme = (
         "# NovaLinux OS UI component libraries (.vqe)\n\n"
-        "Bundle of eleven OS UI/audio/scrolling/home-indicator/flashlight "
+        "Bundle of twelve OS UI/audio/scrolling/home-indicator/flashlight "
         "components built from LinuxViolet `tools/ui-kit/`: "
         "`org.novalinux.home-indicator`, `org.novalinux.clipboard`, "
+        "`org.novalinux.copy-paste` (shared text selection + Copy/Paste "
+        "toolbar), "
         "`org.novalinux.gesture`, `org.novalinux.volume` (central four-stream "
         "audio state), `org.novalinux.alert` (independent ringtone/alarm "
         "control), `org.novalinux.media-volume` (live music/video PCM gain), "
@@ -510,7 +541,8 @@ def make_bundle(specs, out_dir):
         "name": "NovaLinux OS UI components",
         "version": VERSION,
         "kind": "bundle",
-        "description": "Status bar, keyboard, clipboard, gesture, UI core, "
+        "description": "Status bar, keyboard, clipboard, copy/paste selection "
+                       "toolbar, gesture, UI core, "
                        "Home Indicator/safe area, central audio volume, "
                        "ringtone/alarm control, media playback volume, "
                        "scrolling and flashlight component libraries for "

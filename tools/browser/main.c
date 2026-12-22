@@ -23,6 +23,7 @@
 #include "nova-kb.h"
 #include "nova-kb-voice.h"
 #include "nova-clipboard.h"
+#include "nova-copypaste.h"
 #include "browser.h"
 #include "js.h"
 #include "icons_material.h"
@@ -179,6 +180,9 @@ static char cur_url[192] = "about:home";
 static char page_title_txt[64];
 static char url_edit[128];
 static int url_len;
+/* Long-press selection + floating toolbar over the address field. */
+static struct nv_cp_sel url_sel;
+static struct nv_cp_toolbar url_cp_tb;
 static int editing;          /* keyboard visible */
 static int kb_page;          /* 0 letters, 1 numbers */
 static int kb_shift;
@@ -253,6 +257,9 @@ static int ctx_action[CTX_MAX];
 static int ctx_n;
 static int list_count(void);
 static void list_clamp(void);
+static void url_sel_clear(void);
+static void url_sel_toolbar_update(void);
+static int url_sel_off_at(int x);
 
 struct bmark {
 	char name[32];
@@ -1871,6 +1878,13 @@ static void draw_keyboard(void)
 
 static void text_add(char c)
 {
+	if (nv_cp_has_selection(&url_sel)) {
+		size_t l = (size_t)url_len;
+
+		nv_cp_delete(&url_sel, url_edit, &l);
+		url_len = (int)l;
+		url_sel_clear();
+	}
 	if (url_len < (int)sizeof(url_edit) - 1) {
 		url_edit[url_len++] = c;
 		url_edit[url_len] = 0;
@@ -1946,6 +1960,14 @@ static void kb_tap(int x, int y)
 		kb_shift = !kb_shift;
 		break;
 	case K_BACK:
+		if (nv_cp_has_selection(&url_sel)) {
+			size_t l = (size_t)url_len;
+
+			nv_cp_delete(&url_sel, url_edit, &l);
+			url_len = (int)l;
+			url_sel_clear();
+			break;
+		}
 		kb_telex_backspace(&tl, url_edit, &url_len, (int)sizeof(url_edit));
 		break;
 	case K_PAGE:
@@ -2221,6 +2243,53 @@ static void tb_geo(struct tb_geo *g)
 	g->rel_x = g->pill_x + g->pill_w - dp(24);
 }
 
+/* ---------------- address field copy/paste ---------------- */
+
+static int url_text_x(void)
+{
+	struct tb_geo g;
+
+	tb_geo(&g);
+	return g.pill_x + dp(34);
+}
+
+static int url_text_y(void)
+{
+	struct tb_geo g;
+
+	tb_geo(&g);
+	return g.pill_y + (g.pill_h - 32) / 2;
+}
+
+static int url_sel_off_at(int x)
+{
+	return nv_cp_hit_offset(url_edit, (size_t)url_len, x - url_text_x(), 2);
+}
+
+static void url_sel_clear(void)
+{
+	nv_cp_clear(&url_sel);
+	nv_cp_toolbar_hide(&url_cp_tb);
+}
+
+static void url_sel_toolbar_update(void)
+{
+	struct tb_geo g;
+	size_t ss, se;
+	int bx, bw;
+
+	if (!nv_cp_has_selection(&url_sel) || url_sel.dragging) {
+		nv_cp_toolbar_hide(&url_cp_tb);
+		return;
+	}
+	nv_cp_range(&url_sel, &ss, &se);
+	tb_geo(&g);
+	bx = url_text_x() + nv_cp_text_width(url_edit, ss, 2) - dp(10);
+	bw = nv_cp_text_width(url_edit + ss, se - ss, 2) + dp(20);
+	nv_cp_toolbar_plan(&url_cp_tb, NULL, bx, g.pill_y, bw, g.pill_h,
+			    W(), H(), g.y + g.h, H(), 1, 1, nv_cp_has_text());
+}
+
 /* Chrome-style address: host in the primary ink, path muted. */
 static void draw_address(int x, int y, int maxw, const char *text)
 {
@@ -2293,6 +2362,26 @@ static void draw_title_bar(void)
 	}
 	draw_address(tx, g.pill_y + (g.pill_h - 32) / 2,
 		     g.pill_w - (tx - g.pill_x) - dp(40), shown);
+	if (editing) {
+		size_t ss, se;
+
+		nv_cp_range(&url_sel, &ss, &se);
+		if (ss != se) {
+			char sel[160];
+			size_t n = se - ss;
+			int hx = url_text_x() + nv_cp_text_width(url_edit, ss, 2);
+			int hw = nv_cp_text_width(url_edit + ss, n, 2);
+
+			if (n >= sizeof(sel))
+				n = sizeof(sel) - 1;
+			memcpy(sel, url_edit + ss, n);
+			sel[n] = 0;
+			nv_fill(hx, url_text_y() - dp(3), hw, dp(28),
+				NV_ACCENT_SOFT);
+			nv_text(hx, url_text_y(), 2, NV_TEXT, sel);
+		}
+		nv_cp_toolbar_draw(&url_cp_tb, 2);
+	}
 	if (!editing)
 		material_icon("refresh", g.rel_x - dp(9),
 			      g.pill_y + (g.pill_h - dp(18)) / 2, dp(18), NV_DIM);
@@ -2870,6 +2959,20 @@ static void tap(int x, int y)
 				open_list(2);
 			} else if (!editing && x >= g.pill_x + g.pill_w - dp(36)) {
 				navigate(cur_url, NAV_RELOAD);
+			} else if (editing && nv_cp_toolbar_hit(&url_cp_tb, x, y)) {
+				int act = nv_cp_toolbar_hit(&url_cp_tb, x, y);
+				size_t l = (size_t)url_len;
+
+				if (nv_cp_apply(&url_sel, act, url_edit, &l,
+						(int)sizeof(url_edit), 0) >= 0 &&
+				    act != NV_CP_ACTION_COPY) {
+					url_len = (int)l;
+					url_sel_clear();
+				} else {
+					url_sel_toolbar_update();
+				}
+			} else if (editing && nv_cp_has_selection(&url_sel)) {
+				url_sel_clear();
 			} else {
 				url_begin();
 			}
@@ -3327,7 +3430,16 @@ int main(void)
 				struct tb_geo tg;
 				tb_geo(&tg);
 				if (y >= tg.y && y < tg.y + tg.h) {
-					clipboard_paste_url();
+					/* Long press on the field selects the word under the
+					 * finger; the floating toolbar offers Copy/Cut/Paste. */
+					int off = url_sel_off_at(x);
+
+					if (!nv_cp_select_word_or_line(&url_sel, url_edit,
+								       (size_t)url_len,
+								       (size_t)off))
+						url_sel_clear();
+					url_sel.dragging = nv_cp_has_selection(&url_sel);
+					url_sel_toolbar_update();
 					draw();
 				}
 			} else if (view == V_PAGE && !menu_open) {
@@ -3350,6 +3462,11 @@ int main(void)
 		} else if (ev == NV_EV_DRAG) {
 			flinging = 0;
 			ctx_close();
+			if (editing && url_sel.dragging) {
+				nv_cp_extend(&url_sel, (size_t)url_sel_off_at(x),
+					     (size_t)url_len);
+				draw();
+			}
 			if (view == V_PAGE && !editing && !menu_open) {
 				int64_t t = now_ms();
 				if (drag_y >= 0) {
@@ -3366,6 +3483,11 @@ int main(void)
 				drag_t = t;
 			}
 		} else if (ev == NV_EV_DROP) {
+			if (editing && url_sel.dragging) {
+				url_sel.dragging = 0;
+				url_sel_toolbar_update();
+				draw();
+			}
 			if (view == V_PAGE && drag_y >= 0 && dabs(drag_v) > 0.12) {
 				anim_v = drag_v;
 				anim_t = now_ms();
