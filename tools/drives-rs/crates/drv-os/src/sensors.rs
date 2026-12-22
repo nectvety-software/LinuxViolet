@@ -20,6 +20,7 @@ use crate::qrtr::{Qrtr, Server};
 pub struct Session {
     qrtr: Qrtr,
     server: Server,
+    alternates: Vec<Server>,
     txn: u16,
     client_id: Option<u64>,
 }
@@ -30,10 +31,12 @@ impl Session {
         let qrtr = Qrtr::open()?;
         let servers = qrtr.lookup(SSC_SERVICE, 1, wait)?;
         let server = servers.first().copied().ok_or(Error::NotFound)?;
+        let alternates = servers.iter().skip(1).copied().collect();
         qrtr.connect(server)?;
         Ok(Self {
             qrtr,
             server,
+            alternates,
             txn: 1,
             client_id: None,
         })
@@ -79,6 +82,14 @@ impl Session {
             }
             let (ok, data) = ssc_proto::decode_control_response(msg)?;
             return if ok { Ok(data) } else { Err(Error::Protocol) };
+        }
+        /* The service advertises one port per instance; rotate to the next
+         * one when this port stays silent. */
+        if let Some(next) = self.alternates.first().copied() {
+            self.alternates.remove(0);
+            self.alternates.push(self.server);
+            self.server = next;
+            self.qrtr.connect(next)?;
         }
         Err(Error::Timeout)
     }
