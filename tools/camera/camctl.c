@@ -1694,15 +1694,15 @@ static int cmd_capture(int argc, char **argv)
 			  stride, fence, &icfg) < 0)
 		goto out;
 
-	int32_t devs[3] = { sdev_hdl, cdev_hdl, isp_hdl };
-	int nlink = 3;
-	if (getenv("CAMCTL_NO_CSIPHY_LINK")) {
-		/* The vendor kernel creates the CSIPHY handle with ops = NULL
-		 * (cam_csiphy_core.c), so CRM rejects it. CSIPHY is still
-		 * configured and started through its own fd. */
-		devs[1] = isp_hdl;
-		nlink = 2;
-	}
+	/* The CSIPHY handle is created with bridge_params.ops = NULL in
+	 * cam_csiphy_core.c, so cam_get_device_ops() returns NULL for it and
+	 * CAM_REQ_MGR_LINK fails with ENXIO ("FATAL: device ops NULL") when the
+	 * phy is part of the link. The phy is configured and started through its
+	 * own fd instead, so the request-manager link is sensor + ISP only;
+	 * CAMCTL_CSIPHY_LINK=1 restores the three-device link for kernels whose
+	 * CSIPHY does publish ops. */
+	int32_t devs[3] = { sdev_hdl, isp_hdl, cdev_hdl };
+	int nlink = getenv("CAMCTL_CSIPHY_LINK") ? 3 : 2;
 	if (getenv("CAMCTL_LINK_DEBUG")) {
 		const char *nm[3] = { "sensor", "csiphy", "isp" };
 		printf("handles: sensor 0x%x csiphy 0x%x isp 0x%x\n",

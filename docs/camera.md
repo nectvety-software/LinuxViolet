@@ -113,12 +113,39 @@ Teardown: stop sensor / ISP / CSIPHY, unlink, destroy sync obj, release
 dev + buffer, destroy session. Mọi bước in trạng thái ra stdout để đọc
 qua SSH/serial; lỗi giữa chừng vẫn dọn tài nguyên đã cấp.
 
-**Chưa kiểm chứng trên máy**: đường CSID/VFE/TZ (SCM) của SM6150 mới
-được viết theo kernel ABI, chưa chạy `capture` thật; chưa xác nhận
-data rate CSIPHY (1.14 Gbps/lane), packing RAW10 từng dòng, và bảng
-mode IMX586 khi stream qua CSID. Lần chạy đầu nên qua serial/khoá màn
-hình để theo dõi `dmesg`; lỗi camera có thể treo kernel và cần khởi
-động lại máy.
+**Đã chạy trên máy (2026-12-22)**, kết quả từng chặng:
+
+| Chặng | Kết quả trên violet |
+|---|---|
+| `camctl probe 1 imx586` | OK — `sensor_id:0x586`, slave `0x34` |
+| sensor `ACQUIRE_DEV` + init + streamon | OK (`CAM_START_DEV Success`) |
+| CSIPHY acquire + config | OK (4 lane, 1.14 Gbps/lane) |
+| ISP `ACQUIRE_DEV` + `ACQUIRE_HW` | OK — IFE 1.7.0, `Acquire HW successful` |
+| `CAM_REQ_MGR_LINK` sensor + csiphy + isp | **ENXIO** — xem dưới |
+| `CAM_REQ_MGR_LINK` sensor + isp | OK |
+| ISP/CSIPHY/sensor `START_DEV` | OK |
+| Fence RDI0 | chưa có frame (timeout 3 s) |
+
+- **Link phải là sensor + ISP.** Kernel tạo handle CSIPHY với
+  `bridge_params.ops = NULL` (`cam_csiphy_core.c:772`), nên
+  `cam_get_device_ops()` trả NULL và `cam_req_mgr` từ chối link bằng ENXIO
+  (`__cam_req_mgr_setup_link_info: FATAL: device ops NULL`). CSIPHY vẫn được
+  acquire/config/start qua fd riêng. `camctl capture` mặc định giờ link 2 thiết
+  bị; `CAMCTL_CSIPHY_LINK=1` để thử lại kiểu 3 thiết bị trên kernel khác.
+- **Chặn còn lại: CSID nhận dữ liệu nhưng sai.** Kernel log:
+  `cam_csid_event_dispatch_process: idx 2 err 6` (NON_FATAL) với
+  `status RX: 0xd000ff` → `BIT(20) ECC` + `BIT(22) UNMAPPED_VC_DT` +
+  `BIT(23) STREAM_UNDERFLOW`. Nghĩa là có gói CSI-2 tới PHY nhưng header sai
+  checksum và VC/DT không khớp map của CSID. Đã quét VC 0–3 × DT
+  {0x2B RAW10, 0x2A RAW8, 0x2C RAW12, 0x30} và data rate 0.8–1.5 Gbps/lane:
+  tất cả vẫn timeout, nên giả thuyết mạnh nhất là **bảng mode IMX586 đang dùng
+  (tham chiếu Intel) không phải bảng của module trên violet** — cần bảng
+  khởi tạo/PLL của nhà sản xuất (`com.qti.sensor.imx586.so` trong phân vùng
+  vendor Android, hoặc `techpack/camera/drivers/media/i2c/imx586/` của cây
+  kernel Xiaomi OSS cho violet) rồi thay `tools/camera/imx586_regs.h`.
+- Log kernel trên máy nằm ở `/opt/state/kmsg.log` (không có `dmesg`/`cat` trong
+  userspace tối giản; đọc bằng `while IFS= read -r l; do echo "$l"; done <
+  /opt/state/kmsg.log`).
 
 ## Real Face ID provider (`--faceid`)
 
