@@ -592,6 +592,29 @@ fn modem_cmd(parts: &[String]) -> Result<(String, String), String> {
             }
             Ok((text, format!("{{\"ok\":{ok},\"error\":{error}}}")))
         }
+        "qmi" => {
+            use nova_drives::modem::Client;
+            let service = parts.get(2).ok_or("modem qmi <service> <message-id>")?;
+            let service = u32::from_str_radix(service.trim_start_matches("0x"), 16)
+                .map_err(|_| "service must be hex".to_string())?;
+            let msg_id = parts.get(3).ok_or("modem qmi <service> <message-id>")?;
+            let msg_id = u32::from_str_radix(msg_id.trim_start_matches("0x"), 16)
+                .map_err(|_| "message id must be hex".to_string())?;
+            let mut client =
+                Client::open(service, 1, Duration::from_millis(400)).map_err(|e| format!("{e:?}"))?;
+            let response = client.request(msg_id as u16, &[]).map_err(|e| format!("{e:?}"))?;
+            let (ok, error) =
+                nova_drives::modem::response_result(&response).unwrap_or((false, 0xffff));
+            let listed = nova_drives::modem::tlvs(&response);
+            let mut text = format!(
+                "svc=0x{service:02x} msg=0x{msg_id:04x} ok={ok} error=0x{error:04x} tlvs="
+            );
+            for (kind, value) in &listed {
+                text.push_str(&format!("0x{kind:02x}({}) ", value.len()));
+            }
+            text.push('\n');
+            Ok((text, format!("{{\"ok\":{ok},\"error\":{error}}}")))
+        }
         "nas" => {
             let (ok, error, tlvs) = modem::serving_system().map_err(|e| format!("nas: {e:?}"))?;
             let mut text = format!("NAS get_serving_system ok={ok} error=0x{error:04x}\n");
