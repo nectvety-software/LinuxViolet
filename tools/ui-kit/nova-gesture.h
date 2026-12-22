@@ -63,7 +63,7 @@ enum {
     NG_COMMIT_TOP_DP = 80,
     NG_COMMIT_BOTTOM_DP = 87,
     NG_RECENT_HOLD_MS = 350,
-    NG_HOLD_MOVE_DP = 3
+    NG_HOLD_MOVE_DP = 12   /* see NV_HI_HOLD_SLOP_DP: panel jitter */
 };
 
 struct ng_config {

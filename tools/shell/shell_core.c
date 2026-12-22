@@ -1622,6 +1622,10 @@ void shell_launch(int i)
     int rot_before = nv_rotation();
 
     recent_push(a->id);
+    /* Persist right away: the list used to be written only when an entry was
+     * removed, so a shell restart (or a crash) came back with an empty
+     * Recents. */
+    shell_persist_recent();
 
     int ji = shell_job_find(a->id);
     if(ji >= 0 && kill(shell_jobs[ji].pid, 0) != 0) {

@@ -36,7 +36,12 @@ enum {
     NV_HI_COMMIT_DP         = 87,
     NV_HI_HORIZONTAL_SLOP_DP = 36,
     NV_HI_HOLD_MS           = 350,
-    NV_HI_HOLD_SLOP_DP      = 3
+    /* Stationary-finger tolerance. A resting finger on the violet panel still
+     * reports a few pixels of jitter between samples; at 3 dp (9 px on a 1080
+     * wide screen) that noise kept resetting the hold timer, so swipe-up +
+     * hold turned into Home instead of Recents. A deliberate drag moves far
+     * more than this inside the hold window, so Home is unaffected. */
+    NV_HI_HOLD_SLOP_DP      = 12
 };
 
 enum {
