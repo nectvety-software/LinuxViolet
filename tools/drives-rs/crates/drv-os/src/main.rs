@@ -306,6 +306,51 @@ fn sensor_live(sub: &str, parts: &[String]) -> Result<(String, String), String> 
                 format!("{{\"data_type\":\"{data_type}\",\"low\":{},\"high\":{}}}", uid.low, uid.high),
             ))
         }
+        "provision" => {
+            /* One session, one client: query the registry and every sensor of
+             * interest before anything else touches the service. */
+            let mut text = String::new();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            session
+                .request_registry("registry")
+                .map_err(|e| format!("registry request: {e:?}"))?;
+            let mut registry_seen = false;
+            while Instant::now() < deadline && !registry_seen {
+                if let Some(report) = session.next_report().map_err(|e| format!("{e:?}"))? {
+                    for element in report.responses {
+                        if element.msg_id != 768 {
+                            continue;
+                        }
+                        if let Ok(suid) = drv_sensors::ssc_proto::decode_suid_response(&element.msg) {
+                            text.push_str(&format!(
+                                "registry response data_type={:?} uids={}\n",
+                                suid.data_type,
+                                suid.uids.len()
+                            ));
+                            for uid in &suid.uids {
+                                text.push_str(&format!(
+                                    "  uid low=0x{:016x} high=0x{:016x}\n",
+                                    uid.low, uid.high
+                                ));
+                            }
+                            if !suid.uids.is_empty() {
+                                registry_seen = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for data_type in ["accel", "gyro", "mag", "als", "prox"] {
+                match session.lookup_suid(data_type) {
+                    Ok(uid) => text.push_str(&format!(
+                        "{data_type}: low=0x{:016x} high=0x{:016x}\n",
+                        uid.low, uid.high
+                    )),
+                    Err(e) => text.push_str(&format!("{data_type}: {e:?}\n")),
+                }
+            }
+            Ok((text, "{}".into()))
+        }
         "registry" => {
             let seconds: u64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
             session
@@ -447,7 +492,7 @@ fn sensors_cmd(parts: &[String]) -> Result<(String, String), String> {
     );
 
     match sub {
-        "suid" | "stream" | "rotate" | "registry" => return sensor_live(sub, parts),
+        "suid" | "stream" | "rotate" | "registry" | "provision" => return sensor_live(sub, parts),
         "lookup" => {
             let service = parse_u32(parts.get(2).ok_or("sensors lookup <service> [instance] [wait_ms]")?)?;
             let instance = match parts.get(3).map(String::as_str) {
