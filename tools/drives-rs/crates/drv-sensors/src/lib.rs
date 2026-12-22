@@ -12,6 +12,7 @@
 
 pub mod rotation;
 pub mod ssc;
+pub mod ssc_proto;
 
 pub use rotation::{Orientation, OrientationPolicy};
 pub use ssc::{SensorEvent, SensorKind, SscClient, SscTransport, Vec3};

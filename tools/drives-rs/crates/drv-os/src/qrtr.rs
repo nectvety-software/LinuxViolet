@@ -22,6 +22,8 @@ pub const AF_QIPCRTR: i32 = 42;
 pub const QRTR_PORT_CTRL: u32 = 0xffff_fffe;
 /// Lookups are broadcast to every node.
 pub const QRTR_NODE_BCAST: u32 = 0xffff_ffff;
+/// Node id the APPS endpoint binds to (`CONFIG_QRTR_NODE_ID`).
+pub const QRTR_NODE_LOCAL: u32 = 1;
 
 /// A local client announced itself.
 pub const TYPE_HELLO: u32 = 2;
@@ -115,9 +117,11 @@ impl Qrtr {
                 return Err(last_error());
             }
             let fd = OwnedFd::from_raw_fd(raw);
+            /* msm-4.14 rejects node 0 and the broadcast id with EINVAL; the
+             * local node id is fixed by CONFIG_QRTR_NODE_ID. */
             let local = SockaddrQrtr {
                 sq_family: AF_QIPCRTR as u16,
-                sq_node: 0,
+                sq_node: QRTR_NODE_LOCAL,
                 sq_port: 0,
             };
             let rc = libc::bind(

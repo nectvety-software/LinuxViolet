@@ -278,6 +278,139 @@ fn serve() -> i32 {
     0
 }
 
+/// `sensors suid|stream|rotate`: talk to the Sensor Service on the ADSP.
+#[cfg(unix)]
+fn sensor_live(sub: &str, parts: &[String]) -> Result<(String, String), String> {
+    use nova_drives::sensors::Session;
+    use nova_drives::qrtr::Qrtr;
+    use std::time::{Duration, Instant};
+
+    let socket = Qrtr::open().map_err(|e| format!("qrtr socket: {e:?}"))?;
+    let drives = socket
+        .lookup(400, 1, Duration::from_millis(400))
+        .map_err(|e| format!("lookup ssc: {e:?}"))?;
+    if drives.is_empty() {
+        return Err("sensor service not announced on QRTR".into());
+    }
+    let mut session = Session::open(Duration::from_millis(400))
+        .map_err(|e| format!("open ssc: {e:?}"))?;
+
+    match sub {
+        "suid" => {
+            let data_type = parts.get(2).map(String::as_str).unwrap_or("accel");
+            let uid = session
+                .lookup_suid(data_type)
+                .map_err(|e| format!("suid {data_type}: {e:?}"))?;
+            Ok((
+                format!("{data_type} uid low=0x{:016x} high=0x{:016x}\n", uid.low, uid.high),
+                format!("{{\"data_type\":\"{data_type}\",\"low\":{},\"high\":{}}}", uid.low, uid.high),
+            ))
+        }
+        "registry" => {
+            let seconds: u64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
+            session
+                .request_registry("")
+                .map_err(|e| format!("registry request: {e:?}"))?;
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            let mut text = String::new();
+            while Instant::now() < deadline {
+                if let Some(report) = session.next_report().map_err(|e| format!("{e:?}"))? {
+                    for element in report.responses {
+                        if element.msg_id != 768 {
+                            continue;
+                        }
+                        let suid = match drv_sensors::ssc_proto::decode_suid_response(&element.msg) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        for uid in &suid.uids {
+                            text.push_str(&format!(
+                                "{} low=0x{:016x} high=0x{:016x}\n",
+                                suid.data_type, uid.low, uid.high
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok((text, "{}".into()))
+        }
+        "stream" => {
+            let data_type = parts.get(2).map(String::as_str).unwrap_or("accel");
+            let seconds: u64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let rate: f32 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(10.0);
+            let uid = session
+                .lookup_suid(data_type)
+                .map_err(|e| format!("suid {data_type}: {e:?}"))?;
+            session
+                .enable_continuous(uid, rate)
+                .map_err(|e| format!("enable {data_type}: {e:?}"))?;
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            let mut text = String::new();
+            let mut count = 0;
+            while Instant::now() < deadline {
+                if let Some(report) = session.next_report().map_err(|e| format!("{e:?}"))? {
+                    for element in report.responses {
+                        if element.msg_id != 1025 {
+                            continue;
+                        }
+                        let (xyz, accuracy) = match drv_sensors::ssc_proto::decode_xyz_response(&element.msg) {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                        text.push_str(&format!(
+                            "t={} x={:.3} y={:.3} z={:.3} acc={}\n",
+                            element.timestamp, xyz[0], xyz[1], xyz[2], accuracy
+                        ));
+                        count += 1;
+                    }
+                }
+            }
+            Ok((text, format!("{{\"samples\":{count}}}")))
+        }
+        "rotate" => {
+            let seconds: u64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(30);
+            let rate: f32 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(10.0);
+            let uid = session
+                .lookup_suid("accel")
+                .map_err(|e| format!("suid accel: {e:?}"))?;
+            session
+                .enable_continuous(uid, rate)
+                .map_err(|e| format!("enable accel: {e:?}"))?;
+            let mut policy = drv_sensors::OrientationPolicy::new();
+            policy.set_auto_rotate(true);
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            let mut text = String::new();
+            while Instant::now() < deadline {
+                if let Some(report) = session.next_report().map_err(|e| format!("{e:?}"))? {
+                    for element in report.responses {
+                        if element.msg_id != 1025 {
+                            continue;
+                        }
+                        let (xyz, _) = match drv_sensors::ssc_proto::decode_xyz_response(&element.msg) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        /* m/s^2 -> milli-g, screen axes */
+                        let gx = (xyz[0] * 1000.0 / 9.80665) as i32;
+                        let gy = (xyz[1] * 1000.0 / 9.80665) as i32;
+                        policy.feed(gx, gy);
+                        if let Some(orientation) = policy.poll() {
+                            let deg = orientation.degrees();
+                            std::fs::write("/opt/state/rotation", format!("{deg}\n")).ok();
+                            text.push_str(&format!(
+                                "gx={gx} gy={gy} -> {} ({deg})\n",
+                                orientation.name()
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok((text, "{\"ok\":true}".into()))
+        }
+        _ => Err(format!("unknown sensors subcommand: {sub}")),
+    }
+}
+
 /// `sensors lookup|scan`: find the sensor service on the QRTR fabric.
 #[cfg(unix)]
 fn sensors_cmd(parts: &[String]) -> Result<(String, String), String> {
@@ -314,6 +447,7 @@ fn sensors_cmd(parts: &[String]) -> Result<(String, String), String> {
     );
 
     match sub {
+        "suid" | "stream" | "rotate" | "registry" => return sensor_live(sub, parts),
         "lookup" => {
             let service = parse_u32(parts.get(2).ok_or("sensors lookup <service> [instance] [wait_ms]")?)?;
             let instance = match parts.get(3).map(String::as_str) {

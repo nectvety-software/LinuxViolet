@@ -105,10 +105,68 @@ def get(client, remote, local):
     return rc
 
 
+def push(local, remote, chunk_bytes=16384, tries=6):
+    """Upload a binary in independently retryable octal text parts.
+
+    Dropbear on the phone drops long sessions, so a single 44 MB stream never
+    finishes.  Each part is written to its own file and decoded with shell
+    builtins at the end, which keeps every SSH session short and makes a
+    retried part idempotent.
+    """
+    data = open(local, "rb").read()
+    base = remote + ".oct"
+    parts = [data[off:off + chunk_bytes] for off in range(0, len(data), chunk_bytes)]
+    text_dir = os.path.join("/tmp", "novapush-%d" % os.getpid())
+    os.makedirs(text_dir, exist_ok=True)
+    for i, part in enumerate(parts):
+        part_path = "%s.%03d" % (base, i)
+        text_path = os.path.join(text_dir, "p%03d" % i)
+        with open(text_path, "wb") as fh:
+            for off in range(0, len(part), 1024):
+                fh.write(b"".join(b"\\%03o" % b for b in part[off:off + 1024]) + b"\n")
+        for attempt in range(tries):
+            try:
+                client = connect()
+                try:
+                    rc = put(client, text_path, part_path)
+                finally:
+                    client.close()
+                if rc == 0:
+                    break
+            except Exception:
+                pass
+            if attempt + 1 == tries:
+                raise SystemExit("push: part %d/%d failed" % (i + 1, len(parts)))
+            time.sleep(2)
+        print("push: part %d/%d (%d bytes)" % (i + 1, len(parts), len(part)))
+    quoted_remote = "'" + remote.replace("'", "'\\''") + "'"
+    quoted_base = "'" + base.replace("'", "'\\''") + "'"
+    assemble = (
+        'for f in %s.*; do while IFS= read -r l; do printf \'%%b\' "$l"; '
+        'done < "$f"; done > %s' % (quoted_base, quoted_remote)
+    )
+    for attempt in range(tries):
+        try:
+            client = connect()
+            try:
+                rc, out = run(client, assemble)
+            finally:
+                client.close()
+            if rc == 0:
+                return 0
+        except Exception:
+            pass
+        time.sleep(2)
+    raise SystemExit("push: assemble failed")
+
+
 def main():
     if len(sys.argv) < 3:
         raise SystemExit(__doc__)
     mode = sys.argv[1]
+    if mode == "push":
+        chunk = int(os.environ.get("PHONE_CHUNK", "16384"))
+        raise SystemExit(push(sys.argv[2], sys.argv[3], chunk))
     client = connect()
     try:
         if mode == "run":

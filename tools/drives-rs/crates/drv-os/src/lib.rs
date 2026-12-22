@@ -18,6 +18,8 @@ pub mod models;
 pub mod protocols;
 #[cfg(unix)]
 pub mod qrtr;
+#[cfg(unix)]
+pub mod sensors;
 
 pub mod json;
 
