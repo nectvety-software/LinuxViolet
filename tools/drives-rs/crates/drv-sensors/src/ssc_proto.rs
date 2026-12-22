@@ -250,8 +250,21 @@ pub fn decode_client_response(buf: &[u8]) -> Result<ClientResponse> {
 
 /// Build the `SscSuidRequest` that asks for the UID of a data type.
 pub fn encode_suid_request(data_type: &str) -> Vec<u8> {
+    encode_suid_query(data_type, false, false)
+}
+
+/// Build a `SscSuidRequest` with the discovery flags the vendor HAL uses:
+/// `only_default_values` asks for the default sensor of a data type and
+/// `enable_updates` asks the service to push later registry changes.
+pub fn encode_suid_query(data_type: &str, only_default_values: bool, enable_updates: bool) -> Vec<u8> {
     let mut out = Writer::default();
     out.bytes(1, data_type.as_bytes());
+    if enable_updates {
+        out.int(2, 1);
+    }
+    if only_default_values {
+        out.int(3, 1);
+    }
     out.out
 }
 

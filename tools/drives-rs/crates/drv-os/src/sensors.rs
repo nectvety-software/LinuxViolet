@@ -96,7 +96,7 @@ impl Session {
             low: SUID_LOOKUP_LOW,
             high: SUID_LOOKUP_HIGH,
         };
-        let payload = ssc_proto::encode_suid_request(data_type);
+        let payload = ssc_proto::encode_suid_query(data_type, true, false);
         self.request(lookup, MSG_REQUEST_SUID, Some(&payload))?;
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -135,7 +135,7 @@ impl Session {
             low: SUID_LOOKUP_LOW,
             high: SUID_LOOKUP_HIGH,
         };
-        let payload = ssc_proto::encode_suid_request(data_type);
+        let payload = ssc_proto::encode_suid_query(data_type, true, false);
         self.request(lookup, MSG_REQUEST_SUID, Some(&payload))?;
         Ok(())
     }
