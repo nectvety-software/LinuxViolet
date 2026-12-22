@@ -26,6 +26,7 @@
 #include "nova-status.h"
 #include "nova-home-indicator.h"
 #include "qeaf_host.h"
+#include "qeaf_perf.h"
 #include "font8x8.h"
 
 static uint16_t g_canvas[720 * 1560];
@@ -49,6 +50,15 @@ static int g_kb_clip_open, g_kb_clip_offset;
 static struct kb_telex g_kb_tl;
 static int g_kb_voice_last = -1;
 static char g_kb_voice_msg[160];
+
+/* QEAF_PERF=1: present breakdown (all in microseconds). */
+static struct qeaf_pm pm_host[] = {
+    { "present", {0}, 0, 0 },
+    { "clear", {0}, 0, 0 },
+    { "scale", {0}, 0, 0 },
+    { "status", {0}, 0, 0 },
+};
+static uint64_t pm_host_last_ms;
 
 static void net_reset_all(void);
 
@@ -2003,6 +2013,7 @@ static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
 
 void qeaf_host_present(void)
 {
+    uint64_t t_all = qeaf_perf_us();
     const struct nv_fb *fb = nv_fb();
     if (fb == NULL || fb->mem == NULL || fb->w <= 0 || fb->h <= 0) return;
     int ox, oy, vw, vh;
@@ -2010,9 +2021,12 @@ void qeaf_host_present(void)
     /* System overlay sits above the app canvas and below the IME. */
     int draw_overlay = !qeaf_host_ime_active();
     if (draw_overlay) overlay_draw_canvas(1);
+    uint64_t t0 = qeaf_perf_us();
     for (int dy = 0; dy < fb->h; dy++)
         memset(fb->mem + (size_t)dy * fb->stride, 0,
                (size_t)fb->w * (fb->rgb565 ? 2 : 4));
+    qeaf_pm_add(&pm_host[1], qeaf_perf_us() - t0);
+    t0 = qeaf_perf_us();
     for (int dy = 0; dy < vh; dy++) {
         int sy = (int)((int64_t)dy * g_canvas_h / vh);
         if (sy >= g_canvas_h) sy = g_canvas_h - 1;
@@ -2040,14 +2054,17 @@ void qeaf_host_present(void)
         }
     }
     if (draw_overlay) overlay_restore_canvas();
+    qeaf_pm_add(&pm_host[2], qeaf_perf_us() - t0);
 
     /* System status bar lives in the reserved top band, above the app. */
+    t0 = qeaf_perf_us();
     int top = nv_status_height();
     if (top > fb->h) top = fb->h;
     nv_fill(0, 0, fb->w, top, NV_BG);
     struct nv_status_info si;
     nv_status_collect(&si);
     nv_status_bar(&si, NV_TEXT, NV_DIM);
+    qeaf_pm_add(&pm_host[3], qeaf_perf_us() - t0);
 
     if (qeaf_host_ime_active()) {
         struct kb_geo g;
@@ -2080,6 +2097,8 @@ void qeaf_host_present(void)
     }
 
     nv_present();
+    qeaf_pm_add(&pm_host[0], qeaf_perf_us() - t_all);
+    qeaf_pm_report("qeaf_host", &pm_host_last_ms, pm_host, 4);
 }
 
 int qeaf_host_snapshot(const char *path)

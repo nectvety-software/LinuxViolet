@@ -30,6 +30,7 @@
 #include "nova-gesture.h"
 #include "nova-home-indicator.h"
 #include "qeaf_host.h"
+#include "qeaf_perf.h"
 #include "qen_loader.h"
 
 #define QEAF_EXPORT_MAX 32
@@ -785,6 +786,15 @@ static int g_ime_touch;      /* swallowed because the shared keyboard took it */
 static int g_overlay_touch;  /* swallowed by the OS overlay pill (v10) */
 static int g_nav_fired;      /* live Recent Apps already triggered on hold */
 
+/* QEAF_PERF=1: on_tick cost, present cost and the real frame period. */
+static struct qeaf_pm pm_run[] = {
+    { "on_tick", {0}, 0, 0 },
+    { "period", {0}, 0, 0 },
+    { "present", {0}, 0, 0 },
+};
+static uint64_t pm_last_ms;
+static uint64_t pm_last_present_us;
+
 typedef void (*input_cb_fn)(void *handle, const qeaf_input_event_t *event);
 
 static void read_abs_range(int fd, int code, int *mn, int *mx)
@@ -1270,8 +1280,10 @@ static int run_app(const char *dir)
 
     if (!headless)
         nv_volume_set_active(NV_VOL_STREAM_MEDIA, 1);
-    if (headless || qeaf_host_has_frame())
+    if (headless || qeaf_host_has_frame()) {
         qeaf_host_present();
+        pm_last_present_us = qeaf_perf_us();
+    }
 
     const char *snap = getenv("QEAF_SNAPSHOT");
     if (snap != NULL && snap[0] != 0) {
@@ -1392,7 +1404,9 @@ static int run_app(const char *dir)
             if (on_tick != NULL && now - last_tick >= (uint64_t)tick_ms) {
                 uint64_t delta = now - last_tick;
                 if (delta > 100) delta = 100;
+                uint64_t tick0 = qeaf_perf_us();
                 (void)on_tick(handle, now, (uint32_t)delta);
+                qeaf_pm_add(&pm_run[0], qeaf_perf_us() - tick0);
                 last_tick = now;
             }
 
@@ -1407,9 +1421,16 @@ static int run_app(const char *dir)
             if (dirty || tm.tm_min != last_min) {
                 ctx.dirty = 0;
                 last_min = tm.tm_min;
+                uint64_t p0 = qeaf_perf_us();
                 if (qeaf_host_has_frame())
                     qeaf_host_present();
+                uint64_t p1 = qeaf_perf_us();
+                qeaf_pm_add(&pm_run[2], p1 - p0);
+                if (pm_last_present_us != 0)
+                    qeaf_pm_add(&pm_run[1], p1 - pm_last_present_us);
+                pm_last_present_us = p1;
             }
+            qeaf_pm_report("qeaf-run", &pm_last_ms, pm_run, 3);
         }
         input_close();
     }

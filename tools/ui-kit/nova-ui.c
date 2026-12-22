@@ -44,6 +44,17 @@ static int ui_live;
 static int g_rot;          /* requested rotation, degrees */
 #define ROT_FILE "/opt/state/rotation"
 
+#include "../qeaf/src/qeaf_perf.h"
+
+/* QEAF_PERF=1: rotation copy, page flip, vblank wait and present total. */
+static struct qeaf_pm pm_ui[] = {
+    { "rot_copy", {0}, 0, 0 },
+    { "flip", {0}, 0, 0 },
+    { "vblank", {0}, 0, 0 },
+    { "present", {0}, 0, 0 },
+};
+static uint64_t pm_ui_last_ms;
+
 /* DRM dumb buffers created by drm_init(); tracked so nv_ui_release() can
  * unmap, RMFB and DESTROY_DUMB them instead of leaking kernel objects on
  * every app handoff/rotation. */
@@ -1311,7 +1322,7 @@ static void wait_vblank(void)
 	ioctl(fb.fd, DRM_IOCTL_WAIT_VBLANK, &vbl);
 }
 
-void nv_present(void)
+static void nv_present_impl(void)
 {
 	if (!use_drm)
 		return;
@@ -1340,16 +1351,22 @@ void nv_present(void)
 			return;
 		static int flip_reported;
 		int t = fb.scan[1] ? 1 - fb.cur : fb.cur;
+		uint64_t t_rot = qeaf_perf_us();
 		rot_copy(&fb, fb.scan[t]);
+		qeaf_pm_add(&pm_ui[0], qeaf_perf_us() - t_rot);
 		if (fb.scan[1]) {
+			uint64_t t_flip = qeaf_perf_us();
 			int rc = page_flip(fb.scan_id[t]);
+			qeaf_pm_add(&pm_ui[1], qeaf_perf_us() - t_flip);
 			if (!flip_reported) {
 				flip_reported = 1;
 				fprintf(stderr, "flip: %s (rot %d)\n",
 					rc == 0 ? "ok" : strerror(errno), fb.rot);
 			}
 			if (rc == 0) {
+				uint64_t t_vbl = qeaf_perf_us();
 				wait_vblank();
+				qeaf_pm_add(&pm_ui[2], qeaf_perf_us() - t_vbl);
 				fb.cur = t;
 				return;
 			}
@@ -1388,11 +1405,13 @@ void nv_present(void)
 			/* The flip commits at the next vblank. Wait for it before
 			 * drawing into what is still the displayed buffer, or a
 			 * fast redraw shows half-updated frames (flicker). */
+			uint64_t t_vbl = qeaf_perf_us();
 			union drm_wait_vblank vbl;
 			memset(&vbl, 0, sizeof(vbl));
 			vbl.request.type = _DRM_VBLANK_RELATIVE;
 			vbl.request.sequence = 1;
 			ioctl(fb.fd, DRM_IOCTL_WAIT_VBLANK, &vbl);
+			qeaf_pm_add(&pm_ui[2], qeaf_perf_us() - t_vbl);
 			return;
 		}
 	}
@@ -1400,6 +1419,14 @@ void nv_present(void)
 	memset(&d, 0, sizeof(d));
 	d.fb_id = fb.drm_fb_id;
 	ioctl(fb.fd, DRM_IOCTL_MODE_DIRTYFB, &d);
+}
+
+void nv_present(void)
+{
+	uint64_t t0 = qeaf_perf_us();
+	nv_present_impl();
+	qeaf_pm_add(&pm_ui[3], qeaf_perf_us() - t0);
+	qeaf_pm_report("nova-ui", &pm_ui_last_ms, pm_ui, 4);
 }
 
 void nv_save_backdrop(void)
