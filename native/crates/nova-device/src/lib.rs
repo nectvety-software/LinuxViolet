@@ -18,6 +18,7 @@ pub mod ir;
 pub mod input;
 pub mod led;
 pub mod usb;
+pub mod v4l2;
 
 pub fn read_attr(path: impl AsRef<Path>) -> io::Result<String> {
     Ok(fs::read_to_string(path)?.trim().to_string())
