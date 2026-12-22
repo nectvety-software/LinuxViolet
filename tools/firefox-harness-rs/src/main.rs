@@ -253,6 +253,13 @@ fn setup_dev() {
     if Path::new("/dev/dri").exists() {
         let _ = mount_bind("/dev/dri", &format!("{}/dri", dev));
     }
+    /* KGSL is what Turnip/Zink use for Vulkan; without it Mesa fails with
+     * VK_ERROR_INCOMPATIBLE_DRIVER and Xorg cannot bring up GL. */
+    if Path::new("/dev/kgsl-3d0").exists() {
+        let tgt = format!("{}/kgsl-3d0", dev);
+        let _ = File::create(&tgt);
+        let _ = mount_bind("/dev/kgsl-3d0", &tgt);
+    }
     if Path::new("/dev/input").exists() {
         let _ = mount_bind("/dev/input", &format!("{}/input", dev));
     }
