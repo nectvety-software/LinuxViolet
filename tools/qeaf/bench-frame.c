@@ -163,10 +163,37 @@ static int bench_verify(int deg)
     return 0;
 }
 
+/* Write the presented framebuffer so two builds of the present path can be
+ * compared byte for byte (the canvas snapshot ignores the scaled output). */
+static int bench_dump(const char *path, int landscape, int rgb565)
+{
+    int w = landscape ? 2340 : 1080;
+    int h = landscape ? 1080 : 2340;
+    if (!bind_fb(w, h, rgb565)) return 2;
+    qeaf_host_init(".", 0);
+    if (landscape) qeaf_host_set_canvas(QEAF_LANDSCAPE_W, QEAF_LANDSCAPE_H);
+    for (int y = 0; y < qeaf_host_canvas_h(); y++)
+        for (int x = 0; x < qeaf_host_canvas_w(); x++)
+            ((uint16_t *)g_canvas)[(size_t)y * qeaf_host_canvas_w() + x] =
+                (uint16_t)((x * 31 + y * 17) & 0xFFFF);
+    qeaf_host_present();
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return 2;
+    fwrite(fb.mem, 1, fb.len, f);
+    fclose(f);
+    printf("dump %s %dx%d %zu bytes\n", path, w, h, fb.len);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "present";
     int frames = argc > 2 ? atoi(argv[2]) : 60;
+    if (strcmp(what, "dump") == 0) {
+        int landscape = argc > 3 && strcmp(argv[3], "landscape") == 0;
+        int rgb565 = argc > 4 && strcmp(argv[4], "565") == 0;
+        return bench_dump(argv[2], landscape, rgb565);
+    }
     if (frames < 1) frames = 1;
     if (strcmp(what, "verify") == 0) {
         int rc = 0;
