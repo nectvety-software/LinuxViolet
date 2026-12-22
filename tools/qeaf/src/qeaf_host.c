@@ -2180,9 +2180,17 @@ void qeaf_host_present(void)
     int top = nv_status_height();
     if (top > fb->h) top = fb->h;
     nv_fill(0, 0, fb->w, top, NV_BG);
-    struct nv_status_info si;
-    nv_status_collect(&si);
-    nv_status_bar(&si, NV_TEXT, NV_DIM);
+    /* The status sources (battery, thermal, radios) change slowly, so sample
+     * them at most once a second and repaint the cached values every frame:
+     * the bar itself must still land on whichever buffer is being drawn. */
+    static struct nv_status_info g_si;
+    static uint64_t g_si_ms;
+    uint64_t si_now = qeaf_perf_us() / 1000u;
+    if (g_si_ms == 0 || si_now - g_si_ms >= 1000u) {
+        nv_status_collect(&g_si);
+        g_si_ms = si_now;
+    }
+    nv_status_bar(&g_si, NV_TEXT, NV_DIM);
     qeaf_pm_add(&pm_host[3], qeaf_perf_us() - t0);
 
     if (qeaf_host_ime_active()) {
