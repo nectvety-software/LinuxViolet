@@ -9,3 +9,4 @@ authors.workspace = true
 [dependencies]
 libc = { workspace = true }
 nova-ipc = { workspace = true }
+nova-device = { workspace = true }
