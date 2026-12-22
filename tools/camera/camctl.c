@@ -953,8 +953,12 @@ static int csiphy_config(int req_fd, int32_t sess, unsigned csiphy_slot,
 	ci->lane_cnt = 4;
 	ci->secure_mode = 0;
 	/* settle count = settle_time / 200000000 (hardware unit) */
-	ci->settle_time = 20ULL * 200000000ULL;
-	ci->data_rate = 1140000000ULL;
+	const char *settle_env = getenv("CAMCTL_CSIPHY_SETTLE");
+	const char *rate_env = getenv("CAMCTL_CSIPHY_DATA_RATE");
+	uint64_t settle_units = settle_env ? strtoull(settle_env, NULL, 0) : 20ULL;
+	uint64_t data_rate = rate_env ? strtoull(rate_env, NULL, 0) : 1140000000ULL;
+	ci->settle_time = settle_units * 200000000ULL;
+	ci->data_rate = data_rate;
 
 	struct cam_config_dev_cmd cfg;
 	memset(&cfg, 0, sizeof(cfg));
@@ -976,7 +980,8 @@ static int csiphy_config(int req_fd, int32_t sess, unsigned csiphy_slot,
 		goto err_rel;
 	}
 
-	printf("csiphy configured (4 lanes, 1.14 Gbps/lane)\n");
+	printf("csiphy configured (4 lanes, %llu bps/lane, settle %llu)\n",
+	       (unsigned long long)data_rate, (unsigned long long)settle_units);
 	*fd_out = fd;
 	*dev_out = dev;
 	return 0;
@@ -1718,18 +1723,29 @@ static int cmd_capture(int argc, char **argv)
 	printf("link 0x%x (%s)\n", link_hdl,
 	       nlink == 3 ? "sensor + csiphy + isp" : "sensor + isp");
 
+	int phy_first = getenv("CAMCTL_PHY_FIRST") != NULL;
+	if (phy_first) {
+		if (cam_startstop(cfd, sess, cdev_hdl, CAM_START_DEV) < 0) {
+			printf("csiphy START_DEV failed: %s\n", strerror(errno));
+			goto out;
+		}
+		csiphy_started = 1;
+		printf("csiphy started (phy first)\n");
+	}
 	if (cam_startstop(isp_fd, sess, isp_hdl, CAM_START_DEV) < 0) {
 		printf("isp START_DEV failed: %s\n", strerror(errno));
 		goto out;
 	}
 	isp_started = 1;
 	printf("isp started\n");
-	if (cam_startstop(cfd, sess, cdev_hdl, CAM_START_DEV) < 0) {
-		printf("csiphy START_DEV failed: %s\n", strerror(errno));
-		goto out;
+	if (!phy_first) {
+		if (cam_startstop(cfd, sess, cdev_hdl, CAM_START_DEV) < 0) {
+			printf("csiphy START_DEV failed: %s\n", strerror(errno));
+			goto out;
+		}
+		csiphy_started = 1;
+		printf("csiphy started\n");
 	}
-	csiphy_started = 1;
-	printf("csiphy started\n");
 	if (cam_startstop(sfd, sess, sdev_hdl, CAM_START_DEV) < 0) {
 		printf("sensor START_DEV failed: %s\n", strerror(errno));
 		goto out;
