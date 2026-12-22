@@ -268,6 +268,7 @@ struct cam_csiphy_query_cap {
 #define CAM_ACQUIRE_HW              (0x150 + 0x1)
 #define CAM_REQ_MGR_LINK            (CAM_COMMON_OPCODE_MAX + 4)
 #define CAM_REQ_MGR_UNLINK          (CAM_COMMON_OPCODE_MAX + 5)
+#define CAM_REQ_MGR_SCHED_REQ       (CAM_COMMON_OPCODE_MAX + 6)
 #define CAM_REQ_MGR_CACHE_OPS       (CAM_COMMON_OPCODE_MAX + 12)
 
 #define CAM_MEM_FLAG_HW_READ_WRITE  (1 << 0)
@@ -946,8 +947,9 @@ static int csiphy_config(int req_fd, int32_t sess, unsigned csiphy_slot,
 	desc->length = sizeof(struct cam_csiphy_info);
 
 	struct cam_csiphy_info *ci = (void *)(base + CMD_OFF);
+	const char *la_env = getenv("CAMCTL_LANE_ASSIGN");
 	ci->lane_mask = 0x1F;       /* clock + 4 data lanes */
-	ci->lane_assign = 0x4321;
+	ci->lane_assign = la_env ? (uint16_t)strtoul(la_env, NULL, 0) : 0x4321;
 	ci->csiphy_3phase = 0;
 	ci->combo_mode = 0;
 	ci->lane_cnt = 4;
@@ -1117,11 +1119,17 @@ static int cmd_bringup(int argc, char **argv)
 
 	/* 1. mode table as initial config, applied immediately */
 	const uint32_t CMD_OFF = 0x2000;
+	static struct imx586_reg init_regs[512];
+	uint32_t init_n = imx586_mode_4000x3000_count;
+	memcpy(init_regs, imx586_mode_4000x3000, sizeof(init_regs[0]) * init_n);
+	if (getenv("CAMCTL_TESTPAT")) {
+		init_regs[init_n].reg = 0x0601;
+		init_regs[init_n].val = 0x02;
+		init_n++;
+	}
 	uint32_t len = build_reg_cmd((uint8_t *)m.addr + CMD_OFF, slave,
-				     imx586_mode_4000x3000,
-				     imx586_mode_4000x3000_count);
-	printf("init table: %u regs, %u bytes\n",
-	       imx586_mode_4000x3000_count, len);
+				     init_regs, init_n);
+	printf("init table: %u regs, %u bytes\n", init_n, len);
 	if (cam_send_cfg(sfd, sess, dev_hdl, &m,
 			 CAM_SENSOR_PKT_INITIAL_CONFIG, CMD_OFF, len) < 0) {
 		printf("INITIAL_CONFIG failed: %s\n", strerror(errno));
@@ -1348,7 +1356,8 @@ static int isp_acquire(int isp_fd, int32_t sess, uint32_t w, uint32_t h,
  * kernel parser skips), the output fence is signalled on RDI buf-done. */
 static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 			 int32_t frame_handle, uint32_t w, uint32_t h,
-			 uint32_t stride, int32_t fence, struct membuf *m)
+			 uint32_t stride, int32_t fence, struct membuf *m,
+			 uint32_t op_code, uint64_t request_id)
 {
 	int rc = cam_alloc_ctl_map(req_fd, m, 0x8000,
 				   CAM_MEM_FLAG_CMD_BUF_TYPE |
@@ -1370,9 +1379,9 @@ static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 	uint32_t payload_off =
 		(uint32_t)((uint8_t *)&pkt->payload - (uint8_t *)pkt);
 
-	pkt->header.op_code = CAM_ISP_PACKET_INIT_DEV_UMD;
+	pkt->header.op_code = op_code;
 	pkt->header.size = 0x400;
-	pkt->header.request_id = 0;
+	pkt->header.request_id = request_id;
 	pkt->cmd_buf_offset = DESC_OFF - payload_off;
 	pkt->num_cmd_buf = 1;
 	pkt->io_configs_offset = IOC_OFF - payload_off;
@@ -1428,7 +1437,8 @@ static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 		printf("isp CONFIG_DEV (INIT) failed: %s\n", strerror(errno));
 		return -1;
 	}
-	printf("isp INIT packet sent (fence %d)\n", fence);
+	printf("isp packet op 0x%x req %llu sent (fence %d)\n",
+	       op_code, (unsigned long long)request_id, fence);
 	return 0;
 }
 
@@ -1444,6 +1454,24 @@ static int crm_link(int req_fd, int32_t sess, const int32_t *devs,
 		return -errno;
 	*link_out = li.link_hdl;
 	return 0;
+}
+
+struct cam_req_mgr_sched_request_u {
+	int32_t session_hdl;
+	int32_t link_hdl;
+	int32_t bubble_enable;
+	int32_t sync_mode;
+	int64_t req_id;
+};
+
+static int crm_sched_req(int req_fd, int32_t sess, int32_t link, int64_t req_id)
+{
+	struct cam_req_mgr_sched_request_u sr;
+	memset(&sr, 0, sizeof(sr));
+	sr.session_hdl = sess;
+	sr.link_hdl = link;
+	sr.req_id = req_id;
+	return cam_ioctl(req_fd, CAM_REQ_MGR_SCHED_REQ, &sr, sizeof(sr));
 }
 
 static void crm_unlink(int req_fd, int32_t sess, int32_t link)
@@ -1602,16 +1630,18 @@ static int cmd_capture(int argc, char **argv)
 
 	int req_fd = -1, sfd = -1, isp_fd = -1, cfd = -1, sync_fd = -1;
 	int32_t sess = -1, sdev_hdl = -1, cdev_hdl = -1, isp_hdl = -1;
-	int32_t link_hdl = -1, fence = -1, frame_iommu = -1;
+	int32_t link_hdl = -1, fence = -1, frame_iommu = -1, fence2 = -1;
 	int sensor_started = 0, csiphy_started = 0, isp_started = 0;
-	int linked = 0, sync_created = 0, ret = 1;
-	struct membuf scfg, icfg, frame;
+	int linked = 0, sync_created = 0, sync2_created = 0, ret = 1;
+	struct membuf scfg, icfg, frame, ucfg;
 	memset(&scfg, 0, sizeof(scfg));
 	memset(&icfg, 0, sizeof(icfg));
 	memset(&frame, 0, sizeof(frame));
+	memset(&ucfg, 0, sizeof(ucfg));
 	scfg.fd = scfg.ctl_fd = -1;
 	icfg.fd = icfg.ctl_fd = -1;
 	frame.fd = frame.ctl_fd = -1;
+	ucfg.fd = ucfg.ctl_fd = -1;
 
 	if (cam_session_open(&req_fd, &sess) < 0)
 		goto out;
@@ -1691,7 +1721,7 @@ static int cmd_capture(int argc, char **argv)
 	printf("sync fence %d\n", fence);
 
 	if (isp_send_init(isp_fd, sess, isp_hdl, req_fd, frame.handle, w, h,
-			  stride, fence, &icfg) < 0)
+			  stride, fence, &icfg, CAM_ISP_PACKET_INIT_DEV_UMD, 0) < 0)
 		goto out;
 
 	/* The CSIPHY handle is created with bridge_params.ops = NULL in
@@ -1759,8 +1789,25 @@ static int cmd_capture(int argc, char **argv)
 	sensor_started = 1;
 	printf("sensor streaming, waiting for frame...\n");
 
+	int32_t wait_fence = fence;
+	if (getenv("CAMCTL_ISP_UPDATE")) {
+		if (cam_sync_create(sync_fd, "camctl-update", &fence2) < 0) {
+			printf("update sync create failed\n");
+		} else {
+			sync2_created = 1;
+			if (crm_sched_req(req_fd, sess, link_hdl, 1) < 0)
+				printf("crm SCHED_REQ 1 failed: %s\n", strerror(errno));
+			else
+				printf("crm sched req 1\n");
+			if (isp_send_init(isp_fd, sess, isp_hdl, req_fd,
+					  frame.handle, w, h, stride, fence2,
+					  &ucfg, 1, 1) == 0)
+				wait_fence = fence2;
+		}
+	}
+
 	uint32_t wait_result = 0;
-	rc = cam_sync_wait_fence(sync_fd, fence, 3000, &wait_result);
+	rc = cam_sync_wait_fence(sync_fd, wait_fence, 3000, &wait_result);
 	if (rc < 0) {
 		printf("sync wait ioctl failed: %s\n", strerror(-rc));
 	} else if (wait_result) {
@@ -1798,9 +1845,12 @@ out:
 		cam_release_dev(sfd, sess, sdev_hdl);
 	/* After the device contexts are gone no request can still hold the
 	 * fence, so destroy it before releasing the frame buffer. */
+	if (sync2_created)
+		cam_sync_destroy(sync_fd, fence2);
 	if (sync_created)
 		cam_sync_destroy(sync_fd, fence);
 	cam_free(&icfg);
+	cam_free(&ucfg);
 	cam_free(&frame);
 	cam_free(&scfg);
 	if (sfd >= 0)

@@ -132,17 +132,37 @@ qua SSH/serial; lỗi giữa chừng vẫn dọn tài nguyên đã cấp.
   (`__cam_req_mgr_setup_link_info: FATAL: device ops NULL`). CSIPHY vẫn được
   acquire/config/start qua fd riêng. `camctl capture` mặc định giờ link 2 thiết
   bị; `CAMCTL_CSIPHY_LINK=1` để thử lại kiểu 3 thiết bị trên kernel khác.
-- **Chặn còn lại: CSID nhận dữ liệu nhưng sai.** Kernel log:
-  `cam_csid_event_dispatch_process: idx 2 err 6` (NON_FATAL) với
-  `status RX: 0xd000ff` → `BIT(20) ECC` + `BIT(22) UNMAPPED_VC_DT` +
-  `BIT(23) STREAM_UNDERFLOW`. Nghĩa là có gói CSI-2 tới PHY nhưng header sai
-  checksum và VC/DT không khớp map của CSID. Đã quét VC 0–3 × DT
-  {0x2B RAW10, 0x2A RAW8, 0x2C RAW12, 0x30} và data rate 0.8–1.5 Gbps/lane:
-  tất cả vẫn timeout, nên giả thuyết mạnh nhất là **bảng mode IMX586 đang dùng
-  (tham chiếu Intel) không phải bảng của module trên violet** — cần bảng
-  khởi tạo/PLL của nhà sản xuất (`com.qti.sensor.imx586.so` trong phân vùng
-  vendor Android, hoặc `techpack/camera/drivers/media/i2c/imx586/` của cây
-  kernel Xiaomi OSS cho violet) rồi thay `tools/camera/imx586_regs.h`.
+- **Đã giải mã đúng `status RX` (2026-12-22).** 8 bit thấp là bit *thông tin*
+  chứ không phải lỗi: `CSID_CSI2_RX_INFO_PHY_DL0..DL3_{SOT,EOT}_CAPTURED`
+  (`cam_ife_csid_core.h:26-33`). `0xd000ff`/`0xc000ff` = **cả 4 lane đều bắt
+  được SOT và EOT** ⇒ PHY, lane mapping và tốc độ bit đã đúng, dữ liệu CSI-2
+  thực sự tới IFE. Các bit lỗi thật chỉ còn `BIT(22) UNMAPPED_VC_DT`
+  (+ `BIT(23) STREAM_UNDERFLOW`, thỉnh thoảng `BIT(20) ECC`). Đã kiểm chứng
+  thêm: bật test pattern của cảm biến (`0x0601=0x02`, `CAMCTL_TESTPAT=1`),
+  quét lại VC 0–3 × DT {0x2B,0x2A,0x2C,0x2D,0x2E,0x2F,0x30,0x12} sau khi link
+  đã là sensor+ISP, và quét data rate 1,5–2,4 Gbps/lane — tất cả vẫn timeout
+  với **cùng một dấu lỗi**, nên không phải sai VC/DT/rate hay bảng mode cảm
+  biến.
+- **Nguyên nhân thật: gói ISP INIT của `camctl` không mang cấu hình phần
+  cứng.** `isp_send_init()` gửi `CAM_ISP_PACKET_INIT_DEV` với *một* cmd buf
+  `length = 0` (chỉ có io config). Ở KMD,
+  `cam_ife_mgr_config_hw()` (`cam_ife_hw_mgr.c:2497`) lập trình qua CDM theo
+  `cfg->num_hw_update_entries`; không có entry nào thì nó chỉ đi tới nhánh
+  `CAM_ERR(CAM_ISP, "No commands to config")` — tức CSID (path/RDI, TG/SOF)
+  và VFE (module, WM, bus) **không được lập trình**. Hệ quả khớp với mọi quan
+  sát: CSID chạy (thấy SOT/EOT), không có RDI path ⇒ `UNMAPPED_VC_DT` +
+  `STREAM_UNDERFLOW`, không có SOF ⇒ fence RDI0 không bao giờ signal.
+- Cùng gốc rễ đó, đường request-based cũng chưa hoàn chỉnh: gửi thêm một gói
+  `UPDATE_DEV` (op 0x1) sau `START_DEV` chỉ chạy được khi đã gọi
+  `CAM_REQ_MGR_SCHED_REQ` trước (nếu không: `cam_req_mgr_cb_add_req: req 1
+  not found in in_q`). `camctl` giờ có `CAMCTL_ISP_UPDATE=1` để thử nhánh
+  này; bước còn thiếu là **sinh các blob cấu hình CSID/VFE cho IFE 1.7.0**
+  đưa vào cmd buf của gói INIT (tương đương phần CamX làm trong userspace).
+- Ghi chú công cụ: nhánh Xiaomi OSS `violet-p-oss`/`violet-q-oss` (và cả
+  `cepheus-q-oss`, `android_kernel_oneplus_sm8150`) **không** publish
+  `techpack/camera`; `git ls-tree | grep -ci imx586` = 0. Bảng mode phải lấy
+  từ blob vendor hoặc từ phân vùng Android trên máy
+  (`/proc/partitions` có `mmcblk0p1..p87`, kernel chạy có ext4).
 - Log kernel trên máy nằm ở `/opt/state/kmsg.log` (không có `dmesg`/`cat` trong
   userspace tối giản; đọc bằng `while IFS= read -r l; do echo "$l"; done <
   /opt/state/kmsg.log`).

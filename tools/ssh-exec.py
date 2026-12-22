@@ -69,7 +69,9 @@ def put(client, local, remote):
 
 def get(client, remote, local):
     chan = client.get_transport().open_session()
-    chan.exec_command("cat '%s'" % remote)
+    quoted = "'" + remote.replace("'", "'\\''") + "'"
+    chan.exec_command(
+        'while IFS= read -r l; do printf \'%s\\n\' "$l"; done < ' + quoted)
     os.makedirs(os.path.dirname(os.path.abspath(local)), exist_ok=True)
     part = "%s.part.%d" % (local, os.getpid())
     with open(part, "wb") as dst:
