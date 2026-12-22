@@ -40,6 +40,8 @@
 
 static struct nv_fb fb = { .fd = -1 };
 static int use_drm;
+/* fb.mem came from malloc (rotated logical canvas), not from a DRM mapping. */
+static int fb_logical_heap;
 static int ui_live;
 static int g_rot;          /* requested rotation, degrees */
 #define ROT_FILE "/opt/state/rotation"
@@ -1802,36 +1804,24 @@ static int drm_init(void)
 		}
 	}
 
-	/* rotation needs a separate logical canvas in the rotated dimensions */
+	/* Rotation needs a separate logical canvas in the rotated dimensions.
+	 * It is never scanned out, so it lives in ordinary cached memory: a DRM
+	 * dumb mapping is write-combine, and the rotate pass reads this buffer
+	 * back at full resolution every frame (10 MB of uncached reads on ARM),
+	 * while every drawing primitive writes it. Cached memory also keeps a
+	 * 10 MB dumb buffer out of the DRM budget. */
 	uint8_t *lmem = NULL;
 	size_t llen = 0;
 	int lpitch = 0;
 	if (rot) {
-		struct drm_mode_create_dumb cd3;
-		memset(&cd3, 0, sizeof(cd3));
-		cd3.width = lw;
-		cd3.height = lh;
-		cd3.bpp = 32;
-		struct drm_mode_map_dumb md3;
-		memset(&md3, 0, sizeof(md3));
-		if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd3) != 0)
-			goto fail;
-		drm_track_buf(NULL, cd3.size, cd3.handle);
-		md3.handle = cd3.handle;
-		if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md3) != 0)
-			goto fail;
-		lmem = mmap(NULL, cd3.size, PROT_READ | PROT_WRITE,
-			    MAP_SHARED, fd, md3.offset);
-		if (lmem == MAP_FAILED) {
+		lpitch = lw * 4;
+		llen = (size_t)lpitch * (size_t)lh;
+		if (posix_memalign((void **)&lmem, 64, llen) != 0) {
 			lmem = NULL;
 			goto fail;
 		}
-		llen = cd3.size;
-		lpitch = cd3.pitch;
-		{
-			struct ui_drm_buf *b = drm_buf_handle(cd3.handle);
-			if (b) b->map = lmem;
-		}
+		memset(lmem, 0, llen);
+		fb_logical_heap = 1;
 	}
 
 	/* Pre-fill both pages with the active theme background instead of a
@@ -1900,6 +1890,10 @@ static int drm_init(void)
 fail:
 	fprintf(stderr, "drm: init fail stage=%d errno=%d (%s)\n", stage, errno,
 		strerror(errno));
+	if (fb_logical_heap) {
+		free(lmem);
+		fb_logical_heap = 0;
+	}
 	drm_free_bufs(fd);
 	close(fd);
 	return -2;
@@ -2697,6 +2691,8 @@ void nv_ui_release(void)
 {
 	if (fb.drm && fb.fd >= 0) {
 		drm_free_bufs(fb.fd);
+		if (fb_logical_heap) free(fb.mem);
+		fb_logical_heap = 0;
 		ioctl(fb.fd, DRM_IOCTL_DROP_MASTER, 0);
 	} else if (fb.mem && fb.mem != MAP_FAILED) {
 		munmap(fb.mem, fb.len);
