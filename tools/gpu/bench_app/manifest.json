@@ -1,7 +1,7 @@
 {
   "format": "qeapp",
   "format_version": 2,
-  "abi_version": 6,
+  "abi_version": 10,
   "runtime": "native",
   "id": "org.vqeaf.gpulab",
   "name": "GPU Lab",

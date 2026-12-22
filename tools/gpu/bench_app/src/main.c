@@ -16,7 +16,7 @@
 
 #define W 720
 #define H 1560
-#define PHASE_FRAMES 120
+#define PHASE_FRAMES 30
 #define NPHASES 3
 
 static const qeaf_app_api_v6 *g_api;
@@ -91,13 +91,21 @@ static void phase_2d(void)
 static void phase_3d(void)
 {
     qeaf_g3_clear(&g_r, 0x0000, 0xFFFF);
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 400; i++) {
         qeaf_g3_pt_t a = { (int32_t)(rnd() % W), (int32_t)(rnd() % H), 1 << 16 };
         qeaf_g3_pt_t b = { a.x + (int32_t)(rnd() % 160),
                            a.y + (int32_t)(rnd() % 160), 1 << 16 };
         qeaf_g3_pt_t c = { a.x - (int32_t)(rnd() % 160),
                            a.y + (int32_t)(rnd() % 160), 1 << 16 };
         (void)qeaf_g3_fill_triangle(&g_r, a, b, c, (uint16_t)rnd());
+    }
+    for (int i = 0; i < 100; i++) {
+        qeaf_g3_pt_t a = { (int32_t)(rnd() % W), (int32_t)(rnd() % H), 1 << 16 };
+        qeaf_g3_pt_t b = { a.x + (int32_t)(rnd() % 120),
+                           a.y + (int32_t)(rnd() % 120), 1 << 16 };
+        qeaf_g3_pt_t c = { a.x - (int32_t)(rnd() % 120),
+                           a.y + (int32_t)(rnd() % 120), 1 << 16 };
+        (void)qeaf_g3_fill_triangle_aa(&g_r, a, b, c, (uint16_t)rnd());
     }
     if (g_api != NULL)
         (void)qeaf_g3_present(g_api, &g_r, 0, 0);

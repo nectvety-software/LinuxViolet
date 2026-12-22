@@ -9,7 +9,7 @@ WORK=/tmp/gpulab-build
 rm -rf "$WORK"
 mkdir -p "$WORK/native/arm64" "$OUT"
 python3 "$ROOT/tools/qeaf/make-qen.py" "$HERE/src" "$WORK/native/arm64/app.qen" \
-    --abi 6 --arch arm64
+    --abi 10 --arch arm64
 cp "$HERE/manifest.json" "$WORK/manifest.json"
 python3 - "$WORK" "$OUT/gpulab.qeapp" <<'PY'
 import os, sys, zipfile
