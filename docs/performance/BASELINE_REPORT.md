@@ -147,3 +147,26 @@ Kết luận từ số đo: **nút thắt là rasterizer 3D (fill_triangle / AA)
 hơn nhiều bậc so với clear/blit/text. Đây chính là phần cần GPU (hoặc tối ưu
 inner loop) trong các milestone sau.
 
+## 9. GPU Lab - lần đo đầu (2026-12-22)
+
+Đọc từ `/opt/state/debug/qeaf_perf.log` sau khi chạy GPU Lab (ABI v10) trên máy:
+
+| Metric | avg | p95 |
+|---|---|---|
+| `qeaf-run on_tick` | 70-82 ms (đỉnh 272 ms) | 71-173 ms |
+| `qeaf-run late` | ~580-690 ms | ~1,0-1,1 s |
+| `qeaf_host present` (khi có mẫu) | 133 ms | 133 ms |
+| `qeaf_host scale` | 93,9 ms | - |
+| `qeaf_host status` | 4,7 ms | - |
+| `nova-ui vblank` | 31,0 ms | - |
+| `nova-ui rot_copy` | không có mẫu (không xoay trong mẫu đó) | - |
+
+Kết luận tạm thời:
+
+- **`on_tick` (rasterizer 3D chạy trong app, CPU) là nút thắt chính** - 70-80 ms mỗi frame cho 400 tam giác + 100 AA.
+- Khi present xảy ra, **`scale` (93,9 ms) đã vượt `rot_copy`** trong mẫu này → tối ưu tiếp theo là `scale` (bảng sx tính sẵn + fast path 1:1 + NEON).
+- `late` ~600 ms cho thấy vòng lặp trễ xa deadline 16 ms; cần lịch theo deadline sau khi giảm chi phí.
+
+Hạn chế của số liệu: file perf không gắn nhãn phase (2D/3D/blit) và có mẫu nhiễu khi app bị SIGSTOP trong handoff (một mẫu `period` 60,6 s). Cần chạy riêng từng pha để có bảng sạch.
+
+
