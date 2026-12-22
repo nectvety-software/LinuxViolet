@@ -98,3 +98,24 @@ firmware giữa vendor MIUI cũ với vendor LineageOS 23.2.
 - `VQE_NODE_PATH` chưa có shader GPU: frame có path node tự fallback CPU.
 - Rust `native/crates/nova-ui` (fallback tối giản, static musl) vẫn CPU.
 - Không có blob Qualcomm/Bionic; không dùng Alpine; kernel giữ nguyên.
+
+## 7. Turnip-KGSL: đường Vulkan khả thi (2026-12-22)
+
+Kết luận "BLOCKED" ở trên dựa trên **Freedreno Gallium**; Mesa còn **Turnip
+(Vulkan)**:
+
+- Mesa 26.3.2 có backend KGSL cho Turnip (`src/freedreno/vulkan/tu_knl_kgsl.cc`
+  + `msm_kgsl.h`; option `-Dfreedreno-kmds=kgsl`). Gallium KGSL thì không còn
+  kế hoạch - upstream khuyến nghị **zink + Turnip**.
+- **Cross-build thành công** Turnip-KGSL cho aarch64 musl (883/883,
+  `libvulkan_freedreno.so` 70 MB chưa strip; zlib tự build). Script:
+  `build/build_mesa_turnip_kgsl.sh`.
+- **ABI khớp**: `kgsl_gpu_command` 64/64, `kgsl_command_object` 32/32,
+  `gpuaddr`@8, `size`@16, `offset`@0, `id`@28, `flags`@24; `gpumem_alloc_id`
+  48/48, `gpuobj_alloc` 48/48 - kernel 4.14 và header Mesa giống hệt.
+- Trong 11 ioctl chỉ có ở header Mesa, Turnip **chỉ dùng 2** và không bắt
+  buộc: `GPUMEM_BIND_RANGES` (sparse) và `GPU_AUX_COMMAND` (bind sparse).
+
+**Quyết định: không patch Turnip, không patch kernel** cho đường render
+thường. Còn lại để chạy thật: Vulkan loader + ICD JSON, WSI adapter sang DRM
+display, zink cho GLES, test trên máy. Chưa verified on hardware.
