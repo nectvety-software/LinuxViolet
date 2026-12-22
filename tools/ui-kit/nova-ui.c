@@ -1262,6 +1262,94 @@ void nv_backlight(int level)
 	}
 }
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define ROT_NEON 1
+#else
+#define ROT_NEON 0
+#endif
+
+#if ROT_NEON
+static inline uint32x4_t rot_rev4(uint32x4_t v)
+{
+	return vcombine_u32(vrev64_u32(vget_high_u32(v)),
+			    vrev64_u32(vget_low_u32(v)));
+}
+
+/* Transpose the 4x4 block whose top-left is (bx, by) into four column lanes. */
+static inline void rot_tr4(const uint32_t *s, size_t sp, int bx, int by,
+			   uint32x4_t out[4])
+{
+	uint32x4_t a = vld1q_u32(s + (size_t)(by + 0) * sp + bx);
+	uint32x4_t b = vld1q_u32(s + (size_t)(by + 1) * sp + bx);
+	uint32x4_t c = vld1q_u32(s + (size_t)(by + 2) * sp + bx);
+	uint32x4_t d = vld1q_u32(s + (size_t)(by + 3) * sp + bx);
+	uint32x4x2_t t0 = vtrnq_u32(a, b);
+	uint32x4x2_t t1 = vtrnq_u32(c, d);
+	out[0] = vcombine_u32(vget_low_u32(t0.val[0]), vget_low_u32(t1.val[0]));
+	out[1] = vcombine_u32(vget_low_u32(t0.val[1]), vget_low_u32(t1.val[1]));
+	out[2] = vcombine_u32(vget_high_u32(t0.val[0]), vget_high_u32(t1.val[0]));
+	out[3] = vcombine_u32(vget_high_u32(t0.val[1]), vget_high_u32(t1.val[1]));
+}
+
+/* NEON path for canvases whose sides are multiples of 4 (both panel
+ * orientations qualify on violet: 2340x1080 and 1080x2340). The 16x16 blocks
+ * keep the destination rows of a 4x4 micro tile hot while the block marches
+ * along x, so neither side of the transpose is a stride of cache misses. */
+static void rot_copy_neon(const struct nv_fb *f, uint32_t *d)
+{
+	const uint32_t *s = (const uint32_t *)f->mem;
+	int lw = f->w, lh = f->h;
+	size_t sp = f->stride / 4, dp = f->pstride / 4;
+
+	switch (f->rot) {
+	case 90:
+		for (int by = 0; by < lh; by += 16)
+			for (int bx = 0; bx < lw; bx += 16) {
+				int ye = by + 16 < lh ? by + 16 : lh;
+				int xe = bx + 16 < lw ? bx + 16 : lw;
+				for (int y = by; y < ye; y += 4)
+					for (int x = bx; x < xe; x += 4) {
+						uint32x4_t col[4];
+						rot_tr4(s, sp, x, y, col);
+						for (int k = 0; k < 4; k++)
+							vst1q_u32(d + (size_t)(x + k) * dp +
+								  (size_t)(lh - 4 - y),
+								  rot_rev4(col[k]));
+					}
+			}
+		break;
+	case 180:
+		for (int y = 0; y < lh; y++) {
+			const uint32_t *sr = s + (size_t)y * sp;
+			uint32_t *dr = d + (size_t)(lh - 1 - y) * dp;
+			int x = 0;
+			for (; x + 4 <= lw; x += 4)
+				vst1q_u32(dr + (size_t)(lw - 4 - x),
+					  rot_rev4(vld1q_u32(sr + x)));
+			for (; x < lw; x++)
+				dr[lw - 1 - x] = sr[x];
+		}
+		break;
+	case 270:
+		for (int by = 0; by < lh; by += 16)
+			for (int bx = 0; bx < lw; bx += 16) {
+				int ye = by + 16 < lh ? by + 16 : lh;
+				int xe = bx + 16 < lw ? bx + 16 : lw;
+				for (int y = by; y < ye; y += 4)
+					for (int x = bx; x < xe; x += 4) {
+						uint32x4_t col[4];
+						rot_tr4(s, sp, x, y, col);
+						for (int k = 0; k < 4; k++)
+							vst1q_u32(d + (size_t)(lw - 1 - x - k) * dp +
+								  (size_t)y, col[k]);
+					}
+			}
+		break;
+	}
+}
+#endif /* ROT_NEON */
+
 /* Rotate the logical canvas (fb.mem) into a physical scanout buffer. */
 static void rot_copy(const struct nv_fb *f, uint8_t *dst)
 {
@@ -1270,13 +1358,30 @@ static void rot_copy(const struct nv_fb *f, uint8_t *dst)
 	int lw = f->w, lh = f->h;
 	size_t sp = f->stride / 4, dp = f->pstride / 4;
 
+#if ROT_NEON
+	if (((lw | lh) & 3) == 0) {
+		rot_copy_neon(f, d);
+		return;
+	}
+#endif
+
+	/* Blocked transpose: the naive loop writes one strided pixel per source
+	 * pixel (a cache miss each), which measured ~355 ms per 1080x2340 frame.
+	 * Working in 16x16 tiles keeps both the source rows and the destination
+	 * columns inside cache. */
+#define ROT_TILE 16
 	switch (f->rot) {
 	case 90:   /* (x,y) -> (lh-1-y, x) */
-		for (int y = 0; y < lh; y++) {
-			const uint32_t *sr = s + (size_t)y * sp;
-			int px = lh - 1 - y;
-			for (int x = 0; x < lw; x++)
-				d[(size_t)x * dp + px] = sr[x];
+		for (int by = 0; by < lh; by += ROT_TILE) {
+			int ye = by + ROT_TILE < lh ? by + ROT_TILE : lh;
+			for (int bx = 0; bx < lw; bx += ROT_TILE) {
+				int xe = bx + ROT_TILE < lw ? bx + ROT_TILE : lw;
+				for (int x = bx; x < xe; x++) {
+					uint32_t *dr = d + (size_t)x * dp;
+					for (int y = by; y < ye; y++)
+						dr[lh - 1 - y] = s[(size_t)y * sp + x];
+				}
+			}
 		}
 		break;
 	case 180:  /* (x,y) -> (lw-1-x, lh-1-y) */
@@ -1288,13 +1393,20 @@ static void rot_copy(const struct nv_fb *f, uint8_t *dst)
 		}
 		break;
 	case 270:  /* (x,y) -> (y, lw-1-x) */
-		for (int y = 0; y < lh; y++) {
-			const uint32_t *sr = s + (size_t)y * sp;
-			for (int x = 0; x < lw; x++)
-				d[(size_t)(lw - 1 - x) * dp + y] = sr[x];
+		for (int by = 0; by < lh; by += ROT_TILE) {
+			int ye = by + ROT_TILE < lh ? by + ROT_TILE : lh;
+			for (int bx = 0; bx < lw; bx += ROT_TILE) {
+				int xe = bx + ROT_TILE < lw ? bx + ROT_TILE : lw;
+				for (int x = bx; x < xe; x++) {
+					uint32_t *dr = d + (size_t)(lw - 1 - x) * dp;
+					for (int y = by; y < ye; y++)
+						dr[y] = s[(size_t)y * sp + x];
+				}
+			}
 		}
 		break;
 	}
+#undef ROT_TILE
 }
 
 static int page_flip(uint32_t fb_id)

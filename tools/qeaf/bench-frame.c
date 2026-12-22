@@ -125,11 +125,56 @@ static void bench_rot(int frames, int deg)
     stat_line("rot_copy");
 }
 
+/* Reference implementation of the three rotations, straight from the
+ * definition rot_copy must satisfy, used to check the NEON path on aarch64. */
+static int bench_verify(int deg)
+{
+    int lw = 2340, lh = 1080, pw = 1080, ph = 2340;
+    if (deg == 180) { lw = 1080; lh = 2340; pw = 1080; ph = 2340; }
+    bind_fb(lw, lh, 0);
+    for (int i = 0; i < lw * lh; i++) ((uint32_t *)fb.mem)[i] = (uint32_t)i;
+    fb.rot = deg;
+    fb.pw = pw;
+    fb.ph = ph;
+    fb.pstride = (size_t)pw * 4;
+    fb.scan_len = fb.pstride * (size_t)ph;
+    fb.scan[0] = xalloc(fb.scan_len);
+    if (fb.scan[0] == NULL) { fprintf(stderr, "oom\n"); return 2; }
+    memset(fb.scan[0], 0xee, fb.scan_len);
+    rot_copy(&fb, fb.scan[0]);
+    uint32_t *d = (uint32_t *)fb.scan[0];
+    size_t dp = fb.pstride / 4;
+    for (int y = 0; y < lh; y++) {
+        for (int x = 0; x < lw; x++) {
+            int X, Y;
+            if (deg == 90) { X = lh - 1 - y; Y = x; }
+            else if (deg == 180) { X = lw - 1 - x; Y = lh - 1 - y; }
+            else { X = y; Y = lw - 1 - x; }
+            uint32_t want = (uint32_t)((size_t)y * lw + x);
+            uint32_t got = d[(size_t)Y * dp + X];
+            if (got != want) {
+                printf("  rot %d MISMATCH at src(%d,%d) -> dst(%d,%d): "
+                       "got %u want %u\n", deg, x, y, X, Y, got, want);
+                return 1;
+            }
+        }
+    }
+    printf("  rot %d OK (%dx%d -> %dx%d)\n", deg, lw, lh, pw, ph);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "present";
     int frames = argc > 2 ? atoi(argv[2]) : 60;
     if (frames < 1) frames = 1;
+    if (strcmp(what, "verify") == 0) {
+        int rc = 0;
+        rc |= bench_verify(90);
+        rc |= bench_verify(180);
+        rc |= bench_verify(270);
+        return rc;
+    }
     if (strcmp(what, "rot") == 0) {
         int deg = argc > 3 ? atoi(argv[3]) : 90;
         bench_rot(frames, deg);
