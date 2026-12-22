@@ -169,4 +169,26 @@ Kết luận tạm thời:
 
 Hạn chế của số liệu: file perf không gắn nhãn phase (2D/3D/blit) và có mẫu nhiễu khi app bị SIGSTOP trong handoff (một mẫu `period` 60,6 s). Cần chạy riêng từng pha để có bảng sạch.
 
+## 10. Sau tối ưu - so sánh trước/sau (2026-12-22)
+
+Tối ưu đã áp dụng trong cây: `rot_copy` transpose theo khối; `scale` dùng bảng map
+tính sẵn + fast path 1:1 + NEON RGB565→XRGB8888; status bar cache 1 Hz;
+`present_clear_borders` chỉ xoá viền.
+
+| Metric (µs) | Trước | Sau | Cải thiện |
+|---|---|---|---|
+| `rot_copy` | ~355.000 | **~35.000** | **10×** |
+| `scale` | ~36.600 | **~18.300** | **2×** |
+| `status` | ~3.850 | **~1.100** | 3,5× |
+| `clear` | ~1.016 | **~0,4** | ~2500× |
+| `qeaf_host present` | ~414.000 | **~60.000** | 7× |
+| `vblank` | ~15.000 | ~5.200 | 3× |
+| **Chu kỳ khung** | **~433.000 (2,3 FPS)** | **~66.700 (≈15 FPS)** | **6,5×** |
+| `late` | ~600.000 | ~50.000 | 12× |
+
+Kết luận: đã vượt xa baseline nhưng **chưa đạt mục tiêu 58 FPS** (16,7 ms).
+Hai chi phí lớn nhất còn lại là `rot_copy` (~35 ms) và `scale` (~18 ms);
+bước tiếp theo là NEON cho `rot_copy` và tối ưu bước gather của `scale`.
+
+
 
