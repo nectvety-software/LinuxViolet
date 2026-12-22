@@ -258,6 +258,8 @@ struct cam_csiphy_query_cap {
 #define CAM_SENSOR_PKT_STREAMON        0
 #define CAM_SENSOR_PKT_INITIAL_CONFIG  2
 #define CAM_SENSOR_PKT_CONFIG          4
+#define CAM_SENSOR_PKT_UPDATE          1
+#define CAM_SENSOR_PKT_NOP             127
 
 #define CAMERA_SENSOR_CMD_TYPE_I2C_INFO     4
 #define CAMERA_SENSOR_CMD_TYPE_I2C_RNDM_WR  5
@@ -815,7 +817,8 @@ static int cam_acquire_dev(int fd, int32_t sess, int32_t *dev_out)
 }
 
 static int cam_send_cfg(int fd, int32_t sess, int32_t dev, struct membuf *m,
-			uint32_t opcode, uint32_t cmd_off, uint32_t cmd_len)
+			uint32_t opcode, uint32_t cmd_off, uint32_t cmd_len,
+			uint64_t request_id)
 {
 	uint8_t *base = m->addr;
 
@@ -826,9 +829,9 @@ static int cam_send_cfg(int fd, int32_t sess, int32_t dev, struct membuf *m,
 		(uint32_t)((uint8_t *)&pkt->payload - (uint8_t *)pkt);
 	pkt->header.op_code = opcode;
 	pkt->header.size = 0x400;
-	pkt->header.request_id = 0;
+	pkt->header.request_id = request_id;
 	pkt->cmd_buf_offset = 0x100 - payload_off;
-	pkt->num_cmd_buf = 1;
+	pkt->num_cmd_buf = cmd_len ? 1 : 0;
 	pkt->kmd_cmd_buf_index = 0;
 	pkt->kmd_cmd_buf_offset = 0;
 
@@ -1131,7 +1134,7 @@ static int cmd_bringup(int argc, char **argv)
 				     init_regs, init_n);
 	printf("init table: %u regs, %u bytes\n", init_n, len);
 	if (cam_send_cfg(sfd, sess, dev_hdl, &m,
-			 CAM_SENSOR_PKT_INITIAL_CONFIG, CMD_OFF, len) < 0) {
+			 CAM_SENSOR_PKT_INITIAL_CONFIG, CMD_OFF, len, 0) < 0) {
 		printf("INITIAL_CONFIG failed: %s\n", strerror(errno));
 		goto out_free;
 	}
@@ -1142,7 +1145,7 @@ static int cmd_bringup(int argc, char **argv)
 	};
 	len = build_reg_cmd((uint8_t *)m.addr + CMD_OFF, slave, streamon, 1);
 	if (cam_send_cfg(sfd, sess, dev_hdl, &m,
-			 CAM_SENSOR_PKT_STREAMON, CMD_OFF, len) < 0) {
+			 CAM_SENSOR_PKT_STREAMON, CMD_OFF, len, 0) < 0) {
 		printf("STREAMON cfg failed: %s\n", strerror(errno));
 		goto out_free;
 	}
@@ -1352,6 +1355,54 @@ static int isp_acquire(int isp_fd, int32_t sess, uint32_t w, uint32_t h,
 	return 0;
 }
 
+/* ISP generic blobs: clock and bandwidth votes the KMD applies to the IFE
+ * and CSID clocks (cam_isp_blob_clock_update / _csid_clock_update). Without
+ * them the pipeline runs at the default clock and CAMNOC vote. */
+#define CAM_ISP_USAGE_RDI_U             3
+#define CAM_BLOB_CLOCK_CONFIG           1
+#define CAM_BLOB_BW_CONFIG              2
+#define CAM_BLOB_CSID_CLOCK_CONFIG      4
+#define CAM_ISP_PACKET_META_GENERIC_BLOB_COMMON 12
+
+struct cam_isp_bw_vote_u {
+	uint32_t resource_id;
+	uint32_t reserved;
+	uint64_t cam_bw_bps;
+	uint64_t ext_bw_bps;
+} __attribute__((packed));
+
+struct cam_isp_bw_config_u {
+	uint32_t usage_type;
+	uint32_t num_rdi;
+	struct cam_isp_bw_vote_u left_pix_vote;
+	struct cam_isp_bw_vote_u right_pix_vote;
+	struct cam_isp_bw_vote_u rdi_vote[1];
+} __attribute__((packed));
+
+struct cam_isp_clock_config_u {
+	uint32_t usage_type;
+	uint32_t num_rdi;
+	uint64_t left_pix_hz;
+	uint64_t right_pix_hz;
+	uint64_t rdi_hz[1];
+} __attribute__((packed));
+
+struct cam_isp_csid_clock_config_u {
+	uint64_t csid_clock;
+} __attribute__((packed));
+
+static uint32_t blob_add(uint8_t *buf, uint32_t off, uint32_t type,
+			 const void *data, uint32_t size)
+{
+	uint32_t words = (size + 3) / 4;
+	uint32_t *hdr = (uint32_t *)(buf + off);
+
+	*hdr = (type & 0xFF) | ((size & 0xFFFFFF) << 8);
+	memset(buf + off + 4, 0, words * 4);
+	memcpy(buf + off + 4, data, size);
+	return off + 4 + words * 4;
+}
+
 /* INIT packet: io config only (KMD buffer desc has length 0, which the
  * kernel parser skips), the output fence is signalled on RDI buf-done. */
 static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
@@ -1382,8 +1433,39 @@ static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 	pkt->header.op_code = op_code;
 	pkt->header.size = 0x400;
 	pkt->header.request_id = request_id;
+	const uint32_t BLOB_OFF = CMD_OFF + 0x1000;
+	uint32_t blob_len = 0;
+	if (getenv("CAMCTL_ISP_BLOBS")) {
+		struct cam_isp_clock_config_u clk;
+		struct cam_isp_csid_clock_config_u cclk;
+		struct cam_isp_bw_config_u bw;
+
+		memset(&clk, 0, sizeof(clk));
+		clk.usage_type = CAM_ISP_USAGE_RDI_U;
+		clk.num_rdi = 1;
+		clk.rdi_hz[0] = 465000000ULL;
+		memset(&cclk, 0, sizeof(cclk));
+		cclk.csid_clock = 600000000ULL;
+		memset(&bw, 0, sizeof(bw));
+		bw.usage_type = CAM_ISP_USAGE_RDI_U;
+		bw.num_rdi = 1;
+		bw.rdi_vote[0].resource_id = CAM_ISP_IFE_OUT_RES_RDI_0;
+		bw.rdi_vote[0].cam_bw_bps = 3600000000ULL;
+		bw.rdi_vote[0].ext_bw_bps = 3600000000ULL;
+
+		blob_len = blob_add(base, BLOB_OFF, CAM_BLOB_CLOCK_CONFIG,
+				    &clk, sizeof(clk)) - BLOB_OFF;
+		blob_len += blob_add(base, BLOB_OFF + blob_len,
+				     CAM_BLOB_CSID_CLOCK_CONFIG, &cclk,
+				     sizeof(cclk)) - (BLOB_OFF + blob_len);
+		blob_len += blob_add(base, BLOB_OFF + blob_len,
+				     CAM_BLOB_BW_CONFIG, &bw,
+				     sizeof(bw)) - (BLOB_OFF + blob_len);
+		printf("isp blobs: %u bytes\n", blob_len);
+	}
+
 	pkt->cmd_buf_offset = DESC_OFF - payload_off;
-	pkt->num_cmd_buf = 1;
+	pkt->num_cmd_buf = blob_len ? 2 : 1;
 	pkt->io_configs_offset = IOC_OFF - payload_off;
 	pkt->num_io_configs = 1;
 	pkt->patch_offset = 0;
@@ -1399,6 +1481,17 @@ static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 	desc->length = 0;               /* KMD-only area */
 	desc->type = 0;
 	desc->meta_data = 0;
+	if (blob_len) {
+		struct cam_cmd_buf_desc *bd =
+			(struct cam_cmd_buf_desc *)((uint8_t *)desc +
+						    sizeof(*desc));
+		bd->mem_handle = m->handle;
+		bd->offset = BLOB_OFF;
+		bd->size = blob_len;
+		bd->length = blob_len;
+		bd->type = 0;
+		bd->meta_data = CAM_ISP_PACKET_META_GENERIC_BLOB_COMMON;
+	}
 
 	struct cam_buf_io_cfg *io =
 		(void *)((uint8_t *)&pkt->payload + pkt->io_configs_offset);
@@ -1669,7 +1762,7 @@ static int cmd_capture(int argc, char **argv)
 				     imx586_mode_4000x3000,
 				     imx586_mode_4000x3000_count);
 	if (cam_send_cfg(sfd, sess, sdev_hdl, &scfg,
-			 CAM_SENSOR_PKT_INITIAL_CONFIG, CMD_OFF, len) < 0) {
+			 CAM_SENSOR_PKT_INITIAL_CONFIG, CMD_OFF, len, 0) < 0) {
 		printf("sensor INITIAL_CONFIG failed: %s\n", strerror(errno));
 		goto out;
 	}
@@ -1678,7 +1771,7 @@ static int cmd_capture(int argc, char **argv)
 	};
 	len = build_reg_cmd((uint8_t *)scfg.addr + CMD_OFF, slave, streamon, 1);
 	if (cam_send_cfg(sfd, sess, sdev_hdl, &scfg,
-			 CAM_SENSOR_PKT_STREAMON, CMD_OFF, len) < 0) {
+			 CAM_SENSOR_PKT_STREAMON, CMD_OFF, len, 0) < 0) {
 		printf("sensor STREAMON cfg failed: %s\n", strerror(errno));
 		goto out;
 	}
@@ -1791,17 +1884,26 @@ static int cmd_capture(int argc, char **argv)
 
 	int32_t wait_fence = fence;
 	if (getenv("CAMCTL_ISP_UPDATE")) {
+		/* Request cycle: the request manager only applies a request once
+		 * every linked device has reported it. cam-sensor reports on a NOP
+		 * packet, cam-isp on an UPDATE packet with the io config, and
+		 * CAM_REQ_MGR_SCHED_REQ has to create the in-queue entry first. */
 		if (cam_sync_create(sync_fd, "camctl-update", &fence2) < 0) {
 			printf("update sync create failed\n");
 		} else {
 			sync2_created = 1;
 			if (crm_sched_req(req_fd, sess, link_hdl, 1) < 0)
-				printf("crm SCHED_REQ 1 failed: %s\n", strerror(errno));
+				printf("crm SCHED_REQ 1 failed: %s\n",
+				       strerror(errno));
+			if (cam_send_cfg(sfd, sess, sdev_hdl, &scfg,
+					 CAM_SENSOR_PKT_NOP, CMD_OFF, 0, 1) < 0)
+				printf("sensor NOP 1 failed: %s\n",
+				       strerror(errno));
 			else
-				printf("crm sched req 1\n");
+				printf("sensor NOP req 1 sent\n");
 			if (isp_send_init(isp_fd, sess, isp_hdl, req_fd,
 					  frame.handle, w, h, stride, fence2,
-					  &ucfg, 1, 1) == 0)
+					  &ucfg, 2, 1) == 0)
 				wait_fence = fence2;
 		}
 	}

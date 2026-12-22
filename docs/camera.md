@@ -152,6 +152,18 @@ qua SSH/serial; lỗi giữa chừng vẫn dọn tài nguyên đã cấp.
   và VFE (module, WM, bus) **không được lập trình**. Hệ quả khớp với mọi quan
   sát: CSID chạy (thấy SOT/EOT), không có RDI path ⇒ `UNMAPPED_VC_DT` +
   `STREAM_UNDERFLOW`, không có SOF ⇒ fence RDI0 không bao giờ signal.
+- **Kernel trên máy bật được debug runtime.** `/sys/module/cam_debug_util/parameters/debug_mdl`
+  đặt được bitmask module (`CAM_CDM`=1, `CAM_ISP`=8, `CAM_CRM`=16,
+  `CAM_UTIL`=1<<17, `CAM_REQ`=1<<24) nên đọc được trace `CAM_DBG` của ISP.
+  Trace cho thấy CSID **có** được lập trình RDI (thấy
+  `cam_ife_csid_disable_rdi_path: CSID:2 res_id:0` lúc teardown) và CSID irq
+  bắn liên tục với `status RX` có `BIT(20) ECC`; nhưng **không** thấy dòng
+  `process cmd buffer for device` của `cam_ife_mgr_prepare_hw_update`, tức
+  packet của `camctl` chưa đi qua bước prepare ⇒ mọi cmd buffer/blob đều
+  không tới phần cứng.
+- Đã bổ sung đóng gói **generic blob** (`CAMCTL_ISP_BLOBS=1`): clock config
+  (usage RDI, `rdi_hz`), CSID clock và BW vote — kernel nhận packet (không còn
+  `EFAULT`), nhưng do prepare chưa chạy nên blob vẫn chưa được áp.
 - Cùng gốc rễ đó, đường request-based cũng chưa hoàn chỉnh: gửi thêm một gói
   `UPDATE_DEV` (op 0x1) sau `START_DEV` chỉ chạy được khi đã gọi
   `CAM_REQ_MGR_SCHED_REQ` trước (nếu không: `cam_req_mgr_cb_add_req: req 1
