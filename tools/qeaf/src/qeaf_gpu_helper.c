@@ -164,6 +164,53 @@ static int gpu_init(void)
     return 1;
 }
 
+/* Submits the recorded fill command, waits for the fence and reads the first
+ * word back; the fence and the command buffer are released here. */
+static int gpu_submit_fill(VkCommandBuffer cmd, VkDeviceMemory mem,
+                          uint32_t *first)
+{
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)
+        g_gipa(g_inst, "vkGetDeviceProcAddr");
+    if (gdpa == NULL)
+        return -8;
+    PFN_vkCreateFence cf = (PFN_vkCreateFence)gdpa(g_dev, "vkCreateFence");
+    PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gdpa(g_dev, "vkQueueSubmit");
+    PFN_vkWaitForFences wff = (PFN_vkWaitForFences)gdpa(g_dev, "vkWaitForFences");
+    PFN_vkMapMemory mm = (PFN_vkMapMemory)gdpa(g_dev, "vkMapMemory");
+    PFN_vkUnmapMemory um = (PFN_vkUnmapMemory)gdpa(g_dev, "vkUnmapMemory");
+    PFN_vkDestroyFence df = (PFN_vkDestroyFence)gdpa(g_dev, "vkDestroyFence");
+    PFN_vkFreeCommandBuffers fcb = (PFN_vkFreeCommandBuffers)
+        gdpa(g_dev, "vkFreeCommandBuffers");
+    int rc = -8;
+    if (cf && qs && wff && mm && um && df) {
+        VkFenceCreateInfo fci;
+        memset(&fci, 0, sizeof(fci));
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkFence fence = VK_NULL_HANDLE;
+        cf(g_dev, &fci, NULL, &fence);
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        rc = -7;
+        if (qs(g_queue, 1, &si, fence) == VK_SUCCESS &&
+            wff(g_dev, 1, &fence, VK_TRUE, 2000000000ull) == VK_SUCCESS) {
+            void *map = NULL;
+            if (mm(g_dev, mem, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS) {
+                if (first)
+                    *first = *(const uint32_t *)map;
+                um(g_dev, mem);
+                rc = 0;
+            }
+        }
+        df(g_dev, fence, NULL);
+    }
+    if (fcb)
+        fcb(g_dev, g_pool, 1, &cmd);
+    return rc;
+}
+
 static int gpu_fill(uint32_t size, uint32_t pattern, uint32_t *first)
 {
     if (!gpu_init())
@@ -193,18 +240,10 @@ static int gpu_fill(uint32_t size, uint32_t pattern, uint32_t *first)
     PFN_vkCmdFillBuffer cfb = (PFN_vkCmdFillBuffer)gdpa(g_dev, "vkCmdFillBuffer");
     PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)
         gdpa(g_dev, "vkEndCommandBuffer");
-    PFN_vkCreateFence cf = (PFN_vkCreateFence)gdpa(g_dev, "vkCreateFence");
-    PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gdpa(g_dev, "vkQueueSubmit");
-    PFN_vkWaitForFences wff = (PFN_vkWaitForFences)gdpa(g_dev, "vkWaitForFences");
-    PFN_vkMapMemory mm = (PFN_vkMapMemory)gdpa(g_dev, "vkMapMemory");
-    PFN_vkUnmapMemory um = (PFN_vkUnmapMemory)gdpa(g_dev, "vkUnmapMemory");
-    PFN_vkDestroyFence df = (PFN_vkDestroyFence)gdpa(g_dev, "vkDestroyFence");
-    PFN_vkFreeCommandBuffers fcb = (PFN_vkFreeCommandBuffers)
-        gdpa(g_dev, "vkFreeCommandBuffers");
     PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gdpa(g_dev, "vkDestroyBuffer");
     PFN_vkFreeMemory fm = (PFN_vkFreeMemory)gdpa(g_dev, "vkFreeMemory");
-    if (!cb || !gbmr || !am || !bbm || !acb || !bcb || !cfb || !ecb || !cf ||
-        !qs || !wff || !mm || !um || !df || !fcb || !db || !fm)
+    if (!cb || !gbmr || !am || !bbm || !acb || !bcb || !cfb || !ecb || !db ||
+        !fm)
         return -8;
 
     VkBufferCreateInfo bci;
@@ -263,29 +302,7 @@ static int gpu_fill(uint32_t size, uint32_t pattern, uint32_t *first)
     bcb(cmd, &bi);
     cfb(cmd, buf, 0, size, pattern);
     ecb(cmd);
-    VkFenceCreateInfo fci;
-    memset(&fci, 0, sizeof(fci));
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    cf(g_dev, &fci, NULL, &fence);
-    VkSubmitInfo si;
-    memset(&si, 0, sizeof(si));
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    int rc = -7;
-    if (qs(g_queue, 1, &si, fence) == VK_SUCCESS &&
-        wff(g_dev, 1, &fence, VK_TRUE, 2000000000ull) == VK_SUCCESS) {
-        void *map = NULL;
-        if (mm(g_dev, mem, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS) {
-            if (first)
-                *first = *(const uint32_t *)map;
-            um(g_dev, mem);
-            rc = 0;
-        }
-    }
-    df(g_dev, fence, NULL);
-    fcb(g_dev, g_pool, 1, &cmd);
+    int rc = gpu_submit_fill(cmd, mem, first);
     db(g_dev, buf, NULL);
     fm(g_dev, mem, NULL);
     return rc;
