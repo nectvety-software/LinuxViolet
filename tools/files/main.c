@@ -33,7 +33,7 @@
 #include "nova-kb.h"
 #include "nova-kb-voice.h"
 #include "nova-clipboard.h"
-#include "nova-clip-history.h"
+#include "nova-clip-os.h"
 #include "nova-copypaste.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
@@ -2635,7 +2635,7 @@ static struct kb_geo kb_g;
 /* Shared copy/paste library state for the editor and one-line dialog. */
 static struct nv_cp_sel edit_sel, input_sel;
 static struct nv_cp_toolbar edit_cp_tb, input_cp_tb;
-static struct nv_cliph files_cliph;
+static struct nv_clip_os files_cos;
 static int cp_last_mode = -1;
 
 static void ent_full(int i, char *buf, size_t n)
@@ -4213,7 +4213,7 @@ static void draw(void)
 	draw_toast();
 	/* Last, so the app bars (which fill from y=0) cannot hide it. */
 	draw_status();
-	nv_cliph_draw(&files_cliph, 2);
+	nv_clip_os_draw(&files_cos, 2);
 	nv_present();
 	debug_frame();
 }
@@ -4926,11 +4926,8 @@ static void draw_pick(void)
 
 static void tap(int x, int y)
 {
-	if (files_cliph.open) {
-		int pick = -1;
-		nv_cliph_tap(&files_cliph, x, y, &pick);
+	if (nv_clip_os_tap(&files_cos, x, y))
 		return;
-	}
 	if (mode != M_EDIT && mode != M_INPUT)
 		kb_clip_open = 0;
 	if (mode == M_EDIT) {
@@ -5473,10 +5470,9 @@ static void open_ctx_at(int x, int y)
 
 static void files_cp_long(int x, int y)
 {
-	/* Long press on Dán opens the shared clipboard history sheet. */
-	if (nv_cp_toolbar_hit(&edit_cp_tb, x, y) == NV_CP_ACTION_PASTE ||
-	    nv_cp_toolbar_hit(&input_cp_tb, x, y) == NV_CP_ACTION_PASTE) {
-		nv_cliph_open(&files_cliph, W(), H());
+	/* Long press on Dán opens the OS clipboard history sheet. */
+	if (nv_clip_os_long(&files_cos, &edit_cp_tb, x, y, W(), H()) ||
+	    nv_clip_os_long(&files_cos, &input_cp_tb, x, y, W(), H())) {
 		nv_cp_toolbar_hide(&edit_cp_tb);
 		nv_cp_toolbar_hide(&input_cp_tb);
 		return;
@@ -5693,13 +5689,13 @@ int main(void)
 		 * the focused field runs it.
 		 */
 		if (mode == M_EDIT && edit_buf) {
-			int rq = nv_clip_take_request();
+			int rq = nv_clip_os_tick(&files_cos);
 			if (rq) {
 				edit_cp_apply(rq);
 				draw();
 			}
 		} else if (mode == M_INPUT) {
-			int rq = nv_clip_take_request();
+			int rq = nv_clip_os_tick(&files_cos);
 			if (rq) {
 				input_cp_apply(rq);
 				draw();

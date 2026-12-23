@@ -161,3 +161,33 @@ bash tools/ui-kit/test-cliph-host.sh   # 22 mốc, kết thúc CLIPHTEST OK
 
 Đã nạp lên máy ảnh `out/boot-clip3.img` (sha256 `06e7fc45…`) và xác nhận trên
 thiết bị: `/usr/bin/nova-clip list/text/copy/take/pick --paste` chạy đúng.
+
+## Tích hợp vào app mới: 4 lời gọi (đã có sẵn trong OS)
+
+Engine chọn/copy/clipboard nằm trong ảnh như một phần của OS — app không tự
+viết lại. `nova-clip-os` gói toàn bộ phần keo dán:
+
+```c
+#include "nova-clip-os.h"
+static struct nv_clip_os cos;
+
+int act = nv_clip_os_tick(&cos);                        /* trong vòng lặp */
+if (act) { app_cp_apply(act); redraw(); }
+if (nv_clip_os_tap(&cos, x, y)) { redraw(); return; }   /* đầu tap handler */
+if (nv_clip_os_long(&cos, &cp_tb, x, y, W(), H())) { redraw(); return; }
+nv_clip_os_draw(&cos, 2);                               /* cuối draw() */
+```
+
+`app_cp_apply()` chỉ dispatch 4 action sang `nv_cp_apply()`. Thư viện trong ảnh:
+`libnova-{clipboard,copypaste,clip-history,clip-os}.a` + `libnova_selection.a`
+(bản aarch64-unknown-linux-gnu); build mẫu: `build/build_native_clip_apps.sh`,
+danh sách archive trong `build/make_rootfs.sh` (`VQE_UI_LIBS`).
+
+Bốn app C trong ảnh đã dùng chung đường này: NovaFiles, Nova AI, nova-browser-c
+(ô địa chỉ) và shell (bảng Clipboard của shell). Quy tắc + cạm bẫy đầy đủ:
+`.agents/prompts/clipboard-integration.md` và skill
+`.opencode/skills/novalinux-clipboard/SKILL.md`.
+
+```sh
+bash tools/ui-kit/test-clipos-host.sh   # 17 mốc, CLIPOSTEST OK
+```

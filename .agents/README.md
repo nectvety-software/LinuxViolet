@@ -17,6 +17,7 @@ NovaLinux/LinuxViolet.
   prompt cập nhật driver/firmware cho OS mới: ánh xạ feature phần cứng sang
   giao diện kernel, nguồn driver/firmware, quy trình test và tiêu chí nghiệm thu.
 - [`prompts/camera-bringup.md`](prompts/camera-bringup.md) — **camera Qualcomm (2026-12-23):** do truoc roi moi sua, chi link sensor + ISP trong `CAM_REQ_MGR_LINK`, khong them bus-RD cho `vfe170` (gay lap logo), DT camera nam o phan vung `dtbo` chu khong phai boot image, va quy trinh nap/cuu may qua recovery + `flash-image`.
+- [`prompts/clipboard-integration.md`](prompts/clipboard-integration.md) — **clipboard dùng chung (2026-12-23):** OS đã có sẵn engine chọn/copy của trình duyệt; app mới chỉ thêm 4 lời gọi `nv_clip_os_*`, không tự viết copy/paste, không đổi contract v2, kích hoạt toàn OS qua `clipboard.d/cmd`; skill: `.opencode/skills/novalinux-clipboard`.
 - [`prompts/font-no-pixel-prompt.md`](prompts/font-no-pixel-prompt.md) —
   **quy tắc font mới (2026-12-20):** mặc định dùng font outline/TrueType cho
   giao diện ứng dụng; **không dùng font pixel/bitmap/8×8/8×16 khi thiết kế**

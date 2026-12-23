@@ -18,17 +18,24 @@ CC=aarch64-linux-gnu-gcc-12
 LIBS="-Wl,--start-group $V/lib/libnova-keyboard.a $V/lib/libnova-status.a \
  $V/lib/libnova-ui.a $V/lib/libnova-gesture.a \
  $V/lib/libnova-home-indicator.a $V/lib/libnova-clipboard.a \
- $V/lib/libnova-clip-history.a $V/lib/libnova-copypaste.a \
+ $V/lib/libnova-clip-history.a $V/lib/libnova-clip-os.a \
+ $V/lib/libnova-copypaste.a \
  $V/lib/libnova-volume.a $V/lib/libnova-alert.a \
  $V/lib/libnova-media-volume.a $V/lib/libnova-scroll.a \
  $V/lib/libnova-flashlight.a -Wl,--end-group"
 INC="-I$ROOT/tools/ui-kit -I$V/include -I$ROOT/tools/selection-rs/include"
 
 [ -f "$ENG" ] || { echo "missing $ENG (cargo build -p nova-selection --target aarch64-unknown-linux-gnu)" >&2; exit 1; }
+# umbrella glue archive (model + ui) so apps call nv_clip_os_* only
+$CC -O2 -c -I"$ROOT/tools/ui-kit" -o /tmp/nova-clip-os.o tools/ui-kit/nova-clip-os.c
+$CC -O2 -c -I"$ROOT/tools/ui-kit" -o /tmp/nova-clip-os-ui.o tools/ui-kit/nova-clip-os-ui.c
+rm -f $V/lib/libnova-clip-os.a
+ar rcs $V/lib/libnova-clip-os.a /tmp/nova-clip-os.o /tmp/nova-clip-os-ui.o
+
 mkdir -p out/native
 
 build_files() {
-	$CC -static -Os -s -DNOVA_SEL_STATIC $INC -I"$ROOT/tools/files" \
+	$CC -static -Os -s -DNOVA_SEL_STATIC $INC -I"$ROOT/tools/files" -I"$ROOT/tools/camera" \
 		-o out/native/nova-files tools/files/main.c tools/ui-kit/nova-sel.c \
 		"$ENG" $LIBS -lm
 	echo "  nova-files $(stat -c%s out/native/nova-files) B"

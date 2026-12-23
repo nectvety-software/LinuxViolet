@@ -153,7 +153,7 @@ python3 -I "$VQEOS" resolve "$VQEOUT/novalinux-osui-0.1.0.vqe" "$VQE_ROOT"
 python3 -I "$VQEOS" install-rootfs --src "$VQEOUT" --rootfs "$RF"
 export NOVA_VQE_UI_ROOT="$VQE_ROOT"
 VQE_UI_INC="$VQE_ROOT/include"
-VQE_UI_LIBS="-Wl,--start-group $VQE_ROOT/lib/libnova-keyboard.a $VQE_ROOT/lib/libnova-status.a $VQE_ROOT/lib/libnova-ui.a $VQE_ROOT/lib/libnova-gesture.a $VQE_ROOT/lib/libnova-home-indicator.a $VQE_ROOT/lib/libnova-clipboard.a $VQE_ROOT/lib/libnova-copypaste.a $VQE_ROOT/lib/libnova-clip-history.a $VQE_ROOT/lib/libnova-volume.a $VQE_ROOT/lib/libnova-alert.a $VQE_ROOT/lib/libnova-media-volume.a $VQE_ROOT/lib/libnova-scroll.a $VQE_ROOT/lib/libnova-flashlight.a -Wl,--end-group"
+VQE_UI_LIBS="-Wl,--start-group $VQE_ROOT/lib/libnova-keyboard.a $VQE_ROOT/lib/libnova-status.a $VQE_ROOT/lib/libnova-ui.a $VQE_ROOT/lib/libnova-gesture.a $VQE_ROOT/lib/libnova-home-indicator.a $VQE_ROOT/lib/libnova-clipboard.a $VQE_ROOT/lib/libnova-copypaste.a $VQE_ROOT/lib/libnova-clip-history.a $VQE_ROOT/lib/libnova-clip-os.a $VQE_ROOT/lib/libnova-volume.a $VQE_ROOT/lib/libnova-alert.a $VQE_ROOT/lib/libnova-media-volume.a $VQE_ROOT/lib/libnova-scroll.a $VQE_ROOT/lib/libnova-flashlight.a -Wl,--end-group"
 
 # dbus-daemon drops to the messagebus user; BlueZ policy uses group bluetooth
 grep -q '^messagebus:' "$RF/etc/group" || echo 'messagebus:x:100:' >> "$RF/etc/group"

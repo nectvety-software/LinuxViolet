@@ -23,7 +23,7 @@
 #include "nova-kb.h"
 #include "nova-kb-voice.h"
 #include "nova-clipboard.h"
-#include "nova-clip-history.h"
+#include "nova-clip-os.h"
 #include "nova-copypaste.h"
 #include "browser.h"
 #include "js.h"
@@ -184,7 +184,7 @@ static int url_len;
 /* Long-press selection + floating toolbar over the address field. */
 static struct nv_cp_sel url_sel;
 static struct nv_cp_toolbar url_cp_tb;
-static struct nv_cliph url_cliph;
+static struct nv_clip_os url_cos;
 static int editing;          /* keyboard visible */
 static int kb_page;          /* 0 letters, 1 numbers */
 static int kb_shift;
@@ -2383,7 +2383,7 @@ static void draw_title_bar(void)
 			nv_text(hx, url_text_y(), 2, NV_TEXT, sel);
 		}
 		nv_cp_toolbar_draw(&url_cp_tb, 2);
-	nv_cliph_draw(&url_cliph, 2);
+	nv_clip_os_draw(&url_cos, 2);
 	}
 	if (!editing)
 		material_icon("refresh", g.rel_x - dp(9),
@@ -2823,9 +2823,7 @@ static void toggle_bookmark(void)
 
 static void tap(int x, int y)
 {
-	if (url_cliph.open) {
-		int pick = -1;
-		nv_cliph_tap(&url_cliph, x, y, &pick);
+	if (nv_clip_os_tap(&url_cos, x, y)) {
 		draw();
 		return;
 	}
@@ -3434,9 +3432,8 @@ int main(void)
 			flinging = 0;
 			drag_y = -1;
 			drag_v = 0;
-			if (nv_cp_toolbar_hit(&url_cp_tb, x, y) == NV_CP_ACTION_PASTE) {
-				/* Long press on Dán: shared clipboard history sheet. */
-				nv_cliph_open(&url_cliph, W(), H());
+			if (nv_clip_os_long(&url_cos, &url_cp_tb, x, y, W(), H())) {
+				/* Long press on Dán: OS clipboard history sheet. */
 				nv_cp_toolbar_hide(&url_cp_tb);
 				draw();
 			} else if (editing && view == V_PAGE) {
