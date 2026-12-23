@@ -102,6 +102,7 @@ typedef struct nv_hi_gesture {
     int sx, sy, cx, cy;
     long long t0, tlast, last_move_ms, cross_ms;
     int last_mx, last_my;
+    int cross_x, cross_y;   /* finger position when it crossed commit */
     int axis;            /* 0 locking, 1 vertical, 2 horizontal */
     int claimed;         /* system owns the gesture */
     int crossed;         /* vertical distance passed commit */

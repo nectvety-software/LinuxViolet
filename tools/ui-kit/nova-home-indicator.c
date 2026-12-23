@@ -407,6 +407,8 @@ static void refresh_state(nv_hi_gesture_t *g, int x, int y, long long t_ms)
             if (!g->crossed) {
                 g->crossed = 1;
                 g->cross_ms = t_ms;
+                g->cross_x = x;
+                g->cross_y = y;
             }
         }
         int p = m.commit > 0 ? (up * 100 / m.commit) : 0;
@@ -433,11 +435,29 @@ int nv_hi_touch_move(nv_hi_gesture_t *g, int x, int y, long long t_ms)
     return g->claimed ? 1 : 0;
 }
 
+/* A held finger still jitters by a few dozen pixels on this panel, which used
+ * to reset the hold clock and turn Recent Apps back into Home.  A hold now
+ * also counts when the finger has stayed near the point where it crossed the
+ * commit distance for the whole hold window, while a slow continuous drag
+ * (which travels far past that point) still ends as Home. */
+static int hold_settled(const nv_hi_gesture_t *g, int x, int y, long long t_ms)
+{
+    if (!g->crossed) return 0;
+    if (t_ms - g->last_move_ms >= g->cfg.hold_ms) return 1;
+    if (t_ms - g->cross_ms < g->cfg.hold_ms) return 0;
+    nv_hi_metrics_t m;
+    nv_hi_metrics(&g->cfg, g->w, g->h, &m);
+    int dx = x - g->cross_x, dy = y - g->cross_y;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    return dx + dy <= 3 * m.hold_slop;
+}
+
 int nv_hi_peek(nv_hi_gesture_t *g, long long t_ms)
 {
     if (!g || !g->active) return NV_HI_ACTION_NONE;
     if (g->axis == 1 && g->crossed && !g->hold_fired &&
-        t_ms - g->last_move_ms >= g->cfg.hold_ms) {
+        hold_settled(g, g->cx, g->cy, t_ms)) {
         g->hold_fired = 1;
         g->state = NV_HI_STATE_HOLD;
         return NV_HI_ACTION_RECENTS;
@@ -448,25 +468,49 @@ int nv_hi_peek(nv_hi_gesture_t *g, long long t_ms)
 int nv_hi_holding(const nv_hi_gesture_t *g, long long t_ms)
 {
     if (!g || !g->active) return 0;
-    return g->axis == 1 && g->crossed &&
-           t_ms - g->last_move_ms >= g->cfg.hold_ms;
+    return g->axis == 1 && hold_settled(g, g->cx, g->cy, t_ms);
 }
 
 int nv_hi_touch_up(nv_hi_gesture_t *g, int x, int y, long long t_ms)
 {
     if (!g || !g->active) return NV_HI_ACTION_NONE;
+    /* Judge the hold on the samples seen while the finger was down: the
+     * release sample can jump (some panels report a zeroed position), which
+     * used to reset the hold clock and turn Recent Apps into Home. */
+    int was_crossed = g->crossed;
+    int crossed_x = g->cross_x, crossed_y = g->cross_y;
+    long long crossed_ms = g->cross_ms;
+    long long last_move_ms = g->last_move_ms;
+    int hold_fired = g->hold_fired;
+    int pre_x = g->cx, pre_y = g->cy;
     refresh_state(g, x, y, t_ms);
+    g->crossed = was_crossed;
+    g->cross_x = crossed_x;
+    g->cross_y = crossed_y;
+    g->cross_ms = crossed_ms;
+    if (last_move_ms < g->last_move_ms) g->last_move_ms = last_move_ms;
+    g->hold_fired = hold_fired;
     nv_hi_metrics_t m;
     nv_hi_metrics(&g->cfg, g->w, g->h, &m);
     int action = NV_HI_ACTION_CANCEL;
     int dx = x - g->sx;
     int dy = y - g->sy;
+    int jx = x - pre_x, jy = y - pre_y;
+    if (jx < 0) jx = -jx;
+    if (jy < 0) jy = -jy;
+    /* A release sample that jumps further than the commit distance from the
+     * last real sample is driver noise, not the finger: judge the gesture
+     * where the finger actually was. */
+    if (jx + jy > m.commit) {
+        dx = pre_x - g->sx;
+        dy = pre_y - g->sy;
+    }
     int adx = dx < 0 ? -dx : dx;
     int ady = dy < 0 ? -dy : dy;
     if (g->axis == 1) {
         int up = -dy;
         if (g->crossed && up >= m.commit && ady >= adx) {
-            if (g->hold_fired || t_ms - g->last_move_ms >= g->cfg.hold_ms)
+            if (g->hold_fired || hold_settled(g, pre_x, pre_y, t_ms))
                 action = NV_HI_ACTION_RECENTS;
             else
                 action = NV_HI_ACTION_HOME;

@@ -77,6 +77,32 @@ int main(void)
 	CHECK(ng_peek(560) == NG_RECENTS, "live: giu 350ms -> Recents truoc khi nha");
 	CHECK(ng_end(540, 1900, 570) == NG_RECENTS, "live: nha sau hold van Recents");
 
+	/* A hold on this panel jitters by tens of pixels; that used to reset the
+	 * hold clock and fall back to Home.  The hold must survive the jitter. */
+	ng_begin(540, 2300, 0, 1);
+	for (int i = 1; i <= 10; i++)
+		ng_move(540, 2300 - 40 * i, 20 * i);
+	for (int i = 0; i < 6; i++)
+		ng_move(540 + (i % 2 ? 16 : -16), 1900 + (i % 3 ? 16 : -16),
+			150 + 60 * i);
+	CHECK(ng_end(540, 1900, 560) == NG_RECENTS,
+	      "2e. giu 350ms co rung tay nhe van la Recent Apps");
+
+	/* Some panels report a jumped position on release; that must not turn the
+	 * hold back into Home. */
+	ng_begin(540, 2300, 0, 1);
+	for (int i = 1; i <= 10; i++)
+		ng_move(540, 2300 - 40 * i, 20 * i);
+	CHECK(ng_end(540, 2340, 560) == NG_RECENTS,
+	      "2g. nha tay bi nhay toa do van la Recent Apps");
+
+	/* A slow drag that keeps travelling past the threshold stays Home. */
+	ng_begin(540, 2300, 0, 1);
+	for (int i = 1; i <= 40; i++)
+		ng_move(540, 2300 - 12 * i, 20 * i);
+	CHECK(ng_end(540, 1820, 900) == NG_HOME,
+	      "2f. keo cham lien tuc qua nguong van la Home");
+
 	/* Quick release right past threshold is still Home/Back, not Recents. */
 	int stable = 1;
 	for(int i = 0; i < 50; i++)

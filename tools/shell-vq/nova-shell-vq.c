@@ -863,6 +863,25 @@ static void debug_cmd(const char *cmd)
         shell_dirty = 1;
         return;
     }
+    if(!strncmp(cmd, "swipehold", 9)) {
+        /* Synthetic bottom-edge swipe that stops past the commit distance and
+         * rests for 400 ms: exercises the real NovaGesture engine. */
+        if(shell_screen != S_HOME) go(S_HOME);
+        long long t = mono_ms();
+        int x = SW() / 2, y0 = SH() - SDP(10);
+        int commit = ng_commit_distance(NG_ZONE_BOTTOM);
+        if(commit <= 0) commit = 260;
+        int ytop = y0 - commit * 3 / 2;
+        ng_begin(x, y0, t, 1);
+        for(int i = 1; i <= 10; i++)
+            ng_move(x, y0 + (ytop - y0) * i / 10, t + 20 * i);
+        int k = ng_end(x, ytop, t + 200 + 400);
+        if(k == NG_RECENTS) gesture(NV_GESTURE_RECENTS);
+        else if(k == NG_HOME) gesture(NV_GESTURE_HOME);
+        else shell_toast("swipehold: gesture=%d", k);
+        shell_dirty = 1;
+        return;
+    }
     if(!strncmp(cmd, "tap ", 4)) {
         int x = 0, y = 0;
         if(sscanf(cmd + 4, "%d %d", &x, &y) == 2)

@@ -18,6 +18,7 @@ struct ng_ctx {
 	int sx, sy, cx, cy;
 	long long t0, tlast, cross_t, last_move_t;
 	int last_mx, last_my;
+	int cross_mx, cross_my;   /* position when commit distance was crossed */
 	int fingers;
 	int crossed;
 	int committed;
@@ -313,13 +314,24 @@ void ng_move(int x, int y, long long t_ms)
 		g.last_move_t = t_ms;
 		g.last_mx = x;
 		g.last_my = y;
+		g.cross_mx = x;
+		g.cross_my = y;
 		g.state = NG_SWIPE_DETECTED;
 	}
 }
 
 static int held(long long t_ms)
 {
-	return g.crossed && t_ms - g.last_move_t >= hold_ms();
+	if(!g.crossed) return 0;
+	if(t_ms - g.last_move_t >= hold_ms()) return 1;
+	if(t_ms - g.cross_t < hold_ms()) return 0;
+	/* Panel jitter during a hold used to reset the clock; accept a still
+	 * finger that has stayed near the crossing point for the hold window,
+	 * while a slow continuous drag still ends as Home. */
+	int dx = g.last_mx - g.cross_mx, dy = g.last_my - g.cross_my;
+	if(dx < 0) dx = -dx;
+	if(dy < 0) dy = -dy;
+	return dx + dy <= 3 * hold_slop();
 }
 
 int ng_peek(long long t_ms)
@@ -393,6 +405,8 @@ int ng_end(int x, int y, long long t_ms)
 		g.last_move_t = t_ms;
 		g.last_mx = x;
 		g.last_my = y;
+		g.cross_mx = x;
+		g.cross_my = y;
 	}
 	/* The finger must finish inside the gesture corridor (forward swipe,
 	 * or held past threshold); reversing back cancels. */
