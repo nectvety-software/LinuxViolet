@@ -64,7 +64,7 @@ impl AppManifest {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.abi_version < 2 || self.abi_version > 11 {
+        if self.abi_version < 2 || self.abi_version > 12 {
             return Err(format!("unsupported abi_version {}", self.abi_version));
         }
         if !self.architecture.iter().any(|a| arch_supported(a)) {
@@ -390,6 +390,8 @@ mod tests {
         m2.abi_version = 11;
         m2.validate().unwrap();
         m2.abi_version = 12;
+        m2.validate().unwrap();
+        m2.abi_version = 13;
         assert!(m2.validate().is_err());
         m2.abi_version = 9;
         m2.architecture = vec!["x86_64".into()];

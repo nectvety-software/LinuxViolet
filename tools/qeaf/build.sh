@@ -6,6 +6,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CC=${CC:-aarch64-linux-gnu-gcc-12}
 OUT=${1:-$HERE/qeaf-run}
 
+# v12 GPU service: build the real Vulkan path when the Mesa headers exist
+# (this dev machine), otherwise qeaf_host falls back to UNSUPPORTED stubs.
+VK_FLAGS=""
+if [ -d /root/build/mesa/mesa-26.3.2/include/vulkan ]; then
+    VK_FLAGS="-DQEAF_HAVE_VULKAN=1 -I/root/build/mesa/mesa-26.3.2/include"
+fi
+
 # When built as part of the rootfs, link the resolved VQE OS UI component
 # packages (statusbar/keyboard/clipboard/gesture/ui) so qeaf-run and every
 # externally installed .qeapp use the exact same status bar, keyboard and
@@ -46,6 +53,7 @@ fi
 
 $CC -static -Os -s -std=gnu11 -Wall -Wextra \
     -I"$HERE/include" "${UI_FLAGS[@]}" -I"$HERE/../vqg/engine" \
+    $VK_FLAGS \
     -o "$OUT" \
     "$HERE/src/qeaf-run.c" "$HERE/src/qeaf_host.c" "$HERE/src/qen_loader.c" \
     "${UI_SRCS[@]}" "${UI_LIBS[@]}" -lm

@@ -27,6 +27,7 @@ typedef enum {
     QEAF_PERM_UI_OVERLAY = 1u << 6,
     QEAF_PERM_AUDIO_PLAYBACK = 1u << 7,
     QEAF_PERM_AUDIO_CAPTURE = 1u << 8,
+    QEAF_PERM_GPU_USE = 1u << 9,
 } qeaf_permission_t;
 
 typedef enum {
@@ -66,8 +67,9 @@ typedef enum {
  * host-brokered TCP/UDP sockets gated on net.internet. ABI v10 adds the
  * OS-owned system overlay (download/toast pill) gated on ui.overlay. ABI v11
  * adds OS-brokered PCM playback/capture, volume and route control gated on
- * audio.playback / audio.capture. The runtime passes the matching frozen
- * table to each module revision. */
+ * audio.playback / audio.capture. ABI v12 adds the OS-owned GPU service
+ * (info + validated GPU jobs) gated on gpu.use. The runtime passes the
+ * matching frozen table to each module revision. */
 #define QEAPP_IMPORT_API_V2 "qeaf_app_api_v2"
 #define QEAPP_IMPORT_API_V3 "qeaf_app_api_v3"
 #define QEAPP_IMPORT_API_V4 "qeaf_app_api_v4"
@@ -78,6 +80,7 @@ typedef enum {
 #define QEAPP_IMPORT_API_V9 "qeaf_app_api_v9"
 #define QEAPP_IMPORT_API_V10 "qeaf_app_api_v10"
 #define QEAPP_IMPORT_API_V11 "qeaf_app_api_v11"
+#define QEAPP_IMPORT_API_V12 "qeaf_app_api_v12"
 
 /* Maps a manifest permission string to its bit, or 0 when unknown. */
 static inline uint32_t qeaf_permission_bit(const char *name)
@@ -92,6 +95,7 @@ static inline uint32_t qeaf_permission_bit(const char *name)
     if(strcmp(name, "ui.overlay") == 0) return QEAF_PERM_UI_OVERLAY;
     if(strcmp(name, "audio.playback") == 0) return QEAF_PERM_AUDIO_PLAYBACK;
     if(strcmp(name, "audio.capture") == 0) return QEAF_PERM_AUDIO_CAPTURE;
+    if(strcmp(name, "gpu.use") == 0) return QEAF_PERM_GPU_USE;
     return 0u;
 }
 

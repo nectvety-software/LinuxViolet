@@ -36,6 +36,11 @@
 #include "qeaf_perf.h"
 #include "font8x8.h"
 
+#if defined(QEAF_HAVE_VULKAN)
+#include <dlfcn.h>
+#include <vulkan/vulkan.h>
+#endif
+
 static uint16_t g_canvas[720 * 1560];
 static int g_canvas_w = 720;
 static int g_canvas_h = 1560;
@@ -2003,6 +2008,283 @@ const qeaf_app_api_v10 *qeaf_host_api_v10(void)
 const qeaf_app_api_v11 *qeaf_host_api_v11(void)
 {
     return &g_api_v11;
+}
+
+/* ---------- v12: OS-owned GPU service (Turnip/KGSL) ---------- */
+#if defined(QEAF_HAVE_VULKAN)
+static struct {
+    int tried, ok;
+    VkInstance inst;
+    PFN_vkGetInstanceProcAddr gipa;
+    VkPhysicalDevice phys;
+    VkPhysicalDeviceProperties props;
+    VkDevice dev;
+    VkQueue queue;
+    uint32_t qf;
+    VkCommandPool pool;
+} g_vk;
+
+static int vk_init(void)
+{
+    if (g_vk.tried)
+        return g_vk.ok;
+    g_vk.tried = 1;
+    void *h = dlopen("/usr/lib/libvulkan_freedreno.so", RTLD_NOW | RTLD_LOCAL);
+    if (h == NULL)
+        return 0;
+    PFN_vkGetInstanceProcAddr gipa =
+        (PFN_vkGetInstanceProcAddr)dlsym(h, "vk_icdGetInstanceProcAddr");
+    if (gipa == NULL)
+        gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
+    if (gipa == NULL)
+        return 0;
+    g_vk.gipa = gipa;
+    VkApplicationInfo ai;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    ai.pApplicationName = "qeaf-gpu";
+    ai.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &ai;
+    PFN_vkCreateInstance create = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+    if (create == NULL || create(&ci, NULL, &g_vk.inst) != VK_SUCCESS)
+        return 0;
+    PFN_vkEnumeratePhysicalDevices epd = (PFN_vkEnumeratePhysicalDevices)
+        gipa(g_vk.inst, "vkEnumeratePhysicalDevices");
+    uint32_t n = 1;
+    if (epd == NULL || epd(g_vk.inst, &n, &g_vk.phys) != VK_SUCCESS || n == 0)
+        return 0;
+    PFN_vkGetPhysicalDeviceProperties gpp = (PFN_vkGetPhysicalDeviceProperties)
+        gipa(g_vk.inst, "vkGetPhysicalDeviceProperties");
+    gpp(g_vk.phys, &g_vk.props);
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties gqf =
+        (PFN_vkGetPhysicalDeviceQueueFamilyProperties)
+            gipa(g_vk.inst, "vkGetPhysicalDeviceQueueFamilyProperties");
+    uint32_t qn = 0;
+    gqf(g_vk.phys, &qn, NULL);
+    VkQueueFamilyProperties qp[8];
+    if (qn > 8)
+        qn = 8;
+    gqf(g_vk.phys, &qn, qp);
+    g_vk.qf = ~0u;
+    for (uint32_t i = 0; i < qn; i++)
+        if (qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            g_vk.qf = i;
+            break;
+        }
+    if (g_vk.qf == ~0u)
+        return 0;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci;
+    memset(&qci, 0, sizeof(qci));
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = g_vk.qf;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci;
+    memset(&dci, 0, sizeof(dci));
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)
+        gipa(g_vk.inst, "vkCreateDevice");
+    if (create_dev == NULL ||
+        create_dev(g_vk.phys, &dci, NULL, &g_vk.dev) != VK_SUCCESS)
+        return 0;
+    PFN_vkGetDeviceQueue gq = (PFN_vkGetDeviceQueue)
+        gipa(g_vk.inst, "vkGetDeviceQueue");
+    gq(g_vk.dev, g_vk.qf, 0, &g_vk.queue);
+    VkCommandPoolCreateInfo pci;
+    memset(&pci, 0, sizeof(pci));
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.queueFamilyIndex = g_vk.qf;
+    PFN_vkCreateCommandPool ccp = (PFN_vkCreateCommandPool)
+        gipa(g_vk.inst, "vkCreateCommandPool");
+    if (ccp == NULL || ccp(g_vk.dev, &pci, NULL, &g_vk.pool) != VK_SUCCESS)
+        return 0;
+    g_vk.ok = 1;
+    return 1;
+}
+#else
+static int vk_init(void) { return 0; }
+#endif
+
+static int api_gpu_info(qeaf_gpu_info_t *out)
+{
+    if (!out || out->size < sizeof(*out))
+        return QEAF_GPU_ERR_ARG;
+    if (!(g_granted & QEAF_PERM_GPU_USE))
+        return QEAF_GPU_ERR_PERM;
+    if (!vk_init())
+        return QEAF_GPU_ERR_UNSUPPORTED;
+    memset(out, 0, sizeof(*out));
+    out->size = sizeof(*out);
+#if defined(QEAF_HAVE_VULKAN)
+    out->vendor_id = g_vk.props.vendorID;
+    out->device_id = g_vk.props.deviceID;
+    out->api_version = g_vk.props.apiVersion;
+    out->driver_version = g_vk.props.driverVersion;
+    snprintf(out->device_name, sizeof(out->device_name), "%s",
+             g_vk.props.deviceName);
+    snprintf(out->driver_name, sizeof(out->driver_name), "Turnip/KGSL");
+#endif
+    return 0;
+}
+
+static int api_gpu_fill_test(uint32_t size, uint32_t pattern, uint32_t *out_first)
+{
+    if (out_first)
+        *out_first = 0;
+    if (!(g_granted & QEAF_PERM_GPU_USE))
+        return QEAF_GPU_ERR_PERM;
+    if (!vk_init())
+        return QEAF_GPU_ERR_UNSUPPORTED;
+#if defined(QEAF_HAVE_VULKAN)
+    if (size < 4)
+        size = 4;
+    if (size > 1024 * 1024)
+        return QEAF_GPU_ERR_LIMIT;
+    size &= ~3u;
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)
+        g_vk.gipa(g_vk.inst, "vkGetDeviceProcAddr");
+    if (gdpa == NULL)
+        return QEAF_GPU_ERR_UNSUPPORTED;
+    PFN_vkGetPhysicalDeviceMemoryProperties gpmp =
+        (PFN_vkGetPhysicalDeviceMemoryProperties)
+            g_vk.gipa(g_vk.inst, "vkGetPhysicalDeviceMemoryProperties");
+    PFN_vkCreateBuffer cb = (PFN_vkCreateBuffer)gdpa(g_vk.dev, "vkCreateBuffer");
+    PFN_vkGetBufferMemoryRequirements gbmr = (PFN_vkGetBufferMemoryRequirements)
+        gdpa(g_vk.dev, "vkGetBufferMemoryRequirements");
+    PFN_vkAllocateMemory am = (PFN_vkAllocateMemory)gdpa(g_vk.dev, "vkAllocateMemory");
+    PFN_vkBindBufferMemory bbm = (PFN_vkBindBufferMemory)
+        gdpa(g_vk.dev, "vkBindBufferMemory");
+    PFN_vkAllocateCommandBuffers acb = (PFN_vkAllocateCommandBuffers)
+        gdpa(g_vk.dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer bcb = (PFN_vkBeginCommandBuffer)
+        gdpa(g_vk.dev, "vkBeginCommandBuffer");
+    PFN_vkCmdFillBuffer cfb = (PFN_vkCmdFillBuffer)gdpa(g_vk.dev, "vkCmdFillBuffer");
+    PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)
+        gdpa(g_vk.dev, "vkEndCommandBuffer");
+    PFN_vkCreateFence cf = (PFN_vkCreateFence)gdpa(g_vk.dev, "vkCreateFence");
+    PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gdpa(g_vk.dev, "vkQueueSubmit");
+    PFN_vkWaitForFences wff = (PFN_vkWaitForFences)gdpa(g_vk.dev, "vkWaitForFences");
+    PFN_vkMapMemory mm = (PFN_vkMapMemory)gdpa(g_vk.dev, "vkMapMemory");
+    PFN_vkUnmapMemory um = (PFN_vkUnmapMemory)gdpa(g_vk.dev, "vkUnmapMemory");
+    PFN_vkDestroyFence df = (PFN_vkDestroyFence)gdpa(g_vk.dev, "vkDestroyFence");
+    PFN_vkFreeCommandBuffers fcb = (PFN_vkFreeCommandBuffers)
+        gdpa(g_vk.dev, "vkFreeCommandBuffers");
+    PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gdpa(g_vk.dev, "vkDestroyBuffer");
+    PFN_vkFreeMemory fm = (PFN_vkFreeMemory)gdpa(g_vk.dev, "vkFreeMemory");
+    if (!cb || !gbmr || !am || !bbm || !acb || !bcb || !cfb || !ecb || !cf ||
+        !qs || !wff || !mm || !um || !gpmp)
+        return QEAF_GPU_ERR_UNSUPPORTED;
+
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (cb(g_vk.dev, &bci, NULL, &buf) != VK_SUCCESS)
+        return QEAF_GPU_ERR_IO;
+    VkMemoryRequirements mr;
+    gbmr(g_vk.dev, buf, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    gpmp(g_vk.phys, &mp);
+    int mt = -1;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if (!(mr.memoryTypeBits & (1u << i)))
+            continue;
+        VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            mt = (int)i;
+            break;
+        }
+        if (mt < 0 && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            mt = (int)i;
+    }
+    if (mt < 0)
+        return QEAF_GPU_ERR_UNSUPPORTED;
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = (uint32_t)mt;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (am(g_vk.dev, &mai, NULL, &mem) != VK_SUCCESS)
+        return QEAF_GPU_ERR_IO;
+    bbm(g_vk.dev, buf, mem, 0);
+    VkCommandBufferAllocateInfo cbi;
+    memset(&cbi, 0, sizeof(cbi));
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbi.commandPool = g_vk.pool;
+    cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbi.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    acb(g_vk.dev, &cbi, &cmd);
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bcb(cmd, &bi);
+    cfb(cmd, buf, 0, size, pattern);
+    ecb(cmd);
+    VkFenceCreateInfo fci;
+    memset(&fci, 0, sizeof(fci));
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    cf(g_vk.dev, &fci, NULL, &fence);
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    int rc = QEAF_GPU_ERR_IO;
+    if (qs(g_vk.queue, 1, &si, fence) == VK_SUCCESS &&
+        wff(g_vk.dev, 1, &fence, VK_TRUE, 2000000000ull) == VK_SUCCESS) {
+        void *map = NULL;
+        if (mm(g_vk.dev, mem, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS) {
+            if (out_first)
+                *out_first = *(const uint32_t *)map;
+            um(g_vk.dev, mem);
+            rc = 0;
+        }
+    }
+    if (df) df(g_vk.dev, fence, NULL);
+    if (fcb) fcb(g_vk.dev, g_vk.pool, 1, &cmd);
+    if (db) db(g_vk.dev, buf, NULL);
+    if (fm) fm(g_vk.dev, mem, NULL);
+    return rc;
+#else
+    (void)size;
+    (void)pattern;
+    return QEAF_GPU_ERR_UNSUPPORTED;
+#endif
+}
+
+static qeaf_app_api_v12 g_api_v12 = {
+    .size = sizeof(qeaf_app_api_v12),
+    .abi_version = VQEAF_APP_API_V12_VERSION,
+    .gpu_info = api_gpu_info,
+    .gpu_fill_test = api_gpu_fill_test,
+};
+
+const qeaf_app_api_v12 *qeaf_host_api_v12(void)
+{
+    static int done;
+    if (!done) {
+        done = 1;
+        memcpy(&g_api_v12, &g_api_v11, sizeof(g_api_v11));
+        g_api_v12.size = sizeof(qeaf_app_api_v12);
+        g_api_v12.abi_version = VQEAF_APP_API_V12_VERSION;
+        g_api_v12.gpu_info = api_gpu_info;
+        g_api_v12.gpu_fill_test = api_gpu_fill_test;
+    }
+    return &g_api_v12;
 }
 
 /* ---------- presentation ---------- */

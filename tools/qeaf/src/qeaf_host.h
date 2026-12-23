@@ -48,6 +48,7 @@ const qeaf_app_api_v8 *qeaf_host_api_v8(void);
 const qeaf_app_api_v9 *qeaf_host_api_v9(void);
 const qeaf_app_api_v10 *qeaf_host_api_v10(void);
 const qeaf_app_api_v11 *qeaf_host_api_v11(void);
+const qeaf_app_api_v12 *qeaf_host_api_v12(void);
 
 /* OS audio service streams (ABI v11). Closed when the app stops, crashes or
  * hands off to the shell (SIGSTOP) so the next foreground app can play. */

@@ -917,6 +917,114 @@ static inline const qeaf_app_api_v11 *qeaf_api_v11(const qeaf_app_api_v6 *api)
     return qeaf_api_supports_v11(api) ? (const qeaf_app_api_v11 *)api : NULL;
 }
 
+/* Framework API v12: OS-owned GPU service.
+ *
+ * The app never touches /dev/kgsl or the hardware: it asks the OS for GPU
+ * information and for validated jobs (a fill today, draw later). The runtime
+ * owns the Adreno device through Turnip/KGSL and enforces the gpu.use
+ * permission. This keeps the process sandbox (no libc, no syscall, no mmap of
+ * GPU memory) intact.
+ */
+#define VQEAF_APP_API_V12_VERSION 12u
+
+typedef struct {
+    uint32_t size;            /* sizeof(qeaf_gpu_info_t) */
+    uint32_t vendor_id;       /* PCI-style vendor id (0x5143 = Qualcomm) */
+    uint32_t device_id;
+    uint32_t api_version;     /* packed major.minor.patch */
+    uint32_t driver_version;
+    char     device_name[64]; /* e.g. "Turnip Adreno (TM) 612" */
+    char     driver_name[64]; /* e.g. "Turnip" */
+} qeaf_gpu_info_t;
+
+/* Negative results shared by the v12 GPU calls. */
+#define QEAF_GPU_ERR_GENERIC (-1)
+#define QEAF_GPU_ERR_PERM    (-2)
+#define QEAF_GPU_ERR_ARG     (-3)
+#define QEAF_GPU_ERR_LIMIT   (-4)
+#define QEAF_GPU_ERR_STATE   (-5)
+#define QEAF_GPU_ERR_ID      (-6)
+#define QEAF_GPU_ERR_IO      (-7)
+#define QEAF_GPU_ERR_UNSUPPORTED (-8)
+
+/* Fills `out` with the OS GPU description. Requires gpu.use. Returns 0. */
+typedef int (QEAF_APP_CALL *qeaf_gpu_info_fn)(qeaf_gpu_info_t *out);
+
+/* Asks the OS to allocate `size` bytes of GPU memory, run a GPU fill with
+ * `pattern`, wait for completion and give the first word back through
+ * `out_first`. This is the validated end-to-end GPU job used to prove the
+ * path; requires gpu.use. Returns 0 or a negative QEAF_GPU_ERR_*. */
+typedef int (QEAF_APP_CALL *qeaf_gpu_fill_test_fn)(uint32_t size,
+                                                    uint32_t pattern,
+                                                    uint32_t *out_first);
+
+typedef struct {
+    /* v2-v11 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+    qeaf_net_resolve_fn net_resolve;
+    qeaf_net_open_fn net_open;
+    qeaf_net_state_fn net_state;
+    qeaf_net_send_fn net_send;
+    qeaf_net_recv_fn net_recv;
+    qeaf_net_close_fn net_close;
+    qeaf_overlay_show_fn overlay_show;
+    qeaf_overlay_update_fn overlay_update;
+    qeaf_overlay_hide_fn overlay_hide;
+    qeaf_overlay_poll_fn overlay_poll;
+    qeaf_audio_open_fn audio_open;
+    qeaf_audio_write_fn audio_write;
+    qeaf_audio_read_fn audio_read;
+    qeaf_audio_close_fn audio_close;
+    qeaf_audio_set_volume_fn audio_set_volume;
+    qeaf_audio_get_volume_fn audio_get_volume;
+    qeaf_audio_set_route_fn audio_set_route;
+    qeaf_audio_status_fn audio_status;
+    /* v12 OS-owned GPU service. */
+    qeaf_gpu_info_fn gpu_info;
+    qeaf_gpu_fill_test_fn gpu_fill_test;
+} qeaf_app_api_v12;
+
+static inline int qeaf_api_supports_v12(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v12) &&
+           head[1] >= VQEAF_APP_API_V12_VERSION;
+}
+
+static inline const qeaf_app_api_v12 *qeaf_api_v12(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v12(api) ? (const qeaf_app_api_v12 *)api : NULL;
+}
+
 /* Lifecycle exports. create returns an app handle (NULL on failure);
  * start/pause/resume/stop return 0 on success; destroy returns void. */
 typedef void *(QEAF_APP_CALL *qeapp_create_fn)(const qeaf_app_api_v2 *api);

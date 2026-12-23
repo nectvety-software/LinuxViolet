@@ -1301,7 +1301,9 @@ static int run_app(const char *dir)
     /* Headless host preview has no system keyboard: qeaf_ime_request fails. */
     qeaf_host_ime_set_ui(!headless);
 
-    const void *api = mod.abi_version >= 11
+    const void *api = mod.abi_version >= 12
+                          ? (const void *)qeaf_host_api_v12()
+                          : mod.abi_version >= 11
                           ? (const void *)qeaf_host_api_v11()
                           : mod.abi_version >= 10
                           ? (const void *)qeaf_host_api_v10()

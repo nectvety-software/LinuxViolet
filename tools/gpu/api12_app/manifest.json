@@ -1,0 +1,19 @@
+{
+  "format": "qeapp",
+  "format_version": 2,
+  "abi_version": 12,
+  "runtime": "native",
+  "id": "org.vqeaf.gputest",
+  "name": "GPU API Test",
+  "version": "1.0.0",
+  "description": "ABI v12 GPU service acceptance probe",
+  "publisher": "Qeafivels Software",
+  "author": "VQEAF SDK",
+  "entry": "native/arm64/app.qen",
+  "font": "roboto",
+  "min_os": "0.3.0",
+  "architecture": ["arm64"],
+  "permissions": ["ui.display", "gpu.use"],
+  "dependencies": [],
+  "signature": null
+}
