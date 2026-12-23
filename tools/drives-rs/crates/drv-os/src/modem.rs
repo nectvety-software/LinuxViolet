@@ -176,6 +176,78 @@ pub fn serving_system() -> Result<(bool, u16, Vec<(u8, Vec<u8>)>), Error> {
     Ok((ok, error, tlvs(&response)))
 }
 
+
+/// Decode a 2-byte little-endian BCD MCC/MNC prefix into digits.
+fn bcd_triplet(a: u8, b: u8) -> String {
+    let mut out = String::new();
+    for byte in [a, b] {
+        let hi = byte & 0x0f;
+        let lo = (byte >> 4) & 0x0f;
+        if hi <= 9 {
+            out.push((b'0' + hi) as char);
+        }
+        if lo <= 9 {
+            out.push((b'0' + lo) as char);
+        }
+    }
+    out
+}
+
+/// NAS SCAN (0x0021) with a complete scan, returning (plmn, status).
+pub fn network_scan() -> Result<(bool, u16, Vec<(String, u8)>), Error> {
+    let mut client = Client::open(NAS, 1, Duration::from_millis(500))?;
+    /* TLV 0x01: network scan type, 1 = complete scan */
+    let response = client.request(0x0021, &[0x01, 0x01, 0x00, 0x01])?;
+    let (ok, error) = response_result(&response).unwrap_or((false, 0xffff));
+    let mut networks = Vec::new();
+    for (kind, value) in tlvs(&response) {
+        /* TLV 0x10: network scan results, or 0x11/0x12 as older layouts */
+        if (kind == 0x10 || kind == 0x11) && value.len() >= 3 {
+            let mut at = 2; /* u16 length prefix of the array */
+            while at + 5 <= value.len() {
+                let mcc_mnc = bcd_triplet(value[at], value[at + 1]);
+                let mnc = bcd_triplet(value[at + 2], value[at + 3]);
+                let status = value[at + 4];
+                let mut plmn = mcc_mnc;
+                plmn.push('/');
+                plmn.push_str(&mnc);
+                networks.push((plmn, status));
+                break;
+            }
+            if networks.is_empty() {
+                let plmn = bcd_triplet(value[0], value[1]);
+                networks.push((plmn, *value.get(2).unwrap_or(&0)));
+            }
+        }
+    }
+    Ok((ok, error, networks))
+}
+
+/// NAS INITIATE_NETWORK_REGISTER (0x0022). `action` 1 = automatic, 2 = manual.
+pub fn register_network(mcc: &str, mnc: &str, manual: bool) -> Result<(bool, u16), Error> {
+    let mut client = Client::open(NAS, 1, Duration::from_millis(500))?;
+    let mut plmn = [0xffu8; 3];
+    let digits: Vec<u8> = format!("{mcc}{mnc:0>2}")
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| b - b'0')
+        .collect();
+    for (i, pair) in digits.chunks(2).enumerate().take(3) {
+        let hi = pair[0];
+        let lo = pair.get(1).copied().unwrap_or(0x0f);
+        plmn[i] = (lo << 4) | hi;
+    }
+    let mut tlvs = Vec::new();
+    /* TLV 0x01: action */
+    tlvs.extend_from_slice(&[0x01, 0x01, 0x00, if manual { 0x02 } else { 0x01 }]);
+    /* TLV 0x02: PLMN (MCC/MNC as 3 BCD bytes) */
+    tlvs.extend_from_slice(&[0x02, 0x03, 0x00]);
+    tlvs.extend_from_slice(&plmn);
+    let response = client.request(0x0022, &tlvs)?;
+    let (ok, error) = response_result(&response).unwrap_or((false, 0xffff));
+    Ok((ok, error))
+}
+
 /// Human wording for the NAS registration state byte.
 pub fn registration_state_name(state: u8) -> &'static str {
     match state {

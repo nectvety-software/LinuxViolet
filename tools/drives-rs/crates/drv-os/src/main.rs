@@ -171,6 +171,32 @@ fn run(parts: &[String]) -> Result<(String, String), String> {
             let r = protocols::ir_encode(proto, addr, cmd, toggle)?;
             Ok((protocols::ir_text(&r), protocols::ir_json(&r)))
         }
+        "net-scan" => {
+            let (ok, error, networks) =
+                nova_drives::modem::network_scan().map_err(|e| format!("net-scan: {e:?}"))?;
+            let mut text = format!("NAS scan ok={ok} error=0x{error:04x}\n");
+            for (plmn, status) in &networks {
+                text.push_str(&format!("  plmn={plmn} status={status}\n"));
+            }
+            if networks.is_empty() {
+                text.push_str("  no network listed\n");
+            }
+            Ok((text, format!("{{\"ok\":{ok},\"error\":{error}}}")))
+        }
+        "net-register" => {
+            let plmn = parts.get(2).ok_or("modem net-register <mcc><mnc>")?;
+            let digits: String = plmn.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() < 5 {
+                return Err("plmn needs 5 or 6 digits, e.g. 452001".into());
+            }
+            let (mcc, mnc) = digits.split_at(3);
+            let (ok, error) = nova_drives::modem::register_network(mcc, mnc, true)
+                .map_err(|e| format!("net-register: {e:?}"))?;
+            Ok((
+                format!("NAS manual register mcc={mcc} mnc={mnc} ok={ok} error=0x{error:04x}\n"),
+                format!("{{\"ok\":{ok},\"error\":{error}}}"),
+            ))
+        }
         "qmi" => {
             let hex = parts[1..].join("");
             if hex.is_empty() {
@@ -549,6 +575,8 @@ fn sensors_cmd(parts: &[String]) -> Result<(String, String), String> {
 fn modem_cmd(parts: &[String]) -> Result<(String, String), String> {
     use nova_drives::modem;
     use std::time::Duration;
+    use nova_drives::modem as modem_impl;
+    let _ = &modem_impl::DMS;
 
     let sub = parts.get(1).map(String::as_str).unwrap_or("services");
     match sub {
