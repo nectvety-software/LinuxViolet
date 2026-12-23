@@ -371,12 +371,12 @@ static int fid_app_manageable(int i)
 
 static int fid_app_enabled(const char *id)
 {
-    return vq_faceid_enrolled() && fid_app_has(id);
+    return vq_lock_pin_set() && fid_app_has(id);
 }
 
 int vq_faceid_app_count(void)
 {
-    if(!vq_faceid_enrolled()) return 0;
+    if(!vq_lock_pin_set()) return 0;
     int n = 0;
     for(int i = 0; i < napps; i++)
         if(fid_app_manageable(i) && fid_app_has(apps[i].id))
@@ -654,8 +654,11 @@ static void fid_pin_submit(void)
             pin_stage = PS_NONE;
             shell_vibrate(12);
             if(after == PA_ENROLL_NEW) {
+                /* Setting a passcode never enrolls a face: Face ID is a
+                 * separate, optional factor the user turns on later. */
                 shell_toast("Đã đặt mật mã");
-                fid_enroll_begin(FE_CREATE);
+                vq_settings_sub = 20;
+                shell_dirty = 1;
             } else {
                 shell_toast(after == PA_CHANGE_PIN && had
                             ? "Đã đổi mật mã" : "Đã đặt mật mã");
@@ -708,6 +711,8 @@ static int gate_bypass_app = -1;
 
 int vq_faceid_gate_active(void) { return gate_app >= 0; }
 
+int vq_faceid_gate_pin_mode(void) { return gate_app >= 0 && gate_fallback; }
+
 int vq_faceid_launch_blocked(int app_index)
 {
     if(gate_bypass_app == app_index && gate_bypass_app >= 0) {
@@ -715,7 +720,7 @@ int vq_faceid_launch_blocked(int app_index)
         return 0;
     }
     if(!fid_app_manageable(app_index)) return 0;
-    if(!vq_faceid_enrolled() || !fid_app_gate_flag()) return 0;
+    if(!vq_lock_pin_set() || !fid_app_gate_flag()) return 0;
     const char *id = apps[app_index].id;
     if(!fid_app_has(id)) return 0;
     if(!fid_relock_flag() && fid_session_has(id)) return 0;
@@ -726,7 +731,9 @@ void vq_faceid_gate_open(int app_index)
 {
     if(fid_job.mode == FJ_GATE) fid_job_cancel();
     gate_app = app_index;
-    gate_fallback = 0;
+    /* A passcode alone protects apps: when no camera-backed face is
+     * enrolled the gate opens straight into the PIN pad. */
+    gate_fallback = !vq_faceid_real_enrolled() && vq_lock_pin_set();
     gate_pin_len = 0;
     gate_pin_bad = 0;
     gate_progress = 0;
@@ -876,7 +883,9 @@ int vq_shield_timeout_s(void)
 
 int vq_shield_armed(void)
 {
-    return vq_shield_enabled() && vq_faceid_enrolled() && vq_lock_pin_set();
+    /* The shield is a passcode surface first: it arms whenever a passcode
+     * exists, with the face (when enrolled) as a shortcut. */
+    return vq_shield_enabled() && vq_lock_pin_set();
 }
 
 int vq_shield_active(void) { return shield_active; }
@@ -901,7 +910,7 @@ void vq_shield_raise(void)
 {
     if(shield_active || !vq_shield_armed()) return;
     shield_active = 1;
-    shield_fallback = 0;
+    shield_fallback = !vq_faceid_real_enrolled() && vq_lock_pin_set();
     shield_pin_len = 0;
     shield_pin_bad = 0;
     shield_progress = 0;
@@ -1195,19 +1204,19 @@ int vq_faceid_tick(int64_t now)
                         }
                     }
                 }
-            } else {
-                int64_t el = now - gate_t0;
-                int pct = (int)(el * 100 / FID_SCAN_MS);
-                if(pct < 0) pct = 0;
-                if(pct > 100) pct = 100;
-                if(pct != gate_progress) {
-                    gate_progress = pct;
-                    changed = 1;
+            } else if(!gate_failed && !gate_unavail) {
+                /* No camera-backed face enrolled: a simulated template is not
+                 * a credential, so fall back to the passcode instead of
+                 * unlocking on a timer. */
+                if(vq_lock_pin_set()) {
+                    gate_fallback = 1;
+                    gate_pin_len = 0;
+                    gate_pin_bad = 0;
+                    gate_t0 = now;
+                } else {
+                    gate_unavail = 1;
                 }
-                if(el >= FID_SCAN_MS) {
-                    fid_gate_succeed();
-                    changed = 1;
-                }
+                changed = 1;
             }
         }
     }
@@ -1256,19 +1265,16 @@ int vq_faceid_tick(int64_t now)
                     }
                 }
             }
-        } else {
-            int64_t el = now - shield_t0;
-            int pct = (int)(el * 100 / FID_SCAN_MS);
-            if(pct < 0) pct = 0;
-            if(pct > 100) pct = 100;
-            if(pct != shield_progress) {
-                shield_progress = pct;
-                changed = 1;
+        } else if(!shield_failed && !shield_unavail) {
+            if(vq_lock_pin_set()) {
+                shield_fallback = 1;
+                shield_pin_len = 0;
+                shield_pin_bad = 0;
+                shield_t0 = now;
+            } else {
+                shield_unavail = 1;
             }
-            if(el >= FID_SCAN_MS) {
-                vq_shield_drop();
-                changed = 1;
-            }
+            changed = 1;
         }
     }
 
@@ -1434,10 +1440,9 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
     if(enrolled)
         snprintf(sub, sizeof(sub), "Diện mạo thay thế: %s",
                  alt_set ? "Đã thiết lập" : "Chưa thiết lập");
-    else if(!pin_set)
-        snprintf(sub, sizeof(sub), "Cần đặt mật mã trước khi dùng Face ID");
     else
-        snprintf(sub, sizeof(sub), "Dùng khuôn mặt để mở khóa và bảo vệ ứng dụng");
+        snprintf(sub, sizeof(sub),
+                 "Không bắt buộc: Face ID chỉ là cách mở khóa nhanh thêm");
     vqe_node_t *sb = vq_lab(sl, sub, SDP(12), P->ink3, VQE_TEXT_LEFT);
     vq_text_in(sb, tx, y + SDP(76), cw - (tx - x) - SDP(16), SDP(20),
                VQE_TEXT_LEFT);
@@ -1464,33 +1469,39 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
                NULL, 0, 0, 1, A_FACEID_ENROLL, 1);
     y += rh + SDP(12);
 
-    int rm_rows = (enrolled ? 1 : 0) + (pin_set ? 1 : 0);
-    if(rm_rows > 0) {
-        vq_fill(sl, x, y, cw, rm_rows * rh, card, 255, SDP(18));
-        int ry2 = y, done = 0;
-        if(enrolled) {
-            done++;
-            ry2 = vq_set_row(sl, x, ry2, cw, rh, "delete", 0xC62828,
-                             "Gỡ Face ID",
-                             "Xoá khuôn mặt, diện mạo thay thế và danh sách ứng dụng",
-                             NULL, 0, 0, 0, A_FACEID_REMOVE,
-                             done == rm_rows);
-        }
-        if(pin_set) {
-            done++;
-            ry2 = vq_set_row(sl, x, ry2, cw, rh, "delete", 0xC62828,
-                             "Gỡ mật mã",
-                             enrolled ? "Gỡ Face ID trước khi gỡ mật mã"
-                                      : "Xoá mã 4 chữ số bảo vệ máy",
-                             NULL, 0, 0, 0, A_FACEID_REMOVE_PIN,
-                             done == rm_rows);
-        }
-        y += rm_rows * rh + SDP(12);
+    if(enrolled) {
+        vq_fill(sl, x, y, cw, rh, card, 255, SDP(18));
+        vq_set_row(sl, x, y, cw, rh, "delete", 0xC62828,
+                   "Gỡ Face ID",
+                   "Xoá khuôn mặt, diện mạo thay thế và danh sách ứng dụng",
+                   NULL, 0, 0, 0, A_FACEID_REMOVE, 1);
+        y += rh + SDP(12);
     }
+
+    /* Passcode lives in its own card: it arms the lock screen, the app lock
+     * and the privacy shield without any face enrolled. */
+    vq_set_head(sl, x, cw, y, "MẬT MÃ KHÓA MÀN HÌNH");
+    y += SDP(44);
+    int pin_rows = pin_set ? 2 : 1;
+    vq_fill(sl, x, y, cw, pin_rows * rh, card, 255, SDP(18));
+    int py = y;
+    py = vq_set_row(sl, x, py, cw, rh, "lock", 0x5F6368,
+                    pin_set ? "Đổi mật mã" : "Đặt mật mã",
+                    pin_set ? "Đổi mã 4 chữ số mở khóa"
+                            : "Tạo mã 4 chữ số để khóa máy",
+                    pin_set ? "Đã đặt" : "Chưa đặt",
+                    0, 0, 1, A_FACEID_CHANGE_PIN, pin_rows == 1);
+    if(pin_set) {
+        py = vq_set_row(sl, x, py, cw, rh, "delete", 0xC62828,
+                        "Gỡ mật mã",
+                        "Máy sẽ không còn khóa bằng mật mã",
+                        NULL, 0, 0, 0, A_FACEID_REMOVE_PIN, 1);
+    }
+    y += pin_rows * rh + SDP(12);
 
     vq_set_head(sl, x, cw, y, "SỬ DỤNG FACE ID CHO");
     y += SDP(44);
-    int rows = 4;
+    int rows = 3;
     vq_fill(sl, x, y, cw, rows * rh, card, 255, SDP(18));
     int ry = y;
     ry = vq_set_row(sl, x, ry, cw, rh, "lock", 0x1A73E8,
@@ -1507,13 +1518,7 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
                     "Thiết lập diện mạo thay thế",
                     "Thêm một diện mạo dự phòng",
                     alt_set ? "Đã thiết lập" : "Chưa thiết lập",
-                    0, 0, 1, A_FACEID_ALT, 0);
-    ry = vq_set_row(sl, x, ry, cw, rh, "lock", 0x5F6368,
-                    pin_set ? "Đổi mật mã" : "Đặt mật mã",
-                    pin_set ? "Đổi mã 4 chữ số mở khóa"
-                            : "Tạo mã 4 chữ số để khóa máy",
-                    pin_set ? "Đã đặt" : "Chưa đặt",
-                    0, 0, 1, A_FACEID_CHANGE_PIN, 1);
+                    0, 0, 1, A_FACEID_ALT, 1);
     y += rows * rh + SDP(12);
 
     vq_set_head(sl, x, cw, y, "ỨNG DỤNG & TRUY CẬP");
@@ -1524,8 +1529,8 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
     vq_fill(sl, x, y, cw, rows * rh, card, 255, SDP(18));
     ry = y;
     ry = vq_set_row(sl, x, ry, cw, rh, "apps", 0xE37400,
-                    "Ứng dụng đang dùng Face ID",
-                    "Quản lý ứng dụng yêu cầu Face ID", acount,
+                    "Ứng dụng được bảo vệ",
+                    "Yêu cầu mật mã (hoặc Face ID) khi mở", acount,
                     0, 0, 1, A_FACEID_APPS, 0);
     ry = vq_set_row(sl, x, ry, cw, rh, "settings", 0x1E8E3E,
                     "Cài đặt truy cập",
@@ -1534,11 +1539,11 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
     y += rows * rh + SDP(16);
 
     const char *n1 = pin_set
-        ? "Face ID xác thực khi mở khóa và mở ứng dụng được bảo vệ."
-        : "Hãy đặt mật mã 4 chữ số trước khi dùng Face ID.";
+        ? "Mật mã bảo vệ máy và ứng dụng; Face ID chỉ là cách mở nhanh."
+        : "Đặt mật mã 4 chữ số để khóa máy và bảo vệ ứng dụng.";
     const char *n2 = pin_set
-        ? "Nếu không nhận diện được, hãy nhập mật mã."
-        : "Mật mã là phương án dự phòng khi Face ID không xác thực được.";
+        ? "Face ID không bắt buộc và có thể bật hoặc gỡ riêng."
+        : "Face ID là tùy chọn riêng, không cần thiết để dùng mật mã.";
     vqe_node_t *note1 = vq_lab(sl, n1, SDP(12), P->ink3, VQE_TEXT_LEFT);
     vq_text_in(note1, x + SDP(8), y, cw - SDP(16), SDP(22), VQE_TEXT_LEFT);
     vqe_node_t *note2 = vq_lab(sl, n2, SDP(12), P->ink3, VQE_TEXT_LEFT);
@@ -1554,12 +1559,12 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
 /* ---------- apps using Face ID ---------- */
 static vqe_node_t *fid_build_apps(vqe_node_t *root)
 {
-    vqe_node_t *sl = vq_sub_screen(root, "Ứng dụng dùng Face ID");
+    vqe_node_t *sl = vq_sub_screen(root, "Ứng dụng được bảo vệ");
     const shell_pal_t *P = pal();
     vqe_color_t card = shell_theme_dark ? C(0x1C1C1E) : P->card;
     int cw = SW() - SDP(32), x = SDP(16), y = SDP(8), rh = SDP(40);
     vqe_node_t *note = vq_lab(sl,
-        "Ứng dụng được bật sẽ yêu cầu Face ID khi mở.",
+        "Ứng dụng được bật sẽ yêu cầu mật mã (hoặc Face ID) khi mở.",
         SDP(12), P->ink3, VQE_TEXT_LEFT);
     vq_text_in(note, x + SDP(6), y, cw - SDP(12), SDP(34), VQE_TEXT_LEFT);
     y += SDP(40);
@@ -1621,22 +1626,22 @@ static vqe_node_t *fid_build_access(vqe_node_t *root)
     vq_fill(sl, x, y, cw, 5 * rh, card, 255, SDP(18));
     ry = y;
     ry = vq_set_row(sl, x, ry, cw, rh, "security", 0x1E8E3E,
-                    "Yêu cầu Face ID khi mở ứng dụng",
+                    "Yêu cầu mật mã khi mở ứng dụng",
                     "Áp dụng danh sách ứng dụng bên dưới", NULL,
-                    1, enrolled && fid_app_gate_flag(), 0,
+                    1, vq_lock_pin_set() && fid_app_gate_flag(), 0,
                     A_FACEID_APP_GATE, 0);
     ry = vq_set_row(sl, x, ry, cw, rh, "lock", 0x8158C8,
                     "Tự động khóa lại khi rời ứng dụng",
                     "Tắt để chỉ xác thực một lần trong phiên", NULL,
-                    1, enrolled && fid_relock_flag(), 0,
+                    1, vq_lock_pin_set() && fid_relock_flag(), 0,
                     A_FACEID_RELOCK, 0);
     char acount[32];
     snprintf(acount, sizeof(acount), "%d ứng dụng", vq_faceid_app_count());
     ry = vq_set_row(sl, x, ry, cw, rh, "apps", 0xE37400,
-                    "Ứng dụng đang dùng Face ID",
+                    "Ứng dụng được bảo vệ",
                     "Chọn ứng dụng cần bảo vệ", acount,
                     0, 0, 1, A_FACEID_APPS, 0);
-    int shield_ok = enrolled && vq_lock_pin_set();
+    int shield_ok = vq_lock_pin_set();
     ry = vq_set_row(sl, x, ry, cw, rh, "security", 0x8A78D8,
                     "Lá chắn bảo mật",
                     "Che toàn bộ nội dung khi để máy không dùng", NULL,
@@ -1654,7 +1659,7 @@ static vqe_node_t *fid_build_access(vqe_node_t *root)
         SDP(12), P->ink3, VQE_TEXT_LEFT);
     vq_text_in(note0, x + SDP(8), y, cw - SDP(16), SDP(22), VQE_TEXT_LEFT);
     vqe_node_t *note1 = vq_lab(sl,
-        "Camera quét lại khuôn mặt đã thiết lập để mở; không khớp thì dùng mật mã.",
+        "Mở lại bằng mật mã; nếu đã tạo Face ID thì quét khuôn mặt là cách nhanh.",
         SDP(12), P->ink3, VQE_TEXT_LEFT);
     vq_text_in(note1, x + SDP(8), y + SDP(22), cw - SDP(16), SDP(22), VQE_TEXT_LEFT);
     vqe_node_t *note2 = vq_lab(sl,
@@ -2046,13 +2051,11 @@ void vq_faceid_action_open(void)
 
 void vq_faceid_action_enroll(void)
 {
-    if(!vq_lock_pin_set()) {
-        fid_pin_start(PS_NEW, PA_ENROLL_NEW);
-        shell_toast("Đặt mật mã trước khi tạo Face ID");
-        return;
-    }
+    /* Enrolling a face does not require a passcode, and a passcode does not
+     * require a face: confirm with the passcode only when one already exists. */
     if(vq_faceid_enrolled()) {
-        fid_pin_start(PS_VERIFY, PA_RESET_FACE);
+        if(vq_lock_pin_set()) fid_pin_start(PS_VERIFY, PA_RESET_FACE);
+        else fid_enroll_begin(FE_RESET);
         return;
     }
     fid_enroll_begin(FE_CREATE);
@@ -2066,8 +2069,7 @@ void vq_faceid_action_alt(void)
         return;
     }
     if(!vq_lock_pin_set()) {
-        shell_toast("Cần đặt mật mã trước");
-        shell_dirty = 1;
+        fid_enroll_begin(FE_ALT);
         return;
     }
     fid_pin_start(PS_VERIFY, PA_ALT);
@@ -2103,11 +2105,6 @@ void vq_faceid_action_remove_pin(void)
         shell_dirty = 1;
         return;
     }
-    if(vq_faceid_enrolled() || vq_faceid_alt_set()) {
-        shell_toast("Hãy gỡ Face ID trước khi gỡ mật mã");
-        shell_dirty = 1;
-        return;
-    }
     fid_pin_start(PS_VERIFY, PA_REMOVE_PIN);
 }
 
@@ -2127,8 +2124,8 @@ void vq_faceid_action_access(void)
 
 static void fid_toggle_flag(const char *name, const char *label, int clear_sess)
 {
-    if(!vq_faceid_enrolled()) {
-        shell_toast("Hãy tạo Face ID trước");
+    if(!vq_lock_pin_set()) {
+        shell_toast("Hãy đặt mật mã trước");
         shell_dirty = 1;
         return;
     }
@@ -2152,7 +2149,7 @@ void vq_faceid_action_toggle_autofill(void)
 
 void vq_faceid_action_toggle_app_gate(void)
 {
-    fid_toggle_flag("faceid_app_gate", "Khóa ứng dụng bằng Face ID", 0);
+    fid_toggle_flag("faceid_app_gate", "Khóa ứng dụng", 0);
 }
 
 void vq_faceid_action_toggle_relock(void)
@@ -2163,8 +2160,8 @@ void vq_faceid_action_toggle_relock(void)
 void vq_faceid_app_action(int app_index)
 {
     if(!fid_app_manageable(app_index)) return;
-    if(!vq_faceid_enrolled()) {
-        shell_toast("Hãy tạo Face ID trước");
+    if(!vq_lock_pin_set()) {
+        shell_toast("Hãy đặt mật mã trước");
         shell_dirty = 1;
         return;
     }
@@ -2173,7 +2170,7 @@ void vq_faceid_app_action(int app_index)
     fid_app_toggle_id(id, on);
     if(!on)
         fid_session_remove(id);
-    shell_toast("%s Face ID cho %s", on ? "Đã bật" : "Đã tắt",
+    shell_toast("%s bảo vệ cho %s", on ? "Đã bật" : "Đã tắt",
                 apps[app_index].name);
     shell_dirty = 1;
 }
@@ -2291,12 +2288,13 @@ int vq_faceid_host_test(void)
         FCHK(vq_faceid_launch_blocked(ai));
         vq_faceid_gate_open(ai);
         FCHK(vq_faceid_gate_active());
+        /* The simulated template is not a credential: no timer-based unlock,
+         * the gate lands on the passcode pad instead. */
+        FCHK(vq_faceid_gate_pin_mode());
         gate_t0 = fid_now() - (FID_SCAN_MS + 20);
         vq_faceid_tick(fid_now());
-        FCHK(!vq_faceid_gate_active());
-        FCHK(pending_launch == ai);
-        FCHK(!vq_faceid_launch_blocked(ai)); /* one-shot bypass */
-        pending_launch = -1;
+        FCHK(vq_faceid_gate_active() && pending_launch < 0);
+        vq_faceid_gate_cancel();
         vq_faceid_app_action(ai);
         FCHK(!fid_app_has(apps[ai].id));
     }
@@ -2465,8 +2463,11 @@ int vq_faceid_host_test(void)
     shell_screen = S_SETTINGS;
     vq_settings_sub = 20;
     pin_stage = PS_NONE;
+    /* The passcode can be removed independently of Face ID. */
     vq_faceid_action_remove_pin();
-    FCHK(pin_stage == PS_NONE && vq_lock_pin_set());  /* blocked first */
+    FCHK(pin_stage == PS_VERIFY && pin_after == PA_REMOVE_PIN);
+    pin_stage = PS_NONE;
+    FCHK(vq_lock_pin_set());
     vq_faceid_action_remove();
     FCHK(vq_settings_sub == 25 && pin_stage == PS_VERIFY &&
          pin_after == PA_REMOVE_FACE);
@@ -2478,6 +2479,30 @@ int vq_faceid_host_test(void)
     FCHK(!vq_faceid_lock_active());
     FCHK(vq_lock_pin_set());
     if(ai2 >= 0) FCHK(!fid_app_has(apps[ai2].id));
+
+    /* Passcode alone protects apps and the shield; no face needed. */
+    fid_write_int("faceid_shield", 1);
+    FCHK(!vq_faceid_enrolled() && vq_shield_armed());
+    fid_write_int("faceid_shield", 0);
+    if(ai2 >= 0) {
+        vq_faceid_app_action(ai2);
+        FCHK(fid_app_has(apps[ai2].id));
+        fid_session_remove(apps[ai2].id);
+        gate_bypass_app = -1;
+        FCHK(vq_faceid_launch_blocked(ai2));
+        vq_faceid_gate_open(ai2);
+        FCHK(vq_faceid_gate_pin_mode());
+        gate_pin_len = 0;
+        int gx, gy, gbw, gbh, ggx, ggy;
+        vq_keypad_geo(&gx, &gy, &gbw, &gbh, &ggx, &ggy);
+        for(int k = 0; k < 4; k++) {
+            int cx = gx + (k % 3) * (gbw + ggx) + gbw / 2;
+            int cy = gy + (k / 3) * (gbh + ggy) + gbh / 2;
+            vq_faceid_gate_tap(cx, cy);       /* 1234 */
+        }
+        FCHK(!vq_faceid_gate_active() && pending_launch == ai2);
+        pending_launch = -1;
+    }
 
     vq_faceid_action_remove_pin();
     FCHK(vq_settings_sub == 25 && pin_stage == PS_VERIFY &&

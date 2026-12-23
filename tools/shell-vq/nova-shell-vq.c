@@ -1865,11 +1865,35 @@ void shell_anim_close(int cx, int cy)
     anim_run(0, ANIM_CLOSE_MS);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
     setenv("TZ", getenv("TZ") ? getenv("TZ") : "ICT-7", 1);
     tzset();
+
+    /* Headless passcode tooling: nova-shell --pin set|check|clear|status.
+     * Runs before the framebuffer is opened so it works over SSH while the
+     * shell itself owns the display. */
+    if(argc >= 2 && !strcmp(argv[1], "--pin")) {
+        const char *what = argc >= 3 ? argv[2] : "status";
+        if(!strcmp(what, "set") && argc >= 4) {
+            vq_pin_set_new(argv[3]);
+            printf("pin set ok stored=%d\n", vq_lock_pin_set());
+            return vq_lock_pin_set() ? 0 : 1;
+        }
+        if(!strcmp(what, "check") && argc >= 4) {
+            int ok = vq_pin_check(argv[3]);
+            printf("pin check %s\n", ok ? "ok" : "fail");
+            return ok ? 0 : 1;
+        }
+        if(!strcmp(what, "clear")) {
+            vq_pin_clear();
+            printf("pin cleared set=%d\n", vq_lock_pin_set());
+            return 0;
+        }
+        printf("pin set=%d\n", vq_lock_pin_set());
+        return 0;
+    }
 
     if(nv_ui_init() < 0) {
         fprintf(stderr, "nova-shell: display init failed\n");
