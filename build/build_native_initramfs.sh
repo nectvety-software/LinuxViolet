@@ -88,6 +88,21 @@ chmod 0777 "$STAGE/readwrite"
 for b in "${BINS[@]}"; do
     install -m 0755 "$BINDIR/$b" "$STAGE/usr/bin/$b"
 done
+# novacam (camera app) is dynamically linked against musl so it can dlopen
+# the shipped FFmpeg runtime for JPEG photos and MP4 video. Stage the loader
+# it needs; the FFmpeg libraries themselves follow with NATIVE_MEDIA=1.
+if readelf -l "$STAGE/usr/bin/novacam" 2>/dev/null | grep -q 'interpreter'; then
+    if [ ! -f "$STAGE/usr/lib/libc.so" ]; then
+        [ -f "$MUSL_DYN/usr/lib/libc.so" ] || {
+            echo "missing $MUSL_DYN/usr/lib/libc.so (needed by dynamic novacam)" >&2
+            exit 1
+        }
+        mkdir -p "$STAGE/lib" "$STAGE/usr/lib"
+        install -m 0755 "$MUSL_DYN/usr/lib/libc.so" "$STAGE/usr/lib/libc.so"
+        ln -sf /usr/lib/libc.so "$STAGE/lib/ld-musl-aarch64.so.1"
+    fi
+    ln -sf libc.so "$STAGE/usr/lib/libc.musl-aarch64.so.1"
+fi
 # The VQE shell rebinds USB after resume with `sh /usr/bin/usb-mode boot`.
 # Keep that path a POSIX shell script (the shell would otherwise feed the
 # Rust ELF to dash and never rebind the gadget); the real binary lives next
@@ -292,6 +307,10 @@ EOF
         cp "$ROOT/out/native/gpulab.qeapp" \
            "$STAGE/usr/share/qeaf/preload/gpulab.qeapp"
     fi
+    if [ -f "$ROOT/out/native/gputest.qeapp" ]; then
+        cp "$ROOT/out/native/gputest.qeapp" \
+           "$STAGE/usr/share/qeaf/preload/gputest.qeapp"
+    fi
     printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$STAGE/etc/nova-ui.conf"
     # No userdata mount in this test image: the shell would otherwise run the
     # first-boot wizard. A real image mounts /opt and uses the user's state.
@@ -476,6 +495,10 @@ if [ "$TURNIP" = "1" ]; then
     if [ -x "$ROOT/out/native/vk-probe" ]; then
         install -m 0755 "$ROOT/out/native/vk-probe" "$STAGE/usr/bin/vk-probe"
     fi
+    if [ -x "$ROOT/tools/qeaf/qeaf-gpu-helper" ]; then
+        install -m 0755 "$ROOT/tools/qeaf/qeaf-gpu-helper" \
+            "$STAGE/usr/bin/qeaf-gpu-helper"
+    fi
 fi
 
 if [ "$GPU" = "1" ]; then
@@ -566,8 +589,16 @@ for b in "${BINS[@]}"; do
         exit 1
     }
     if readelf -l "$bin" 2>/dev/null | grep -q 'interpreter'; then
-        echo "dynamic interpreter in $b (must be static musl)" >&2
-        exit 1
+        if [ "$b" = "novacam" ]; then
+            interp=$(readelf -l "$bin" 2>/dev/null | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+            [ "$interp" = "/lib/ld-musl-aarch64.so.1" ] || {
+                echo "novacam interpreter is '$interp' (expected /lib/ld-musl-aarch64.so.1)" >&2
+                exit 1
+            }
+        else
+            echo "dynamic interpreter in $b (must be static musl)" >&2
+            exit 1
+        fi
     fi
 done
 if [ "$GUI" = "1" ]; then

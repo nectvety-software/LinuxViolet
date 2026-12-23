@@ -55,7 +55,28 @@ $CC -static -Os -s -std=gnu11 -Wall -Wextra \
     -I"$HERE/include" "${UI_FLAGS[@]}" -I"$HERE/../vqg/engine" \
     $VK_FLAGS \
     -o "$OUT" \
-    "$HERE/src/qeaf-run.c" "$HERE/src/qeaf_host.c" "$HERE/src/qen_loader.c" \
+    "$HERE/src/qeaf-run.c" "$HERE/src/qeaf_host.c" "$HERE/src/qeaf_gpu_ipc.c" "$HERE/src/qen_loader.c" \
     "${UI_SRCS[@]}" "${UI_LIBS[@]}" -lm
 
 ls -l "$OUT"
+
+# GPU helper: a separate DYNAMIC musl process so it can dlopen Turnip while
+# qeaf-run itself stays static. Only built when the Vulkan headers exist.
+MUSL=${MUSL_DYN_ROOT:-/root/build/musl-dyn/root}
+VK_SO=/root/build/mesa/mesa-26.3.2/build-turnip/src/freedreno/vulkan/libvulkan_freedreno.so
+HELPER="$HERE/qeaf-gpu-helper"
+if [ -n "$VK_FLAGS" ] && [ -f "$MUSL/usr/lib/crt1.o" ] && [ -f "$VK_SO" ]; then
+    GCCINC=$(aarch64-linux-gnu-gcc-12 -print-file-name=include)
+    aarch64-linux-gnu-gcc-12 -O2 -Wall -Wextra -no-pie \
+        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 \
+        -nostdinc -isystem "$MUSL/usr/include" -isystem "$GCCINC" \
+        $VK_FLAGS \
+        -o "$HELPER" "$HERE/src/qeaf_gpu_helper.c" \
+        -nostdlib \
+        "$MUSL/usr/lib/crt1.o" "$MUSL/usr/lib/crti.o" \
+        "$VK_SO" \
+        -L "$MUSL/usr/lib" -lc -lgcc \
+        "$MUSL/usr/lib/crtn.o" \
+        -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 -Wl,-rpath,/usr/lib
+    ls -l "$HELPER"
+fi

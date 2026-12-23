@@ -33,6 +33,7 @@
 #include "nova-status.h"
 #include "nova-home-indicator.h"
 #include "qeaf_host.h"
+#include "qeaf_gpu_ipc.h"
 #include "qeaf_perf.h"
 #include "font8x8.h"
 
@@ -2117,6 +2118,27 @@ static int api_gpu_info(qeaf_gpu_info_t *out)
         return QEAF_GPU_ERR_ARG;
     if (!(g_granted & QEAF_PERM_GPU_USE))
         return QEAF_GPU_ERR_PERM;
+    /* Preferred path: the dynamic-musl helper owns the GPU (works with the
+     * static runtime). Falls back to the in-process Turnip path below when
+     * the helper is not shipped. */
+    {
+        char ipc_reply[192];
+        if (qeaf_gpu_ipc_request("INFO", ipc_reply, sizeof(ipc_reply)) == 0) {
+            memset(out, 0, sizeof(*out));
+            out->size = sizeof(*out);
+            unsigned vendor = 0, api_v = 0, drv_v = 0;
+            char name[64] = "";
+            if (sscanf(ipc_reply, "OK %u %u %u %63[^\n]", &vendor, &api_v,
+                       &drv_v, name) >= 3) {
+                out->vendor_id = vendor;
+                out->api_version = api_v;
+                out->driver_version = drv_v;
+                snprintf(out->device_name, sizeof(out->device_name), "%s", name);
+                snprintf(out->driver_name, sizeof(out->driver_name), "Turnip/KGSL");
+            }
+            return 0;
+        }
+    }
     if (!vk_init())
         return QEAF_GPU_ERR_UNSUPPORTED;
     memset(out, 0, sizeof(*out));
@@ -2139,6 +2161,16 @@ static int api_gpu_fill_test(uint32_t size, uint32_t pattern, uint32_t *out_firs
         *out_first = 0;
     if (!(g_granted & QEAF_PERM_GPU_USE))
         return QEAF_GPU_ERR_PERM;
+    {
+        char ipc_cmd[96], ipc_reply[128];
+        snprintf(ipc_cmd, sizeof(ipc_cmd), "FILL %u %u", size, pattern);
+        if (qeaf_gpu_ipc_request(ipc_cmd, ipc_reply, sizeof(ipc_reply)) == 0) {
+            unsigned first = 0;
+            if (sscanf(ipc_reply, "OK 0x%x", &first) == 1 && out_first)
+                *out_first = first;
+            return 0;
+        }
+    }
     if (!vk_init())
         return QEAF_GPU_ERR_UNSUPPORTED;
 #if defined(QEAF_HAVE_VULKAN)
