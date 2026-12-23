@@ -10,6 +10,7 @@
     ./tools/qa/qat.py defects [--run RUN_ID]  the defect register and the release gate
     ./tools/qa/qat.py events [--run RUN_ID]   the telemetry event stream
     ./tools/qa/qat.py inventory               every device the lab has seen
+    ./tools/qa/qat.py endurance --minutes 30  a long profile with thermal/battery stop
 
 The controller talks to the device over SSH (USB link 192.168.42.1) and stores
 every result with its evidence under ``tools/qa/artifacts/<run>/``. A PASS is
@@ -21,6 +22,8 @@ import argparse
 import json
 import os
 import sys
+import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -153,6 +156,69 @@ def cmd_inventory(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_endurance(args: argparse.Namespace) -> int:
+    from qa_lab import endurance
+    from qa_lab.device import open_device as open_transport
+    from qa_lab.telemetry import snapshot
+
+    try:
+        device = open_transport(args.transport)
+    except QtpError as exc:
+        print(f"ERROR {exc}")
+        return 2
+    if not device.transport.alive():
+        print(f"ERROR device {device.label} is not reachable")
+        return 2
+    profile = device.detect_profile()
+    store = ResultStore(DB_PATH)
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    device_info = profile.as_dict()
+    device_info["transport"] = device.label
+    store.start_run(run_id, device_info, device_info.get("build_id") or "unknown",
+                    profile.kernel, device.label)
+    store.add_device(device_info)
+    telemetry = [snapshot(device)]
+    store.add_telemetry(run_id, telemetry[0])
+    store.add_event(run_id, kind="endurance_started", device_id=profile.device_id,
+                    build_id=device_info.get("build_id") or "unknown", component="PWR",
+                    detail={"minutes": args.minutes, "max_temp_c": args.max_temp})
+    print(f"endurance {run_id} on {profile.device_id}: {args.minutes} min, "
+          f"{args.interval}s interval, stop above {args.max_temp} C")
+    result = endurance.run(device, endurance.Profile(
+        minutes=args.minutes, interval=args.interval, max_temp_c=args.max_temp,
+        min_battery_pct=args.min_battery))
+    payload = result.as_dict()
+    telemetry.append(snapshot(device))
+    store.add_telemetry(run_id, telemetry[-1])
+    store.add_event(run_id, kind="endurance_finished", device_id=profile.device_id,
+                    build_id=device_info.get("build_id") or "unknown", component="PWR",
+                    severity="INFO" if payload["verdict"] == "PASS" else "ERROR",
+                    detail={"verdict": payload["verdict"],
+                            "stop_reason": payload["stop_reason"],
+                            "summary": payload["summary"]})
+    out = HERE / "artifacts" / run_id
+    out.mkdir(parents=True, exist_ok=True)
+    nl = chr(10)
+    (out / "endurance.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + nl, encoding="utf-8")
+    (out / "telemetry.json").write_text(
+        json.dumps(telemetry, indent=2, sort_keys=True) + nl, encoding="utf-8")
+    store.finish_run(run_id, {"kind": "endurance", "verdict": payload["verdict"],
+                              "stop_reason": payload["stop_reason"],
+                              "summary": payload["summary"],
+                              "artifacts": str(out)})
+    summary = payload["summary"]
+    print(f"  samples {summary['samples']}  temp max {summary['temp_max_c']} C  "
+          f"battery {summary['battery_start_pct']}% -> {summary['battery_end_pct']}%  "
+          f"mem available {summary['mem_available_growth_pct']}%")
+    print(f"  stop: {payload['stop_reason']}")
+    for problem in payload["problems"]:
+        print(f"  problem: {problem}")
+    print(f"VERDICT {payload['verdict']}")
+    print(f"  json {out / 'endurance.json'}")
+    return 0 if payload["verdict"] == "PASS" else 1
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     from qa_lab import defects as defect_registry
 
@@ -224,6 +290,15 @@ def main(argv: list[str] | None = None) -> int:
     events = sub.add_parser("events", help="telemetry event stream of a run")
     events.add_argument("--run")
     events.set_defaults(func=cmd_events)
+
+    endurance = sub.add_parser("endurance", help="long profile with stop conditions")
+    endurance.add_argument("--minutes", type=float, default=10.0)
+    endurance.add_argument("--interval", type=float, default=10.0)
+    endurance.add_argument("--max-temp", type=float, default=70.0,
+                           help="stop when a measured zone passes this (C)")
+    endurance.add_argument("--min-battery", type=int, default=20,
+                           help="stop when the battery drops under this share")
+    endurance.set_defaults(func=cmd_endurance)
 
     inventory = sub.add_parser("inventory", help="devices the lab has recorded")
     inventory.set_defaults(func=cmd_inventory)

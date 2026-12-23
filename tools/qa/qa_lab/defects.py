@@ -33,6 +33,13 @@ KNOWN_DEFECTS: dict[str, dict[str, str]] = {
                   "(Connection timed out); no frame file is written.",
         "class": "P1", "blocks": "camera", "fix": "ISP RDI0 buffer/fence handoff under review",
     },
+    "QEAF-PWR-004": {
+        "title": "Battery capacity does not track the pack voltage",
+        "detail": "nova-hw reports 2% at 4427 mV and the charge state flips between "
+                  "Charging and Not charging while the cable is connected, so the fuel "
+                  "gauge (pm6150 charger/vbatt) is not tracking the pack.",
+        "class": "P2", "blocks": "power", "fix": "charger/fuel gauge ADC path under review",
+    },
     "QEAF-SEN-001": {
         "title": "No IIO sensor is registered",
         "detail": "the sensor list under /sys/bus/iio/devices is empty on this image.",
@@ -76,7 +83,8 @@ def from_results(run_id: str, rows: list[dict[str, Any]]) -> list[Defect]:
         counter += 1
         known = KNOWN_DEFECTS.get(row["test_id"], {})
         category = row["category"]
-        defect_class = known.get("class") or CATEGORY_CLASS.get(category, "P2")
+        defect_class = (known.get("class") or row.get("severity")
+                        or CATEGORY_CLASS.get(category, "P2"))
         defects.append(Defect(
             defect_id=f"QEAF-D{run_id[-6:]}-{counter:02d}",
             title=known.get("title") or f"{row['name']} fails",

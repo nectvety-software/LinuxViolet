@@ -28,6 +28,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [DRIVER_PORTING_GUIDE.md](DRIVER_PORTING_GUIDE.md) | Cách port từng driver còn thiếu (BT, audio, sensors, camera, modem/GNSS) + cổng kiểm tra tương thích |
 | [HARDWARE_DIAGNOSTICS.md](HARDWARE_DIAGNOSTICS.md) | Bộ script chỉ-đọc `tools/diagnostics/`: cách chạy trên máy/WSL, quy tắc an toàn, đọc kết quả |
 | [HARDWARE_TEST_PLAN.md](HARDWARE_TEST_PLAN.md) | Kế hoạch test thủ công theo subsystem, tiêu chí pass, mẫu báo cáo |
+| [../tools/qa/README.md](../tools/qa/README.md) | QEAF Device Test Lab v1.0: QTP trên SSH (không cần ADB), 44 case theo category, telemetry + event stream, SQLite result DB, báo cáo html/md/json/csv, sổ lỗi + cổng quyết định phát hành, endurance profile có điều kiện dừng |
 | [clipboard.md](clipboard.md) | Clipboard hệ thống nhiều mục, định dạng lưu, API `nv_clip_*`, điểm nối UI, cỡ chữ hệ thống 85–150% |
 | [fonts.md](fonts.md) | Font & cỡ chữ hệ thống: quy tắc outline/không pixel, cài đặt Hiển thị → Tùy chỉnh hiển thị (phông chữ, cỡ chữ, độ đậm, nghiêng, thu phóng), file `/opt/state/font_*`, cách nova-ui/shell/QEAF áp dụng và giới hạn |
 | [keyboard.md](keyboard.md) | Một bàn phím hệ thống cho toàn OS: nguồn sự thật, quy ước, overlay bàn phím QEAF, picker clipboard Wi-Fi/thư mục, prompt không tự vẽ bàn phím |

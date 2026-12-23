@@ -1,9 +1,14 @@
 """Power and thermal validation (QEAF-PWR-*, QEAF-THM-*)."""
 from __future__ import annotations
 
+import re
+
 from ..device import Device
 from ..qtp import read_proc
 from ..registry import Result, register
+
+BATTERY_RE = re.compile(r"(?P<pct>\d+)%\s+(?P<status>[A-Za-z ]+?)\s+\d+mV")
+VOLTAGE_RE = re.compile(r"(\d+)mV")
 
 SAFE_BATTERY_C = 45.0
 SAFE_SOC_C = 80.0
@@ -99,6 +104,55 @@ def power_suspend(device: Device) -> Result:
 
 
 @register(
+    "QEAF-PWR-004", category="PWR", name="Fuel gauge agrees with the pack voltage",
+    purpose="A capacity that does not follow the voltage lies to the user, to the suspend "
+            "policy and to every endurance profile built on it.",
+    procedure=["Repeated nova-hw battery reads over 90 s",
+               "Compare the capacity with the pack voltage"],
+    expected="A capacity under 10% pairs with a pack well under 3.9 V, and the charge state "
+             "does not flip between reads.",
+    fail_when="The capacity is far below the voltage curve, or the charge state flickers.",
+    severity="P2",
+)
+def power_fuel_gauge(device: Device) -> Result:
+    readings: list[str] = []
+    for _ in range(6):
+        battery = device.status().get("battery", "")
+        if battery:
+            readings.append(battery)
+        if len(readings) == 6:
+            break
+        device.probe("sleep 15 2>/dev/null || read -t 15 x < /dev/zero", timeout=40)
+    parsed = []
+    for line in readings:
+        match = BATTERY_RE.search(line)
+        if not match:
+            continue
+        volts = VOLTAGE_RE.search(line)
+        parsed.append({"pct": int(match.group("pct")), "state": match.group("status"),
+                       "volts": float(volts.group(1)) / 1000.0 if volts else None})
+    evidence = {"readings": readings, "parsed": parsed}
+    if not parsed:
+        return Result.unavailable("no readable battery line", evidence=evidence)
+    problems = []
+    low = [item for item in parsed if item["volts"] and item["pct"] <= 10
+           and item["volts"] >= 3.9]
+    if low:
+        problems.append(f"{parsed[0]['pct']}% reported at {low[0]['volts']:.2f} V")
+    states = [item["state"] for item in parsed]
+    flips = sum(1 for a, b in zip(states, states[1:]) if a != b)
+    if flips > 2:
+        problems.append(f"charge state flipped {flips} times in {len(states)} reads")
+    if problems:
+        return Result.failed("; ".join(problems), evidence=evidence,
+                             measurements={"reads": len(parsed), "state_flips": flips})
+    return Result.passed(
+        f"{parsed[0]['pct']}% at {parsed[0]['volts'] or 0:.2f} V, state {parsed[0]['state']}, "
+        f"{flips} flip(s) over {len(parsed)} reads", evidence=evidence,
+        measurements={"reads": len(parsed), "state_flips": flips})
+
+
+@register(
     "QEAF-THM-001", category="THM", name="Thermal zones within safe limits",
     purpose="Idle temperatures must sit well under the SoC limits.",
     procedure=["nova-hw thermal", "Read the max temperature"],
@@ -169,3 +223,55 @@ def thermal_cooling(device: Device) -> Result:
         return Result.failed("no thermal cooling device registered", evidence=evidence)
     return Result.passed(f"{count} cooling device(s) registered", evidence=evidence,
                          measurements={"cooling_devices": int(count)})
+
+
+# The limit management hardware publishes its configured trip point as a
+# "temperature"; the rail, current and level zones publish thresholds in volts or
+# levels, so neither group is a measurement.
+LIMIT_ZONE_MARKERS = ("lmh",)
+NON_TEMPERATURE_MARKERS = ("-lvl", "lvl0", "lvl1", "lvl2", "ibat", "vbat", "vph", "bcl")
+
+
+@register(
+    "QEAF-THM-004", category="THM", name="Limit zones are not reported as temperature",
+    purpose="A control loop reading the trip point as the temperature never throttles and "
+            "an endurance profile would stop on a limit instead of on heat.",
+    procedure=["nova-hw thermal", "Separate measurement zones from limit zones"],
+    expected="Measured zones read a plausible temperature and stay under the limit zones.",
+    fail_when="No measurement zone exists, or the hottest measured zone exceeds a limit zone.",
+    severity="P2",
+)
+def thermal_limit_zones(device: Device) -> Result:
+    thermal = device.section("thermal")
+    measured: dict[str, float] = {}
+    limits: dict[str, float] = {}
+    for key, value in thermal.items():
+        if not key.startswith("zone.") or not str(value).endswith("C"):
+            continue
+        text = str(value)
+        try:
+            number = float(text[:-1].split()[-1])
+        except (ValueError, IndexError):
+            continue
+        name = text[:-1].rsplit(None, 1)[0] if " " in text else key
+        if any(marker in name for marker in NON_TEMPERATURE_MARKERS):
+            continue
+        target = limits if any(marker in name for marker in LIMIT_ZONE_MARKERS) else measured
+        if number > 0:
+            target[name] = max(target.get(name, 0.0), number)
+    hottest = max(measured.values()) if measured else None
+    lowest_limit = min(limits.values()) if limits else None
+    evidence = {"zones_read": len(thermal), "measured_zones": len(measured),
+                "limit_zones": len(limits), "hottest_measured_c": hottest,
+                "lowest_limit_c": lowest_limit,
+                "hot_measured": sorted(measured.items(), key=lambda item: -item[1])[:5],
+                "limits": sorted(limits.items(), key=lambda item: item[1])[:6]}
+    if hottest is None:
+        return Result.failed("no thermal zone reports a measured temperature", evidence=evidence)
+    if lowest_limit is not None and hottest >= lowest_limit:
+        return Result.failed(f"measured {hottest} C is at or over the limit {lowest_limit} C",
+                             evidence=evidence)
+    return Result.passed(
+        f"{len(measured)} measured zone(s) up to {hottest} C, {len(limits)} limit zone(s) "
+        f"reported separately (lowest limit {lowest_limit if lowest_limit else 'n/a'} C)",
+        evidence=evidence, measurements={"hottest_measured_c": hottest})

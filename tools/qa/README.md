@@ -45,6 +45,9 @@ python3 tools/qa/qat.py defects
 python3 tools/qa/qat.py events
 python3 tools/qa/qat.py inventory
 python3 tools/qa/qat.py report --run <run_id>
+
+# a long profile with stop conditions (thermal, battery, reboot, memory slope)
+python3 tools/qa/qat.py endurance --minutes 30 --interval 15 --max-temp 65
 ```
 
 Every run writes to `artifacts/<run_id>/`: `report.{html,md,json,csv}`,
@@ -112,6 +115,9 @@ result by `run_id`, so results from different phones never mix.
 | IO | storage read/write, filesystem, sdcard | `QEAF-IO-001..003` |
 | APP | shell, console and runtime availability | `QEAF-APP-001..002` |
 
+The lab currently registers 44 cases across those categories; `qat.py list`
+prints the current set with severity.
+
 Five statuses, and only one of them is success:
 
 - `PASS` — the expected behaviour was observed, with evidence;
@@ -139,6 +145,24 @@ severity, detail
 `gate_decision`. `qat.py events` prints the stream; `artifacts/<run>/events.jsonl`
 is the same stream for a pipeline to ingest. Values a build cannot provide are
 recorded as `null` with a reason, never invented.
+
+## Endurance profiles
+
+`qat.py endurance` is the long run: it samples the device (temperature, battery,
+available memory, uptime, load, GPU clock) every `--interval` seconds for
+`--minutes`, and it stops on its own instead of letting the device cross a limit:
+
+- a measured thermal zone passes `--max-temp` (default 70 C);
+- the battery falls under `--min-battery` (default 20%);
+- uptime goes backwards, which means the device rebooted;
+- available memory fell more than 5% over the profile (a leak worth a defect).
+
+The zone classification matters here: the limit management hardware reports its
+configured trip point as a "temperature", so `endurance.py` counts only real
+measurement zones and reports the limit zones separately (`QEAF-THM-004` keeps
+that distinction honest). The verdict, the stop reason and the full series land
+in `artifacts/<run>/endurance.json`, and the run is stored with the events
+`endurance_started` / `endurance_finished`.
 
 ## Defect register and release gate
 
