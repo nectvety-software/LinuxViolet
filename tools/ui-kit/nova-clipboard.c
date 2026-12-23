@@ -45,6 +45,12 @@ static void clip_payload_path(char *out, size_t n, long long seq, const char *ex
 	snprintf(out, n, "%s/clipboard.d/%lld.%s", clip_base(), seq, ext);
 }
 
+/* Cut marker for entry `seq` (empty file; presence = cut selection). */
+static void clip_marker_path(char *out, size_t n, long long seq)
+{
+	snprintf(out, n, "%s/clipboard.d/%lld.cut", clip_base(), seq);
+}
+
 static const char *clip_ext(int kind)
 {
 	return kind == NV_CLIP_FILE || kind == NV_CLIP_IMAGE ? "paths" : "txt";
@@ -168,6 +174,8 @@ static void clip_delete_entry_files(long long seq, int kind)
 {
 	char p[1024];
 	clip_payload_path(p, sizeof(p), seq, clip_ext(kind));
+	unlink(p);
+	clip_marker_path(p, sizeof(p), seq);
 	unlink(p);
 }
 
@@ -630,4 +638,42 @@ void nv_clip_clear(void)
 	clip_index_path(p, sizeof(p));
 	unlink(p);
 	clip_sync_legacy();
+}
+
+/* Add FILE/IMAGE paths as a cut (move) or copy selection.  The on-disk index
+ * keeps its old three-field format; the mode lives in a `<seq>.cut` marker
+ * file next to the payload, so this stays compatible with readers that only
+ * know the copy semantics. */
+int nv_clip_add_files_mode(const char *const *paths, int n, int cut)
+{
+	int rc = nv_clip_add_files(paths, n);
+	if (rc != 0)
+		return rc;
+	struct clip_ent ents[CLIP_MAX_LOAD];
+	if (clip_load(ents, CLIP_MAX_LOAD) < 1)
+		return rc;
+	char p[1024];
+	clip_marker_path(p, sizeof(p), ents[0].seq);
+	if (cut) {
+		FILE *f = fopen(p, "w");
+		if (!f)
+			return -1;
+		fclose(f);
+	} else {
+		unlink(p);
+	}
+	return rc;
+}
+
+int nv_clip_mode(int idx)
+{
+	struct clip_ent e;
+	if (clip_entry_at(idx, &e) != 0)
+		return NV_CLIP_MODE_COPY;
+	if (e.kind != NV_CLIP_FILE && e.kind != NV_CLIP_IMAGE)
+		return NV_CLIP_MODE_COPY;
+	char p[1024];
+	clip_marker_path(p, sizeof(p), e.seq);
+	struct stat st;
+	return (stat(p, &st) == 0) ? NV_CLIP_MODE_CUT : NV_CLIP_MODE_COPY;
 }

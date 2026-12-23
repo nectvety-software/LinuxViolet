@@ -2619,7 +2619,7 @@ static void draw_install(void)
 
 /* ---------------- context menu and file operations ---------------- */
 
-enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR, CTX_HIDE, CTX_PIN, CTX_TARGZ, CTX_UNZIP, CTX_SETPIN, CTX_UNPIN, CTX_UNLOCK, CTX_TOGGLE_HIDDEN };
+enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_CUT, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR, CTX_HIDE, CTX_PIN, CTX_TARGZ, CTX_UNZIP, CTX_SETPIN, CTX_UNPIN, CTX_UNLOCK, CTX_TOGGLE_HIDDEN };
 
 static int ctx_sel = -1;          /* vis[] index the menu acts on */
 static int ctx_ax, ctx_ay;        /* anchor point of the long press */
@@ -2663,6 +2663,7 @@ static int ctx_ids(int *ids)
 	ids[n++] = CTX_RENAME;
 	ids[n++] = CTX_DELETE;
 	ids[n++] = CTX_COPY;
+	ids[n++] = CTX_CUT;
 	if (nv_clip_latest_file_idx() >= 0)
 		ids[n++] = CTX_PASTE;
 	ids[n++] = CTX_FAV;
@@ -2683,6 +2684,7 @@ static const char *ctx_label(int id, char *buf, size_t n)
 	case CTX_RENAME: return "Đổi tên";
 	case CTX_DELETE: return "Xoá";
 	case CTX_COPY: return "Sao chép";
+	case CTX_CUT: return "Cắt (di chuyển)";
 	case CTX_PASTE: {
 		char lab[NV_CLIP_LABEL_CAP];
 		int ci = nv_clip_latest_file_idx();
@@ -2939,6 +2941,8 @@ static void unique_dest_path(const char *dir, const char *name, int isdir,
  * Uses the shared OS clipboard so copies survive app switches and reboots;
  * the clipboard entry stays intact, so the same file can be pasted into
  * several folders. Returns number of pasted items (0 = nothing). */
+static int rm_path(const char *p);
+
 static int paste_clipboard_to(const char *dest_dir)
 {
 	static char paths_buf[32768];
@@ -2952,7 +2956,8 @@ static int paste_clipboard_to(const char *dest_dir)
 		toast("Thư mục đích không tồn tại");
 		return -1;
 	}
-	int ok = 0, fail = 0, blocked = 0;
+	const int cut = (nv_clip_mode(ci) == NV_CLIP_MODE_CUT);
+	int ok = 0, fail = 0, blocked = 0, same = 0;
 	char *save = NULL;
 	for (char *line = strtok_r(paths_buf, "\n", &save); line;
 	     line = strtok_r(NULL, "\n", &save)) {
@@ -2974,18 +2979,44 @@ static int paste_clipboard_to(const char *dest_dir)
 			fail++;
 			continue;
 		}
+		if (cut) {
+			/* Moving into the folder that already holds the item is a
+			 * no-op, not a "(1)" duplicate. */
+			char parent[768];
+			snprintf(parent, sizeof(parent), "%s", line);
+			char *slash = strrchr(parent, '/');
+			if (slash && slash != parent)
+				*slash = 0;
+			else
+				snprintf(parent, sizeof(parent), "/");
+			if (!strcmp(parent, dest_dir)) {
+				same++;
+				continue;
+			}
+		}
 		char dst[900];
 		unique_dest_path(dest_dir, base_name(line), S_ISDIR(st.st_mode),
 				 dst, sizeof(dst));
-		if (copy_path(line, dst) == 0)
-			ok++;
-		else
+		if (copy_path(line, dst) == 0) {
+			/* Cut: the copy is on disk, drop the source. */
+			if (cut && rm_path(line) != 0)
+				fail++;
+			else
+				ok++;
+		} else
 			fail++;
 	}
+	if (ok && cut && !fail)
+		/* The whole selection moved: the clipboard entry is spent. */
+		nv_clip_remove(ci);
 	if (ok && fail)
-		toast("Đã dán %d mục, %d lỗi", ok, fail);
+		toast(cut ? "Đã di chuyển %d mục, %d lỗi" : "Đã dán %d mục, %d lỗi",
+		      ok, fail);
 	else if (ok)
-		toast(ok == 1 ? "Đã dán" : "Đã dán %d mục", ok);
+		toast(cut ? (ok == 1 ? "Đã di chuyển" : "Đã di chuyển %d mục")
+			  : (ok == 1 ? "Đã dán" : "Đã dán %d mục"), ok);
+	else if (same && !fail)
+		toast("Mục đã nằm trong thư mục này");
 	else if (blocked)
 		toast("Không thể dán thư mục vào chính nó");
 	else
@@ -3247,6 +3278,16 @@ static void ctx_action(int id)
 		else
 			toast("Sao chép thất bại");
 		break;
+	case CTX_CUT: {
+		/* Cut keeps the paths in the shared clipboard with a cut marker:
+		 * pasting elsewhere copies then removes the source. */
+		const char *one = path;
+		if (nv_clip_add_files_mode(&one, 1, 1) == 0)
+			toast("Đã cắt %s", base_name(path));
+		else
+			toast("Cắt thất bại");
+		break;
+	}
 	case CTX_PASTE:
 		/* Direct paste into the folder currently open. Move still uses the
 		 * destination picker; Paste is one tap like Android/Windows. */
@@ -4481,7 +4522,8 @@ static void settings_tap(int x, int y)
 		nfav = 0;
 		toast("Đã xóa danh sách yêu thích");
 	} else {
-		toast("NovaFiles 1.0 · QEAF ABI v9");
+		toast("NovaFiles 1.0 · QEAF ABI v9 · Clipboard v%d",
+		      NOVA_CLIPBOARD_CONTRACT_VERSION);
 	}
 }
 

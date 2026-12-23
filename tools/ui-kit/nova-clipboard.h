@@ -23,7 +23,11 @@
 #ifndef NOVA_CLIPBOARD_H
 #define NOVA_CLIPBOARD_H
 
-#define NOVA_CLIPBOARD_COMPONENT_VERSION "0.1.0"
+#define NOVA_CLIPBOARD_COMPONENT_VERSION "0.2.0"
+/* On-disk contract: 1 = <seq>.<ext> + index only, 2 = adds the optional
+ * <seq>.cut marker for cut/move selections (readers that ignore it see a
+ * plain copy, so the bump stays backward compatible). */
+#define NOVA_CLIPBOARD_CONTRACT_VERSION 2
 
 #include <stddef.h>
 
@@ -33,6 +37,12 @@ enum {
 	NV_CLIP_IMAGE = 3,  /* single image file path                  */
 	NV_CLIP_URI = 4     /* URI payload (link or image URL)         */
 };
+
+/* Paste mode stored beside a FILE/IMAGE entry.  A marker file
+ * `<seq>.cut` in the clipboard directory marks a cut selection, so the
+ * on-disk index stays byte-compatible with older readers. */
+#define NV_CLIP_MODE_COPY 0
+#define NV_CLIP_MODE_CUT  1
 
 #define NV_CLIP_MAX       24          /* history entries kept          */
 #define NV_CLIP_LABEL_CAP 160         /* display label buffer          */
@@ -60,6 +70,8 @@ int nv_clip_latest_file_idx(void);
 int nv_clip_add_text(const char *text);
 int nv_clip_add_file(const char *path);                     /* image ext -> IMAGE */
 int nv_clip_add_files(const char *const *paths, int n);     /* any types */
+int nv_clip_add_files_mode(const char *const *paths, int n, int cut);
+int nv_clip_mode(int idx);                   /* NV_CLIP_MODE_* of entry */
 int nv_clip_add_uri(const char *uri);
 /* Remove entry idx (0 = newest) or clear the whole history. */
 int nv_clip_remove(int idx);
