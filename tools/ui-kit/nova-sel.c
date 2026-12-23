@@ -7,6 +7,12 @@
 
 #include "nova-clipboard.h"
 
+/* Linking the engine statically (musl images cannot dlopen a Rust cdylib)
+ * defines NOVA_SEL_STATIC and provides the symbols at link time. */
+#ifdef NOVA_SEL_STATIC
+#include "nova_selection_ffi.h"
+#endif
+
 typedef int (*fn_word_bounds)(const char *, size_t, size_t, size_t *, size_t *);
 typedef int (*fn_para_bounds)(void *, const char *, size_t, size_t, size_t *,
 			      size_t *);
@@ -49,6 +55,19 @@ static void probe(void)
 	if (g_probed)
 		return;
 	g_probed = 1;
+#ifdef NOVA_SEL_STATIC
+	p_new = nvsel_new;
+	p_free = nvsel_free;
+	p_select = nvsel_select;
+	p_copy = nvsel_copy;
+	p_has_text = nvsel_clip_has_text;
+	p_paste = nvsel_paste;
+	p_range = nvsel_range;
+	p_word_bounds = nvsel_word_bounds;
+	p_para_bounds = nvsel_select_paragraph;
+	g_sel = p_new();
+	return;
+#endif
 	void *h = open_engine();
 	if (!h)
 		return;
