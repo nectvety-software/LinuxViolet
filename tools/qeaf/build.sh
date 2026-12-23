@@ -56,6 +56,8 @@ $CC -static -Os -s -std=gnu11 -Wall -Wextra \
     $VK_FLAGS \
     -o "$OUT" \
     "$HERE/src/qeaf-run.c" "$HERE/src/qeaf_host.c" "$HERE/src/qeaf_gpu_ipc.c" "$HERE/src/qen_loader.c" \
+    "$HERE/src/pkg_container.c" "$HERE/src/pkg_caps.c" "$HERE/src/pkg_select.c" \
+    "$HERE/src/qeaf_crypto.c" \
     "${UI_SRCS[@]}" "${UI_LIBS[@]}" -lm
 
 ls -l "$OUT"

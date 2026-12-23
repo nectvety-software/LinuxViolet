@@ -102,7 +102,12 @@ hiểu → `E_FEATURE_REQUIRED`.
     { "path": "native/arm64/app.qen", "offset": 8192, "size": 12345,
       "profile": "arm64", "sha256": "…" }
   ],
-  "signature": { "scheme": "ed25519", "path": "signature/ed25519.sig" }
+  "signature": { "scheme": "ed25519", "path": "signature/ed25519.sig",
+                 "public_key": "…64 hex…", "fingerprint": "…", "key_id": "…" },
+  "base_sha256": "…",                                  /* chỉ với delta */
+  "delta": { "algorithm": "copy-range/1",
+             "target_sha256": "…", "target_size": 660000,
+             "path": "delta/patch.bin" }
 }
 ```
 
@@ -112,6 +117,7 @@ signature, legacy`.
 
 - `id` reverse-domain chữ thường; `entries[].offset` tính từ đầu tệp, không
   chồng lấn, không trùng `path`, không có `..`/đường dẫn tuyệt đối.
+- Mọi entry khai báo `sha256`, trừ `signature/ed25519.sig` (xem §6.1).
 - `compression`: `none` (mặc định), `deflate` (payload nén sau giải nén được
   kiểm hash theo entry).
 
@@ -144,20 +150,65 @@ nạp cả tệp). `payload_crc32` cho kiểm tra nhanh trước khi hash đầy
    (stream), `archive_sha256` (stream).
 7. Nếu không trailer: fallback §1, đánh dấu `LEGACY_UNVERIFIED`.
 8. Kiểm từng entry (`offset+size` trong payload, `sha256`, không trùng path).
-9. Nếu có `signature`: xác thực Ed25519 trên `archive_sha256`.
-10. Nếu có delta: áp patch vào temp buffer, xác thực lại hash kết quả.
+9. Nếu có `signature`: xác thực Ed25519 trên `archive_sha256` (§6.2). Sai
+   chữ ký ⇒ `E_SIGNATURE`.
+10. Nếu `flags.DELTA`: đọc `base_sha256` + `delta`, kiểm tệp nền, áp patch
+    (`delta/patch.bin`) rồi xác thực `target_sha256` của kết quả (§6.3).
 11. Mount/exec theo sandbox và `permissions`.
 
 ## 6. Bảo mật & mở rộng
 
 - **Chữ ký Ed25519**: lưu tại entry `signature/ed25519.sig` (64 B), ký trên
-  `archive_sha256`. `flags.SIGNED` + manifest `signature`. Chữ ký HMAC cũ
+  `archive_sha256` (32 B). `flags.SIGNED` + manifest `signature`. Chữ ký HMAC cũ
   (`SIGNATURE`) vẫn được chấp nhận cho tương thích nhưng bị đánh dấu
   `legacy_signature`.
-- **Delta patch**: `flags.DELTA`, manifest thêm
-  `"base_sha256": "…"`, `"delta": {"algorithm": "zstd-patch|bsdiff"}`.
-  Header/trailer của bản mới vẫn đúng định dạng; loader áp patch rồi xác thực
-  `archive_sha256` của kết quả trước khi dùng. Base được xác thực trước khi áp.
+- **Delta patch**: `flags.DELTA`, manifest thêm `"base_sha256"` và khối
+  `delta` (§6.3). Header/trailer của bản mới vẫn đúng định dạng; loader áp
+  patch rồi xác thực hash của kết quả trước khi dùng. Base được xác thực trước
+  khi áp.
+
+### 6.1 Quy tắc vị trí chữ ký
+
+- Entry `signature/ed25519.sig` nằm trong payload như mọi entry khác, nhưng
+  **không khai báo `sha256`**: manifest (chứa sha256 đó) lại được băm vào
+  `archive_sha256`, tức là chữ ký phải ký lên một giá trị chưa tồn tại. Việc
+  xác thực entry này do Ed25519 đảm nhiệm.
+- Vì cùng lý do, 64 B chữ ký được **coi là 0** khi tính `archive_sha256`. Trình
+  ghi tạo slot rỗng trước, tính digest, ký, rồi mới ghi 64 B vào slot; mọi
+  trình đọc bỏ qua đúng slot đó khi băm. Nhờ vậy chữ ký không tự mâu thuẫn và
+  digest vẫn bất biến với nội dung chữ ký.
+- `flags.SIGNED` thiếu nhưng manifest có `signature`, hoặc ngược lại ⇒
+  `E_SIGNATURE`. `scheme` khác `ed25519` ⇒ `E_UNSUPPORTED`. Container có chữ ký
+  mà không có trailer ⇒ `E_SIGNATURE` (không có `archive_sha256` để ký).
+
+### 6.2 Thuật toán `copy-range/1`
+
+Patch là entry `delta/patch.bin`, little-endian:
+
+```
+"VQDP" u32 version(=1) u64 target_size u32 op_count
+op := u8 kind(0=copy từ base, 1=literal) u64 offset u64 length [bytes literal]
+```
+
+- `kind=0` copy `length` byte từ `base[offset…]`; `kind=1` chèn literal ngay
+  sau header op. Ứng dụng: kiểm `target_size` ≤ 16 GiB, kiểm mọi phép cộng
+  không tràn, và tổng đầu ra phải đúng `target_size`.
+- Chọn `copy-range/1` vì nó cần ~2 KB code, không cần thư viện nén, và phần
+  lớn gói cập nhật là entry giữ nguyên byte-for-byte (61 kB → 4 kB trong ví dụ
+  `container_delta.vqea`).
+- Trình ghi (SDK) dựng patch bằng chỉ mục 16 B; trình đọc (Rust, C trên thiết
+  bị) chỉ cần áp dụng.
+
+### 6.3 Trình tự áp delta
+
+1. Băm tệp nền, so với `base_sha256`; lệch ⇒ `E_DELTA` (không copy gì).
+2. Áp patch vào buffer tạm; lỗi op/độ dài ⇒ `E_DELTA`.
+3. Băm kết quả, so `target_sha256` và `target_size`; lệch ⇒ `E_INTEGRITY`.
+4. Kết quả là một container v1.0 đầy đủ — kiểm lại từ đầu trước khi cài.
+
+Container delta **không cài trực tiếp**: `qeaf-install` từ chối
+(`DELTA_NOT_INSTALLABLE`), `qeaf-run` từ chối chạy, và `qeaf-verify
+--apply-delta <base> -o <out>` là đường duy nhất để dựng bản mới.
 - **Mở rộng tương lai**: dùng `reserved0/1`, `flags` bit ≥ 8 và
   `required_features`; không đổi header 64 B.
 

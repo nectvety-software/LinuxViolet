@@ -247,11 +247,15 @@ if [ "$GUI" = "1" ]; then
     for b in "${GUI_BINS[@]}"; do
         install -m 0755 "$LEGACY_RF/usr/bin/$b" "$STAGE/usr/bin/$b"
     done
-    if [ -x "$ROOT/tools/qeaf/qeaf-run" ]; then
-        # Prefer the freshly built runtime (QEAF_PERF instrumentation) over
-        # the copy left in the legacy rootfs.
-        install -m 0755 "$ROOT/tools/qeaf/qeaf-run" "$STAGE/usr/bin/qeaf-run"
-    fi
+    # Prefer the freshly built runtime over the copy left in the legacy
+    # rootfs: qeaf-run/qeaf-verify/qeaf-extract are the Container Format v1.0
+    # readers (signature + delta), and qeaf-extract is what
+    # `qeaf-install --profiles` uses to filter artwork at install time.
+    for b in qeaf-run qeaf-verify qeaf-extract; do
+        if [ -x "$ROOT/tools/qeaf/$b" ]; then
+            install -m 0755 "$ROOT/tools/qeaf/$b" "$STAGE/usr/bin/$b"
+        fi
+    done
     # Static system apps from the same source tree, so their tiles open on the
     # native system too. Dynamic ones are skipped (they would need Alpine libs).
     SYSTEM_APPS=(nova-files nova-gallery nova-music nova-camera nova-browser-c

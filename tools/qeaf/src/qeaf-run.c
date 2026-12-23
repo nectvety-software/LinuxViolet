@@ -31,10 +31,16 @@
 #include "nova-home-indicator.h"
 #include "qeaf_host.h"
 #include "qeaf_perf.h"
+#include "pkg_container.h"
+#include "pkg_select.h"
 #include "qen_loader.h"
 
 #define QEAF_EXPORT_MAX 32
 #define QEAF_DEFAULT_TICK_MS 16
+
+/* Set when a v1.0 container named the payload this machine should run; the
+ * legacy ZIP path leaves it empty and resolve_entry() reads manifest.json. */
+static qeaf_selection_t g_selection;
 
 static volatile sig_atomic_t g_exit;
 /* Where the shell should go after we suspend: "control", "home" or
@@ -109,6 +115,15 @@ static int json_string(const char *json, const char *key, char *out, size_t out_
 
 static int resolve_entry(const char *dir, char *out, size_t out_len)
 {
+    /* A v1.0 container already chose the payload for this hardware. */
+    if (g_selection.selected && g_selection.path[0] != '\0') {
+        char chosen[700];
+        snprintf(chosen, sizeof(chosen), "%s/%s", dir, g_selection.path);
+        if (file_exists(chosen)) {
+            snprintf(out, out_len, "%s", chosen);
+            return 0;
+        }
+    }
     char manifest[600];
     snprintf(manifest, sizeof(manifest), "%s/manifest.json", dir);
     char entry[256] = "";
@@ -765,6 +780,63 @@ static int extract_package(const char *path, char *dir, size_t dir_len)
     snprintf(unpack, sizeof(unpack), "%s/unpack", base);
     snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s'", base, unpack);
     if (run_shell(cmd) != 0) return -1;
+
+    /* VQEAF Container Format v1.0 (.qeapp/.vqea/.vqe from Phase 2 on): the
+     * reader verifies the archive and unpacks the payload itself, so the same
+     * command runs a v1.0 package and a legacy ZIP. */
+    pkg_container_t pkg;
+    char perr[240];
+    int state = pkg_container_open(path, &pkg, perr, sizeof perr);
+    if (state == 0) {
+        /* Pick the payload this machine can actually run (spec 7.3) before
+         * anything is written to disk, so an incompatible package leaves no
+         * half-extracted app behind. */
+        qeaf_runtime_caps_t caps;
+        if (pkg.has_delta) {
+            fprintf(stderr, "qeaf-run: container rejected: delta container; apply "
+                            "it against its base package first (qeaf-verify "
+                            "--apply-delta)\n");
+            pkg_container_close(&pkg);
+            return -1;
+        }
+        qeaf_caps_detect(&caps);
+        char fallback[PKG_CONTAINER_PATH_MAX] = "";
+        pkg_container_manifest_string(&pkg, "entry", fallback, sizeof fallback);
+        memset(&g_selection, 0, sizeof g_selection);
+        if (qeaf_select_variant((const char *)pkg.manifest, pkg.manifest_len,
+                                fallback, &caps, &g_selection) != 0) {
+            fprintf(stderr, "qeaf-run: %s: %s\n",
+                    g_selection.error != NULL ? g_selection.error : "E_UNSUPPORTED",
+                    g_selection.message);
+            pkg_container_close(&pkg);
+            return -1;
+        }
+        fprintf(stderr,
+                "qeaf-run: variant=%s path=%s render=%s priority=%d "
+                "arch=%s gpu=%s ram=%dKB\n",
+                g_selection.variant_id, g_selection.path, g_selection.render,
+                g_selection.priority, caps.arch,
+                caps.gpu_count > 0 ? caps.gpu[0] : "none", caps.ram_kb);
+
+        char container_dir[300];
+        snprintf(container_dir, sizeof(container_dir), "%s/app", base);
+        int rc = pkg_container_extract(&pkg, container_dir, perr, sizeof perr);
+        pkg_container_close(&pkg);
+        if (rc != 0) {
+            fprintf(stderr, "qeaf-run: container rejected: %s\n", perr);
+            return -1;
+        }
+        char manifest[400];
+        snprintf(manifest, sizeof(manifest), "%s/manifest.json", container_dir);
+        if (!file_exists(manifest)) return -1;
+        snprintf(dir, dir_len, "%s", container_dir);
+        return 0;
+    }
+    if (state < 0) {
+        fprintf(stderr, "qeaf-run: container rejected: %s\n", perr);
+        return -1;
+    }
+
     snprintf(cmd, sizeof(cmd), "unzip -q -o '%s' -d '%s' 2>/dev/null", path, unpack);
     if (run_shell(cmd) != 0) return -1;
 

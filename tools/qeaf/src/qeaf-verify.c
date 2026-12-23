@@ -25,6 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "pkg_container.h"
 #include "qeaf_crypto.h"
 
 #define QEAF_DEV_KEY "VQEAF-QEAPP-DEV-KEY-2026"
@@ -259,12 +260,15 @@ static int zip_open(const char *path, zip_t *z, verr_t *err)
         set_err(err, "PACKAGE_INVALID", "Gói không phải ZIP hợp lệ");
         return -1;
     }
+    /* Copy every field out of the tail buffer before freeing it: `eocd` points
+     * into that allocation. */
     int disk = rd16le(eocd + 4), cd_disk = rd16le(eocd + 6);
+    int total_disk = rd16le(eocd + 8);
     int total = rd16le(eocd + 10);
     uint32_t cd_size = rd32le(eocd + 12);
     uint32_t cd_off = rd32le(eocd + 16);
     free(tail);
-    if (disk != 0 || cd_disk != 0 || total < 0 || rd16le(eocd + 8) != total ||
+    if (disk != 0 || cd_disk != 0 || total < 0 || total_disk != total ||
         total == 0xffff || cd_size == 0xffffffffu || cd_off == 0xffffffffu) {
         set_err(err, "ZIP64_UNSUPPORTED", "Gói ZIP nhiều phần/ZIP64 không được hỗ trợ");
         return -1;
@@ -1554,12 +1558,147 @@ static int verify_vqea_outer(const char *pkg, verr_t *err)
     return 0;
 }
 
+/* VQEAF Container Format v1.0 (`.qeapp`/`.vqea`/`.vqe` written from Phase 2 on).
+ *
+ * pkg_container_open() already verifies the header CRC, the payload CRC and the
+ * archive SHA-256 while streaming, so a package that gets past it has been
+ * authenticated at archive level; the entry hashes then bind each payload file
+ * to the manifest. A trailerless container is reported as legacy_unverified
+ * rather than silently trusted. */
+static int verify_container(const char *path, verr_t *err)
+{
+    pkg_container_t pkg;
+    char detail[220];
+    int state = pkg_container_open(path, &pkg, detail, sizeof detail);
+    if (state != 0) {
+        set_err(err, "CONTAINER_INVALID", "%s",
+                state == 1 ? "không phải hộp VQEAF v1.0" : detail);
+        return -1;
+    }
+    if (pkg_container_verify_entries(&pkg, detail, sizeof detail) != 0) {
+        set_err(err, "ENTRY_HASH_INVALID", "%s", detail);
+        pkg_container_close(&pkg);
+        return -1;
+    }
+    char id[192] = "", name[192] = "", version[64] = "";
+    char entry_name[PKG_CONTAINER_PATH_MAX] = "";
+    pkg_container_manifest_string(&pkg, "id", id, sizeof id);
+    pkg_container_manifest_string(&pkg, "name", name, sizeof name);
+    pkg_container_manifest_string(&pkg, "version", version, sizeof version);
+    pkg_container_manifest_string(&pkg, "entry", entry_name, sizeof entry_name);
+    if (has_control(id) || validate_id(id) != 0) {
+        set_err(err, "MANIFEST_INVALID", "id trong manifest v1.0 không hợp lệ");
+        pkg_container_close(&pkg);
+        return -1;
+    }
+    if (has_control(name) || has_control(version) || validate_version(version) != 0) {
+        set_err(err, "MANIFEST_INVALID", "Tên/phiên bản trong manifest v1.0 không hợp lệ");
+        pkg_container_close(&pkg);
+        return -1;
+    }
+    const char *kind = pkg.header.type_id == QEAF_CONTAINER_TYPE_APP ? "app"
+                     : pkg.header.type_id == QEAF_CONTAINER_TYPE_ASSET ? "asset"
+                     : "module";
+    char archive_hex[65] = "-";
+    if (pkg.has_trailer) hex_encode(pkg.trailer.archive_sha256, 32, archive_hex);
+
+    printf("VERIFY type=VQEAF1\n");
+    printf("VERIFY kind=%s\n", kind);
+    printf("VERIFY id=%s\n", id);
+    printf("VERIFY name=%.190s\n", name);
+    printf("VERIFY version=%s\n", version);
+    printf("VERIFY entry=%s\n", entry_name);
+    printf("VERIFY trust=%s\n", pkg.has_trailer ? "verified" : "legacy_unverified");
+    printf("VERIFY entries=%d\n", pkg.entry_count);
+    printf("VERIFY signed=%s\n", pkg.has_signature ? "ed25519" : "none");
+    if (pkg.has_signature) {
+        printf("VERIFY signature_key=%s\n", pkg.signature_public_key);
+        printf("VERIFY signature_fingerprint=%.78s\n", pkg.signature_fingerprint);
+    }
+    if (pkg.has_delta) {
+        printf("VERIFY delta=copy-range/1\n");
+        printf("VERIFY delta_base_sha256=%.64s\n", pkg.base_sha256);
+        printf("VERIFY delta_target_sha256=%.64s\n", pkg.delta_target_sha256);
+        printf("VERIFY delta_target_size=%llu\n",
+               (unsigned long long)pkg.delta_target_size);
+    }
+    printf("VERIFY archive_sha256=%s\n", archive_hex);
+    printf("OK\n");
+    pkg_container_close(&pkg);
+    return 0;
+}
+
+static int is_container_file(const char *path)
+{
+    FILE *stream = fopen(path, "rb");
+    if (stream == NULL) return 0;
+    unsigned char magic[4];
+    size_t got = fread(magic, 1, sizeof magic, stream);
+    fclose(stream);
+    return got == sizeof magic && memcmp(magic, QEAF_CONTAINER_MAGIC, 4) == 0;
+}
+
+/* Rebuild a delta container's target from `base` and verify the result. */
+static int apply_delta(const char *delta_path, const char *base_path,
+                       const char *out_path)
+{
+    pkg_container_t pkg;
+    char detail[220];
+    int state = pkg_container_open(delta_path, &pkg, detail, sizeof detail);
+    if (state != 0) {
+        printf("ERROR CONTAINER_INVALID %s\n",
+               state == 1 ? "không phải hộp VQEAF v1.0" : detail);
+        return 1;
+    }
+    if (!pkg.has_delta) {
+        pkg_container_close(&pkg);
+        printf("ERROR NOT_A_DELTA hộp không đặt FLAG_DELTA\n");
+        return 1;
+    }
+    unsigned char *rebuilt = NULL;
+    size_t rebuilt_len = 0;
+    if (pkg_container_apply_delta(&pkg, base_path, &rebuilt, &rebuilt_len,
+                                  detail, sizeof detail) != 0) {
+        pkg_container_close(&pkg);
+        printf("ERROR DELTA_REJECTED %s\n", detail);
+        return 1;
+    }
+    printf("DELTA_OK base=%s target=%zu bytes sha256=%.64s\n",
+           base_path, rebuilt_len, pkg.delta_target_sha256);
+    int rc = 0;
+    if (out_path != NULL) {
+        FILE *stream = fopen(out_path, "wb");
+        if (stream == NULL) {
+            printf("ERROR WRITE không ghi được %s\n", out_path);
+            free(rebuilt);
+            pkg_container_close(&pkg);
+            return 1;
+        }
+        size_t wrote = fwrite(rebuilt, 1, rebuilt_len, stream);
+        fclose(stream);
+        if (wrote != rebuilt_len) {
+            printf("ERROR WRITE ghi thiếu vào %s\n", out_path);
+            rc = 1;
+        } else {
+            printf("DELTA_WROTE %s\n", out_path);
+        }
+    }
+    free(rebuilt);
+    pkg_container_close(&pkg);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && (strcmp(argv[1], "--help") == 0 ||
                       strcmp(argv[1], "-h") == 0)) {
-        printf("usage: qeaf-verify <package.qeapp|.vqea>\n");
+        printf("usage: qeaf-verify <package.qeapp|.vqea|.vqe>\n"
+               "       qeaf-verify <delta.vqea> --apply-delta <base> [-o <out>]\n");
         return 0;
+    }
+    if (argc >= 4 && strcmp(argv[2], "--apply-delta") == 0) {
+        const char *out = argc >= 6 && strcmp(argv[4], "-o") == 0 ? argv[5] : NULL;
+        return apply_delta(argv[1], argv[3], out);
     }
     if (argc != 2) {
         printf("ERROR ARG usage: qeaf-verify <package>\n");
@@ -1567,6 +1706,14 @@ int main(int argc, char **argv)
     }
     verr_t err;
     memset(&err, 0, sizeof(err));
+    if (is_container_file(argv[1])) {
+        if (verify_container(argv[1], &err) != 0) {
+            printf("ERROR %s %s\n", err.code[0] ? err.code : "PACKAGE_INVALID",
+                   err.msg[0] ? err.msg : "Xác minh gói thất bại");
+            return 1;
+        }
+        return 0;
+    }
     /* Peek the type from the ZIP directory (read-only, validates paths too). */
     zip_t z;
     if (zip_open(argv[1], &z, &err) != 0) {

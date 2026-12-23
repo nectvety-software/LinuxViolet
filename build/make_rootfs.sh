@@ -153,7 +153,7 @@ python3 -I "$VQEOS" resolve "$VQEOUT/novalinux-osui-0.1.0.vqe" "$VQE_ROOT"
 python3 -I "$VQEOS" install-rootfs --src "$VQEOUT" --rootfs "$RF"
 export NOVA_VQE_UI_ROOT="$VQE_ROOT"
 VQE_UI_INC="$VQE_ROOT/include"
-VQE_UI_LIBS="-Wl,--start-group $VQE_ROOT/lib/libnova-keyboard.a $VQE_ROOT/lib/libnova-status.a $VQE_ROOT/lib/libnova-ui.a $VQE_ROOT/lib/libnova-gesture.a $VQE_ROOT/lib/libnova-home-indicator.a $VQE_ROOT/lib/libnova-clipboard.a $VQE_ROOT/lib/libnova-volume.a $VQE_ROOT/lib/libnova-alert.a $VQE_ROOT/lib/libnova-media-volume.a $VQE_ROOT/lib/libnova-scroll.a $VQE_ROOT/lib/libnova-flashlight.a -Wl,--end-group"
+VQE_UI_LIBS="-Wl,--start-group $VQE_ROOT/lib/libnova-keyboard.a $VQE_ROOT/lib/libnova-status.a $VQE_ROOT/lib/libnova-ui.a $VQE_ROOT/lib/libnova-gesture.a $VQE_ROOT/lib/libnova-home-indicator.a $VQE_ROOT/lib/libnova-clipboard.a $VQE_ROOT/lib/libnova-copypaste.a $VQE_ROOT/lib/libnova-volume.a $VQE_ROOT/lib/libnova-alert.a $VQE_ROOT/lib/libnova-media-volume.a $VQE_ROOT/lib/libnova-scroll.a $VQE_ROOT/lib/libnova-flashlight.a -Wl,--end-group"
 
 # dbus-daemon drops to the messagebus user; BlueZ policy uses group bluetooth
 grep -q '^messagebus:' "$RF/etc/group" || echo 'messagebus:x:100:' >> "$RF/etc/group"
@@ -344,6 +344,7 @@ fi
 # QEAF native ABI v2-v9 runtime + signed package verifier/installer
 bash /mnt/d/os-system/LinuxViolet/tools/qeaf/build.sh "$RF/usr/bin/qeaf-run"
 bash /mnt/d/os-system/LinuxViolet/tools/qeaf/build-verify.sh "$RF/usr/bin/qeaf-verify"
+bash /mnt/d/os-system/LinuxViolet/tools/qeaf/build-extract.sh "$RF/usr/bin/qeaf-extract"
 install -m 0755 /mnt/d/os-system/LinuxViolet/rootfs-overlay/usr/bin/qeaf-install \
     "$RF/usr/bin/qeaf-install"
 
@@ -485,7 +486,7 @@ chmod +x "$RF/usr/bin/wifi-up.sh" "$RF/usr/bin/wifi-join" \
 printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/nova-video-bin usr/bin/nova-livewall usr/bin/nova-livewall-bin usr/bin/zip \
-         usr/bin/qeaf-run usr/bin/qeaf-verify usr/bin/qeaf-install \
+         usr/bin/qeaf-run usr/bin/qeaf-verify usr/bin/qeaf-extract usr/bin/qeaf-install \
          usr/bin/mtp-responder usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
          usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music usr/bin/nova-wallpaper \
          usr/bin/nova-calendar usr/bin/nova-weather usr/bin/nova-iot \

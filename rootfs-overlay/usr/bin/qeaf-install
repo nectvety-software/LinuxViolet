@@ -6,6 +6,9 @@
 #   * HMAC-SHA256 SIGNATURE and optional Ed25519 PUBLISHER.SIG verification
 #   * manifest/id/version/entry/icon/ABI/architecture (arm64) and .qen header
 #   * .vqea outer bundle signature + payload SHA-256/size, then inner .qeapp
+#   * VQEAF Container Format v1.0: header/payload CRC + archive SHA-256 + entry
+#     hashes (qeaf-verify, printed as VERIFY type=VQEAF1), unpacked by
+#     qeaf-extract so --profiles can skip assets this panel cannot show
 # Update policy: publisher signature must match the installed app, version
 # downgrade is rejected unless --allow-downgrade.
 #
@@ -15,12 +18,17 @@ set -e
 
 allow_downgrade=0
 verify_only=0
+profiles=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --allow-downgrade) allow_downgrade=1; shift ;;
         --verify-only) verify_only=1; shift ;;
+        --profiles)
+            profiles="${2:-}"; shift 2 ;;
+        --profiles=*)
+            profiles="${1#--profiles=}"; shift ;;
         --help|-h)
-            echo "usage: qeaf-install [--verify-only] [--allow-downgrade] <package.qeapp|.vqea>"
+            echo "usage: qeaf-install [--verify-only] [--allow-downgrade] [--profiles a,b] <package.qeapp|.vqea>"
             exit 0 ;;
         --) shift; break ;;
         -*) echo "ERROR ARG Tùy chọn không hợp lệ: $1"; exit 1 ;;
@@ -105,6 +113,45 @@ if [ "$vtype" = "VQEA" ]; then
     fi
     cat "$base/verify2.txt"
     vfile="$base/verify2.txt"
+elif [ "$vtype" = "VQEAF1" ]; then
+    # A delta container is an update, not a package: it can only be applied
+    # against the exact base it names, so it must never be staged as an app.
+    if grep -q '^VERIFY delta=' "$vfile"; then
+        echo "ERROR DELTA_NOT_INSTALLABLE Hộp delta phải áp lên bản nền" \
+             "$(grep '^VERIFY delta_base_sha256=' "$vfile" | cut -d= -f2 | cut -c1-16)"
+        exit 1
+    fi
+    echo "STAGE structure"
+    cat "$vfile"
+    extract_bin="${QEAF_EXTRACT_BIN:-/usr/bin/qeaf-extract}"
+    [ -x "$extract_bin" ] ||
+        { echo "ERROR EXTRACTOR_MISSING Không tìm thấy $extract_bin"; exit 1; }
+    mkdir -p "$base/outer"
+    if [ -n "$profiles" ]; then
+        exout=$("$extract_bin" "$pkg" "$base/outer" --profiles "$profiles") ||
+            { echo "ERROR EXTRACT_FAILED Không giải nén được hộp v1.0"; exit 1; }
+    else
+        exout=$("$extract_bin" "$pkg" "$base/outer") ||
+            { echo "ERROR EXTRACT_FAILED Không giải nén được hộp v1.0"; exit 1; }
+    fi
+    echo "$exout"
+    # An asset container (kind=asset) wraps a .qeapp payload; an app container
+    # (kind=app) is the app itself.
+    inner=$(find "$base/outer/payload" -name '*.qeapp' 2>/dev/null | head -1)
+    if [ -n "$inner" ]; then
+        if ! "$verify_bin" "$inner" > "$base/verify2.txt" 2>"$base/verify.err"; then
+            if grep -q '^ERROR ' "$base/verify2.txt" 2>/dev/null; then
+                cat "$base/verify2.txt"
+            elif [ -s "$base/verify.err" ]; then
+                echo "ERROR VERIFY_FAILED $(head -1 "$base/verify.err")"
+            else
+                echo "ERROR VERIFY_FAILED Xác minh gói thất bại"
+            fi
+            exit 1
+        fi
+        cat "$base/verify2.txt"
+        vfile="$base/verify2.txt"
+    fi
 else
     echo "STAGE structure"
     cat "$vfile"
@@ -126,6 +173,28 @@ pub_fp=$(vget publisher_fingerprint)
 pub_trusted=$(vget publisher_trusted)
 perms=$(vget permissions)
 
+# A v1.0 container carries id/name/version/entry itself, but the app manifest
+# inside the payload is the only place with abi_version and permissions.
+case "$vtype" in
+    VQEAF1)
+        manifest_json=""
+        for candidate in "$base/outer/manifest.json" "$base/outer/app/manifest.json"; do
+            [ -f "$candidate" ] && { manifest_json="$candidate"; break; }
+        done
+        if [ -z "$manifest_json" ] && [ -n "$inner" ]; then
+            manifest_json="$base/outer/payload/manifest.json"
+            unzip -p "$inner" manifest.json > "$manifest_json" 2>/dev/null || true
+        fi
+        if [ -f "$manifest_json" ]; then
+            [ -n "$abi" ] || abi=$(sed -n 's/.*"abi_version"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p' \
+                "$manifest_json" | head -1)
+            [ -n "$perms" ] || perms=$(tr -d '\n' < "$manifest_json" |
+                sed -n 's/.*"permissions"[ ]*:[ ]*\[\([^]]*\)\].*/\1/p' |
+                tr -d ' "' | head -1)
+        fi
+        ;;
+esac
+
 [ -n "$id" ] && [ -n "$name" ] && [ -n "$ver" ] && [ -n "$entry" ] ||
     { echo "ERROR MANIFEST_INVALID Không đọc được thông tin ứng dụng đã xác minh"; exit 1; }
 [ "$signed" = "1" ] || { echo "ERROR SIGNATURE_MISSING Gói chưa được xác minh chữ ký"; exit 1; }
@@ -139,7 +208,8 @@ if [ "$verify_only" = "1" ]; then
 fi
 
 # ---- Android-style update policy ----------------------------------------
-dest="/opt/apps/$id"
+apps_root="${QEAF_APPS_ROOT:-/opt/apps}"
+dest="$apps_root/$id"
 meta="$dest/.qeaf-install"
 old_ver=""
 old_fp=""
@@ -188,6 +258,17 @@ if [ "$vtype" = "VQEA" ]; then
         exit 1
     fi
     app="$base/app"
+elif [ "$vtype" = "VQEAF1" ]; then
+    if [ -n "$inner" ]; then
+        if ! unzip -q -o "$inner" -d "$base/app"; then
+            echo "ERROR EXTRACT_FAILED Không giải nén được payload .qeapp"
+            exit 1
+        fi
+    else
+        # kind=app: the container payload is the app directory itself
+        cp -a "$base/outer/." "$base/app/" 2>/dev/null || true
+    fi
+    app="$base/app"
 else
     if ! unzip -q -o "$pkg" -d "$base/app"; then
         echo "ERROR EXTRACT_FAILED Không giải nén được gói .qeapp"
@@ -199,10 +280,12 @@ fi
 
 echo "STAGE register"
 # fonts/ and advanced/ live in the .vqea container, not in the payload
-if [ "$vtype" = "VQEA" ]; then
-    if [ -d "$base/outer/fonts" ]; then cp -a "$base/outer/fonts" "$app"/; fi
-    if [ -d "$base/outer/advanced" ]; then cp -a "$base/outer/advanced" "$app"/; fi
-fi
+case "$vtype" in
+    VQEA|VQEAF1)
+        if [ -d "$base/outer/fonts" ]; then cp -a "$base/outer/fonts" "$app"/; fi
+        if [ -d "$base/outer/advanced" ]; then cp -a "$base/outer/advanced" "$app"/; fi
+        ;;
+esac
 
 printf '#!/bin/sh\nexec /usr/bin/qeaf-run "$(cd "$(dirname "$0")" && pwd)"\n' > "$app/run.sh"
 chmod +x "$app/run.sh"
@@ -231,6 +314,7 @@ now=$(date +%s 2>/dev/null || echo 0)
     printf 'package_sha256=%s\n' "$psha"
     printf 'installed_at=%s\n' "$now"
     printf 'installer=%s\n' "${QEAF_INSTALLER:-cli}"
+    if [ -n "$profiles" ]; then printf 'profiles=%s\n' "$profiles"; fi
     # Apps preloaded from the image are system apps: the shell hides the
     # uninstall action for them. /opt/state/preload/<id> (written by
     # qeaf-preload) is the durable marker; this line keeps the metadata
@@ -241,7 +325,7 @@ now=$(date +%s 2>/dev/null || echo 0)
 } > "$app/.qeaf-install"
 
 echo "STAGE finalize"
-mkdir -p /opt/apps
+mkdir -p "$apps_root"
 old="$base/old"
 if [ -e "$dest" ]; then
     mv "$dest" "$old"

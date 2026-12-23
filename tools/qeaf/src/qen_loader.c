@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "pkg_container.h"
 #include "qen_loader.h"
 
 #define QEN_HEADER_SIZE 64u
@@ -70,28 +71,17 @@ static const char *import_for_abi(uint32_t abi)
     }
 }
 
-int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
+/* Validates and maps one .qen image. The buffer stays owned by the caller, so
+ * the same code serves a bare module file and a module carried inside a
+ * VQEAF v1.0 container payload. */
+static int qen_load_blob(const uint8_t *blob, size_t fsize, qen_module_t *mod,
+                         char *err, size_t errlen)
 {
     memset(mod, 0, sizeof(*mod));
-    FILE *f = fopen(path, "rb");
-    if (f == NULL) { set_err(err, errlen, "cannot open module"); return -1; }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); set_err(err, errlen, "seek failed"); return -1; }
-    long fsize = ftell(f);
-    if (fsize < (long)QEN_HEADER_SIZE || (uint64_t)fsize > (uint64_t)UINT32_MAX) {
-        fclose(f);
+    if (fsize < (size_t)QEN_HEADER_SIZE || (uint64_t)fsize > (uint64_t)UINT32_MAX) {
         set_err(err, errlen, "module size out of range");
         return -1;
     }
-    rewind(f);
-    uint8_t *blob = malloc((size_t)fsize);
-    if (blob == NULL) { fclose(f); set_err(err, errlen, "out of memory"); return -1; }
-    if (fread(blob, 1, (size_t)fsize, f) != (size_t)fsize) {
-        free(blob);
-        fclose(f);
-        set_err(err, errlen, "short read");
-        return -1;
-    }
-    fclose(f);
 
     if (memcmp(blob, QEN_MAGIC, 9) != 0) { set_err(err, errlen, "bad module magic"); goto bad; }
     uint32_t module_version = blob[9];
@@ -219,12 +209,75 @@ int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
     mod->bss_size = bss_size;
     mod->abi_version = abi;
     mod->entry_offset = entry_offset;
-    free(blob);
     return 0;
 
 bad:
-    free(blob);
     return -1;
+}
+
+static int has_suffix(const char *text, const char *suffix)
+{
+    size_t text_len = strlen(text), suffix_len = strlen(suffix);
+    return text_len >= suffix_len &&
+           strcmp(text + text_len - suffix_len, suffix) == 0;
+}
+
+/* Loads a module from a file: a bare .qen, or a VQEAF v1.0 container whose
+ * manifest `entry` names the module inside the payload. A file that carries no
+ * VQFA magic keeps the original path, so every existing package loads exactly
+ * as before. */
+int qen_load(const char *path, qen_module_t *mod, char *err, size_t errlen)
+{
+    pkg_container_t pkg;
+    int state = pkg_container_open(path, &pkg, err, errlen);
+    if (state == 0) {
+        char entry_name[PKG_CONTAINER_PATH_MAX];
+        int rc = -1;
+        const pkg_entry_t *entry;
+        unsigned char *data = NULL;
+        size_t len = 0;
+        if (pkg_container_manifest_string(&pkg, "entry", entry_name,
+                                          sizeof entry_name) != 0) {
+            set_err(err, errlen, "container manifest has no entry");
+        } else if (!has_suffix(entry_name, ".qen")) {
+            snprintf(err, errlen, "container entry %s is not a native module",
+                     entry_name);
+        } else if ((entry = pkg_container_find(&pkg, entry_name)) == NULL) {
+            snprintf(err, errlen, "container entry %s is missing from the payload",
+                     entry_name);
+        } else if (pkg_container_read_entry(&pkg, entry, &data, &len,
+                                            err, errlen) == 0) {
+            rc = qen_load_blob(data, len, mod, err, errlen);
+            free(data);
+        }
+        pkg_container_close(&pkg);
+        return rc;
+    }
+    if (state < 0) return -1;      /* a v1.0 container that failed verification */
+
+    memset(mod, 0, sizeof(*mod));
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) { set_err(err, errlen, "cannot open module"); return -1; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); set_err(err, errlen, "seek failed"); return -1; }
+    long fsize = ftell(f);
+    if (fsize < (long)QEN_HEADER_SIZE || (uint64_t)fsize > (uint64_t)UINT32_MAX) {
+        fclose(f);
+        set_err(err, errlen, "module size out of range");
+        return -1;
+    }
+    rewind(f);
+    uint8_t *blob = malloc((size_t)fsize);
+    if (blob == NULL) { fclose(f); set_err(err, errlen, "out of memory"); return -1; }
+    if (fread(blob, 1, (size_t)fsize, f) != (size_t)fsize) {
+        free(blob);
+        fclose(f);
+        set_err(err, errlen, "short read");
+        return -1;
+    }
+    fclose(f);
+    int rc = qen_load_blob(blob, (size_t)fsize, mod, err, errlen);
+    free(blob);
+    return rc;
 }
 
 void qen_unload(qen_module_t *mod)
