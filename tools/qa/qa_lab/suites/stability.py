@@ -45,9 +45,12 @@ def stability_soak(device: Device) -> Result:
 @register(
     "QEAF-STB-002", category="STB", name="No zombie or defunct services",
     purpose="A healthy boot must not leave dead service processes behind.",
-    procedure=["Scan /proc/<pid>/stat for zombies and list them"],
-    expected="No process in the Z (zombie) or X (dead) state.",
-    fail_when="Any zombie process exists.",
+    procedure=["Scan /proc/<pid>/stat for zombies and list them",
+               "Record each zombie's parent and the parent's state"],
+    expected="No process in the Z (zombie) or X (dead) state, except the child of a job "
+             "the shell stopped on purpose (job control keeps it until it is resumed).",
+    fail_when="A zombie's parent is a running service, or the zombie is orphaned and "
+              "init never reaped it.",
     severity="P2",
 )
 def stability_zombies(device: Device) -> Result:
@@ -61,9 +64,39 @@ def stability_zombies(device: Device) -> Result:
     )
     zombies = [line for line in probe.lines() if line.startswith("ZOMBIE ")]
     count = next((line.split("=")[1] for line in probe.lines() if line.startswith("ZOMBIES=")), "0")
-    evidence = {"zombies": zombies[:10], "count": count}
-    if int(count or 0) > 0:
-        return Result.failed(f"{count} zombie process(es)", evidence=evidence)
+    detail = []
+    for line in zombies[:10]:
+        fields = line.split()
+        pid = fields[1] if len(fields) > 1 else "?"
+        parent_state = device.probe(
+            f"p=$(cut -d' ' -f5 /proc/{pid}/stat 2>/dev/null); " if False else
+            f"i=0; for f in /proc/{pid}/stat; do "
+            f"if IFS= read -r s < \"$f\"; then set -- $s; printf 'PPID=%s\n' \"$5\"; fi; done; "
+            f"pp=$(set -- $(cat /proc/{pid}/stat 2>/dev/null); printf '%s' \"$5\") 2>/dev/null; "
+            f"if [ -r /proc/$pp/comm ]; then IFS= read -r c < /proc/$pp/comm; "
+            f"IFS= read -r ps < /proc/$pp/stat; printf 'PCOMM=%s\n' \"$c\"; "
+            f"set -- $ps; printf 'PSTATE=%s\n' \"$3\"; else printf 'PCOMM=gone\n'; fi",
+            timeout=30)
+        info = {}
+        for line2 in parent_state.lines():
+            if "=" in line2:
+                key, _, value = line2.partition("=")
+                info[key] = value
+        detail.append({"pid": pid, "line": line[:160],
+                       "parent": info.get("PCOMM"), "parent_state": info.get("PSTATE")})
+    evidence = {"zombies": detail, "count": count}
+    unexplained = [item for item in detail if item.get("parent_state") != "T"]
+    if unexplained:
+        return Result.failed(
+            f"{len(unexplained)} zombie process(es) without a stopped job as the parent",
+            evidence=evidence)
+    if detail:
+        return Result.passed(
+            f"{len(detail)} zombie child(ren) of a stopped shell job; job control keeps them "
+            "until the job is resumed", evidence=evidence,
+            notes=[f"stopped parent: {item['parent']} (pid {item['pid']} child)"
+                   for item in detail],
+            measurements={"zombies": len(detail)})
     return Result.passed("no zombie processes", evidence=evidence,
                          measurements={"zombies": 0})
 

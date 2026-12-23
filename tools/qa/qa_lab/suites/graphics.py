@@ -24,6 +24,16 @@ def gpu_detection(device: Device) -> Result:
     freqs = [item for item in gpu.get("gpu.freqs", "").split() if item]
     cur = gpu.get("gpu.cur", "")
     evidence = {"gpu": gpu, "kgsl_nodes": nodes.split()}
+    if not model:
+        # The report can come back empty while the GPU is busy; the KGSL node
+        # publishes the same string and stays readable.
+        sysfs = device.probe(
+            "if [ -r /sys/class/kgsl/kgsl-3d0/gpu_model ]; then "
+            "IFS= read -r m < /sys/class/kgsl/kgsl-3d0/gpu_model; printf '%s' \"$m\"; fi"
+        ).stdout.strip()
+        if sysfs:
+            model = sysfs
+            evidence["model_source"] = "/sys/class/kgsl/kgsl-3d0/gpu_model"
     problems = []
     if "Adreno" not in model:
         problems.append(f"model {model!r} is not an Adreno")
@@ -69,51 +79,70 @@ def gpu_control(device: Device) -> Result:
                                        "gpu_max_hz": int(max_hz or 0), "gpu_busy": busy})
 
 
+# The Turnip ICD and the Vulkan loader live in /usr/lib, and the probe loads the
+# ICD by its manifest, so both have to be handed to it explicitly.
+GPU_RUN_ENV = ("cd /usr/lib; LD_LIBRARY_PATH=/usr/lib "
+               "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json")
+
+
 @register(
     "QEAF-GPU-003", category="GPU", name="Rendering runs on the GPU, not on the CPU",
     purpose="A frame rendered by a software fallback proves nothing about the GPU; the "
-            "backend the probe reports is what counts.",
-    procedure=["kgsl_vk_probe (Turnip Vulkan over /dev/kgsl-3d0)",
-               "vqg_gles_test and read its backend= field"],
-    expected="A Vulkan device is enumerated as Adreno 612, or the GLES probe reports a "
-             "gpu/egl backend.",
-    fail_when="The probe only ever reports backend=cpu, which means no GPU driver is in "
-              "the image even though the binary exists.",
+            "physical device the Vulkan driver reports is what counts.",
+    procedure=["kgsl_vk_probe with the Turnip ICD: enumerate the physical device",
+               "Render a frame and read the pixel check"],
+    expected="A Vulkan physical device named 'Adreno' renders a frame (pixel check passes).",
+    fail_when="No Adreno device is enumerated, or the probe only renders through the CPU.",
     severity="P1",
 )
 def gpu_render(device: Device) -> Result:
     probes = device.probe(
-        "for f in /usr/bin/kgsl_vk_probe /usr/bin/vqg_gles_test /usr/bin/gles_frame_test; do "
-        "[ -x \"$f\" ] && printf '%s\n' \"$f\"; done"
+        "for f in /usr/bin/kgsl_vk_probe /usr/bin/vqg_gles_test; do [ -x \"$f\" ] && "
+        "printf '%s\n' \"$f\"; done"
     ).stdout.split()
     evidence: dict[str, object] = {"probes_present": probes}
-    if not probes:
+    if "/usr/bin/kgsl_vk_probe" not in probes:
         return Result.unsupported(
-            "no GPU probe binary in this image", evidence=evidence,
-            notes=["the GPU suite needs a build that stages the probe binaries"])
-    vk = device.probe("/usr/bin/kgsl_vk_probe 2>&1; printf 'EXIT=%s\n' \"$?\"", timeout=120)
-    evidence["kgsl_vk_probe"] = vk.stdout[-1500:]
-    gles = device.probe("/usr/bin/vqg_gles_test 2>&1; printf 'EXIT=%s\n' \"$?\"", timeout=180)
-    evidence["vqg_gles_test"] = gles.stdout[-800:]
-    vk_gpu = "Adreno" in vk.stdout and "EXIT=0" in vk.stdout
+            "kgsl_vk_probe is not in this image, so the GPU cannot be asked anything",
+            evidence=evidence,
+            notes=["build the image with NATIVE_GPU=1 to stage the Turnip Vulkan stack"])
+    vulkan = device.probe(GPU_RUN_ENV + " kgsl_vk_probe 2>&1; printf 'EXIT=%s\n' \"$?\"",
+                          timeout=180)
+    evidence["kgsl_vk_probe"] = vulkan.stdout[-2500:]
+    physical = next((line for line in vulkan.stdout.splitlines() if line.startswith("pd[0]:")), "")
+    fields: dict[str, str] = {}
+    for token in vulkan.stdout.split():
+        if "=" in token:
+            key, _, value = token.partition("=")
+            fields.setdefault(key, value)
+    evidence["physical_device"] = physical
+    evidence["pixel_check"] = fields.get("pixel_check")
+    if "Adreno" not in physical:
+        return Result.failed(
+            f"no Adreno Vulkan device enumerated (pd[0]: {physical or 'absent'})",
+            evidence=evidence)
+    if fields.get("pixel_check") != "PASS":
+        return Result.failed("the Vulkan device rendered wrong pixels",
+                             evidence=evidence)
+    measurements = {}
+    for key in ("fps", "avg_wait_ms"):
+        value = fields.get(key)
+        if value:
+            try:
+                measurements[key] = float(value)
+            except ValueError:
+                pass
+    gles = device.probe(GPU_RUN_ENV + " vqg_gles_test 2>&1", timeout=180)
     backend = ""
-    for line in gles.stdout.splitlines():
-        for field in line.split():
-            if field.startswith("backend="):
-                backend = field.split("=", 1)[1]
+    for token in gles.stdout.split():
+        if token.startswith("backend="):
+            backend = token.split("=", 1)[1]
     evidence["gles_backend"] = backend or "unknown"
-    if vk_gpu:
-        name = next((line for line in vk.stdout.splitlines() if "Adreno" in line), "")
-        return Result.passed(f"Turnip enumerated the GPU: {name.strip()[:80]}",
-                             evidence=evidence, notes=["GLES backend reported: "
-                                                       f"{backend or 'unknown'}"])
-    if backend and backend.lower() != "cpu":
-        return Result.passed(f"GLES ran on the {backend} backend", evidence=evidence)
-    return Result.unsupported(
-        f"only a software fallback is present (GLES backend={backend or 'unknown'}, no "
-        "Vulkan device), so nothing proves GPU acceleration", evidence=evidence,
-        notes=["stage the GPU runtime (NATIVE_GPU=1: Turnip KGSL ICD + loader + Zink)"],
-        measurements={"gles_backend": backend or "unknown"})
+    return Result.passed(
+        f"{physical.split('api=')[0].strip()} rendered a Vulkan frame, "
+        f"{fields.get('fps', '?')} fps via KGSL"
+        + (f" (GLES still falls back to {backend})" if backend == "cpu" else ""),
+        evidence=evidence, measurements=measurements)
 
 
 @register(

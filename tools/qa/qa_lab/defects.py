@@ -33,6 +33,16 @@ KNOWN_DEFECTS: dict[str, dict[str, str]] = {
                   "(Connection timed out); no frame file is written.",
         "class": "P1", "blocks": "camera", "fix": "ISP RDI0 buffer/fence handoff under review",
     },
+    "QEAF-STB-002": {
+        "title": "nova-shell leaves exited children unreaped",
+        "detail": "A qeaf-run job stopped by job control (state T) cannot reap its own child, "
+                  "and when that job is killed the child stays a zombie while nova-shell "
+                  "keeps running: bg_reap() only covers the eight tracked background pids and "
+                  "nothing sweeps children the shell no longer tracks.",
+        "class": "P2", "blocks": "stability",
+        "fix": "reap untracked children in shell_async_tick without racing the foreground "
+               "waitpid (sweep with waitpid(-1, WNOHANG) only while no foreground job waits)",
+    },
     "QEAF-PWR-004": {
         "title": "Battery capacity does not track the pack voltage",
         "detail": "nova-hw reports 2% at ~4425 mV and the charge state flips between "
