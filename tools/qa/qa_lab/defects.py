@@ -35,9 +35,11 @@ KNOWN_DEFECTS: dict[str, dict[str, str]] = {
     },
     "QEAF-PWR-004": {
         "title": "Battery capacity does not track the pack voltage",
-        "detail": "nova-hw reports 2% at 4427 mV and the charge state flips between "
-                  "Charging and Not charging while the cable is connected, so the fuel "
-                  "gauge (pm6150 charger/vbatt) is not tracking the pack.",
+        "detail": "nova-hw reports 2% at ~4425 mV and the charge state flips between "
+                  "Charging and Not charging while the cable is connected. The kernel log "
+                  "shows why: qg_determine_pon_soc reads SDAM_PON_OCV=0 and falls back to "
+                  "Using SHUTDOWN_SOC @ PON, so the gauge never adopts a real state of "
+                  "charge for this pack.",
         "class": "P2", "blocks": "power", "fix": "charger/fuel gauge ADC path under review",
     },
     "QEAF-SEN-001": {
