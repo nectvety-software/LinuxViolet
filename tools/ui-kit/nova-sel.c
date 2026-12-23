@@ -14,8 +14,7 @@
 #endif
 
 typedef int (*fn_word_bounds)(const char *, size_t, size_t, size_t *, size_t *);
-typedef int (*fn_para_bounds)(void *, const char *, size_t, size_t, size_t *,
-			      size_t *);
+typedef int (*fn_para_bounds)(void *, const char *, size_t, size_t);
 typedef int (*fn_copy_range)(void *, const char *, size_t, size_t *);
 
 /* The engine keeps its selection state in an opaque handle; the wrapper uses
@@ -140,7 +139,7 @@ int nvs_para_bounds(const char *text, size_t len, size_t pos, size_t *start,
 		size_t a = 0, b = 0;
 		/* nvsel_select_paragraph() moves the engine selection; nvsel_range()
 		 * then reports the normalized byte range. */
-		if (p_para_bounds(g_sel, text, len, pos, NULL, NULL) == 1 &&
+		if (p_para_bounds(g_sel, text, len, pos) == 1 &&
 		    p_range(g_sel, &a, &b) == 1) {
 			if (start)
 				*start = a;
