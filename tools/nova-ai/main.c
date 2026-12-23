@@ -29,6 +29,7 @@
 #include "nova-kb.h"
 #include "nova-kb-voice.h"
 #include "nova-clipboard.h"
+#include "nova-clip-history.h"
 #include "nova-copypaste.h"
 
 #include "ai_agent.h"
@@ -74,6 +75,7 @@ static int kb_voice_last = -1;
 /* Shared copy/paste selection state for the message input bar. */
 static struct nv_cp_sel ai_sel;
 static struct nv_cp_toolbar ai_cp_tb;
+static struct nv_cliph ai_cliph;
 static int ai_cp_mode;
 
 /* scroll state: scroll_up = px scrolled up from the newest message */
@@ -1049,6 +1051,12 @@ static void ai_cp_apply(int action)
 
 static void ai_cp_long(int x, int y)
 {
+	/* Long press on Dán opens the shared clipboard history sheet. */
+	if (nv_cp_toolbar_hit(&ai_cp_tb, x, y) == NV_CP_ACTION_PASTE) {
+		nv_cliph_open(&ai_cliph, W(), H());
+		nv_cp_toolbar_hide(&ai_cp_tb);
+		return;
+	}
 	int fx, fy, fw, fh;
 	ai_input_geom(&fx, &fy, &fw, &fh);
 	if (x < fx || x >= fx + fw || y < fy || y >= fy + fh)
@@ -1292,6 +1300,8 @@ static void draw(void)
 	draw_kb_panel();
 	if (ai_cp_tb.visible)
 		nv_cp_toolbar_draw(&ai_cp_tb, 2);
+	/* Last of all: the history sheet covers any app UI below it. */
+	nv_cliph_draw(&ai_cliph, 2);
 	nv_present();
 }
 
@@ -1696,6 +1706,11 @@ static unsigned long long voice_sig(void)
 static void tap(int x, int y)
 {
 	int cp_act;
+	if (ai_cliph.open) {
+		int pick = -1;
+		nv_cliph_tap(&ai_cliph, x, y, &pick);
+		return;
+	}
 	draw_kb_geom();
 	cp_act = nv_cp_toolbar_hit(&ai_cp_tb, x, y);
 	if (cp_act) {

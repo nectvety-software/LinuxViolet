@@ -135,3 +135,29 @@ nova-clip clear
 
 Kiểm thử host: `bash tools/clipctl/test-clipctl-host.sh` → `CLIPCTL OK (
 15 checks)` (chạy trong `NOVA_STATE_DIR` tạm, không đụng state thật).
+
+## Bảng nhớ tạm (sheet lịch sử dùng chung)
+
+`tools/ui-kit/nova-clip-history.{h,c}` + `nova-clip-history-ui.c` — component
+`0.1.0` vẽ danh sách `clipboard.d` phía trên UI app, dùng đúng thư viện
+clipboard/selection của trình duyệt (`nova-copypaste` → `nova-selection`):
+
+- **Mở:** giữ (long-press) nút **Dán** trên thanh nổi chọn văn bản. Nút Dán có
+  ở mọi app đã gắn `nova-copypaste` (NovaFiles editor + ô nhập, khung chat
+  Nova AI), nên đây là cùng một cử chỉ ở mọi nơi.
+- **Chọn:** chạm một dòng → `nv_clip_promote(idx)` đưa mục đó lên đầu rồi
+  `nv_clip_request(NV_CLIP_ACT_PASTE)`; app dán vào ô đang focus qua kênh yêu
+  cầu ở mục trên. Mục gốc vẫn còn trong lịch sử.
+- **Đóng:** chạm ra ngoài sheet.
+- Sheet tối đa 6 dòng, cao ≤ nửa màn hình, neo đáy, vẽ **sau cùng** nên phủ
+  mọi thứ bên dưới; dòng hiện `loại · nhãn`, thêm `(cắt)` cho mục cắt.
+
+Mô hình (plan/hit/tap/row_label) **không** phụ thuộc nova-ui nên test được trên
+host; chỉ `nv_cliph_draw()` cần `libnova-ui`.
+
+```sh
+bash tools/ui-kit/test-cliph-host.sh   # 22 mốc, kết thúc CLIPHTEST OK
+```
+
+Đã nạp lên máy ảnh `out/boot-clip3.img` (sha256 `06e7fc45…`) và xác nhận trên
+thiết bị: `/usr/bin/nova-clip list/text/copy/take/pick --paste` chạy đúng.
