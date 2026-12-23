@@ -18,7 +18,12 @@ chạy trên runtime QEAF (ABI v2–v9; hiện hành v9, thêm socket TCP/UDP `n
   `storage`, `usb`, `sleep`, `display`).
 - **UI kit** (`tools/ui-kit`): framebuffer DRM/KMS, evdev, nhận diện cử chỉ,
   kéo-thả, capture region cho slider.
-- **QEAF runtime** (`tools/qeaf`): chạy app `.qeapp` / `.vqea` / `.vqea-run`.
+- **QEAF runtime** (`tools/qeaf`): chạy app `.qeapp` / `.vqea` / `.vqea-run`,
+  kể cả hộp **VQEAF Container Format v1.0** (header 64 B + manifest + payload +
+  trailer, chữ ký Ed25519 trên `archive_sha256`, delta patch, asset theo
+  profile) — xem [docs/qeaf.md](docs/qeaf.md) §11 và
+  [docs/VQEAF_CONTAINER_FORMAT.md](docs/VQEAF_CONTAINER_FORMAT.md). Tệp không có
+  magic `VQFA` vẫn đi đường ZIP cũ y nguyên.
 - **Driver/firmware** (`tools/drives-rs`): 19 crate Rust `no_std` vendor từ
   `REDMI-NOTE-7-PRO/drives` + bridge `drv-os`; CLI `nova-drives` (HAL 27
   feature, parser firmware ELF/MDT/BDF, codec NMEA/SMS/IR/QMI, model pin/

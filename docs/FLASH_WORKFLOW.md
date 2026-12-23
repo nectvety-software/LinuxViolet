@@ -42,8 +42,12 @@ byte-for-byte với initramfs trước khi ghi file.
 
 ## 2. Vào recovery
 
-- Thủ công: tắt máy, giữ **Volume Up + Power** tới khi recovery hiện.
-- Hoặc qua BCB từ hệ thống đang chạy (root):
+- **Đường đã kiểm chứng trên `violet`: tắt máy rồi giữ Volume Up + Power**
+  tới khi recovery hiện. Đây là đường duy nhất hoạt động ổn định.
+- Qua BCB từ hệ thống đang chạy (root) — **không dùng được trên bootloader của
+  máy này** (2026-12-23: ghi đủ block 2048 B `boot-recovery` vào
+  `/dev/mmcblk0p50` hai lần, reboot vẫn vào thẳng hệ thống; bootloader chỉ đọc
+  phím khi khởi động):
   1. Sao lưu 2 KB đầu của `misc` (`/dev/mmcblk0p50`).
   2. Ghi một block 2048 byte bắt đầu bằng `boot-recovery`.
   3. `reboot -f` (lệnh `reboot` thường có thể bị bỏ qua trên máy này).
@@ -51,6 +55,14 @@ byte-for-byte với initramfs trước khi ghi file.
 
 Khi recovery lên, máy tạo USB network: PC nhận `192.168.42.x`, điện thoại là
 `192.168.42.1`, SSH `root` / `novalinux`.
+
+> **Chép ảnh vào recovery:** recovery **không có `sftp-server`** nên `scp` thất
+> bại (`/usr/lib/ssh/sftp-server: not found`). Dùng `ssh 'cat > /tmp/new-boot.img'`
+> từ PC (busybox trong recovery có `cat`/`sha256sum`/`dd`).
+> Hệ thống native sau khi flash **không có coreutils** (`ls`, `cat`, `sha256sum`,
+> `dd`, `hostname` đều không có), nên đừng dò máy bằng `hostname`; kiểm tra
+> bằng `[ -x /usr/bin/qeaf-extract ]` (có trên ảnh từ 2026-12-23) hoặc
+> `/usr/bin/nova-recovery list-parts`.
 
 ## 3. Nạp ảnh qua recovery
 

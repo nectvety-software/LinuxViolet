@@ -19,6 +19,7 @@ Thư viện SDK header-only được mirror từ VQEAFEngine: [qeaf-libraries.md
 | `.qeapp` | ZIP: `manifest.json`, module `.qen` (vd. `native/arm64/app.qen`), `assets/`, `SIGNATURE` | `qeaf-install` cài vào `/opt/apps/<id>`; launcher chạy qua `run.sh` |
 | `.vqea` | ZIP phân phối: `manifest.vqea.json`, `payload/*.qeapp`, tuỳ chọn `fonts/`, `advanced/`, `SIGNATURE` | `qeaf-install` bung payload `.qeapp` rồi chép thêm `fonts/`, `advanced/` |
 | `.vqea-run` | File thực thi duy nhất: ELF `qeaf-run` + tar.gz của thư mục app + footer | Tự giải nén vào `/tmp` rồi chạy (kiểu AppImage) |
+| v1.0 (cùng đuôi `.qeapp`/`.vqea`/`.vqe`) | Hộp nhị phân: header 64 B + manifest + payload + trailer 64 B (chữ ký Ed25519, delta patch, profile asset) | `qeaf-verify`/`qeaf-extract` đọc trực tiếp; tệp không có magic `VQFA` vẫn đi đường ZIP cũ — xem §11 |
 
 Giới hạn kích thước và kiểm tra khi cài/đóng gói:
 
@@ -574,3 +575,93 @@ alignment thường (truy cập lệch alignment gây Data Abort DFSC=0x21).
   lại sau khi app thoát (mục 6), nên app chạy bình thường khi mở từ icon.
   `QEAF_HEADLESS=1` chỉ dành cho chạy song song qua SSH khi launcher vẫn giữ
   display; đừng chạy hai app/QEAF cùng lúc vì sẽ tranh master.
+
+## 11. Hộp VQEAF Container Format v1.0
+
+Cùng đuôi tệp với ba định dạng trên, nhưng thân tệp là một hộp nhị phân đặc tả
+đầy đủ (chuẩn riêng của dự án, xem `docs/VQEAF_CONTAINER_FORMAT.md`).
+
+```
++--------------------+ 0
+| header 64 B        | magic "VQFA", format 1.0, type_id, flags,
+|                    | header_size/header_crc32, manifest_len/encoding,
+|                    | payload_offset/payload_size (u64 LE)
++--------------------+ 64
+| manifest (JSON)    | <= 1 MiB, cùng schema vqeaf/1.0 (spec/kind/id/name/
+|                    | version/min_runtime/target/entry/entries/…)
++--------------------+ payload_offset (bội số 64, hoặc 4096 khi mmap)
+| payload            | các entry nối đuôi nhau: path/offset/size/sha256,
+|                    | profile, variant_of, stream
++--------------------+ payload_offset + payload_size
+| trailer 64 B       | "VQFT", payload_crc32, archive_sha256, trailer_crc32
++--------------------+ file_size
+```
+
+- `archive_sha256 = SHA-256(header với header_crc32 = 0 ‖ manifest ‖ payload)`.
+  Khi hộp có chữ ký, **64 B của slot chữ ký được coi là 0** trong phép băm.
+- Mọi entry khai báo `sha256` của nội dung, trừ entry chữ ký.
+- Không cast struct: mọi số đọc/ghi bằng helper byte-wise
+  (`qeaf_get_u32le`/`qeaf_put_u64le`…), nên aarch64 strict-alignment không lỗi.
+
+### 11.1 Chữ ký Ed25519
+
+- `flags.SIGNED` + manifest `signature` (`scheme: "ed25519"`, `public_key`,
+  `fingerprint`, `path`), chữ ký 64 B nằm ở entry `signature/ed25519.sig`, ký
+  trên đúng 32 B `archive_sha256`.
+- Sai chữ ký ⇒ `E_SIGNATURE`; `FLAG_SIGNED` thiếu mà manifest có `signature`
+  (hoặc ngược lại) cũng bị từ chối. Hộp có chữ ký bắt buộc phải có trailer.
+- Chữ ký được xác thực mật mã; **chưa** đối chiếu danh sách publisher tin cậy
+  (`/opt/state/qeaf/trusted_publishers` hiện dùng cho `PUBLISHER.SIG` của ZIP).
+
+### 11.2 Delta patch
+
+- `flags.DELTA` + manifest `base_sha256` và khối
+  `delta {algorithm: "copy-range/1", target_sha256, target_size, path}`; patch
+  nằm ở entry `delta/patch.bin` (định dạng `"VQDP"` — copy từ base hoặc literal).
+- Thứ tự áp: băm tệp nền → so `base_sha256` (lệch ⇒ `E_DELTA`, không copy gì) →
+  áp patch → băm kết quả, so `target_sha256`/`target_size` (lệch ⇒
+  `E_INTEGRITY`) → kiểm lại hộp kết quả từ đầu.
+- Hộp delta **không cài trực tiếp**: `qeaf-install` báo `DELTA_NOT_INSTALLABLE`,
+  `qeaf-run` từ chối chạy; dựng bản mới bằng
+  `qeaf-verify <delta> --apply-delta <base> -o <out>` (in `DELTA_OK` /
+  `DELTA_WROTE`).
+
+### 11.3 Chọn variant và asset theo profile
+
+- `target.cpu` (`arch`, `endian`, `pointer_bits`, `simd`), `target.gpu`
+  (`backends`, `min_vram_kb`), `target.memory.min_ram_kb`,
+  `target.io.filesystem/network`, `min_runtime` quyết định `variants[].path`
+  nào được dùng; không có variant phù hợp ⇒ `SAI_ARCH` / `SAI_GPU_FORMAT` /
+  `THIEU_RAM` kèm giải thích. `.vqe` không chạy được (chưa có VM) nên vẫn báo
+  `SAI_ARCH`.
+- Entry có `profile` (vd. `hdpi`, `xhdpi`, `arm64`, `gles`, `vulkan`) chỉ được
+  ghi khi profile đó được yêu cầu: `qeaf-extract --profiles hdpi,arm64` hoặc
+  `qeaf-install --profiles hdpi`. `qeaf-extract --list` in
+  `PROFILE <tên> <bytes> <entries>` + `TOTAL` để xem trước dung lượng.
+- `stream: true` cho asset lớn: đọc từng khúc bằng `pkg_container_read_range`
+  (`read_file_part`), SHA-256 kiểm theo entry.
+- Test trên host có thể ép năng lực: `QEAF_TEST_GPU=none|vulkan`,
+  `QEAF_TEST_RAM_KB`, `QEAF_TEST_VRAM_KB`, `QEAF_TEST_ARCH`.
+
+### 11.4 Công cụ
+
+| Lệnh | Việc |
+|---|---|
+| `python3 sdk/cli/qeaf.py container <pkg> [--sign-key K] [--delta-from BASE]` | Ghi hộp v1.0 từ `.qeapp` đã build; `--legacy` ghi lại đúng layout ZIP cũ |
+| `python3 sdk/cli/vqea.py build --container v1 [--profiles hdpi]` | Ghi `.vqea` dạng hộp v1.0 |
+| `qeaf validate` / `vqea validate` | Nhận cả hộp v1.0 lẫn ZIP cũ (`--allow-trailerless`) |
+| `qeaf-verify` | In `VERIFY type=VQEAF1 … signed/delta …` hoặc `--apply-delta` |
+| `qeaf-extract` | `--list` / giải nén có lọc `--profiles` |
+| `qeaf-run` / `qeaf-install` | Tự nhận hộp v1.0; tệp không có magic `VQFA` đi đường ZIP cũ nguyên vẹn |
+
+Trạng thái: writer v1.0 vẫn **opt-in** (`--container v1`, `qeaf container`),
+mặc định đóng gói ZIP như cũ cho tới khi mọi đường cài đặt đều dùng hộp mới;
+loader thiết bị đọc cả hai. Manifest **CBOR** đọc được ở SDK (Rust/Python)
+nhưng thiết bị chưa hỗ trợ, nên writer mặc định JSON.
+
+Kiểm thử: `tools/qeaf/test-container.sh` (hợp đồng header, 566 check, cả
+x86_64 và aarch64 -mstrict-align dưới qemu), `tools/qeaf/test-host.sh` (container,
+variant, profile, chữ ký, delta, ABI7–ABI11), `tools/qeaf/test-phase6-sanitizer.sh`
+(ASan/UBSan), `cargo test --workspace` (bao gồm `header_parity` — hằng số Rust
+khớp `qeaf_container.h` và bản mirror LinuxViolet byte-identical),
+`python3 crates/qeaf-format/tests/test_container_writer.py` (golden writer).
