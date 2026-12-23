@@ -114,7 +114,10 @@ def push(local, remote, chunk_bytes=16384, tries=6):
     retried part idempotent.
     """
     data = open(local, "rb").read()
-    base = remote + ".oct"
+    # Include the payload size in the part prefix: the phone has no rm, so a
+    # shorter upload after a longer one would otherwise append stale parts and
+    # assemble a corrupt binary.
+    base = "%s.oct%d" % (remote, len(data))
     parts = [data[off:off + chunk_bytes] for off in range(0, len(data), chunk_bytes)]
     text_dir = os.path.join("/tmp", "novapush-%d" % os.getpid())
     os.makedirs(text_dir, exist_ok=True)

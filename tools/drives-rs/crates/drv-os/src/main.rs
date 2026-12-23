@@ -662,7 +662,35 @@ fn modem_cmd(parts: &[String]) -> Result<(String, String), String> {
             }
             Ok((text, format!("{{\"ok\":{ok},\"error\":{error}}}")))
         }
-        other => Err(format!("unknown modem subcommand: {other} (services|dms)")),
+        "net-scan" => {
+            let (ok, error, networks) =
+                modem::network_scan().map_err(|e| format!("net-scan: {e:?}"))?;
+            let mut text = format!("NAS scan ok={ok} error=0x{error:04x}\n");
+            for (plmn, status) in &networks {
+                text.push_str(&format!("  plmn={plmn} status={status}\n"));
+            }
+            if networks.is_empty() {
+                text.push_str("  no network listed\n");
+            }
+            Ok((text, format!("{{\"ok\":{ok},\"error\":{error}}}")))
+        }
+        "net-register" => {
+            let plmn = parts.get(2).ok_or("modem net-register <mcc><mnc>")?;
+            let digits: String = plmn.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() < 5 {
+                return Err("plmn needs 5 or 6 digits, e.g. 452001".into());
+            }
+            let (mcc, mnc) = digits.split_at(3);
+            let (ok, error) = modem::register_network(mcc, mnc, true)
+                .map_err(|e| format!("net-register: {e:?}"))?;
+            Ok((
+                format!("NAS manual register mcc={mcc} mnc={mnc} ok={ok} error=0x{error:04x}\n"),
+                format!("{{\"ok\":{ok},\"error\":{error}}}"),
+            ))
+        }
+        other => Err(format!(
+            "unknown modem subcommand: {other} (services|dms|nas|qmi|net-scan|net-register)"
+        )),
     }
 }
 

@@ -295,10 +295,25 @@ pub fn probe_at(feature: Feature, root: &Path) -> (&'static str, i32, String) {
             }
         }
         Feature::Calls | Feature::Sms | Feature::MobileData => {
-            if exists(root, "dev/subsys_modem") || exists(root, "dev/smdcntl8") {
-                ("DEGRADED", 0, "modem PIL present; QMI service not bound".into())
-            } else {
-                ("FAILED", -19, "missing modem subsystem".into())
+            let (service, label) = match feature {
+                Feature::Calls => (0x09u32, "voice"),
+                Feature::Sms => (0x05u32, "wms"),
+                _ => (0x01u32, "wds"),
+            };
+            match modem_services() {
+                Some(services) if services.iter().any(|(svc, _, _)| *svc == service) => {
+                    let id = imei();
+                    let detail = if id.is_empty() {
+                        format!("QMI service 0x{service:02x} ({label}) bound; no SIM")
+                    } else {
+                        format!("QMI service 0x{service:02x} ({label}) bound; IMEI {id}; no SIM")
+                    };
+                    ("DEGRADED", 0, detail)
+                }
+                Some(_) => {
+                    ("DEGRADED", 0, format!("modem QMI reachable; service 0x{service:02x} ({label}) absent"))
+                }
+                None => ("FAILED", -19, "modem QMI node not reachable".into()),
             }
         }
         Feature::CpuFrequency => {
@@ -329,6 +344,46 @@ pub fn probe_at(feature: Feature, root: &Path) -> (&'static str, i32, String) {
             }
         }
     }
+}
+
+fn modem_services() -> Option<Vec<(u32, u32, u32)>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<Vec<(u32, u32, u32)>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            crate::modem::announce(std::time::Duration::from_millis(250))
+                .ok()
+                .map(|found| {
+                    found
+                        .into_iter()
+                        .map(|(svc, instance, server)| (svc, instance, server.node))
+                        .collect()
+                })
+        })
+        .clone()
+}
+
+fn imei() -> String {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let read = || -> Option<String> {
+                let mut client = crate::modem::Client::open(
+                    crate::modem::DMS,
+                    1,
+                    std::time::Duration::from_millis(400),
+                )
+                .ok()?;
+                let response = client.request(0x0025, &[]).ok()?;
+                crate::modem::device_info_strings(&response)
+                    .into_iter()
+                    .find(|(kind, _)| *kind == 0x11)
+                    .map(|(_, value)| value)
+            };
+            read().unwrap_or_default()
+        })
+        .clone()
 }
 
 fn driver_name(feature: Feature) -> &'static str {
