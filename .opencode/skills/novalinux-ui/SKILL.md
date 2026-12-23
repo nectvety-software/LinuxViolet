@@ -33,7 +33,7 @@ short constraint list before editing.
 | `tools/launcher/launcher.c` | launcher: Home (2 spaces), Control Center, keyboard (Telex VI), Settings, Files, Store, Recents, action sheets |
 | `tools/ui-kit/nova-ui.{c,h}` | DRM/KMS framebuffer, evdev input, gesture classifier, drag/drop, capture regions, Vietnamese glyph marks |
 | `tools/launcher/preview.c` + `preview.sh` + `ascii.py` | host preview: renders every screen to PPM/PNG without a device |
-| `tools/browser/` | `nova-browser` app: Qeafbrowser engine port (`wml.c`) + nova-ui front-end |
+| ~~`tools/browser/`~~ | Trình duyệt C đã xoá 2026-12-23 — trình duyệt của OS là Firefox (`/opt/apps/org.mozilla.firefox/run.sh`) |
 | `tools/mtp/` | MTP responder for USB file transfer (FunctionFS) |
 | `tools/ssh-exec.py` | run/put/get over SSH to the phone (needs `D:\Program\Python\python.exe`) |
 | `docs/ui.md` | UI specification (screens, geometry, gestures, sleep, build) |
@@ -170,8 +170,9 @@ Full spec: `docs/fonts.md`. Canonical prompt:
 
 1. Read the relevant screen code and its `*_geo()` function; never duplicate
    coordinates in the tap handler.
-1. Edit `launcher.c` (or `nova-ui.c` for the input/gesture layer, or the
-   browser app under `tools/browser/`).
+1. Edit the VQE shell screens (`tools/shell-vq/`) or `nova-ui.c` for the
+   input/gesture layer. There is no C browser app any more (removed
+   2026-12-23); the OS browser is Firefox at `/opt/apps/org.mozilla.firefox`.
 1. Regenerate icons only if the icon set changed:
    - app icons (glossy 128 px): `python tools\make_nova_app_icons.py` in
      `D:\desktop-webapps\VPEPixel`, then `python tools\launcher\gen_color_icons.py`

@@ -589,7 +589,7 @@ Kiểm trên máy: tab Tải xuống active (pill accent ở ô 1), chạm tệp
 | Yêu cầu master plan | Hiện trạng |
 |---|---|
 | `./nova build kernel/firmware/rootfs/framework/ui/recovery/image/ota` | MISSING — chỉ có script bash rời |
-| `./nova test unit/integration/hardware` | PARTIAL — có `tools/browser/test_js.c`, `tools/camera/test_avi.c`, `tools/qeaf/test-host.sh`; chưa có runner chung |
+| `./nova test unit/integration/hardware` | PARTIAL — có `tools/camera/test_avi.c`, `tools/qeaf/test-host.sh`, các test host clipboard/music; chưa có runner chung |
 | `./nova package/verify` | MISSING — đóng gói app qua `make-repo.sh`/SKD ngoài repo |
 | Build cache | MISSING — build lại từ đầu mỗi lần |
 | Versioned artifacts | PARTIAL — file có timestamp/hash tay, không có manifest |

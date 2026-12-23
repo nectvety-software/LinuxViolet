@@ -90,7 +90,7 @@ Nguyên tắc API:
 | `tools/ui-kit/nova-ui.c` | `libnova-ui` + `libnova-render` + `libnova-input` | Tách DRM/evdev khỏi widget; thêm API vẽ có vùng (damage) |
 | `tools/launcher/launcher.c` (~6k dòng) | Nova Shell + app framework | Không viết lại ngay; bóc từng màn hình thành app/module sau khi có IPC |
 | `rootfs-overlay/init` | `nova-init` + service manager | Giữ init shell làm fallback trong giai đoạn chuyển |
-| `tools/browser` | System app Browser | Giữ nguyên engine; thêm API mở URL/lưu file qua framework |
+| ~~`tools/browser`~~ | *(đã xoá 2026-12-23)* | Trình duyệt C cũ; OS chỉ còn Firefox (Gecko) ở `/opt/apps/org.mozilla.firefox` |
 | `tools/camera` | System app Camera (UVC) | Giữ; thêm quyền camera |
 | `tools/qeaf` | `libqeaf-runtime` + Application Loader | Giữ ABI v2–v11 (v6 prefix bất biến, v9 socket `net.internet`, v10 system overlay `ui.overlay`, v11 audio service `nova-audiod` + `audio.playback`/`audio.capture`); bọc lifecycle/quyền qua service |
 | `wifi-up.sh`, `wifi-join` | `nova-networkd` | Chuyển logic ra daemon, không đổi chuỗi bring-up |

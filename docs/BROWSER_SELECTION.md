@@ -374,7 +374,9 @@ Việc còn lại để hoàn thiện L1/L2:
    `nova-clipboard.c`/Files đã thực hiện qua `OsClipboard` ở bước copy/paste
    trên máy thật.
 
-### 7.2 Giai đoạn benchmark C (`tools/browser`, khi dùng lại)
+### 7.2 Giai đoạn benchmark C (`tools/browser`, đã xoá 2026-12-23)
+
+> Mã app C đã bị xoá khỏi repo; phần dưới giữ để tham khảo lịch sử.
 
 `tools/browser/main.c` đã có `ctx_build()` (sheet ngữ cảnh "Sao chép"/"Tìm
 bằng Google" theo `ctx_text`, link, ảnh) và `word_at(x, y, buf, cap)`,

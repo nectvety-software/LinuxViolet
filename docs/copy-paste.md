@@ -106,7 +106,9 @@ void nv_cp_toolbar_hide(&tb);
   `input/input_len`; gõ bàn phím hoặc dán từ panel clipboard của bàn phím
   thay thế vùng chọn nếu có.
 
-### Trình duyệt C (`tools/browser/main.c`)
+### Trình duyệt C (`tools/browser/main.c`) — đã xoá 2026-12-23
+
+> App C không còn trong repo; mô tả dưới đây là lịch sử.
 
 - Thanh địa chỉ (`url_edit`/`url_len`): nhấn giữ chọn từ (fallback cả dòng),
   kéo mở rộng vùng chọn, thả tay hiện thanh nổi phía trên thanh địa chỉ;
