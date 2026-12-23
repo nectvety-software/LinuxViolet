@@ -76,3 +76,17 @@ Alpine cũ (không dùng cho native).
 Các mục MISSING cần daemon hoặc app viết bằng Rust (hoặc build từ source
 upstream với musl của dự án). Không dùng lại gói Alpine, không copy binary
 từ APK vào ảnh native. Kernel driver và firmware Qualcomm được giữ nguyên.
+
+## Đo trên máy 2026-12-23 (cập nhật từ nhánh phát triển)
+
+- **GPU Adreno 612: PARTIAL** - Turnip (Vulkan 1.3, KGSL) cross-build aarch64 musl
+  chạy trên máy: `Turnip Adreno (TM) 612`, `vkCreateDevice`, submit + fence +
+  readback `0xdeadbeef` (GPU EXECUTION VERIFIED); **QEAF GPU API v12** qua IPC
+  helper: `V12-INFO rc=0`, `V12-FILL rc=0 first=0xdeadbeef`. Chưa có WSI.
+- **Âm thanh/tai nghe**: `nova-jackd` (Rust) tự route tai nghe ↔ loa/mic theo
+  `HPH Type`; mixer/PCM Rust chạy trên sound card thật.
+- **Bluetooth**: `hci0` có nhưng MGMT không controller (`no Bluetooth controller`)
+  - blocker WCN3990 firmware/GPIO ở kernel.
+- **Camera**: IMX586 stream + ISP started; CSID báo lỗi RX nên chưa có frame;
+  `nova-camraw` (Rust) giải RAW10 và hiển thị.
+- **Wi-Fi OK** (WPA2, DHCP, NTP, SSH), **pin** gauge kẹt 2% (hiển thị OCV 100%).
