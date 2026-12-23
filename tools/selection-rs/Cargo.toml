@@ -8,6 +8,8 @@ license = "MIT"
 [lib]
 name = "nova_selection"
 path = "src/lib.rs"
+# `staticlib` lets native C apps link the same engine the browser uses.
+crate-type = ["rlib", "staticlib", "cdylib"]
 
 [profile.release]
 opt-level = "s"

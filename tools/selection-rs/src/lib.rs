@@ -28,6 +28,7 @@ pub mod clipboard;
 pub mod controller;
 pub mod dom;
 pub mod gesture;
+pub mod ffi;
 pub mod gecko;
 pub mod geom;
 pub mod hittest;

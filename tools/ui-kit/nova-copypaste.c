@@ -1,5 +1,6 @@
 /* NovaLinux shared copy/paste selection core (no UI/DRM dependency). */
 #include "nova-copypaste.h"
+#include "nova-sel.h"
 #include "nova-clipboard.h"
 
 #include <stdlib.h>
@@ -289,6 +290,10 @@ int nv_cp_extend(struct nv_cp_sel *sel, size_t offset, size_t len)
 
 int nv_cp_has_text(void)
 {
+	/* The shared engine (same one the browser uses) knows about the whole
+	 * clipboard history, including entries written from other apps. */
+	if (nvs_clip_has_text())
+		return 1;
 	char tmp[2];
 	return nv_clip_latest_text(tmp, sizeof(tmp)) && tmp[0] != 0;
 }
@@ -329,7 +334,7 @@ int nv_cp_copy_text(const char *text, size_t len)
 		return -1;
 	memcpy(buf, text, n);
 	buf[n] = 0;
-	rc = nv_clip_add_text(buf);
+	rc = nvs_copy_range(buf, 0, n) ? 0 : nv_clip_add_text(buf);
 	free(buf);
 	return rc == 0 ? (int)n : -1;
 }
@@ -426,6 +431,9 @@ int nv_cp_paste_text(char *out, size_t cap, int multiline)
 	int got, n;
 	if (!out || cap == 0)
 		return -1;
+	int shared = nvs_paste(out, cap, multiline);
+	if (shared > 0)
+		return shared;
 	raw = malloc(NV_CLIP_TEXT_MAX + 1);
 	if (!raw)
 		return -1;

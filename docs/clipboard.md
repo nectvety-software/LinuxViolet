@@ -62,3 +62,33 @@ Harness nằm trong `tools/files/test-paste-host.c`, script dựng test là
 Kết quả đã chạy: cut → dán sang thư mục khác (nguồn mất, entry bị tiêu), copy →
 dán (nguồn còn, entry còn, trùng tên thành `photo (1).jpg`), cut → dán vào cùng
 thư mục (không làm gì, entry còn).
+
+## Dùng chung engine với trình duyệt (kiểu Firefox)
+
+Trình duyệt dùng engine chọn văn bản đầy đủ trong `tools/selection-rs`
+(`nova-selection`): anchor/focus, kéo handle, mở rộng theo từ/đoạn, toolbar nổi,
+paste có làm sạch và "grant" một lần cho script trang. Từ 2026-12-23 engine này
+được **xuất ra C** để app native dùng chung thay vì mỗi app tự xử lý:
+
+- `tools/selection-rs/src/ffi.rs` + `tools/selection-rs/include/nova_selection_ffi.h`
+  — ABI C: `nvsel_new/free`, `nvsel_select*`, `nvsel_word_bounds`,
+  `nvsel_select_word/paragraph`, `nvsel_copy/cut`, `nvsel_paste`,
+  `nvsel_clip_has_text`, `nvsel_move_caret`. Offset là byte UTF-8, luôn được
+  kéo về biên ký tự; không có panic đi qua biên FFI.
+- `Cargo.toml` build thêm `staticlib` + `cdylib` (`libnova_selection.a/.so`).
+- `tools/ui-kit/nova-sel.{h,c}` — cầu nối **nạp động** (`dlopen`, override bằng
+  `NOVA_SEL_LIB`) để cây không có engine vẫn build/chạy được: mọi hàm có
+  fallback thuần C (nova-clipboard + luật tách từ ASCII).
+- `tools/ui-kit/nova-copypaste.c` (dùng bởi NovaFiles, khung chat Nova AI, ô
+  nhập một dòng) giờ lấy `has_text`/`copy`/`paste` từ engine; phần chọn từ/đoạn
+  Unicode vẫn do code C đảm nhiệm (đã Unicode-aware từ trước).
+
+Kiểm thử:
+
+```sh
+bash tools/ui-kit/test-sel-host.sh   # chạy 2 lượt: có engine và fallback
+cd tools/selection-rs && cargo test  # 42 test, gồm 2 test cho ABI C
+```
+
+Kết quả đã chạy: lượt có engine in `engine=1`, lượt fallback `engine=0`, cả hai
+kết thúc `SELTEST OK`; `cargo test` 42/42 pass.
