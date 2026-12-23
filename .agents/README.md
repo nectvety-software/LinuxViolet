@@ -16,6 +16,7 @@ NovaLinux/LinuxViolet.
 - [`prompts/nova-drivers-firmware.md`](prompts/nova-drivers-firmware.md) —
   prompt cập nhật driver/firmware cho OS mới: ánh xạ feature phần cứng sang
   giao diện kernel, nguồn driver/firmware, quy trình test và tiêu chí nghiệm thu.
+- [`prompts/camera-bringup.md`](prompts/camera-bringup.md) — **camera Qualcomm (2026-12-23):** do truoc roi moi sua, chi link sensor + ISP trong `CAM_REQ_MGR_LINK`, khong them bus-RD cho `vfe170` (gay lap logo), DT camera nam o phan vung `dtbo` chu khong phai boot image, va quy trinh nap/cuu may qua recovery + `flash-image`.
 - [`prompts/font-no-pixel-prompt.md`](prompts/font-no-pixel-prompt.md) —
   **quy tắc font mới (2026-12-20):** mặc định dùng font outline/TrueType cho
   giao diện ứng dụng; **không dùng font pixel/bitmap/8×8/8×16 khi thiết kế**

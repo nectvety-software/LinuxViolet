@@ -4,11 +4,12 @@ NovaLinux có hai đường camera độc lập:
 
 - **Camera trong máy (Qualcomm Spectra)** — userspace Linux native `camctl`
   nói trực tiếp với kernel `CAM_REQ_MGR` / `cam-sensor` / `cam-csiphy` /
-  `cam-isp`, không cần HAL Android. Hiện đã: probe cảm biến, cấp nguồn
-  (MCLK/rail/reset), nạp bảng khởi tạo IMX586 4000×3000 10-bit, stream MIPI
-  (sensor + CSIPHY), và pipeline CSID + VFE RDI0 lấy một frame RAW10 qua
-  `camctl capture` (chưa kiểm chứng trên máy) — xem mục
-  "Pipeline camera native (Qualcomm)".
+  `cam-isp`, không cần HAL Android. Đã đo trên máy: probe cảm biến (slot 1 =
+  IMX586, chip id `0x0586`), cấp nguồn (MCLK/rail/reset), nạp bảng khởi tạo
+  IMX586 4000×3000 10-bit, stream MIPI (sensor + CSIPHY) và link
+  `CAM_REQ_MGR` sensor + ISP đều chạy. **Chưa có frame**: `camctl capture`
+  dừng ở fence (`-110`) vì đường RDI0 chưa ghi buffer — xem mục
+  "Pipeline camera native (Qualcomm)" và "Trạng thái đo trên máy".
 - **Webcam USB UVC** — trên nhánh native app `novacam` (Rust) xem trước,
   chụp **JPEG** và quay **MP4**; app C `nova-camera` (legacy, đồng thời là
   provider `--faceid`) vẫn xem trước, chụp JPEG, quay AVI.
@@ -252,6 +253,54 @@ qua SSH/serial; lỗi giữa chừng vẫn dọn tài nguyên đã cấp.
 - Log kernel trên máy nằm ở `/opt/state/kmsg.log` (không có `dmesg`/`cat` trong
   userspace tối giản; đọc bằng `while IFS= read -r l; do echo "$l"; done <
   /opt/state/kmsg.log`).
+
+### Trạng thái đo trên máy (2026-12-23)
+
+Số đo thật trên Redmi Note 7 Pro (NovaLinux, ảnh boot `boot-safe.img`
+sha256 `ba83524e…`), dùng `camctl` + log kernel `/opt/state/kmsg.log`:
+
+| Bước | Kết quả |
+|---|---|
+| `camctl caps` | slot 1 = `/dev/v4l-subdev10` (csiphy 0), slot 0 = subdev9 (csiphy 1), slot 2 = subdev11 (csiphy 2) |
+| `camctl probe 1` | **OK** — đọc được chip id `0x0586` (IMX586) |
+| `camctl probe 0/2` | timeout CCI `rc = -110` ở mọi địa chỉ thử (`0x20/0x34/0x40`) ⇒ module trước chưa được cấp nguồn/clock |
+| `camctl bringup 1` | `sensor streaming 4000x3000 10-bit`, `csiphy configured (4 lanes, 1.14 Gbps, settle 20)`, `csiphy started` |
+| `camctl capture 1` | `link … (sensor + isp)`, `isp started`, `csiphy started` rồi `fence not signalled: -110` |
+
+Ba điểm cần nhớ khi đọc log:
+
+- **`CAM_REQ_MGR_LINK` chỉ được link sensor + ISP.** `cam_csiphy` tạo device
+  handle với `bridge_params.ops = NULL`, nên đưa CSIPHY vào link sẽ trả
+  `-ENXIO` (`FATAL: device ops NULL`, `hw_idx` của csiphy). CSIPHY vẫn được
+  điều khiển qua fd riêng.
+- **`cam_csid_event_dispatch_process: idx N err 6` KHÔNG phải nguyên nhân mất
+  khung.** `err 6` = `CAM_ISP_HW_ERROR_CSID_NON_FATAL` và dispatcher bỏ qua
+  nhánh này theo thiết kế.
+- **`RD cam_vfe_bus_init failed`/`Inval_prms` với `bus_rd_hw_info = NULL` là
+  bình thường trên IFE 1.7.0.** RDI0 của `vfe170` là output của **bus-write**
+  (`CAM_VFE_BUS_VER2_VFE_OUT_RDI0` trong `vfe170_bus_client_reg`), không phải
+  engine bus-RD. Bản table `cam_vfe170.h` giống hệt bản LineageOS
+  `lineage-20`; đừng thêm `vfe170_bus_rd_*` — đã thử và máy **lặp logo** vì
+  đọc vùng thanh ghi 0x5000 không tồn tại trên IFE 170 (phải nạp lại
+  `out/boot-safe.img` để cứu).
+- Còn hai nghi vấn mở cho đường RDI0: `cam_vfe_top_ver2_init: Invalid mux
+  type: 0` (tham số mux trong DT) và việc packet INIT/acquire của ISP đã
+  thật sự yêu cầu `CAM_ISP_IFE_OUT_RES_RDI_0` + gắn buffer vào write-master
+  hay chưa.
+
+### Device tree camera trên violet
+
+- DT đang chạy **không** lấy từ trường `dtb` của boot image: phân vùng `dtbo`
+  chứa một DT-table Android (magic `0xd7b7ab1e`, các trường **big-endian**,
+  `dt_entry_count = 1`, entry 342.145 B, `model = "VIOLET"`) và bootloader
+  ghép blob này lên trên. Vì vậy 7 slot `qcom,cam-sensor@0..6` + 4 flash node
+  nhìn thấy trong `/proc/device-tree` là của blob đó, không phải của DTB
+  violet trong boot image (3 sensor, 1 flash).
+- Muốn đổi cây camera thì phải đổi nội dung phân vùng `dtbo` (DT-table +
+  FDT overlay), không phải `dtb` trong boot image.
+- Node `qcom,cam-isp` **không** nằm trong blob dtbo — nó đến từ DTB của ảnh
+  boot; `sm6150-camera.dtsi` khai báo VFE0/VFE1 là `compatible =
+  "qcom,vfe170"` và VFE-lite là `"qcom,vfe-lite170"`.
 
 ## Real Face ID provider (`--faceid`)
 
