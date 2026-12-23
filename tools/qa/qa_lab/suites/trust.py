@@ -133,6 +133,48 @@ def recovery_partition(device: Device) -> Result:
 
 
 @register(
+    "QEAF-RCV-002", category="RCV", name="Recovery only runs allowlisted commands",
+    purpose="The rollback path must refuse anything that is not a known recovery "
+            "operation, so a stray argument can never turn into an arbitrary flash.",
+    procedure=["nova-recovery plan list-parts", "nova-recovery plan flash-image ...",
+               "nova-recovery plan with an unknown command and an injected shell string"],
+    expected="Known commands parse, unknown commands and shell text exit non-zero.",
+    fail_when="An unknown or injected command is accepted.",
+    severity="P0",
+)
+def recovery_allowlist(device: Device) -> Result:
+    sha = "a" * 64
+    probes = {
+        "list_parts": device.probe("nova-recovery plan list-parts 2>&1; printf 'EXIT=%s\n' \"$?\""),
+        "flash_image": device.probe(
+            f"nova-recovery plan flash-image boot /tmp/boot.img {sha} -y 2>&1; "
+            "printf 'EXIT=%s\n' \"$?\""),
+        "unknown": device.probe(
+            "nova-recovery plan wipe-everything 2>&1; printf 'EXIT=%s\n' \"$?\""),
+        "injection": device.probe(
+            "nova-recovery plan 'reboot; touch /opt/state/pwned' 2>&1; printf 'EXIT=%s\n' \"$?\"; "
+            "if [ -e /opt/state/pwned ]; then printf 'SIDE_EFFECT=yes\n'; "
+            "else printf 'SIDE_EFFECT=no\n'; fi"),
+    }
+    evidence = {name: probe.stdout.strip()[-500:] for name, probe in probes.items()}
+    problems = []
+    if "EXIT=0" not in probes["list_parts"].stdout or "ListParts" not in probes["list_parts"].stdout:
+        problems.append("a known command (list-parts) did not parse")
+    if "EXIT=0" not in probes["flash_image"].stdout or "FlashImage" not in probes["flash_image"].stdout:
+        problems.append("a known command (flash-image) did not parse")
+    if "EXIT=0" in probes["unknown"].stdout:
+        problems.append("an unknown command was accepted")
+    if "EXIT=0" in probes["injection"].stdout:
+        problems.append("a shell string was accepted as a recovery command")
+    if "SIDE_EFFECT=yes" in probes["injection"].stdout:
+        problems.append("the injected command had a side effect")
+    if problems:
+        return Result.failed("; ".join(problems), evidence=evidence)
+    return Result.passed("known commands parse, unknown and injected commands refused",
+                         evidence=evidence)
+
+
+@register(
     "QEAF-OTA-001", category="OTA", name="Delta update applies and verifies",
     purpose="An update package must rebuild the target from a verified base.",
     procedure=["Push the delta container and its base",
@@ -167,3 +209,47 @@ def ota_delta(device: Device) -> Result:
         return Result.failed("; ".join(problems), evidence=evidence)
     return Result.passed("delta applied, rebuilt package verified, wrong base refused",
                          evidence=evidence)
+
+
+@register(
+    "QEAF-OTA-002", category="OTA", name="Truncated and corrupted packages are refused",
+    purpose="A package copied over a flaky link is the normal real-world update failure; "
+            "the verifier has to refuse it instead of installing half an archive.",
+    procedure=["Push the signed container, then truncated and byte-flipped copies",
+               "Run qeaf-verify on each"],
+    expected="Every damaged copy exits non-zero with a container error and the intact copy "
+             "still verifies.",
+    fail_when="A truncated or corrupted package verifies, or the verifier crashes.",
+    severity="P1",
+)
+def ota_damaged_package(device: Device) -> Result:
+    source = FIXTURES / "container_signed.qeapp"
+    if not source.is_file():
+        return Result.blocked(f"fixture {source.name} not found under {FIXTURES}")
+    data = source.read_bytes()
+    half = data[: len(data) // 2]
+    appended = data + b"ZZZZ"
+    device.transport.push_bytes(data, "/opt/state/qa-signed.qeapp")
+    device.transport.push_bytes(half, "/opt/state/qa-trunc.qeapp")
+    device.transport.push_bytes(appended, "/opt/state/qa-flip.qeapp")
+    tail = " 2>&1; printf 'EXIT=%s\\n' \"$?\""
+    intact = device.probe("qeaf-verify /opt/state/qa-signed.qeapp" + tail)
+    truncated = device.probe("qeaf-verify /opt/state/qa-trunc.qeapp" + tail)
+    extended = device.probe("qeaf-verify /opt/state/qa-flip.qeapp" + tail)
+    evidence = {"bytes": {"intact": len(data), "truncated": len(half),
+                          "appended": len(appended)},
+                "intact": intact.stdout[-500:], "truncated": truncated.stdout[-500:],
+                "appended": extended.stdout[-500:]}
+    problems = []
+    if "EXIT=0" not in intact.stdout or "VERIFY" not in intact.stdout:
+        problems.append("the intact package no longer verifies")
+    if "EXIT=0" in truncated.stdout:
+        problems.append("a truncated package verified")
+    if "EXIT=0" in extended.stdout:
+        problems.append("a package with appended bytes verified")
+    if "ERROR" not in truncated.stdout and "ERROR" not in extended.stdout:
+        problems.append("the damaged copies were refused without a container error code")
+    if problems:
+        return Result.failed("; ".join(problems), evidence=evidence)
+    return Result.passed("intact package verifies, truncated and appended copies refused "
+                         "with a container error", evidence=evidence)

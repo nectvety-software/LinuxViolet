@@ -131,6 +131,32 @@ pub fn restore_dir(backup: &Path, dst: &Path, apply: bool) -> Result<Vec<String>
     Ok(planned)
 }
 
+/// Splits one manifest line into (hash, path).
+///
+/// The writer emits `sha256<TAB>path`, but `sha256sum` (what the flash and build
+/// scripts use) emits `sha256  path`, and a manifest copied out of a shell must
+/// still verify, so whitespace separates the fields too and the binary marker
+/// `*` that `sha256sum` can print is dropped.
+fn split_manifest_line(line: &str) -> Option<(&str, &str)> {
+    let (hash, path) = match line.split_once('\t') {
+        Some(pair) => pair,
+        None => {
+            let mut fields = line.split_whitespace();
+            let hash = fields.next()?;
+            if fields.next().is_none() {
+                return None;
+            }
+            (hash, line.rsplit_once(char::is_whitespace)?.1.trim())
+        }
+    };
+    let path = path.trim().strip_prefix('*').unwrap_or(path.trim());
+    if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !path.is_empty() {
+        Some((hash, path))
+    } else {
+        None
+    }
+}
+
 /// Compares a manifest (`sha256<TAB>path`) against `root`.
 pub fn integrity_check(root: &Path, manifest: &Path) -> Vec<String> {
     let mut issues = Vec::new();
@@ -139,7 +165,7 @@ pub fn integrity_check(root: &Path, manifest: &Path) -> Vec<String> {
         Err(e) => return vec![format!("{}: {e}", manifest.display())],
     };
     for line in text.lines() {
-        let Some((hash, path)) = line.split_once('\t') else {
+        let Some((hash, path)) = split_manifest_line(line) else {
             issues.push(format!("bad manifest line: {line:?}"));
             continue;
         };
@@ -253,6 +279,19 @@ mod tests {
 
     fn v(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn manifest_lines_accept_tab_and_sha256sum_spacing() {
+        let sha = "a".repeat(64);
+        let tab = format!("{sha}	etc/a.conf");
+        assert_eq!(split_manifest_line(&tab), Some((sha.as_str(), "etc/a.conf")));
+        let spaced = format!("{sha}  etc/a.conf");
+        assert_eq!(split_manifest_line(&spaced), Some((sha.as_str(), "etc/a.conf")));
+        let binary = format!("{sha} *etc/a.conf");
+        assert_eq!(split_manifest_line(&binary), Some((sha.as_str(), "etc/a.conf")));
+        assert_eq!(split_manifest_line("not a manifest line"), None);
+        assert_eq!(split_manifest_line(&format!("{sha}")), None);
     }
 
     #[test]
