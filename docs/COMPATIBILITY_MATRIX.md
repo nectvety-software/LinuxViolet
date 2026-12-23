@@ -13,7 +13,7 @@ Alpine cũ (không dùng cho native).
 |---|---|---|---|---|
 | Màn hình | DRM/KMS MSM SDE + DSI nt36672a | `nova-ui` DRM backend (dumb buffer, SETCRTC) + shell VQGraphies | - | OK |
 | Cảm ứng | nvt touch (`xiaomi-touch`) evdev | `nova-ui` đọc evdev trực tiếp | gesture đa chạm đầy đủ | OK |
-| Đồ họa GPU | kgsl 3D | Không có userspace GPU (Mesa/Vulkan không có) → render CPU | Mesa/Vulkan hoặc tận dụng kgsl | PARTIAL |
+| Đồ họa GPU | kgsl 3D | Turnip (Vulkan 1.3, KGSL backend) cross-build aarch64 musl; **GPU thực thi đã xác minh** (`vkCmdFillBuffer` → fence → readback `0xdeadbeef`) và **QEAF GPU API v12** (`gpu_info`/`gpu_fill_test`) chạy qua IPC helper. Chưa có WSI/swapchain, chưa có backend GPU cho engine | WSI ra DRM, backend GPU VQEAFEngine | PARTIAL |
 | Sạc, pin, USB | charger QG/SMB, dwc3 | USB gadget Rust (charge/tether/debug/MTP/PTP), Rust `nova-mtp` responder, `usb-mode` wrapper `sh` + `.bin`, DHCP; gauge đọc sai ~2% nhưng hiển thị đã hiệu chỉnh OCV (`hw` báo 100% khi 4,426 V) | test Windows MTP/PTP thật, hiệu chỉnh gauge | PARTIAL |
 | Bộ nhớ | eMMC sdhci, ext4/vfat | GPT Rust → mount userdata `/opt`; `nova-storage` statvfs/mount | fsck, quota | OK |
 | Cảm biến | IIO chỉ VADC; SSC trên ADSP | `nova-drives` HAL census (Rust) | sensor daemon SSC | MISSING |
@@ -37,10 +37,20 @@ Alpine cũ (không dùng cho native).
 - `nova-hwd sleep`: power states `freeze mem`, 39 wakeup source; suspend → EBUSY.
 - Wi-Fi: `wlan0` WPA2 `TOTOLINK_A720R`, DHCP `192.168.0.7`, NTP; SSH qua Wi-Fi chạy.
 - Uptime dài (không còn chu kỳ reboot ~1 phút) tại thời điểm đo.
+
+## Đo trên máy 2026-12-23 (GPU userspace)
+
+- Turnip (Vulkan, KGSL backend) chạy trên Adreno 612: `vkCreateInstance` → 1 physical
+  device **"Turnip Adreno (TM) 612"**, Vulkan **1.3.363**, vendor `0x5143`.
+- GPU thực thi: `vkCreateDevice` OK, buffer 4096 B qua KGSL, `vkCmdFillBuffer(0xDEADBEEF)`,
+  fence OK, readback **1024/1024 word = 0xdeadbeef** → `GPU EXECUTION VERIFIED`.
+- **QEAF GPU API v12** end-to-end: `gpu_info` → `vendor=0x5143 api=0x0040316b
+  drv=Turnip/KGSL dev=Turnip Adreno (TM) 612`; `gpu_fill_test` → `rc=0 first=0xdeadbeef`.
+- Chưa có WSI/swapchain (frame GPU chưa ra panel); backend GPU cho VQEAFEngine chưa làm.
 | Wi-Fi | qcacld WLAN | Rust `nova-qrtr-ns`, `nova-wlfwprobe`/WLFW QMI, `nova-wifid`, `wifi-join`, `wpa_cli`, DHCP; firmware aliases `/lib/firmware/image` cho pd-mapper/PIL; `wpa_supplicant` upstream 2.11 build musl. **Đo trên máy 2026-12-21:** `wlan0` up, WPA2 tới `TOTOLINK_A720R`, DHCP `192.168.0.7`, NTP OK; SSH qua Wi-Fi `root@192.168.0.7` hoạt động | trang Wi-Fi của shell (đang dùng script cũ) | OK (backend) / PARTIAL (UI) |
 | Rung | haptics PMIC | Console `vibrate [ms]` (nova-device LED haptics: duration + activate) | UI feedback native | OK |
 | Âm thanh | ASoC WCD937x + ADSP | Rust `nova-aplay`, `aplay`/`arecord`/`volume-set`, `nova-audio-route`, `audio-route` (ALSA-uAPI PCM/mixer; C probe against SM6150 4.14 headers), ADSP boot + read-only firmware aliases + TAS2563 overlay firmware | verify card and routes on violet; correct ADSP source if needed | PARTIAL |
-| Camera | Spectra cam-isp | `camctl` (C, đã vá scan + CDM flags + stride) chạy native: session/mem OK, **IMX586 probe + stream 4000×3000 RAW10**, CSIPHY, ISP IFE 1.7.0, **ISP started**, CDM submit OK; **CSID báo lỗi RX (err 6, status d000ff)** → chưa có frame. `nova-camraw` (Rust) giải RAW10 → hiển thị DRM | sửa CSID/PHY config | PARTIAL |
+| Camera | Spectra cam-isp + UVC | `camctl` (C, đã vá scan + CDM flags + stride) chạy native: session/mem OK, **IMX586 probe + stream 4000×3000 RAW10**, CSIPHY, ISP IFE 1.7.0, **ISP started**, CDM submit OK; **CSID báo lỗi RX (err 6, status d000ff)** → chưa có frame. `nova-camraw` (Rust) giải RAW10 → hiển thị DRM. App native **`novacam`** (Rust, V4L2): preview, chụp **JPEG**, quay **MP4** (FFmpeg 9 dlopen, encoder `mpeg4`), `--raw` cho ảnh RAW của `camctl`; `nova-camera` (C) legacy | sửa CSID/PHY config (sinh blob CSID/VFE cho ISP INIT); test `novacam` với webcam UVC thật | PARTIAL |
 | Chế độ ngủ sâu | Kernel suspend (DWC3/USB) | `nova-hwd sleep` đọc `/sys/power/state` (`freeze mem`) và 39 wakeup source; `suspend --yes` trả **EBUSY** (còn wake lock) | gỡ wake lock, policy idle | BLOCKED |
 | GPS | GNSS subsystem | - | GNSS daemon | MISSING |
 | Hồng ngoại | drv-ir (Rust, drives-rs) | HAL census | app điều khiển | MISSING |
