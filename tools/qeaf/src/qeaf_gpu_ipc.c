@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -14,43 +15,33 @@
 #define IPC_TIMEOUT_MS 5000
 
 static pid_t s_child = -1;
-static int s_in = -1;
-static int s_out = -1;
+static int s_sock = -1;
 static void (*s_old_pipe)(int);
 
 static int helper_spawn(void)
 {
-    int in[2], out[2];
-    if (pipe(in) != 0)
+    int sv[2];
+    /* SEQPACKET socketpair: message boundaries for the line protocol and a
+     * channel that can carry SCM_RIGHTS for dma-buf fds (WSI W1). */
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0)
         return -1;
-    if (pipe(out) != 0) {
-        close(in[0]);
-        close(in[1]);
-        return -1;
-    }
     pid_t p = fork();
     if (p < 0) {
-        close(in[0]);
-        close(in[1]);
-        close(out[0]);
-        close(out[1]);
+        close(sv[0]);
+        close(sv[1]);
         return -1;
     }
     if (p == 0) {
-        dup2(in[0], 0);
-        dup2(out[1], 1);
-        close(in[0]);
-        close(in[1]);
-        close(out[0]);
-        close(out[1]);
+        dup2(sv[0], 0);
+        dup2(sv[0], 1);
+        close(sv[0]);
+        close(sv[1]);
         execl(HELPER_PATH, "qeaf-gpu-helper", (char *)NULL);
         _exit(127);
     }
-    close(in[0]);
-    close(out[1]);
+    close(sv[0]);
     s_child = p;
-    s_in = in[1];
-    s_out = out[0];
+    s_sock = sv[1];
     /* A dead helper must give EPIPE, not kill the runtime. */
     s_old_pipe = signal(SIGPIPE, SIG_IGN);
     return 0;
@@ -60,12 +51,12 @@ static int read_line(char *reply, size_t cap)
 {
     size_t n = 0;
     while (n + 1 < cap) {
-        struct pollfd pfd = { s_out, POLLIN, 0 };
+        struct pollfd pfd = { s_sock, POLLIN, 0 };
         int rc = poll(&pfd, 1, IPC_TIMEOUT_MS);
         if (rc <= 0)
             return -1;
         char c;
-        ssize_t r = read(s_out, &c, 1);
+        ssize_t r = read(s_sock, &c, 1);
         if (r <= 0)
             return -1;
         if (c == '\n') {
@@ -87,7 +78,7 @@ int qeaf_gpu_ipc_request(const char *cmd, char *reply, size_t cap)
         return -8;
     char line[192];
     int len = snprintf(line, sizeof(line), "%s\n", cmd);
-    if (len <= 0 || write(s_in, line, (size_t)len) != len)
+    if (len <= 0 || write(s_sock, line, (size_t)len) != len)
         return -7;
     if (read_line(reply, cap) != 0)
         return -7;
@@ -103,12 +94,11 @@ void qeaf_gpu_ipc_shutdown(void)
     if (s_child < 0)
         return;
     const char quit[] = "QUIT\n";
-    (void)!write(s_in, quit, sizeof(quit) - 1);
-    close(s_in);
-    close(s_out);
+    (void)!write(s_sock, quit, sizeof(quit) - 1);
+    close(s_sock);
     int st;
     (void)waitpid(s_child, &st, 0);
     s_child = -1;
-    s_in = s_out = -1;
+    s_sock = -1;
     signal(SIGPIPE, s_old_pipe ? s_old_pipe : SIG_DFL);
 }
