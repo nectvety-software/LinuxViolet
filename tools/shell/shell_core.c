@@ -1505,10 +1505,14 @@ static int wait_foreground(pid_t p)
     }
 }
 
+/* The browser shipped with the OS is Firefox (Gecko). The C browser that
+ * used to live here (nova-browser-c) was removed from the image. */
+#define BROWSER_RUN "/opt/apps/org.mozilla.firefox/run.sh"
+
 /* Apps that can release the display and stop themselves on Home. */
 static int job_aware(const char *path)
 {
-    return !strcmp(path, "/usr/bin/nova-browser-c");
+    return !strcmp(path, BROWSER_RUN);
 }
 
 static pid_t spawn_app(const char *path, const char *dir, const char *env_start,
@@ -1588,7 +1592,7 @@ void shell_launch(int i)
                      access("/usr/bin/novacam", X_OK) == 0
                          ? "/usr/bin/novacam" : "/usr/bin/nova-camera");
         else if(!strcmp(id, "browser"))
-            snprintf(path, sizeof(path), "/usr/bin/nova-browser-c");
+            snprintf(path, sizeof(path), BROWSER_RUN);
         else if(!strcmp(id, "files"))
             snprintf(path, sizeof(path), "/usr/bin/nova-files");
         else if(!strcmp(id, "gallery"))

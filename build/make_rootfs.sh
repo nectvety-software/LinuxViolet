@@ -364,22 +364,11 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/bt/hal/bt_diag.c \
     /mnt/d/os-system/LinuxViolet/tools/bt/hal/qeaf_bt_hal.c
 
-# web browser fallback (Qeafbrowser engine port + nova-ui front-end +
-# QuickJS, no Chromium). Installed as nova-browser-c; the default
-# browser is Firefox (Gecko), packaged as /opt/apps/org.mozilla.firefox.
-aarch64-linux-gnu-gcc-12 -static -Os -s \
-    -I"$VQE_UI_INC" \
-    -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \
-    -I/mnt/d/os-system/LinuxViolet/tools/browser/vendor \
-    -o "$RF/usr/bin/nova-browser-c" \
-    /mnt/d/os-system/LinuxViolet/tools/browser/main.c \
-    /mnt/d/os-system/LinuxViolet/tools/browser/wml.c \
-    /mnt/d/os-system/LinuxViolet/tools/browser/js.c \
-    /mnt/d/os-system/LinuxViolet/tools/browser/vendor/quickjs.c \
-    /mnt/d/os-system/LinuxViolet/tools/browser/vendor/dtoa.c \
-    /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libregexp.c \
-    /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libunicode.c \
-    $VQE_UI_LIBS -lm
+# Browser: Firefox (Gecko) at /opt/apps/org.mozilla.firefox is the only
+# browser in the image. The former C browser (nova-browser-c, QuickJS) was
+# removed on 2026-12-23; its sources stay in tools/browser for reference and
+# are no longer built.
+
 
 # USB camera app (UVC): preview, JPEG photos, MJPEG/YUY2 AVI recording
 aarch64-linux-gnu-gcc-12 -static -Os -s \
@@ -487,7 +476,7 @@ printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/nova-video-bin usr/bin/nova-livewall usr/bin/nova-livewall-bin usr/bin/zip \
          usr/bin/qeaf-run usr/bin/qeaf-verify usr/bin/qeaf-extract usr/bin/qeaf-install \
-         usr/bin/mtp-responder usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
+         usr/bin/mtp-responder usr/bin/nova-camera usr/bin/camctl \
          usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music usr/bin/nova-wallpaper \
          usr/bin/nova-calendar usr/bin/nova-weather usr/bin/nova-iot \
          usr/bin/nova-ai usr/bin/nova-mcp usr/bin/nova-audio-route \

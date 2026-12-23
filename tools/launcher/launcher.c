@@ -2122,8 +2122,10 @@ static void builtin_action(const char *id)
 	} else if (!strcmp(id, "messages")) {
 		toast("No messaging app");
 	} else if (!strcmp(id, "browser")) {
-		if (access("/usr/bin/nova-browser-c", X_OK) == 0)
-			run_program("/usr/bin/nova-browser-c", NULL, NULL);
+		/* Firefox (Gecko) is the OS browser; the C browser was removed. */
+		if (access("/opt/apps/org.mozilla.firefox/run.sh", X_OK) == 0)
+			run_program("/opt/apps/org.mozilla.firefox/run.sh", NULL,
+				    NULL);
 		else
 			browser_open();   /* fallback: the built-in viewer */
 	} else if (!strcmp(id, "camera")) {

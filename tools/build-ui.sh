@@ -10,16 +10,6 @@ $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
     "$ROOT/tools/launcher/apps/nova-demo.c" "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-volume.c" \
     "$ROOT/tools/ui-kit/nova-gesture.c" "$ROOT/tools/ui-kit/nova-home-indicator.c" -lm
 $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
-    -I"$ROOT/tools/browser/vendor" \
-    -o "$OUT/nova-browser-c" \
-    "$ROOT/tools/browser/main.c" "$ROOT/tools/browser/wml.c" \
-    "$ROOT/tools/browser/js.c" \
-    "$ROOT/tools/browser/vendor/quickjs.c" "$ROOT/tools/browser/vendor/dtoa.c" \
-    "$ROOT/tools/browser/vendor/libregexp.c" "$ROOT/tools/browser/vendor/libunicode.c" \
-    "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-volume.c" "$ROOT/tools/ui-kit/nova-gesture.c" "$ROOT/tools/ui-kit/nova-home-indicator.c" \
-    "$ROOT/tools/ui-kit/nova-status.c" \
-    "$ROOT/tools/ui-kit/nova-kb.c" "$ROOT/tools/ui-kit/nova-clipboard.c" -lm
-$CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
     -I"$ROOT/tools/camera" -I"$ROOT/tools/faceid" \
     -o "$OUT/nova-camera" \
     "$ROOT/tools/camera/main.c" "$ROOT/tools/camera/cam.c" \

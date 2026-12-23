@@ -52,18 +52,6 @@ build_ai() {
 	echo "  nova-ai $(stat -c%s out/native/nova-ai) B"
 }
 
-build_browser() {
-	B=$ROOT/tools/browser
-	$CC -static -Os -s -DNOVA_SEL_STATIC $INC -I"$B/vendor" \
-		-I"$ROOT/tools/vqg/engine" \
-		-o out/native/nova-browser-c \
-		"$B/main.c" "$B/wml.c" "$B/js.c" \
-		"$B/vendor/quickjs.c" "$B/vendor/dtoa.c" \
-		"$B/vendor/libregexp.c" "$B/vendor/libunicode.c" \
-		tools/ui-kit/nova-sel.c "$ENG" $LIBS -lm
-	echo "  nova-browser-c $(stat -c%s out/native/nova-browser-c) B"
-}
-
 build_iot() {
 	I=$ROOT/tools/iot
 	$CC -static -Os -s $INC -I"$I" -I"$ROOT/tools/vqg/engine" \
@@ -114,13 +102,12 @@ build_clip() {
 	echo "  nova-clip $(stat -c%s out/native/nova-clip) B"
 }
 
-targets=${*:-files ai browser iot shell clip}
+targets=${*:-files ai iot shell clip}
 for t in $targets; do
 	echo "== $t"
 	case $t in
 	files) build_files ;;
 	ai) build_ai ;;
-	browser) build_browser ;;
 	iot) build_iot ;;
 	shell) build_shell ;;
 	clip) build_clip ;;

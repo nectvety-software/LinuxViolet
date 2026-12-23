@@ -183,8 +183,9 @@ nv_clip_os_draw(&cos, 2);                               /* cuối draw() */
 (bản aarch64-unknown-linux-gnu); build mẫu: `build/build_native_clip_apps.sh`,
 danh sách archive trong `build/make_rootfs.sh` (`VQE_UI_LIBS`).
 
-Bốn app C trong ảnh đã dùng chung đường này: NovaFiles, Nova AI, nova-browser-c
-(ô địa chỉ) và shell (bảng Clipboard của shell). Quy tắc + cạm bẫy đầy đủ:
+Các app trong ảnh dùng chung đường này: NovaFiles, Nova AI và shell (bảng
+Clipboard của shell). Trình duyệt C `nova-browser-c` từng dùng glue này đã bị
+gỡ khỏi ảnh ngày 2026-12-23 — trình duyệt của OS là Firefox. Quy tắc + cạm bẫy đầy đủ:
 `.agents/prompts/clipboard-integration.md` và skill
 `.opencode/skills/novalinux-clipboard/SKILL.md`.
 

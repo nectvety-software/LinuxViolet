@@ -1,5 +1,10 @@
 # nova-browser-c — tài liệu cập nhật ứng dụng trình duyệt
 
+> **Đã gỡ khỏi OS (2026-12-23):** app C này không còn được build và không có
+> trong ảnh; trình duyệt duy nhất là Firefox (Gecko) ở
+> `/opt/apps/org.mozilla.firefox`. Tài liệu giữ lại để tham khảo lịch sử, mã
+> nguồn vẫn ở `tools/browser/` nhưng không được biên dịch.
+
 Tài liệu này gom các thay đổi gần đây của **trình duyệt dự phòng C**
 (`tools/browser/main.c`, binary `nova-browser-c`). Trình duyệt mặc định
 của OS là NovaBrowser (Firefox ESR/Gecko, xem

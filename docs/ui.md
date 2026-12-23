@@ -566,7 +566,11 @@ Lưu ý:
 - Log `drm: conn=... crtc=... mode=1080x2340...` + `flip: ok` là dấu hiệu
   display hoạt động.
 
-## 8. Ứng dụng trình duyệt dự phòng (nova-browser-c)
+## 8. Ứng dụng trình duyệt dự phòng (nova-browser-c) — ĐÃ GỠ 2026-12-23
+
+> Phần dưới đây là mô tả lịch sử của app C đã bị loại khỏi ảnh. Trình duyệt
+> của OS là Firefox tại `/opt/apps/org.mozilla.firefox/run.sh`; tile Browser
+> của shell và action `browser` của launcher đều mở Firefox.
 
 `tools/browser/` port engine WML/HTML của Qeafbrowser v1.7 (`wml.c`, giữ
 nguyên logic parse/wrap) lên nền Linux native: front-end dùng nova-ui

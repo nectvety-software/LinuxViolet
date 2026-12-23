@@ -1,5 +1,9 @@
 /* nova-browser - web browser app for NovaLinux.
  *
+ * RETIRED (2026-12-23): not built and not shipped. NovaLinux ships Firefox
+ * (/opt/apps/org.mozilla.firefox) as the only browser; this tree is kept
+ * for reference and is no longer linked into the image.
+ *
  * Engine: the portable WML/HTML parser from Qeafbrowser v1.7 (wml.c).
  * Platform layer: nova-ui (DRM framebuffer + evdev touch), pages fetched
  * with busybox wget (HTTP and HTTPS with the system CA store).
