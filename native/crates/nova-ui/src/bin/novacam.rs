@@ -136,9 +136,20 @@ fn unique_path(dir: &str, base: &str, ext: &str) -> String {
 /// (driver `uvcvideo`) are preferred; Qualcomm `cam-*` control nodes are
 /// skipped for auto-selection because the Spectra pipeline is driven by
 /// `camctl`, not by V4L2 streaming.
+/// Nodes that advertise capture+streaming but are not cameras: the hardware
+/// rotator and the video codecs. `VIDIOC_S_FMT` on them answers EINVAL, which
+/// used to abort the app at startup with "/dev/video2: Invalid argument".
+fn is_camera_node(driver: &str, card: &str) -> bool {
+    let d = driver.to_ascii_lowercase();
+    let c = card.to_ascii_lowercase();
+    const NOT_CAMERA: [&str; 7] =
+        ["rotator", "vidc", "venc", "vdec", "venus", "mdss", "m2m"];
+    !NOT_CAMERA.iter().any(|n| d.contains(n) || c.contains(n))
+}
+
 fn capture_devices() -> Vec<String> {
     let mut devs = list_devices();
-    devs.retain(|d| d.can_capture());
+    devs.retain(|d| d.can_capture() && is_camera_node(&d.driver, &d.card));
     devs.sort_by_key(|d| {
         let drv = d.driver.to_ascii_lowercase();
         if drv.contains("uvc") {
@@ -427,15 +438,69 @@ struct RecState {
     pushed: u64,
 }
 
+/// Shown when no usable capture node exists: explains the situation and
+/// leaves on a tap or after 20 s so the app never looks hung.
+fn show_no_camera(fb: &mut Fb, touch: &mut Touch, msg: &str) {
+    let mut canvas = Canvas::new(W, H, rgb(8, 10, 14));
+    canvas.fill_rect(0, 0, W as i32, 56, rgb(10, 12, 18));
+    canvas.text(20, 14, 3, rgb(235, 240, 250), "Camera");
+    let cx = W as i32 / 2;
+    canvas.text_centered(cx, H as i32 / 2 - 40, 3, rgb(235, 240, 250), "Không có camera");
+    let mut y = H as i32 / 2 + 10;
+    for line in wrap_text(msg, 46) {
+        canvas.text_centered(cx, y, 1, rgb(170, 182, 200), &line);
+        y += 26;
+    }
+    canvas.text_centered(cx, H as i32 - 120, 1, rgb(150, 165, 185), "Chạm để đóng");
+    fb.present(&canvas);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let mut tapped = false;
+        if let Ok(events) = touch.drain() {
+            for ev in events {
+                if matches!(ev, TouchEvent::Down(..) | TouchEvent::Up(..)) {
+                    tapped = true;
+                }
+            }
+        }
+        if tapped {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Split `msg` into lines of at most `width` characters on word boundaries.
+fn wrap_text(msg: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in msg.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
 fn run_live(device: Option<&str>, ppm: Option<&str>) -> Result<(), String> {
     let devices: Vec<String> = match device {
         Some(d) => vec![d.to_string()],
         None => capture_devices(),
     };
     if devices.is_empty() {
-        return Err(
-            "no V4L2 capture device (plug a UVC webcam; internal camera needs camctl)".into(),
-        );
+        let msg = "Không tìm thấy camera. Cắm webcam UVC để dùng viewfinder, hoặc dùng camctl cho camera trong máy (xem docs/camera.md).";
+        if let (Ok(mut fb), Ok(mut touch)) = (Fb::open(), Touch::open()) {
+            show_no_camera(&mut fb, &mut touch, msg);
+            return Ok(());
+        }
+        return Err(msg.into());
     }
     let mut di = 0usize;
     let mut cap = open_index(&devices, &mut di)?;
@@ -1000,6 +1065,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_camera_nodes_are_not_offered_as_viewfinders() {
+        // What the device actually exposes on violet today.
+        assert!(!is_camera_node("sde_rotator", "sde_rotator"));
+        assert!(!is_camera_node("msm_vidc_driver", "msm_vidc_vdec"));
+        assert!(!is_camera_node("msm_vidc_driver", "msm_vidc_venc"));
+        // Real capture devices stay eligible.
+        assert!(is_camera_node("uvcvideo", "HD Webcam"));
+        assert!(is_camera_node("cam-vfe", "cam-vfe"));
+    }
+
+    #[test]
+    fn wrap_text_breaks_on_words() {
+        let lines = wrap_text("one two three four", 8);
+        assert_eq!(lines, vec!["one two".to_string(), "three".to_string(), "four".to_string()]);
+    }
 
     #[test]
     fn civil_date_conversion() {

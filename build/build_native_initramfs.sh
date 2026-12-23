@@ -145,6 +145,15 @@ else
     echo "warning: dash missing (build/build_dash.sh); run.sh apps will not start" >&2
 fi
 
+# musl resolves a dlopen()ed library's NEEDED entries (e.g. libavcodec needs
+# libswresample.so.7) through its search path, not through the path the caller
+# used, so the FFmpeg runtime directory must be on it: without this novacam
+# reports "ffmpeg: unavailable (dlopen libswresample.so.7 ...)".
+mkdir -p "$STAGE/etc"
+cat > "$STAGE/etc/ld-musl-aarch64.path" <<'EOP'
+/usr/lib/ffmpeg:/opt/ffmpeg/lib:/usr/lib:/lib
+EOP
+
 cat > "$STAGE/etc/nova/init.toml" <<'EOF'
 # Nova Native initramfs. No Alpine components.
 [init]
