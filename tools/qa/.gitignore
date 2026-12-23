@@ -1,0 +1,5 @@
+# artefacts and the result database stay on the machine that ran the lab
+artifacts/
+results/
+__pycache__/
+*.pyc

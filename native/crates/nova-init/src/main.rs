@@ -15,6 +15,7 @@
 
 mod bootlog;
 mod fb;
+mod hardening;
 mod hardware;
 mod mount;
 mod signals;
@@ -193,6 +194,22 @@ fn run(o: Options, pid1: bool) -> Result<i32, String> {
         }
     } else {
         logger.info("API filesystem mounts skipped");
+    }
+
+    let harden = !o.test && cfg.get_bool("init", "hardening").unwrap_or(true);
+    if harden {
+        let report = hardening::apply(&logger);
+        if report.failed > 0 {
+            logger.warn(&format!(
+                "hardening: {} applied, {} skipped, {} failed",
+                report.applied, report.skipped, report.failed
+            ));
+        } else {
+            logger.info(&format!(
+                "hardening: {} applied, {} skipped",
+                report.applied, report.skipped
+            ));
+        }
     }
 
     /* Boot logo + terminal log, like the old nova-boot screen. */
