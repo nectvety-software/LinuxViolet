@@ -89,6 +89,49 @@ int qeaf_gpu_ipc_request(const char *cmd, char *reply, size_t cap)
     return -7;
 }
 
+int qeaf_gpu_ipc_request_fd(const char *cmd, int *fd_out, uint32_t *size_out)
+{
+    if (cmd == NULL || fd_out == NULL)
+        return -3;
+    *fd_out = -1;
+    if (size_out)
+        *size_out = 0;
+    if (s_child < 0 && helper_spawn() != 0)
+        return -8;
+    char line[192];
+    int len = snprintf(line, sizeof(line), "%s\n", cmd);
+    if (len <= 0 || write(s_sock, line, (size_t)len) != len)
+        return -7;
+    char buf[192];
+    struct iovec io = { buf, sizeof(buf) - 1 };
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_iov = &io;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    struct pollfd pfd = { s_sock, POLLIN, 0 };
+    if (poll(&pfd, 1, IPC_TIMEOUT_MS) <= 0)
+        return -7;
+    ssize_t n = recvmsg(s_sock, &mh, 0);
+    if (n <= 0)
+        return -7;
+    buf[n] = 0;
+    int fd = -1;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm != NULL;
+         cm = CMSG_NXTHDR(&mh, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS)
+            memcpy(&fd, CMSG_DATA(cm), sizeof(int));
+    }
+    if (fd < 0)
+        return -7;
+    *fd_out = fd;
+    if (size_out)
+        (void)sscanf(buf, "OK %u", size_out);
+    return 0;
+}
+
 void qeaf_gpu_ipc_shutdown(void)
 {
     if (s_child < 0)

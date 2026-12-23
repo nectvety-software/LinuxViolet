@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include <vulkan/vulkan.h>
 
@@ -32,6 +33,31 @@ static uint32_t g_qf;
 static VkCommandPool g_pool;
 static PFN_vkGetInstanceProcAddr g_gipa;
 static int g_tried, g_ok;
+static VkBuffer g_export_buf;
+static VkDeviceMemory g_export_mem;
+static uint32_t g_export_size;
+
+/* Sends `line` plus the fd as SCM_RIGHTS ancillary data. */
+static int send_fd(int sock, const char *line, int fd)
+{
+    struct msghdr mh;
+    struct iovec io;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(&mh, 0, sizeof(mh));
+    memset(cbuf, 0, sizeof(cbuf));
+    io.iov_base = (void *)line;
+    io.iov_len = strlen(line);
+    mh.msg_iov = &io;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+    return sendmsg(sock, &mh, 0);
+}
 
 static int gpu_init(void)
 {
@@ -100,8 +126,28 @@ static int gpu_init(void)
     dci.pQueueCreateInfos = &qci;
     PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)
         g_gipa(g_inst, "vkCreateDevice");
-    if (create_dev == NULL ||
-        create_dev(g_phys, &dci, NULL, &g_dev) != VK_SUCCESS)
+    if (create_dev == NULL)
+        return 0;
+    /* Enable dma-buf export when Turnip supports it (WSI W1b). */
+    const char *exts[2];
+    uint32_t next = 0;
+    PFN_vkEnumerateDeviceExtensionProperties edep =
+        (PFN_vkEnumerateDeviceExtensionProperties)
+            g_gipa(g_inst, "vkEnumerateDeviceExtensionProperties");
+    if (edep != NULL) {
+        uint32_t en = 0;
+        edep(g_phys, NULL, &en, NULL);
+        VkExtensionProperties ep[128];
+        if (en > 128)
+            en = 128;
+        edep(g_phys, NULL, &en, ep);
+        for (uint32_t i = 0; i < en; i++)
+            if (strcmp(ep[i].extensionName, "VK_KHR_external_memory_fd") == 0)
+                exts[next++] = "VK_KHR_external_memory_fd";
+    }
+    dci.enabledExtensionCount = next;
+    dci.ppEnabledExtensionNames = exts;
+    if (create_dev(g_phys, &dci, NULL, &g_dev) != VK_SUCCESS)
         return 0;
     PFN_vkGetDeviceQueue gq = (PFN_vkGetDeviceQueue)
         g_gipa(g_inst, "vkGetDeviceQueue");
@@ -245,6 +291,103 @@ static int gpu_fill(uint32_t size, uint32_t pattern, uint32_t *first)
     return rc;
 }
 
+/* Allocates a dma-buf backed GPU buffer and returns its fd (WSI W1b). */
+static int gpu_buffer(uint32_t size)
+{
+    if (!gpu_init())
+        return -8;
+    if (g_export_mem != VK_NULL_HANDLE)
+        return -5;
+    if (size < 4096)
+        size = 4096;
+    if (size > (16u << 20))
+        return -4;
+    size = (size + 4095u) & ~4095u;
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)
+        g_gipa(g_inst, "vkGetDeviceProcAddr");
+    PFN_vkGetPhysicalDeviceMemoryProperties gpmp =
+        (PFN_vkGetPhysicalDeviceMemoryProperties)
+            g_gipa(g_inst, "vkGetPhysicalDeviceMemoryProperties");
+    PFN_vkCreateBuffer cb = (PFN_vkCreateBuffer)gdpa(g_dev, "vkCreateBuffer");
+    PFN_vkGetBufferMemoryRequirements gbmr = (PFN_vkGetBufferMemoryRequirements)
+        gdpa(g_dev, "vkGetBufferMemoryRequirements");
+    PFN_vkAllocateMemory am = (PFN_vkAllocateMemory)gdpa(g_dev, "vkAllocateMemory");
+    PFN_vkBindBufferMemory bbm = (PFN_vkBindBufferMemory)
+        gdpa(g_dev, "vkBindBufferMemory");
+    PFN_vkGetMemoryFdKHR getfd = (PFN_vkGetMemoryFdKHR)
+        gdpa(g_dev, "vkGetMemoryFdKHR");
+    PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gdpa(g_dev, "vkDestroyBuffer");
+    PFN_vkFreeMemory fm = (PFN_vkFreeMemory)gdpa(g_dev, "vkFreeMemory");
+    if (!cb || !gbmr || !am || !bbm || !getfd || !db || !fm)
+        return -8;
+    VkExternalMemoryBufferCreateInfo ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &ext;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (cb(g_dev, &bci, NULL, &buf) != VK_SUCCESS)
+        return -7;
+    VkMemoryRequirements mr;
+    gbmr(g_dev, buf, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    gpmp(g_phys, &mp);
+    int mt = -1;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if (!(mr.memoryTypeBits & (1u << i)))
+            continue;
+        VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            mt = (int)i;
+            break;
+        }
+        if (mt < 0 && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            mt = (int)i;
+    }
+    if (mt < 0) {
+        db(g_dev, buf, NULL);
+        return -8;
+    }
+    VkExportMemoryAllocateInfo exp;
+    memset(&exp, 0, sizeof(exp));
+    exp.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+    exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &exp;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = (uint32_t)mt;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (am(g_dev, &mai, NULL, &mem) != VK_SUCCESS) {
+        db(g_dev, buf, NULL);
+        return -7;
+    }
+    bbm(g_dev, buf, mem, 0);
+    VkMemoryGetFdInfoKHR gi;
+    memset(&gi, 0, sizeof(gi));
+    gi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+    gi.memory = mem;
+    gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    int fd = -1;
+    if (getfd(g_dev, &gi, &fd) != VK_SUCCESS || fd < 0) {
+        fm(g_dev, mem, NULL);
+        db(g_dev, buf, NULL);
+        return -7;
+    }
+    g_export_buf = buf;
+    g_export_mem = mem;
+    g_export_size = size;
+    return fd;
+}
+
 int main(void)
 {
     char line[160];
@@ -266,6 +409,21 @@ int main(void)
                     printf("OK 0x%x\n", first);
                 else
                     printf("ERR %d\n", rc);
+            }
+        } else if (strncmp(line, "BUFFER ", 7) == 0) {
+            unsigned size = 0;
+            if (sscanf(line + 7, "%u", &size) != 1) {
+                printf("ERR -3\n");
+            } else {
+                int fd = gpu_buffer(size);
+                if (fd >= 0) {
+                    char msg[64];
+                    snprintf(msg, sizeof(msg), "OK %u\n", g_export_size);
+                    send_fd(1, msg, fd);
+                    fflush(stdout);
+                    continue;
+                }
+                printf("ERR %d\n", fd);
             }
         } else if (strncmp(line, "QUIT", 4) == 0) {
             return 0;
