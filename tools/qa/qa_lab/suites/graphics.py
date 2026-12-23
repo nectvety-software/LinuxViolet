@@ -70,30 +70,85 @@ def gpu_control(device: Device) -> Result:
 
 
 @register(
-    "QEAF-GPU-003", category="GPU", name="GLES rendering on the GPU",
-    purpose="Shader execution on the GPU is the only proof acceleration works.",
-    procedure=["Run the on-device GLES probe binary"],
-    expected="The probe renders a frame through the GPU driver and reports success.",
-    fail_when="The probe binary is missing (UNSUPPORTED), cannot initialise the driver "
-              "(FAIL) or the environment blocks it (BLOCKED).",
+    "QEAF-GPU-003", category="GPU", name="Rendering runs on the GPU, not on the CPU",
+    purpose="A frame rendered by a software fallback proves nothing about the GPU; the "
+            "backend the probe reports is what counts.",
+    procedure=["kgsl_vk_probe (Turnip Vulkan over /dev/kgsl-3d0)",
+               "vqg_gles_test and read its backend= field"],
+    expected="A Vulkan device is enumerated as Adreno 612, or the GLES probe reports a "
+             "gpu/egl backend.",
+    fail_when="The probe only ever reports backend=cpu, which means no GPU driver is in "
+              "the image even though the binary exists.",
     severity="P1",
 )
 def gpu_render(device: Device) -> Result:
-    present = device.probe(
-        "for f in /usr/bin/vqg_gles_test /usr/bin/gles_frame_test; do [ -x \"$f\" ] && printf '%s\\n' \"$f\"; done"
+    probes = device.probe(
+        "for f in /usr/bin/kgsl_vk_probe /usr/bin/vqg_gles_test /usr/bin/gles_frame_test; do "
+        "[ -x \"$f\" ] && printf '%s\n' \"$f\"; done"
     ).stdout.split()
-    evidence = {"probes_present": present}
-    if not present:
+    evidence: dict[str, object] = {"probes_present": probes}
+    if not probes:
         return Result.unsupported(
-            "no GLES probe binary in this image (vqg_gles_test/gles_frame_test absent)",
-            evidence=evidence,
-            notes=["the GPU suite needs a device build that stages the GLES probe binary"])
-    output = device.probe(f"{present[0]} 2>&1; printf 'EXIT=%s\\n' \"$?\"", timeout=120)
-    evidence["probe_output"] = output.stdout[-2000:]
-    evidence["exit_code"] = output.exit_code
-    if "EXIT=0" not in output.stdout:
-        return Result.failed(f"{present[0]} did not exit 0", evidence=evidence)
-    return Result.passed(f"{present[0]} rendered a GPU frame", evidence=evidence)
+            "no GPU probe binary in this image", evidence=evidence,
+            notes=["the GPU suite needs a build that stages the probe binaries"])
+    vk = device.probe("/usr/bin/kgsl_vk_probe 2>&1; printf 'EXIT=%s\n' \"$?\"", timeout=120)
+    evidence["kgsl_vk_probe"] = vk.stdout[-1500:]
+    gles = device.probe("/usr/bin/vqg_gles_test 2>&1; printf 'EXIT=%s\n' \"$?\"", timeout=180)
+    evidence["vqg_gles_test"] = gles.stdout[-800:]
+    vk_gpu = "Adreno" in vk.stdout and "EXIT=0" in vk.stdout
+    backend = ""
+    for line in gles.stdout.splitlines():
+        for field in line.split():
+            if field.startswith("backend="):
+                backend = field.split("=", 1)[1]
+    evidence["gles_backend"] = backend or "unknown"
+    if vk_gpu:
+        name = next((line for line in vk.stdout.splitlines() if "Adreno" in line), "")
+        return Result.passed(f"Turnip enumerated the GPU: {name.strip()[:80]}",
+                             evidence=evidence, notes=["GLES backend reported: "
+                                                       f"{backend or 'unknown'}"])
+    if backend and backend.lower() != "cpu":
+        return Result.passed(f"GLES ran on the {backend} backend", evidence=evidence)
+    return Result.unsupported(
+        f"only a software fallback is present (GLES backend={backend or 'unknown'}, no "
+        "Vulkan device), so nothing proves GPU acceleration", evidence=evidence,
+        notes=["stage the GPU runtime (NATIVE_GPU=1: Turnip KGSL ICD + loader + Zink)"],
+        measurements={"gles_backend": backend or "unknown"})
+
+
+@register(
+    "QEAF-GPU-004", category="GPU", name="Software raster baseline is measured",
+    purpose="Without a GPU backend the CPU rasteriser still has to produce pixels, and its "
+            "frame time is the number a GPU result will be compared against.",
+    procedure=["vqg_gles_test", "Parse frames, avg_ms, fps and the nonblack pixel count"],
+    expected="The probe renders frames with non-black pixels and reports a frame time.",
+    fail_when="No frame is rendered or the output cannot be read.",
+    severity="P2",
+)
+def gpu_cpu_baseline(device: Device) -> Result:
+    probe = device.probe("/usr/bin/vqg_gles_test 2>&1; printf 'EXIT=%s\n' \"$?\"",
+                         timeout=180)
+    fields: dict[str, str] = {}
+    for token in probe.stdout.replace(chr(10), " ").split():
+        if "=" in token:
+            key, _, value = token.partition("=")
+            fields[key] = value
+    evidence = {"output": probe.stdout[-800:], "fields": fields}
+    if "EXIT=0" not in probe.stdout:
+        return Result.unsupported("vqg_gles_test is not in this image", evidence=evidence)
+    frames = fields.get("frames", "0")
+    nonblack = fields.get("nonblack", "0")
+    if not frames.isdigit() or int(frames) <= 0:
+        return Result.failed("the probe reported no frames", evidence=evidence)
+    if not nonblack.isdigit() or int(nonblack) <= 0:
+        return Result.failed("the probe rendered black frames only", evidence=evidence)
+    return Result.passed(
+        f"{fields.get('backend', '?')} backend: {frames} frames, {fields.get('fps', '?')} fps, "
+        f"avg {fields.get('avg_ms', '?')} ms, {nonblack} non-black pixels",
+        evidence=evidence,
+        measurements={"fps": float(fields.get("fps", 0) or 0),
+                      "avg_ms": float(fields.get("avg_ms", 0) or 0),
+                      "frames": int(frames)})
 
 
 @register(

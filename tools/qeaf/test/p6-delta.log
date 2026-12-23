@@ -1,0 +1,2 @@
+DELTA_OK base=test/p6-base.vqea target=5568 bytes sha256=fef1353d45ade3addb179f77a983dc027f73ae1054dfe90f08516f3e54984585
+DELTA_WROTE test/p6-rebuilt.vqea

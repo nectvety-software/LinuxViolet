@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod canvas;
+pub mod ffmpeg;
 pub mod fb;
 mod font8x8;
 pub mod touch;

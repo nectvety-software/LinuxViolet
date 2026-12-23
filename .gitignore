@@ -55,3 +55,4 @@ tools/firefox-rs/target/
 tools/firefox-harness-rs/target/
 tools/nat-router-rs/target/
 tools/selection-rs/target/
+tools/zoom-rs/target/

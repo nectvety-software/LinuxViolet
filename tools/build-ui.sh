@@ -38,7 +38,8 @@ for app in files gallery music; do
         "$ROOT/tools/$app/main.c" $extra \
         "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-volume.c" "$ROOT/tools/ui-kit/nova-gesture.c" "$ROOT/tools/ui-kit/nova-home-indicator.c" \
         "$ROOT/tools/ui-kit/nova-status.c" \
-        "$ROOT/tools/ui-kit/nova-kb.c" "$ROOT/tools/ui-kit/nova-clipboard.c" -lm
+        "$ROOT/tools/ui-kit/nova-kb.c" "$ROOT/tools/ui-kit/nova-clipboard.c" \
+        "$ROOT/tools/ui-kit/nova-copypaste.c" "$ROOT/tools/ui-kit/nova-copypaste-ui.c" -lm
 done
 # IoT console (ESP32 / ESP32-S3 / ESP32-C6 over Wi-Fi, Bluetooth and USB-C)
 $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" \
@@ -61,6 +62,7 @@ $CC -static -Os -s -I"$ROOT/tools/ui-kit" -I"$ROOT/tools/vqg/engine" -I"$NAI" \
     "$ROOT/tools/ui-kit/nova-ui.c" "$ROOT/tools/ui-kit/nova-volume.c" \
     "$ROOT/tools/ui-kit/nova-gesture.c" "$ROOT/tools/ui-kit/nova-home-indicator.c" "$ROOT/tools/ui-kit/nova-status.c" \
     "$ROOT/tools/ui-kit/nova-kb.c" "$ROOT/tools/ui-kit/nova-clipboard.c" \
+    "$ROOT/tools/ui-kit/nova-copypaste.c" "$ROOT/tools/ui-kit/nova-copypaste-ui.c" \
     -lm -pthread
 $CC -static -Os -s -I"$NAI" \
     -o "$OUT/nova-mcp" \

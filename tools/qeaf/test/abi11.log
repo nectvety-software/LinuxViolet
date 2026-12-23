@@ -1,0 +1,27 @@
+qeaf-run: dir=test/abi11 perms=0x189 entry=test/abi11/native/x86_64/app.qen canvas=720x1560
+qeaf-run: abi=11 code=3456 exports=4
+[app] V11-CREATE abi=11
+[app] V11-SERVICE 1
+[app] V11-OPEN-BADRATE -3
+[app] V11-OPEN-BADDIR -3
+[app] V11-CLOSE-BAD -6
+[app] V11-OPEN 1
+[app] V11-BUSY -9
+[app] V11-WRITE 1920
+[app] V11-WRITE-ARG -3
+[app] V11-CLOSE 0
+[app] V11-CLOSE-TWICE -6
+[app] V11-CAP-OPEN 1
+[app] V11-READ 320
+[app] V11-CAP-CLOSE 0
+[app] V11-VOL-SET 0
+[app] V11-VOL-GET 60
+[app] V11-VOL-BAD -3
+[app] V11-ROUTE 0
+[app] V11-ROUTE-BAD -3
+[app] V11-STATUS-LEN-POS 1
+[app] V11-STATUS mock=1 card=0 playback=0 capture=0 route=speaker volume=60 muted=0
+[app] V11-START 1
+qeaf-run: start() = 0
+[app] V11-STOP 1
+qeaf-run: exit

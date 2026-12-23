@@ -6,6 +6,7 @@
   "id": "org.novalinux.hello",
   "name": "Hello QEAF",
   "version": "1.0.0",
+  "min_os": "0.3.0",
   "entry": "native/x86_64/app.qen",
   "icon": "assets/icon.rgba",
   "architecture": [
@@ -14,5 +15,6 @@
   "permissions": [
     "ui.display",
     "input.receive"
-  ]
+  ],
+  "dependencies": []
 }

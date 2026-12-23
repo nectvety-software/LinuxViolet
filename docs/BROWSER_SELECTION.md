@@ -329,32 +329,50 @@ cú pháp bằng `node --check` (8 script). Đặc điểm:
   scroll rồi áp `Viewport.doc_to_screen_rect` (zoom 150 %, xoay ngang
   Deg90/180/270 đều đúng).
 
-**Đã nối vào `firefox-ui`:** `tools/firefox-rs/Cargo.toml` thêm
-`nova-selection = { path = "../selection-rs" }`; kênh debug
-`/opt/state/novabrowser-gecko/dbg.cmd` có lệnh `selftest` gọi
-`MainWindow::selection_selftest()` — chạy long-press tiếng Việt, Copy qua
-`MemoryClipboard`, dựng overlay, rồi Cut/Paste trong `<textarea>` và ghi
-`dbg selftest=[... => PASS|FAIL]` vào `gesture.log`. Staticlib aarch64
-(`libfirefox_ui.a`) build thành công trên host.
+**Đã nối vào `firefox-ui` + `nova-touch` (2026-12-22):**
 
-> **Trạng thái máy thật:** chưa triển khai bản `firefox-ui` mới lên điện
-> thoại trong phiên này (upload thất bại/bị chặn ở bước đẩy `.a`; máy vẫn
-> chạy binary 13:01 trước đó). Vì vậy `selftest` mới được xác nhận ở mức
-> build host, **chưa** có log `selftest` từ thiết bị. Khi đẩy lại:
-> `sh tools/firefox-rs/build.sh` (hoặc đẩy `libfirefox_ui.a` + link
-> `firefox-ui.new` như mục cuối `build.sh`), khởi động lại Firefox rồi ghi
-> `selftest` vào `dbg.cmd`.
+- `tools/display-bridge/phone/nova_touch.c`: vùng content long-press **420 ms**,
+  slop **12 px**; gửi X11 ClientMessage `NOVA_SELECTION` lên root (phase 1
+  longpress, 2 move, 3 up), huỷ scroll/tap khi đang chọn, kéo ngón sau
+  long-press gửi phase 2 để Gecko mở rộng selection.
+- `tools/firefox-rs/native/ffx.c`: thêm cửa sổ overlay 8 = selection toolbar,
+  9/10 = start/end handle; `ffx_move`, `ffx_shape_round`, và phân phối
+  `NOVA_SELECTION` thành `FfxEv.type=6`.
+- `tools/firefox-rs/src/lib.rs`: `selection_touch()` gọi `js_select_word` /
+  `js_select_extend` / `js_select_all` qua Marionette; đo `devicePixelRatio`
+  thực từ Gecko (`504 CSS px / 1080 px` → ~2.142857) thay vì hardcode;
+  `selection_action()` Copy/Cut/Paste/SelectAll dùng
+  `ClipboardService<OsClipboard>` (tương thích `nova-clipboard.c`); toolbar
+  và handles vẽ bằng `nova-ui` trên các cửa sổ X11 shaped; script Gecko được
+  bọc `return (...);` khi gọi `eval_content` (đồng thời sửa
+  `tools/selection-rs/src/gecko.rs`: `js_replace_selection` trước đây thiếu
+  `JS_COMMON` nên `editableKind`/`editableHost` undefined → Paste không chạy).
+- `dbg.cmd` mới: `selftest`, `seldown x y`, `selmove x y`, `selup`,
+  `selword x y`, `selaction copy|cut|paste|all`, `selclear`, `selinfo`.
 
-Việc còn lại để long-press chạy thật trong Gecko L1/L2:
+> **Trạng thái máy thật (2026-12-22, ảnh boot `fb41f316…`):** đã build +
+> triển khai `libfirefox_ui.a`, `ffx.c`, `nova_touch.c` và link
+> `firefox-ui` trên điện thoại; `selftest` trả
+> `sel=chào haptic=true hl=1 tb=62,398,316x96 copied=true cut=true paste=true
+> ... => PASS`. Kiểm tra Gecko/page thật: `selword` tại "chào" cho
+> `has=true text_len=4 rects=1`, toolbar `316×96`; click nút Sao chép ghi
+> đúng `chào` vào `clipboard.d`; `selword` trong `<textarea>` cho
+> `editable=Some(Textarea)`, toolbar `596×96`; sau khi copy "Xin", click nút
+> Dán cho `sel paste chars=3 inserted=Some(3)` và giá trị textarea đổi
+> `Xin chào thế giới` → `Xin Xin thế giới`.
 
-1. `nova-touch.c` (hoặc lớp gesture OS) phát sự kiện long-press/kéo tay nắm
-   cho vùng content Firefox thay vì chỉ click/bánh xe (kèm `time_ms`, toạ độ
-   canvas).
-2. `firefox-ui` nhận sự kiện → gọi `gecko.rs` scripts → vẽ highlight/tay
-   nắm/toolbar (cùng ngôn ngữ nút Roboto/icon đang dùng) → nút bấm gọi
-   `ClipboardService<OsClipboard>`.
-3. Thay `MemoryClipboard` trong `selftest` bằng `OsClipboard` để kiểm chứng
-   hai chiều với `nova-kb.c`/Files.
+Việc còn lại để hoàn thiện L1/L2:
+
+1. Kéo **tay nắm** sau khi đã nhấc ngón (hiện handles là hình vẽ; kéo mở
+   rộng trong lúc giữ ngón đã chạy qua `js_select_extend`).
+2. Khi focus `<textarea>/<input>` làm OS keyboard hiện, chiều cao content
+   Gecko đổi (1812→1248 px); cần tính lại rect/toolbar sau khi keyboard ổn
+   định (hiện toolbar đặt theo layout trước khi bàn phím hiện).
+3. Context menu link/ảnh native trong `firefox-ui` (hiện long-press link chọn
+   từ luôn qua `js_select_word`).
+4. `selftest` vẫn dùng `MemoryClipboard`; kiểm chứng hai chiều với
+   `nova-clipboard.c`/Files đã thực hiện qua `OsClipboard` ở bước copy/paste
+   trên máy thật.
 
 ### 7.2 Giai đoạn benchmark C (`tools/browser`, khi dùng lại)
 
@@ -392,10 +410,10 @@ giới"` dài 17 ký tự / **22 byte**; `"chào"` = byte 4..9; `"thế"` = 10..
 
 ## 9. Giới hạn & hướng tiếp theo
 
-- Chưa có lớp vẽ overlay native trong `firefox-ui` (highlight, tay nắm,
-  toolbar, rung); mới có mô hình dữ liệu + adapter JS + `selftest`.
-- `nova-touch` chưa phát long-press/handle-drag cho vùng content; hiện vẫn
-  click/bánh xe như trước.
+- Đã có overlay native cho toolbar + handles + native Gecko selection
+  highlight (Gecko tự vẽ vùng chọn); chưa có kéo handle sau khi nhấc tay.
+- `nova-touch` đã phát long-press/kéo mở rộng cho vùng content; handle
+  (window 9/10) hiện chỉ để hiển thị, chưa nhận drag.
 - Gecko: chưa hỗ trợ iframe khác origin và vị trí từng từ trong `<input>` nhiều
   dòng/cuộn ngang chính xác như contenteditable; paste vào contenteditable
   dùng `execCommand('insertText')` có fallback Range.

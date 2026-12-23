@@ -395,6 +395,209 @@ static int sweep(uint32_t svc, uint32_t inst, uint32_t first, uint32_t last,
 	return 0;
 }
 
+
+/* Send a registry protobuf at every message id and report the ids that answer
+ * with something other than "invalid argument" (0x39), which marks the message
+ * the registry service actually implements. */
+static int reg_probe(uint32_t svc, uint32_t inst, uint32_t first, uint32_t last,
+		     const char *name, int wait_ms, int raw)
+{
+	unsigned char payload[128];
+	unsigned char frame[256];
+	unsigned char reply[512];
+	struct timeval tv = { wait_ms / 1000, (wait_ms % 1000) * 1000 };
+	struct sockaddr_qrtr server;
+	int sock = open_socket(0);
+	size_t n_name = strlen(name);
+	size_t n_item, n_data, n_frame;
+	uint32_t msg;
+
+	if (sock < 0)
+		return 1;
+	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (send_ctrl(sock, QRTR_TYPE_NEW_LOOKUP, svc, inst, 0, 0) < 0)
+		return 1;
+	{
+		struct qrtr_ctrl_pkt pkt;
+		struct sockaddr_qrtr src;
+		socklen_t slen = sizeof(src);
+
+		for (;;) {
+			ssize_t n = recvfrom(sock, &pkt, sizeof(pkt), 0,
+					     (struct sockaddr *)&src, &slen);
+
+			if (n < (ssize_t)sizeof(uint32_t))
+				return 1;
+			if (pkt.cmd == QRTR_TYPE_NEW_SERVER && pkt.server.service == svc &&
+			    pkt.server.port != 0) {
+				memset(&server, 0, sizeof(server));
+				server.sq_family = AF_QIPCRTR;
+				server.sq_node = pkt.server.node;
+				server.sq_port = pkt.server.port;
+				printf("server svc=0x%04x node=%u port=%u\n", svc,
+				       server.sq_node, server.sq_port);
+				break;
+			}
+		}
+	}
+
+	/* item { name = 1 } then sns_registry_data { items = 3 } */
+	payload[0] = 0x0a;
+	payload[1] = (unsigned char)n_name;
+	memcpy(payload + 2, name, n_name);
+	n_item = 2 + n_name;
+	payload[n_item] = 0x1a;
+	payload[n_item + 1] = (unsigned char)n_item;
+	memcpy(payload + n_item + 2, payload, n_item);
+	n_data = 2 * n_item + 2;
+
+	for (msg = first; msg <= last; msg++) {
+		size_t tlv_len = n_data + 2;
+		ssize_t r;
+		unsigned result, error;
+
+		frame[0] = 0x00;
+		frame[1] = 0x01;
+		frame[2] = 0x00;
+		frame[3] = (unsigned char)(msg & 0xff);
+		frame[4] = (unsigned char)(msg >> 8);
+		frame[5] = (unsigned char)((3 + tlv_len) & 0xff);
+		frame[6] = (unsigned char)((3 + tlv_len) >> 8);
+		frame[7] = 0x01;
+		frame[8] = (unsigned char)(tlv_len & 0xff);
+		frame[9] = (unsigned char)(tlv_len >> 8);
+		if (raw) {
+			memcpy(frame + 10, payload, n_data);
+			n_frame = 10 + n_data;
+		} else {
+			frame[10] = (unsigned char)(n_data & 0xff);
+			frame[11] = (unsigned char)(n_data >> 8);
+			memcpy(frame + 12, payload, n_data);
+			n_frame = 12 + n_data;
+		}
+		if (sendto(sock, frame, n_frame, 0, (struct sockaddr *)&server,
+			   sizeof(server)) < 0)
+			continue;
+		r = recv(sock, reply, sizeof(reply), 0);
+		if (r < 14)
+			continue;
+		result = reply[10] | (reply[11] << 8);
+		error = reply[12] | (reply[13] << 8);
+		if (error != 0x0039)
+			printf("msg=0x%04x result=%u error=0x%04x len=%d\n", msg,
+			       result, error, (int)r);
+	}
+	printf("reg probe done svc=0x%04x\n", svc);
+	close(sock);
+	return 0;
+}
+
+
+/* Send our standard SSC envelope (suid lookup for a data type) at a given
+ * message id of any service, to see whether that service speaks it. */
+static int env_probe(uint32_t svc, uint32_t inst, uint32_t msg, const char *data_type,
+		     int wait_ms)
+{
+	unsigned char env[256];
+	unsigned char frame[320];
+	unsigned char reply[512];
+	struct timeval tv = { wait_ms / 1000, (wait_ms % 1000) * 1000 };
+	struct sockaddr_qrtr server;
+	int sock = open_socket(0);
+	size_t n_type = strlen(data_type), n_env = 0, tlv_len, n_frame;
+	ssize_t r;
+	unsigned result, error;
+
+	if (sock < 0)
+		return 1;
+	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (send_ctrl(sock, QRTR_TYPE_NEW_LOOKUP, svc, inst, 0, 0) < 0)
+		return 1;
+	{
+		struct qrtr_ctrl_pkt pkt;
+		struct sockaddr_qrtr src;
+		socklen_t slen = sizeof(src);
+
+		for (;;) {
+			ssize_t n = recvfrom(sock, &pkt, sizeof(pkt), 0,
+					     (struct sockaddr *)&src, &slen);
+
+			if (n < (ssize_t)sizeof(uint32_t))
+				return 1;
+			if (pkt.cmd == QRTR_TYPE_NEW_SERVER && pkt.server.service == svc &&
+			    pkt.server.port != 0) {
+				memset(&server, 0, sizeof(server));
+				server.sq_family = AF_QIPCRTR;
+				server.sq_node = pkt.server.node;
+				server.sq_port = pkt.server.port;
+				printf("server svc=0x%04x node=%u port=%u\n", svc,
+				       server.sq_node, server.sq_port);
+				break;
+			}
+		}
+	}
+
+	/* uid { low = 0xABAB.., high = 0xABAB.. } */
+	env[n_env++] = 0x0a;
+	env[n_env++] = 0x12;
+	env[n_env++] = 0x09;
+	memset(env + n_env, 0xab, 8);
+	n_env += 8;
+	env[n_env++] = 0x11;
+	memset(env + n_env, 0xab, 8);
+	n_env += 8;
+	/* msg_id = 512 (suid request) */
+	env[n_env++] = 0x15;
+	env[n_env++] = 0x00;
+	env[n_env++] = 0x02;
+	env[n_env++] = 0x00;
+	env[n_env++] = 0x00;
+	/* config { processor = 1 } */
+	env[n_env++] = 0x1a;
+	env[n_env++] = 0x02;
+	env[n_env++] = 0x08;
+	env[n_env++] = 0x01;
+	/* request { msg = SscSuidRequest{ data_type } } */
+	env[n_env++] = 0x22;
+	env[n_env++] = (unsigned char)(3 + n_type);
+	env[n_env++] = 0x12;
+	env[n_env++] = (unsigned char)(2 + n_type);
+	env[n_env++] = 0x0a;
+	env[n_env++] = (unsigned char)n_type;
+	memcpy(env + n_env, data_type, n_type);
+	n_env += n_type;
+
+	tlv_len = n_env + 2;
+	frame[0] = 0x00;
+	frame[1] = 0x01;
+	frame[2] = 0x00;
+	frame[3] = (unsigned char)(msg & 0xff);
+	frame[4] = (unsigned char)(msg >> 8);
+	frame[5] = (unsigned char)((3 + tlv_len) & 0xff);
+	frame[6] = (unsigned char)((3 + tlv_len) >> 8);
+	frame[7] = 0x01;
+	frame[8] = (unsigned char)(tlv_len & 0xff);
+	frame[9] = (unsigned char)(tlv_len >> 8);
+	frame[10] = (unsigned char)(n_env & 0xff);
+	frame[11] = (unsigned char)(n_env >> 8);
+	memcpy(frame + 12, env, n_env);
+	n_frame = 12 + n_env;
+	if (sendto(sock, frame, n_frame, 0, (struct sockaddr *)&server, sizeof(server)) < 0) {
+		printf("send failed\n");
+		return 1;
+	}
+	r = recv(sock, reply, sizeof(reply), 0);
+	if (r < 14) {
+		printf("no reply\n");
+		return 0;
+	}
+	result = reply[10] | (reply[11] << 8);
+	error = reply[12] | (reply[13] << 8);
+	printf("reply %zd bytes result=%u error=0x%04x\n", r, result, error);
+	close(sock);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t first = 1, last = 0x0400;
@@ -402,6 +605,21 @@ int main(int argc, char **argv)
 
 	if (argc >= 2 && !strcmp(argv[1], "--diag"))
 		return diag();
+	if (argc >= 5 && !strcmp(argv[1], "--env"))
+		return env_probe((uint32_t)strtoul(argv[2], NULL, 0),
+				 (uint32_t)strtoul(argv[3], NULL, 0),
+				 (uint32_t)strtoul(argv[4], NULL, 0),
+				 argc >= 6 ? argv[5] : "registry",
+				 argc >= 7 ? atoi(argv[6]) : 400);
+	if ((argc >= 6 && !strcmp(argv[1], "--reg")) ||
+	    (argc >= 6 && !strcmp(argv[1], "--regn")))
+		return reg_probe((uint32_t)strtoul(argv[2], NULL, 0),
+				 (uint32_t)strtoul(argv[3], NULL, 0),
+				 (uint32_t)strtoul(argv[4], NULL, 0),
+				 (uint32_t)strtoul(argv[5], NULL, 0),
+				 argc >= 7 ? argv[6] : "sensor/accel",
+				 argc >= 8 ? atoi(argv[7]) : 200,
+				 !strcmp(argv[1], "--regn"));
 	if (argc >= 5 && !strcmp(argv[1], "--sweep"))
 		return sweep((uint32_t)strtoul(argv[2], NULL, 0),
 			     (uint32_t)strtoul(argv[3], NULL, 0),

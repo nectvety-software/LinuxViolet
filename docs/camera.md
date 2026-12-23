@@ -9,7 +9,9 @@ NovaLinux có hai đường camera độc lập:
   (sensor + CSIPHY), và pipeline CSID + VFE RDI0 lấy một frame RAW10 qua
   `camctl capture` (chưa kiểm chứng trên máy) — xem mục
   "Pipeline camera native (Qualcomm)".
-- **Webcam USB UVC** — app `nova-camera` xem trước, chụp JPEG, quay AVI.
+- **Webcam USB UVC** — trên nhánh native app `novacam` (Rust) xem trước,
+  chụp **JPEG** và quay **MP4**; app C `nova-camera` (legacy, đồng thời là
+  provider `--faceid`) vẫn xem trước, chụp JPEG, quay AVI.
 
 | Thành phần | Vai trò |
 |---|---|
@@ -17,9 +19,81 @@ NovaLinux có hai đường camera độc lập:
 | `tools/camera/imx586_regs.h` | Bảng 258 thanh ghi mode 4000×3000 10-bit (sinh từ driver tham chiếu Intel IMX586) |
 | `tools/camera/cam.c` `cam.h` | Core V4L2 UVC: quét thiết bị, chọn định dạng, streaming mmap, chụp still, ghi AVI |
 | `tools/camera/main.c` | Giao diện nova-ui: preview, nút chụp/quay, chuyển camera |
+| `native/crates/nova-ui/src/bin/novacam.rs` | App camera native (Rust): viewfinder DRM, chụp JPEG, quay MP4, chuyển camera, chế độ headless `--list/--photo/--record/--raw` |
+| `native/crates/nova-ui/src/ffmpeg.rs` | Nạp FFmpeg 9 qua `dlopen` (`/usr/lib/ffmpeg` hoặc `/opt/ffmpeg/lib`): mã hoá MJPEG (ảnh), MPEG-4 Part 2 + muxer MP4, giải mã MJPEG cho preview |
+| `native/crates/nova-ui/src/ffmpeg_sys.rs` | Struct/constant FFmpeg 9 (bindgen từ header của `tools/media-rs`, khớp ABI libavcodec 63/libavformat 63) |
 | `tools/camera/vendor/` | `stb_image.h` (decode JPEG preview), `stb_image_write.h` (encode JPEG) |
 | `tools/camera/test_avi.c` | Test host cho AVI writer, không cần camera |
 | Launcher | Shortcut **Camera** trong dock chạy `/usr/bin/nova-camera` |
+
+## Ứng dụng camera native (`novacam`)
+
+`novacam` (Rust, `native/crates/nova-ui/src/bin/novacam.rs`) là app camera
+được shell ưu tiên mở trên ảnh native (shell dùng `/usr/bin/novacam` nếu có,
+không thì quay về `/usr/bin/nova-camera`). Nó chỉ nói chuyện với kernel qua
+V4L2 nên dùng được với mọi node capture chuẩn (hiện là webcam UVC
+`uvcvideo`).
+
+- **Chọn thiết bị:** tự chọn node `uvcvideo` có `VIDEO_CAPTURE` (bỏ qua node
+  điều khiển `cam-*` của Spectra vì pipeline trong máy do `camctl` điều
+  khiển, không phải node stream V4L2). `--list` in toàn bộ `/dev/video*` kèm
+  driver/caps và đánh dấu `uvc` / `internal(spectra)` / `other`, cùng trạng
+  thái FFmpeg.
+- **Xem trước:** khung YUYV/RGB565 đổi sang RGB24 tại chỗ; khung MJPEG được
+  giải mã bằng FFmpeg (decoder `mjpeg`). Preview được scale giữ tỉ lệ (letterbox)
+  vào vùng trên thanh điều khiển, vẽ lên DRM qua Nova UI.
+- **Chụp ảnh:** chạm vòng tròn shutter. Khung MJPEG được ghi thẳng bytes JPEG
+  của camera; khung YUYV được mã hoá JPEG (encoder `mjpeg`, YUVJ420P, q=2)
+  bằng FFmpeg. Ảnh lưu vào `/opt/storage/Pictures/IMG_YYYYMMDD_HHMMSS.jpg`
+  (symlink tới `/opt/state/DCIM`; fallback `/opt/state/DCIM` nếu chưa có
+  `/opt/storage`). Nếu không nạp được FFmpeg, ảnh được lưu dạng PPM thay thế.
+- **Quay video MP4:** chạm nút tròn đỏ để bắt đầu/dừng. App đẩy RGB vào
+  encoder `mpeg4` (MPEG-4 Part 2, YUV420P, 24 fps, GOP 1 s, ~4 Mbps cho
+  ≥640×480) rồi mux vào container MP4 (`avformat` muxer `mp4`) — không cần
+  ffmpeg CLI, không có audio. File lưu vào
+  `/opt/storage/Videos/VID_YYYYMMDD_HHMMSS.mp4` (fallback `/opt/state/DCIM`).
+  Nút đổi thành hình vuông khi đang quay; HUD hiện `REC mm:ss`.
+- **Chuyển camera / thoát:** nút `SW` xuất hiện khi có ≥2 node capture; nhấn
+  giữ ~0,9 s để thoát.
+- **Chế độ headless (dùng để test/SSH):**
+  - `novacam --list`
+  - `novacam --ppm OUT [--device ...]` — một frame PPM
+  - `novacam --photo OUT [--device ...]` — một frame JPEG (hoặc PPM fallback)
+  - `novacam --record SEC OUT [--device ...]` — quay MP4 đúng SEC giây rồi thoát
+  - `novacam --raw FILE W H <rggb|bggr|grbg|gbrg> [--ppm OUT] [--jpg OUT]` —
+    hiển thị/xuất ảnh RAW10 do `camctl capture` ghi ra (tích hợp đường camera
+    trong máy ở mức dữ liệu RAW cho tới khi tầng CSID/VFE có frame).
+- **FFmpeg runtime:** app `dlopen` `libavutil.so.61`, `libswresample.so.7`,
+  `libavcodec.so.63`, `libavformat.so.63` theo thứ tự phụ thuộc từ
+  `/usr/lib/ffmpeg` (bản trong initramfs) rồi `/opt/ffmpeg/lib`, có thể đổi
+  bằng `NOVA_FFMPEG_LIBDIR`. Các lib này được đóng gói khi build với
+  `NATIVE_MEDIA=1` (ảnh full); ảnh GUI không có MEDIA vẫn chạy app (preview +
+  PPM) nhưng không xuất được JPEG/MP4.
+- **Liên kết động có chủ đích:** musl static không `dlopen` được, nên riêng
+  `novacam` được link động với loader musl (`/lib/ld-musl-aarch64.so.1`) —
+  cùng cách làm của `nova-video`/`nova-livewall`. `build_native_userspace.sh`
+  build workspace static trước, sau đó build lại `-p nova-ui --bin novacam`
+  với `RUSTFLAGS="-C target-feature=-crt-static -C link-self-contained=no"` và
+  linker `MUSL_LINKER` (mặc định `/root/zigcc-aarch64.sh`; thiếu linker thì
+  giữ bản static, mất tính năng JPEG/MP4). `build_native_initramfs.sh` stage
+  `libc.so` + symlink `ld-musl-aarch64.so.1` bất cứ khi nào `novacam` động và
+  kiểm tra interpreter đúng là `/lib/ld-musl-aarch64.so.1`.
+
+### Kiểm tra driver camera (2026-12-23)
+
+- **Driver kernel có đủ** cho cả hai đường: `cam-req-mgr` (`/dev/video0`),
+  `cam_sync` (`/dev/video1`), `cam-isp`, `cam-csiphy-driver`,
+  `cam-sensor-driver`, `cam-actuator-driver`, `cam-flash-dev`, `cam-eeprom`,
+  `cam-icp`/`cam-jpeg`/`cam-lrme`; và `uvcvideo` (USB UVC, bật trong
+  `kernel/novalinux.config`).
+- **Camera trong máy:** `camctl` probe/acquire/init/stream-on được IMX586,
+  CSIPHY và ISP IFE 1.7.0, nhưng chưa có frame vì gói ISP INIT thiếu
+  `num_hw_update_entries` (CSID/VFE không được lập trình) — xem bảng chặng và
+  nguyên nhân ở mục "Pipeline camera native" phía dưới. App đã tích hợp đường
+  RAW qua `--raw`; live view từ Spectra chưa khả dụng cho tới khi có blob cấu
+  hình CSID/VFE.
+- **Camera UVC:** dùng được ngay khi cắm webcam OTG; `novacam --list` và
+  `nova-camera --scan` chẩn đoán node/định dạng/frame.
 
 ## Pipeline camera native (Qualcomm)
 
@@ -276,6 +350,13 @@ bash tools/build-ui.sh          # -> out/ui/nova-camera (~860 KB static)
 `build/make_rootfs.sh` build cùng cờ và cài vào `/usr/bin/nova-camera`;
 rootfs check có tên file này trong danh sách bắt buộc.
 
+App native `novacam` build bằng `build/build_native_userspace.sh` (xem mục
+"Ứng dụng camera native"); kiểm tra nhanh trên host:
+
+```bash
+cd native && cargo check -p nova-ui --bin novacam --target aarch64-unknown-linux-musl
+```
+
 Chẩn đoán thiết bị trên máy (không cần UI):
 
 ```sh
@@ -299,10 +380,14 @@ Lỗi thường gặp:
 
 ## Giới hạn
 
-- App `nova-camera` chỉ dùng UVC; camera trong máy dùng `camctl capture`
-  (pipeline CSID/VFE RDI0, chưa kiểm chứng trên máy) trước khi tích hợp
-  được frame RAW vào app.
-- Video không có tiếng (không capture UVC audio).
+- Live view của camera trong máy (Spectra) vẫn bị chặn ở CSID/VFE (gói ISP
+  INIT thiếu HW update entries); `novacam` mới tích hợp được đường RAW qua
+  `--raw` (từ `camctl capture`). App C `nova-camera` chỉ dùng UVC.
+- `novacam` quay MP4 bằng encoder `mpeg4` (MPEG-4 Part 2) vì FFmpeg trong ảnh
+  không có libx264; không có audio (không capture UVC audio).
+- JPEG/MP4 cần FFmpeg runtime (`NATIVE_MEDIA=1`); thiếu thì chỉ còn preview +
+  ảnh PPM. `novacam` là binary động musl duy nhất trong BINS (cần `libc.so`
+  trong ảnh) — lý do và cách build ở mục "Ứng dụng camera native".
 - Không flash, không zoom số, không chỉnh phơi sáng; phụ thuộc khả năng
   của webcam.
 - MJPEG full-size có thể > 8 MB/frame — buffer frame cap 8 MB.

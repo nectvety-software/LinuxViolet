@@ -28,6 +28,8 @@
 #include "nova-status.h"
 #include "nova-kb.h"
 #include "nova-kb-voice.h"
+#include "nova-clipboard.h"
+#include "nova-copypaste.h"
 
 #include "ai_agent.h"
 #include "ai_tools.h"
@@ -69,6 +71,10 @@ static struct kb_geo kb_g;
 static struct kb_telex tl;
 static char kb_voice_status[180];
 static int kb_voice_last = -1;
+/* Shared copy/paste selection state for the message input bar. */
+static struct nv_cp_sel ai_sel;
+static struct nv_cp_toolbar ai_cp_tb;
+static int ai_cp_mode;
 
 /* scroll state: scroll_up = px scrolled up from the newest message */
 static int scroll_up;
@@ -946,6 +952,171 @@ static void draw_voice_banner(void)
 	tleft(bx + dp(34), by, h, 2, tc, tb);
 }
 
+/* ---- shared copy/paste selection (nova-copypaste) ---- */
+
+static void ai_input_geom(int *fx, int *fy, int *fw, int *fh)
+{
+	int top = input_bar_top();
+	int h = input_bar_h();
+	int btn_w = S.busy ? dp(72) : dp(64);
+	int bx = W() - margin - btn_w;
+	int mb = dp(46);
+	int mx = bx - dp(8) - mb;
+	*fx = margin;
+	*fy = top + dp(8);
+	*fw = mx - dp(8) - margin;
+	*fh = mb;
+}
+
+static int ai_input_start(void)
+{
+	int fx, fy, fw, fh, inner, start = 0;
+	ai_input_geom(&fx, &fy, &fw, &fh);
+	inner = fw - dp(28);
+	while (start < input_len) {
+		if (nv_textw(3, input + start) + dp(4) <= inner)
+			break;
+		start = next_utf8(input, start, input_len);
+	}
+	return start;
+}
+
+static size_t ai_input_offset_at(int x)
+{
+	int fx, fy, fw, fh, start, rel;
+	ai_input_geom(&fx, &fy, &fw, &fh);
+	start = ai_input_start();
+	rel = x - (fx + dp(16));
+	if (rel < 0)
+		rel = 0;
+	return (size_t)start +
+	       (size_t)nv_cp_hit_offset(input + start,
+					(size_t)(input_len - start), rel, 3);
+}
+
+static void ai_cp_toolbar_update(void)
+{
+	int fx, fy, fw, fh;
+	ai_input_geom(&fx, &fy, &fw, &fh);
+	if (!ai_cp_mode || ai_sel.dragging) {
+		nv_cp_toolbar_hide(&ai_cp_tb);
+		return;
+	}
+	nv_cp_toolbar_plan(&ai_cp_tb, NULL, fx, fy, fw, fh, W(), H(),
+			   sbh + dp(4),
+			   input_bar_top() + input_bar_h() - dp(2),
+			   nv_cp_has_selection(&ai_sel), 1, nv_cp_has_text());
+}
+
+static void ai_cp_apply(int action)
+{
+	size_t len = (size_t)input_len;
+	int n = -1;
+	switch (action) {
+	case NV_CP_ACTION_COPY:
+		n = nv_cp_copy(&ai_sel, input, len);
+		break;
+	case NV_CP_ACTION_CUT:
+		n = nv_cp_cut(&ai_sel, input, &len);
+		if (n >= 0)
+			input_len = (int)len;
+		break;
+	case NV_CP_ACTION_PASTE:
+		if (!nv_cp_has_selection(&ai_sel))
+			nv_cp_collapse(&ai_sel, len);
+		n = nv_cp_paste(&ai_sel, input, &len, sizeof(input), 0);
+		if (n >= 0)
+			input_len = (int)len;
+		break;
+	case NV_CP_ACTION_SELECT_ALL:
+		if (len) {
+			nv_cp_select_all(&ai_sel, len);
+			n = (int)len;
+		}
+		break;
+	default:
+		break;
+	}
+	if (action == NV_CP_ACTION_SELECT_ALL) {
+		ai_cp_mode = n > 0;
+	} else {
+		ai_cp_mode = 0;
+		nv_cp_toolbar_hide(&ai_cp_tb);
+		nv_cp_collapse(&ai_sel, (size_t)input_len);
+	}
+	(void)n;
+}
+
+static void ai_cp_long(int x, int y)
+{
+	int fx, fy, fw, fh;
+	ai_input_geom(&fx, &fy, &fw, &fh);
+	if (x < fx || x >= fx + fw || y < fy || y >= fy + fh)
+		return;
+	ai_cp_mode = 1;
+	if (!nv_cp_select_word_or_line(&ai_sel, input, (size_t)input_len,
+				       ai_input_offset_at(x)))
+		nv_cp_collapse(&ai_sel, ai_input_offset_at(x));
+	ai_sel.dragging = 1;
+	nv_cp_toolbar_hide(&ai_cp_tb);
+}
+
+static void ai_cp_move(int x, int y)
+{
+	if (!ai_sel.dragging)
+		return;
+	nv_cp_extend(&ai_sel, ai_input_offset_at(x), (size_t)input_len);
+	ai_sel.dragging = 1;
+}
+
+static void ai_cp_drop(void)
+{
+	ai_sel.dragging = 0;
+}
+
+static void ai_cp_action_name(const char *name)
+{
+	int act = 0;
+	if (!strcmp(name, "copy"))
+		act = NV_CP_ACTION_COPY;
+	else if (!strcmp(name, "cut"))
+		act = NV_CP_ACTION_CUT;
+	else if (!strcmp(name, "paste"))
+		act = NV_CP_ACTION_PASTE;
+	else if (!strcmp(name, "all") || !strcmp(name, "selectall"))
+		act = NV_CP_ACTION_SELECT_ALL;
+	if (act)
+		ai_cp_apply(act);
+}
+
+static void ai_cp_dump(void)
+{
+	FILE *o = fopen(DBG_DIR "/ai_cp.txt", "w");
+	char clip[160];
+	if (!o)
+		return;
+	clip[0] = 0;
+	nv_clip_latest_text(clip, sizeof(clip));
+	fprintf(o, "input=[%s] len=%d sel=%d,%zu,%zu dragging=%d mode=%d "
+		   "tb=%d,%d,%d,%d,%d clip=[%s]\n",
+		input, input_len, ai_sel.active, ai_sel.anchor, ai_sel.focus,
+		ai_sel.dragging, ai_cp_mode, ai_cp_tb.visible, ai_cp_tb.x,
+		ai_cp_tb.y, ai_cp_tb.w, ai_cp_tb.h, clip);
+	fclose(o);
+}
+
+static void ai_input_drop_selection(void)
+{
+	size_t len = (size_t)input_len;
+	if (nv_cp_has_selection(&ai_sel)) {
+		nv_cp_delete(&ai_sel, input, &len);
+		input_len = (int)len;
+	}
+	ai_cp_mode = 0;
+	nv_cp_toolbar_hide(&ai_cp_tb);
+	nv_cp_collapse(&ai_sel, (size_t)input_len);
+}
+
 static void draw_input_bar(void)
 {
 	int top = input_bar_top();
@@ -966,25 +1137,36 @@ static void draw_input_bar(void)
 		tleft(fx + dp(16), fy, fh, 3,
 		      NV_FAINT, kb_open ? "Nhập tin nhắn…" : "Hỏi Nova AI…");
 	} else {
-		/* show the tail that fits, with a cursor */
-		int inner = fw - dp(28);
-		int start = 0;
-		while (start < input_len) {
-			int w = nv_textw(3, input + start);
-			if (w + dp(4) <= inner)
-				break;
-			start = next_utf8(input, start, input_len);
+		/* show the tail that fits, with selection highlight + cursor */
+		int start = ai_input_start();
+		const char *vis = input + start;
+		int vis_len = input_len - start;
+		if (nv_cp_has_selection(&ai_sel)) {
+			size_t ss, se;
+			nv_cp_range(&ai_sel, &ss, &se);
+			if (se > (size_t)start) {
+				size_t a = ss > (size_t)start ? ss - (size_t)start : 0;
+				size_t b = se > (size_t)start ? se - (size_t)start : 0;
+				int xa = fx + dp(16) + nv_cp_text_width(vis, a, 3);
+				int xb = fx + dp(16) + nv_cp_text_width(vis, b, 3);
+				if (xb < xa + dp(4))
+					xb = xa + dp(4);
+				if (xb > fx + fw - dp(6))
+					xb = fx + fw - dp(6);
+				if (xa < fx + fw - dp(6))
+					nv_fill(xa, fy + dp(9), xb - xa, dp(28),
+						NV_ACCENT_SOFT);
+			}
 		}
-		char tb[512];
-		snprintf(tb, sizeof(tb), "%s", input + start);
-		tleft(fx + dp(16), fy, fh, 3, NV_TEXT, tb);
+		tleft(fx + dp(16), fy, fh, 3, NV_TEXT, vis);
 		if (kb_open) {
-			int tw = nv_textw(3, tb);
+			int tw = nv_textw(3, vis);
 			int cx = fx + dp(16) + tw + dp(2);
 			if (cx + dp(2) < fx + fw)
 				nv_fill(cx, fy + dp(11), dp(2), dp(24),
 					NV_ACCENT);
 		}
+		(void)vis_len;
 	}
 	/* mic button: colour tracks the voice state */
 	uint32_t m_bg = NV_PANEL2, m_fg = NV_TEXT;
@@ -1005,6 +1187,7 @@ static void draw_input_bar(void)
 	nv_rrect(bx, fy, btn_w, fh, fh / 2, bg);
 	tcenter(bx + btn_w / 2, fy, fh, 3, NV_ON_ACCENT,
 		S.busy ? "Dừng" : "Gửi");
+	ai_cp_toolbar_update();
 }
 
 static void draw_confirm_sheet(void)
@@ -1107,6 +1290,8 @@ static void draw(void)
 		draw_confirm_sheet();
 	draw_voice_banner();
 	draw_kb_panel();
+	if (ai_cp_tb.visible)
+		nv_cp_toolbar_draw(&ai_cp_tb, 2);
 	nv_present();
 }
 
@@ -1117,6 +1302,9 @@ static void kb_close(void)
 	kb_open = 0;
 	kb_clip_open = 0;
 	kb_telex_end(&tl);
+	ai_cp_mode = 0;
+	nv_cp_toolbar_hide(&ai_cp_tb);
+	nv_cp_collapse(&ai_sel, (size_t)input_len);
 	nv_capture_region(0, 0, 0, 0);
 }
 
@@ -1128,18 +1316,44 @@ static void kb_open_input(void)
 	kb_clip_open = 0;
 	kb_clip_offset = 0;
 	kb_telex_end(&tl);
+	ai_cp_mode = 0;
+	nv_cp_toolbar_hide(&ai_cp_tb);
+	nv_cp_collapse(&ai_sel, (size_t)input_len);
 }
 
 static void input_addc(char c)
 {
+	if (nv_cp_has_selection(&ai_sel)) {
+		size_t len = (size_t)input_len;
+		char t[2] = { c, 0 };
+		if (nv_cp_replace(&ai_sel, input, &len, sizeof(input), t, 1, 0) < 0)
+			return;
+		input_len = (int)len;
+		ai_cp_mode = 0;
+		nv_cp_toolbar_hide(&ai_cp_tb);
+		nv_cp_collapse(&ai_sel, (size_t)input_len);
+		return;
+	}
 	if (input_len < (int)sizeof(input) - 2) {
 		input[input_len++] = c;
 		input[input_len] = 0;
 	}
+	ai_cp_mode = 0;
+	nv_cp_toolbar_hide(&ai_cp_tb);
+	nv_cp_collapse(&ai_sel, (size_t)input_len);
 }
 
 static void input_backspace(void)
 {
+	if (nv_cp_has_selection(&ai_sel)) {
+		size_t len = (size_t)input_len;
+		nv_cp_delete(&ai_sel, input, &len);
+		input_len = (int)len;
+		ai_cp_mode = 0;
+		nv_cp_toolbar_hide(&ai_cp_tb);
+		nv_cp_collapse(&ai_sel, (size_t)input_len);
+		return;
+	}
 	if (input_len <= 0)
 		return;
 	int n = input_len;
@@ -1148,14 +1362,27 @@ static void input_backspace(void)
 	} while (n > 0 && ((unsigned char)input[n] & 0xC0) == 0x80);
 	input[n] = 0;
 	input_len = n;
+	nv_cp_collapse(&ai_sel, (size_t)input_len);
 }
 
 static void input_insert_text(const char *s)
 {
 	kb_telex_end(&tl);
-	while (*s && input_len < (int)sizeof(input) - 2)
-		input[input_len++] = *s++;
-	input[input_len] = 0;
+	if (!s || !*s)
+		return;
+	if (nv_cp_has_selection(&ai_sel)) {
+		size_t len = (size_t)input_len;
+		if (nv_cp_replace(&ai_sel, input, &len, sizeof(input),
+				  s, strlen(s), 0) >= 0)
+			input_len = (int)len;
+	} else {
+		while (*s && input_len < (int)sizeof(input) - 2)
+			input[input_len++] = *s++;
+		input[input_len] = 0;
+	}
+	ai_cp_mode = 0;
+	nv_cp_toolbar_hide(&ai_cp_tb);
+	nv_cp_collapse(&ai_sel, (size_t)input_len);
 }
 
 static void send_current(void)
@@ -1176,6 +1403,9 @@ static void send_current(void)
 	if (ai_agent_start_turn(A, s) == 0) {
 		input[0] = 0;
 		input_len = 0;
+		ai_cp_mode = 0;
+		nv_cp_toolbar_hide(&ai_cp_tb);
+		nv_cp_clear(&ai_sel);
 		scroll_up = 0;
 		follow_bottom = 1;
 		kb_close();
@@ -1188,6 +1418,9 @@ static void send_quick(const char *text)
 		return;
 	snprintf(input, sizeof(input), "%s", text);
 	input_len = (int)strlen(input);
+	ai_cp_mode = 0;
+	nv_cp_toolbar_hide(&ai_cp_tb);
+	nv_cp_collapse(&ai_sel, (size_t)input_len);
 	send_current();
 }
 
@@ -1202,21 +1435,27 @@ static void key_press(const struct kb_key *k)
 			c = (char)(c - 32);
 			kb_shift = 0;
 		}
+		if (nv_cp_has_selection(&ai_sel))
+			ai_input_drop_selection();
 		if (kb_vi && c >= 'a' && c <= 'z') {
 			kb_telex_key(&tl, input, &input_len, (int)sizeof(input), c);
 		} else {
 			kb_telex_end(&tl);
 			input_addc(c);
 		}
+		nv_cp_collapse(&ai_sel, (size_t)input_len);
 		break;
 	}
 	case K_SHIFT:
 		kb_shift = !kb_shift;
 		break;
 	case K_BACK:
-		if (kb_vi) {
+		if (nv_cp_has_selection(&ai_sel)) {
+			ai_input_drop_selection();
+		} else if (kb_vi) {
 			kb_telex_backspace(&tl, input, &input_len,
 					   (int)sizeof(input));
+			nv_cp_collapse(&ai_sel, (size_t)input_len);
 		} else {
 			kb_telex_end(&tl);
 			input_backspace();
@@ -1233,6 +1472,7 @@ static void key_press(const struct kb_key *k)
 	case K_SPACE:
 		kb_telex_end(&tl);
 		input_addc(' ');
+		nv_cp_collapse(&ai_sel, (size_t)input_len);
 		break;
 	case K_ENTER:
 		kb_telex_end(&tl);
@@ -1333,10 +1573,16 @@ static int voice_send_text(const char *txt)
 		return 0;
 	snprintf(input, sizeof(input), "%s", txt);
 	input_len = (int)strlen(input);
+	ai_cp_mode = 0;
+	nv_cp_toolbar_hide(&ai_cp_tb);
+	nv_cp_collapse(&ai_sel, (size_t)input_len);
 	kb_telex_end(&tl);
 	if (ai_agent_start_turn(A, input) == 0) {
 		input[0] = 0;
 		input_len = 0;
+		ai_cp_mode = 0;
+		nv_cp_toolbar_hide(&ai_cp_tb);
+		nv_cp_clear(&ai_sel);
 		scroll_up = 0;
 		follow_bottom = 1;
 		kb_close();
@@ -1449,8 +1695,19 @@ static unsigned long long voice_sig(void)
 
 static void tap(int x, int y)
 {
-	snapshot();
+	int cp_act;
 	draw_kb_geom();
+	cp_act = nv_cp_toolbar_hit(&ai_cp_tb, x, y);
+	if (cp_act) {
+		ai_cp_apply(cp_act);
+		return;
+	}
+	snapshot();
+	if (nv_cp_has_selection(&ai_sel) || ai_cp_mode) {
+		ai_cp_mode = 0;
+		nv_cp_toolbar_hide(&ai_cp_tb);
+		nv_cp_collapse(&ai_sel, (size_t)input_len);
+	}
 	if (kb_open && y >= kb_g.y) {
 		kb_tap(x, y);
 		return;
@@ -1692,6 +1949,21 @@ static void debug_cmd(void)
 			input_insert_text(buf + 5);
 			kb_open_input();
 			draw();
+		} else if (sscanf(buf, "cplong %d %d", &x, &y) == 2) {
+			ai_cp_long(x, y);
+			drag_last = -1;
+			draw();
+		} else if (sscanf(buf, "cpmove %d %d", &x, &y) == 2) {
+			ai_cp_move(x, y);
+			draw();
+		} else if (!strcmp(buf, "cpdrop")) {
+			ai_cp_drop();
+			draw();
+		} else if (!strncmp(buf, "cpact ", 6)) {
+			ai_cp_action_name(buf + 6);
+			draw();
+		} else if (!strcmp(buf, "cpdump")) {
+			ai_cp_dump();
 		} else if (!strcmp(buf, "send")) {
 			send_current();
 			draw();
@@ -1864,8 +2136,19 @@ int main(void)
 				drawn_sig = full_sig();
 				last_draw_ms = now_ms();
 			}
+		} else if (ev == NV_EV_LONG) {
+			drag_last = -1;
+			ai_cp_long(x, y);
+			draw();
+			drawn_sig = full_sig();
+			last_draw_ms = now_ms();
 		} else if (ev == NV_EV_DRAG) {
-			if (drag_last >= 0) {
+			if (ai_sel.dragging) {
+				ai_cp_move(x, y);
+				draw();
+				drawn_sig = full_sig();
+				last_draw_ms = now_ms();
+			} else if (drag_last >= 0) {
 				int dy = y - drag_last;
 				scroll_by(dy);
 				draw();
@@ -1874,6 +2157,12 @@ int main(void)
 			}
 			drag_last = y;
 		} else if (ev == NV_EV_DROP) {
+			if (ai_sel.dragging) {
+				ai_cp_drop();
+				draw();
+				drawn_sig = full_sig();
+				last_draw_ms = now_ms();
+			}
 			drag_last = -1;
 		} else if (ev == NV_EV_GESTURE) {
 			drag_last = -1;

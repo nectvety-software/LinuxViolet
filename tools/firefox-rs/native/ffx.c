@@ -28,12 +28,14 @@ extern int XTestFakeMotionEvent(Display *, int, int, int, unsigned long);
 #include "nova-clipboard.h"
 #include "nova-volume-hud.h"
 
-#define NWIN 8
-/* 0 status, 1 bottom, 2 ui, 3 top, 4 bot, 5 kbd, 6 volume HUD, 7 download card */
+#define NWIN 11
+/* 0 status, 1 bottom, 2 ui, 3 top, 4 bot, 5 kbd, 6 volume HUD, 7 download card,
+ * 8 selection toolbar, 9 start handle, 10 end handle */
 
 typedef struct {
-    int type;  /* 0 none, 1 button, 2 invoker, 3 expose, 4 map, 5 volume */
-    int which; /* 0..5 or -1 */
+    int type;  /* 0 none, 1 button, 2 invoker, 3 expose, 4 map, 5 volume,
+                  6 selection touch (op: 1 longpress, 2 move, 3 up, 4 cancel) */
+    int which; /* 0..NWIN-1 or -1 */
     int x, y;
     int op;
 } ffx_ev;
@@ -47,6 +49,7 @@ static int scr_w = 1080, scr_h = 2340;
 static uint32_t *pixbuf;
 static Atom atom_invoker;
 static Atom atom_volume;
+static Atom atom_selection;
 static Window ffwin;
 static Cursor blank_cursor;
 static long long now_ms(void)
@@ -80,6 +83,7 @@ int ffx_open(void)
     gc = XCreateGC(d, root, 0, NULL);
     atom_invoker = XInternAtom(d, "_MB_IM_INVOKER_COMMAND", False);
     atom_volume = XInternAtom(d, "NOVA_VOLUME_KEY", False);
+    atom_selection = XInternAtom(d, "NOVA_SELECTION", False);
     XSelectInput(d, root, SubstructureNotifyMask | StructureNotifyMask);
     ffx_hide_cursor();
     return 1;
@@ -220,6 +224,29 @@ void ffx_shape_hud(int which, int expanded)
     XSync(d, False);
 }
 
+/* Shape window to its own rounded rectangle (selection toolbar handles). */
+void ffx_shape_round(int which, int radius)
+{
+    if (!d || which < 0 || which >= NWIN || !win[which])
+        return;
+    int w = ww[which], h = wh[which];
+    if (w <= 0 || h <= 0)
+        return;
+    Pixmap pm = XCreatePixmap(d, win[which], (unsigned int)w,
+                              (unsigned int)h, 1);
+    if (!pm)
+        return;
+    GC g = XCreateGC(d, pm, 0, NULL);
+    XSetForeground(d, g, 0);
+    XFillRectangle(d, pm, g, 0, 0, (unsigned int)w, (unsigned int)h);
+    XSetForeground(d, g, 1);
+    ffx_shape_rrect(d, pm, g, 0, 0, w, h, radius);
+    XShapeCombineMask(d, win[which], ShapeBounding, 0, 0, pm, ShapeSet);
+    XFreeGC(d, g);
+    XFreePixmap(d, pm);
+    XSync(d, False);
+}
+
 void ffx_map(int which)
 {
     if (!d || which < 0 || which >= NWIN || !win[which])
@@ -325,6 +352,14 @@ int ffx_poll(ffx_ev *e, int timeout_ms)
             e->x = (int)ev.xclient.data.l[1];
             e->y = (int)ev.xclient.data.l[2];
             e->op = 0;
+            return 1;
+        } else if (ev.type == ClientMessage &&
+                   ev.xclient.message_type == atom_selection) {
+            e->type = 6;
+            e->which = -1;
+            e->op = (int)ev.xclient.data.l[0];
+            e->x = (int)ev.xclient.data.l[1];
+            e->y = (int)ev.xclient.data.l[2];
             return 1;
         } else if (ev.type == Expose && ev.xexpose.count == 0) {
             for (int i = 0; i < NWIN; i++)

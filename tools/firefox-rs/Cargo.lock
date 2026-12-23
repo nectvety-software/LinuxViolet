@@ -7,8 +7,16 @@ name = "firefox-ui"
 version = "0.1.0"
 dependencies = [
  "nova-selection",
+ "nova-zoom",
 ]
 
 [[package]]
 name = "nova-selection"
 version = "0.1.0"
+
+[[package]]
+name = "nova-zoom"
+version = "0.1.0"
+dependencies = [
+ "nova-selection",
+]

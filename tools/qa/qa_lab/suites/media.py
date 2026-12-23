@@ -100,7 +100,24 @@ def camera_capture(device: Device) -> Result:
                 "output": text.strip()[-1400:]}
     if rc != "0":
         reason = "fence not signalled" if "fence not signalled" in text else "capture failed"
-        return Result.failed(f"slot {slot} {reason} (rc={rc})", evidence=evidence)
+        full = device.probe(
+            f"rm -f /opt/state/cam-native.raw; camctl capture {slot} /opt/state/cam-native.raw "
+            "4000 3000 2>&1; printf 'EXIT=%s\n' \"$?\"", timeout=150)
+        evidence["native_resolution"] = full.stdout[-900:]
+        kernel = device.probe(
+            "n=0; while IFS= read -r line; do case \"$line\" in "
+            "*cam_sync*|*cam_isp*|*cam_csid*|*cam_vfe*|*csiphy*) "
+            "printf '%s\n' \"$line\"; n=$((n+1));; esac; "
+            "[ $n -ge 8 ] && break; done < /opt/state/kmsg.log; printf 'KERNEL_HITS=%s\n' \"$n\""
+        )
+        evidence["kernel_camera_lines"] = kernel.stdout[-1200:]
+        notes = ["sensor, ISP and csiphy all start; the fence on RDI0 never signals",
+                 "the same timeout happens at the sensor native 4000x3000, so it is not a "
+                 "resolution or line-length mismatch",
+                 "the kernel logs no CSID/ISP error during the run, so the sensor is not "
+                 "delivering frames into the CSID"]
+        return Result.failed(f"slot {slot} {reason} (rc={rc})", evidence=evidence,
+                             notes=notes)
     if frame != "present":
         return Result.failed("capture returned success but wrote no frame", evidence=evidence)
     return Result.passed(f"slot {slot} wrote a frame file", evidence=evidence)

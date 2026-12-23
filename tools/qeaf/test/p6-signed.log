@@ -1,0 +1,13 @@
+VERIFY type=VQEAF1
+VERIFY kind=app
+VERIFY id=org.vqeaf.signed
+VERIFY name=Signed demo
+VERIFY version=1.0.0
+VERIFY entry=native/arm64/app.qen
+VERIFY trust=verified
+VERIFY entries=3
+VERIFY signed=ed25519
+VERIFY signature_key=03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8
+VERIFY signature_fingerprint=56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c
+VERIFY archive_sha256=5065a4f32cdbe75bab0a4a262d826dd448e352e7956ac03e606758e3ea5095e3
+OK

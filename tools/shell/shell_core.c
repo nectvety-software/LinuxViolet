@@ -1582,7 +1582,11 @@ void shell_launch(int i)
         const char *id = BUILTINS[bi].id;
         snprintf(dir, sizeof(dir), "/");
         if(!strcmp(id, "camera"))
-            snprintf(path, sizeof(path), "/usr/bin/nova-camera");
+            /* Native images ship the Rust camera app (novacam: JPEG photos,
+             * MP4 video); legacy images keep the C nova-camera. */
+            snprintf(path, sizeof(path),
+                     access("/usr/bin/novacam", X_OK) == 0
+                         ? "/usr/bin/novacam" : "/usr/bin/nova-camera");
         else if(!strcmp(id, "browser"))
             snprintf(path, sizeof(path), "/usr/bin/nova-browser-c");
         else if(!strcmp(id, "files"))

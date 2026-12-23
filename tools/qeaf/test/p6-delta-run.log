@@ -1,0 +1,2 @@
+qeaf-run: container rejected: delta container; apply it against its base package first (qeaf-verify --apply-delta)
+qeaf-run: cannot run test/p6-delta.vqea
