@@ -1,6 +1,7 @@
 /* nova-music - music library and player for NovaLinux.
  *
- * Scans /opt/music for MP3/WAV files, plays them through mpg123 / aplay and
+ * Scans /opt/music for WAV / MP3 / FLAC / Ogg Vorbis files and plays them
+ * through aplay (in-process PCM for wav/flac/ogg, mpg123 for mp3) and
  * keeps a proper player state (play, pause, next, prev) with a now-playing
  * bar. The violet kernel currently exposes no ALSA soundcard, so the app
  * reports that condition instead of pretending to play.
@@ -23,6 +24,8 @@
 #include "nova-status.h"
 #include "nova-media.h"
 #include "nova-media-volume.h"
+
+#include "decode.h"
 
 #define MAX_SONGS 1024
 #define MUSIC_DIR "/opt/music"
@@ -64,6 +67,8 @@ struct song {
 
 static struct song songs[MAX_SONGS];
 static int nsong;
+/* Track requested on the command line (Files handoff); started after scan. */
+static const char *launch_path;
 static int scroll_px;
 
 static pid_t player_pid = -1;
@@ -85,9 +90,11 @@ static int ends_ci(const char *s, const char *suf)
 	return strcasecmp(s + ls - lf, suf) == 0;
 }
 
+/* Containers decoded in-process by tools/music/decode.c; MP3 is the only
+ * format handed to mpg123. */
 static int is_audio(const char *name)
 {
-	return ends_ci(name, ".mp3") || ends_ci(name, ".wav");
+	return nv_music_fmt(name) != 0;
 }
 
 static int song_cmp(const void *pa, const void *pb)
@@ -271,6 +278,27 @@ static void media_poll_cmds(void)
 
 static void player_start(int i);
 
+/* Start `path` right away when Files hands it over: pick the library entry
+ * with the same path, or append it as a one-off track. */
+static void open_requested(const char *path)
+{
+	int idx = -1;
+	for (int i = 0; i < nsong; i++)
+		if (!strcmp(songs[i].path, path)) {
+			idx = i;
+			break;
+		}
+	if (idx < 0 && nsong < MAX_SONGS) {
+		const char *base = strrchr(path, '/');
+		snprintf(songs[nsong].path, sizeof(songs[nsong].path), "%s", path);
+		snprintf(songs[nsong].name, sizeof(songs[nsong].name), "%s",
+			 base ? base + 1 : path);
+		idx = nsong++;
+	}
+	if (idx >= 0)
+		player_start(idx);
+}
+
 static int next_index(int delta)
 {
 	if (nsong <= 0)
@@ -357,63 +385,27 @@ static const char *media_pcm_dev(void)
 	return (d && d[0]) ? d : "mediaplay";
 }
 
-static int pump_wav(const char *path)
+/* ---- PCM sink ------------------------------------------------------------
+ * Every decoder ends up here: S16 interleaved frames go to `aplay` on the
+ * media PCM with the live Media gain applied per chunk, which is what keeps
+ * the volume slider and pause/stop working for every format. */
+static int pcm_sink_start(int rate, int ch, pid_t *pid_out)
 {
-	FILE *f = fopen(path, "rb");
-	if (!f) return 1;
-	unsigned char hdr[12];
-	if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) ||
-	    memcmp(hdr + 8, "WAVE", 4)) {
-		fclose(f);
-		return 1;
-	}
-	int rate = 0, ch = 0, align = 0, fmt_ok = 0;
-	long data_off = -1, data_size = 0;
-	for (;;) {
-		unsigned char ck[8];
-		if (fread(ck, 1, 8, f) != 8) break;
-		unsigned len = rd32(ck + 4);
-		if (!memcmp(ck, "fmt ", 4)) {
-			unsigned char fb[64];
-			size_t take = len < sizeof(fb) ? len : sizeof(fb);
-			if (fread(fb, 1, take, f) != take) break;
-			if (take >= 16) {
-				unsigned form = rd16(fb), c = rd16(fb + 2);
-				unsigned sr = rd32(fb + 4), bl = rd16(fb + 12);
-				unsigned bits = rd16(fb + 14);
-				if (form == 0xfffe && take >= 26)
-					form = rd16(fb + 24);
-				if (form == 1 && (c == 1 || c == 2) &&
-				    sr >= 8000 && sr <= 192000 &&
-				    bits == 16 && bl >= 2) {
-					rate = (int)sr;
-					ch = (int)c;
-					align = (int)bl;
-					fmt_ok = 1;
-				}
-			}
-			if (len > take) fseek(f, (long)(len - take + (len & 1)), SEEK_CUR);
-		} else if (!memcmp(ck, "data", 4)) {
-			data_off = ftell(f);
-			data_size = (long)len;
-			break;
-		} else {
-			fseek(f, (long)(len + (len & 1)), SEEK_CUR);
-		}
-	}
-	if (!fmt_ok || data_off < 0 || data_size <= 0) {
-		fclose(f);
-		return 1;
-	}
-	fseek(f, data_off, SEEK_SET);
 	int pfd[2];
-	if (pipe(pfd) < 0) { fclose(f); return 1; }
+	if (pipe(pfd) < 0)
+		return -1;
 	pid_t ap = fork();
 	if (ap == 0) {
 		dup2(pfd[0], 0);
-		close(pfd[0]); close(pfd[1]);
+		close(pfd[0]);
+		close(pfd[1]);
 		int dn = open("/dev/null", O_WRONLY);
-		if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+		if (dn >= 0) {
+			dup2(dn, 1);
+			dup2(dn, 2);
+			if (dn > 2)
+				close(dn);
+		}
 		char rs[16], cs[8];
 		snprintf(rs, sizeof(rs), "%d", rate);
 		snprintf(cs, sizeof(cs), "%d", ch);
@@ -422,34 +414,71 @@ static int pump_wav(const char *path)
 		_exit(127);
 	}
 	close(pfd[0]);
-	if (ap < 0) { close(pfd[1]); fclose(f); return 1; }
-	long remain = data_size;
-	size_t frames_max = 1024;
-	size_t bufsz = frames_max * (size_t)align;
-	unsigned char *buf = malloc(bufsz);
-	int ok = buf != NULL;
-	nv_mvol_reset();
-	while (ok && remain > 0) {
-		size_t want = (size_t)remain < bufsz ? (size_t)remain : bufsz;
-		size_t n = fread(buf, 1, want, f);
-		if (n < (size_t)align) break;
-		size_t frames = n / (size_t)align;
-		size_t use = frames * (size_t)align;
-		nv_mvol_process_s16((int16_t *)buf, frames, ch);
-		size_t off = 0;
-		while (off < use) {
-			ssize_t w = write(pfd[1], buf + off, use - off);
-			if (w <= 0) { ok = 0; break; }
-			off += (size_t)w;
-		}
-		remain -= (long)n;
+	if (ap < 0) {
+		close(pfd[1]);
+		return -1;
 	}
-	free(buf);
-	close(pfd[1]);
-	fclose(f);
+	nv_mvol_reset();
+	*pid_out = ap;
+	return pfd[1];
+}
+
+static int pcm_sink_write(int fd, int16_t *pcm, size_t frames, int ch)
+{
+	nv_mvol_process_s16(pcm, frames, ch);
+	size_t use = frames * (size_t)ch * 2;
+	size_t off = 0;
+	while (off < use) {
+		ssize_t w = write(fd, (unsigned char *)pcm + off, use - off);
+		if (w <= 0)
+			return -1;
+		off += (size_t)w;
+	}
+	return 0;
+}
+
+static int pcm_sink_finish(int fd, pid_t ap)
+{
+	close(fd);
 	int st = 0;
 	while (waitpid(ap, &st, 0) < 0 && errno == EINTR) { }
-	return ok && WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
+	return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
+}
+
+/* Stream one file into aplay: decode.c handles WAV/FLAC/Ogg, and the live
+ * Media gain is applied per chunk in pcm_sink_write(). */
+struct pump_ctx {
+	int fd;
+	pid_t ap;
+	int failed;
+};
+
+static int pump_sink(void *ctx, const int16_t *pcm, size_t frames, int ch,
+		     int rate)
+{
+	struct pump_ctx *pc = ctx;
+	if (pc->fd < 0) {
+		pc->fd = pcm_sink_start(rate, ch, &pc->ap);
+		if (pc->fd < 0) {
+			pc->failed = 1;
+			return 1;
+		}
+	}
+	if (pcm_sink_write(pc->fd, (int16_t *)pcm, frames, ch) != 0) {
+		pc->failed = 1;
+		return 1;
+	}
+	return 0;
+}
+
+static int pump_any(const char *path)
+{
+	struct pump_ctx pc = { -1, -1, 0 };
+	int rc = nv_music_decode(path, pump_sink, &pc);
+	if (pc.fd < 0)
+		return 1;
+	int done = pcm_sink_finish(pc.fd, pc.ap);
+	return (rc == NV_DEC_OK && !pc.failed && done == 0) ? 0 : 1;
 }
 
 static void player_stop(void)
@@ -478,50 +507,25 @@ void player_start(int i)
 		return;
 	player_stop();
 	const struct song *s = &songs[i];
-	int is_wav = ends_ci(s->name, ".wav");
-	pid_t p;
-	int pfd[2] = { -1, -1 };
-	if (!is_wav) {
-		if (pipe(pfd) < 0) {
-			toast("Không tạo được pipe phát nhạc");
-			return;
-		}
-	}
-	p = fork();
+	/* Every supported format is decoded in-process and streamed to aplay
+	 * (the native image carries no mpg123); pause/stop work through this
+	 * child's process group. */
+	pid_t p = fork();
 	if (p < 0) {
-		if (!is_wav) {
-			close(pfd[0]);
-			close(pfd[1]);
-		}
 		toast("Không tạo được tiến trình phát");
 		return;
 	}
 	if (p == 0) {
 		setsid();
-		if (is_wav) {
-			int dn = open("/dev/null", O_RDWR);
-			if (dn >= 0) {
-				dup2(dn, 0);
-				dup2(dn, 1);
-				dup2(dn, 2);
-				if (dn > 2)
-					close(dn);
-			}
-			_exit(pump_wav(s->path));
-		}
-		dup2(pfd[0], 0);
-		close(pfd[0]);
-		close(pfd[1]);
 		int dn = open("/dev/null", O_RDWR);
 		if (dn >= 0) {
+			dup2(dn, 0);
 			dup2(dn, 1);
 			dup2(dn, 2);
 			if (dn > 2)
 				close(dn);
 		}
-		execlp("mpg123", "mpg123", "-R", "-q", "-o", "alsa", "-a",
-		       media_pcm_dev(), (char *)NULL);
-		_exit(127);
+		_exit(pump_any(s->path));
 	}
 	player_pid = p;
 	player_paused = 0;
@@ -529,16 +533,6 @@ void player_start(int i)
 	player_t0 = now_ms();
 	played_ms = 0;
 	play_since = player_t0;
-	if (!is_wav) {
-		close(pfd[0]);
-		player_cmd_fd = pfd[1];
-		int mv = nv_mvol_level();
-		char cmd[640];
-		int n = snprintf(cmd, sizeof(cmd), "VOLUME %d\nLOAD %s\n",
-				 mv < 0 ? 0 : mv, s->path);
-		if (n > 0)
-			(void)!write(player_cmd_fd, cmd, (size_t)n);
-	}
 	cur = i;
 	nv_mvol_set_active(1);
 	load_track_meta(i);
@@ -1402,8 +1396,41 @@ static void debug_cmd(void)
 	fclose(f);
 }
 
-int main(void)
+/* nova-music --decode-test <file>: run the decoder without touching the
+ * display or ALSA, so the format support can be checked over SSH. */
+struct diag_count {
+	long frames;
+	int ch;
+	int rate;
+};
+
+static int diag_sink(void *ctx, const int16_t *pcm, size_t frames, int ch,
+		     int rate)
 {
+	struct diag_count *d = ctx;
+	(void)pcm;
+	d->frames += (long)frames;
+	d->ch = ch;
+	d->rate = rate;
+	return 0;
+}
+
+static int decode_test(const char *path)
+{
+	struct diag_count d = { 0, 0, 0 };
+	int rc = nv_music_decode(path, diag_sink, &d);
+	printf("DEC rc=%d fmt=%d frames=%ld ch=%d rate=%d\n", rc,
+	       nv_music_fmt(path), d.frames, d.ch, d.rate);
+	return rc == NV_DEC_OK ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc >= 3 && !strcmp(argv[1], "--decode-test"))
+		return decode_test(argv[2]);
+	/* `nova-music <file>`: opened from Files — start that track directly. */
+	if (argc >= 2 && argv[1][0] && argv[1][0] != '-')
+		launch_path = argv[1];
 	if (nv_ui_init() < 0)
 		return 1;
 	ui_u = (nv_fb()->w < nv_fb()->h ? nv_fb()->w : nv_fb()->h) / 360;
@@ -1417,6 +1444,8 @@ int main(void)
 
 	audio_ok = audio_present();
 	scan_all();
+	if (launch_path)
+		open_requested(launch_path);
 	draw();
 	int last_mvol = -1;
 	while (running) {

@@ -489,12 +489,14 @@ static int ent_cmp(const void *pa, const void *pb)
 	return sort_mode == SORT_NAME ? r : -r;
 }
 
+/* Containers nova-music can decode today (m4a/aac/wma need an AAC decoder
+ * the OS does not ship yet, so they stay "not supported" instead of failing
+ * inside the player). */
 static int is_audio(const char *name)
 {
 	return ends_ci(name, ".mp3") || ends_ci(name, ".wav") ||
-	       ends_ci(name, ".ogg") || ends_ci(name, ".flac") ||
-	       ends_ci(name, ".m4a") || ends_ci(name, ".aac") ||
-	       ends_ci(name, ".opus");
+	       ends_ci(name, ".wave") || ends_ci(name, ".ogg") ||
+	       ends_ci(name, ".oga") || ends_ci(name, ".flac");
 }
 
 static int is_video(const char *name)
@@ -4441,7 +4443,9 @@ static void activate_ent(int i)
 		return;
 	}
 	if (is_audio(e->name)) {
-		play_external("/usr/bin/nova-music-player", full);
+		/* nova-music decodes WAV/MP3/FLAC/Ogg in-process (the image carries
+		 * no mpg123), so audio always goes there, with the file to start. */
+		play_external("/usr/bin/nova-music", full);
 		return;
 	}
 	if (is_video(e->name)) {

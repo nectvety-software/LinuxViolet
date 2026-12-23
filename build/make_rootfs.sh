@@ -397,7 +397,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 # Files / Gallery / Music / Calendar / Weather apps (UI kit front-ends, standalone binaries)
 for app in files gallery music calendar weather wallpaper; do
     extra=""
-    [ "$app" = music ] && extra="/mnt/d/os-system/LinuxViolet/tools/media/nova-media.c"
+    [ "$app" = music ] && extra="/mnt/d/os-system/LinuxViolet/tools/media/nova-media.c /mnt/d/os-system/LinuxViolet/tools/music/decode.c /mnt/d/os-system/LinuxViolet/tools/music/stb_vorbis_impl.c"
     aarch64-linux-gnu-gcc-12 -static -Os -s \
         -I"$VQE_UI_INC" \
         -I/mnt/d/os-system/LinuxViolet/tools/vqg/engine \

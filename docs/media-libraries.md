@@ -47,6 +47,32 @@ MP3 sample.mp3: state=1 pos=1800 dur=3190, pause/resume OK
 Test host không cần card: `sh tools/media/test-music-player.sh` (fake
 `mpg123`/`aplay`, 27 check).
 
+### App C `nova-music` — định dạng hỗ trợ (2026-12-23)
+
+`/usr/bin/nova-music` giải mã **trong tiến trình** rồi stream PCM S16 vào
+`aplay -D mediaplay` (gain Media áp cho từng khối), nên không cần binary
+giải mã ngoài — ảnh native vốn **không có `mpg123`**, đó là lý do MP3 từng
+báo "không hỗ trợ".
+
+| Container | Bộ giải mã | Ghi chú |
+|---|---|---|
+| WAV | tự viết (`tools/music/decode.c`) | PCM 8/16/24/32-bit, IEEE float 32-bit, 1–8 kênh |
+| MP3 / MP2 | minimp3 (vendor, public domain) | giải mã trong tiến trình |
+| FLAC | dr_flac (vendor, public domain/MIT-0) | streaming |
+| Ogg Vorbis (`.ogg`, `.oga`) | stb_vorbis (vendor, public domain) | streaming |
+
+- Chưa hỗ trợ: `.m4a`, `.aac`, `.wma`, `.opus` (cần bộ giải mã AAC/Opus +
+  container Ogg-Opus mà ảnh chưa có); Files không còn liệt kê các đuôi này là
+  "phát được".
+- Pause/stop dựa trên process group của tiến trình phát (SIGSTOP/SIGCONT) nên
+  giữ nguyên cho mọi định dạng.
+- Chẩn đoán không cần màn hình/ALSA: `nova-music --decode-test <tệp>` in
+  `DEC rc=0 fmt=<1..4> frames=<n> ch=<n> rate=<n>`.
+- Mở từ Files: Files gọi `nova-music <đường dẫn>` (không còn gọi
+  `nova-music-player`), app phát ngay tệp đó.
+- Test host: `bash tools/music/test-decode-host.sh` (WAV 8/16/24/32f + FLAC/Ogg/
+  MP3 khi đặt `NV_TEST_FLAC/NV_TEST_OGG/NV_TEST_MP3`).
+
 ## Video
 
 - **Ứng dụng phát video cục bộ `/usr/bin/nova-video`** là binary Rust native
