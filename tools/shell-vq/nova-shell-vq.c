@@ -2387,6 +2387,11 @@ int main(int argc, char **argv)
                 if(!held && !pwr_menu_open && !pwr_was_off) {
                     screen_off = !screen_off;
                     nv_backlight(screen_off ? 0 : shell_bright);
+                    /* With a passcode set, blanking the screen also locks the
+                     * phone, so waking it demands the passcode. */
+                    if(screen_off && vq_lock_pin_set() &&
+                       !vq_oobe_active() && shell_screen != S_LOCK)
+                        go(S_LOCK);
                     apply_capture();
                     shell_dirty = 1;
                 }
@@ -2616,7 +2621,9 @@ int main(int argc, char **argv)
             screen_off = 1;
             nv_backlight(0);
             apply_capture();   /* blanked: release every touch to the system */
-            if(nv_read_int("/opt/state/home_lockon", 0) && shell_screen != S_LOCK)
+            if((vq_lock_pin_set() ||
+                nv_read_int("/opt/state/home_lockon", 0)) &&
+               shell_screen != S_LOCK)
                 go(S_LOCK);
         }
 
