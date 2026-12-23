@@ -2117,9 +2117,12 @@ void vq_clip_picker_draw(vqe_node_t *root)
         vq_text_in(l, x + SDP(24), y + SDP(4), w - SDP(48), SDP(26),
                    VQE_TEXT_LEFT);
         int kind = nv_clip_kind(idx);
-        const char *badge = kind == NV_CLIP_URI ? "LINK" :
-                            kind == NV_CLIP_FILE ? "FILE" :
-                            kind == NV_CLIP_IMAGE ? "IMAGE" : "TEXT";
+        char badge[32];
+        snprintf(badge, sizeof(badge), "%s%s",
+                 kind == NV_CLIP_URI ? "LINK" :
+                 kind == NV_CLIP_FILE ? "FILE" :
+                 kind == NV_CLIP_IMAGE ? "IMAGE" : "TEXT",
+                 nv_clip_mode(idx) == NV_CLIP_MODE_CUT ? " · CẮT" : "");
         vqe_node_t *b = vq_lab(root, badge, SDP(10), P->ink3,
                                VQE_TEXT_LEFT);
         vq_text_in(b, x + SDP(24), y + SDP(27), w - SDP(48), SDP(14),
@@ -2167,8 +2170,15 @@ int vq_clip_picker_tap(int x, int y)
     if(idx >= 0 && idx < total) {
         static char payload[NV_CLIP_TEXT_MAX + 1];
         if(clip_entry_payload(idx, payload, sizeof(payload)) == 0 &&
-           clip_apply && payload[0])
+           clip_apply && payload[0]) {
             clip_apply(payload);
+        } else if(!clip_apply) {
+            /* No shell screen owns the field: make the entry the newest one
+             * and ask whichever app has focus to paste it (nova-clipboard
+             * request channel). */
+            nv_clip_promote(idx);
+            nv_clip_request(NV_CLIP_ACT_PASTE);
+        }
     }
     clip_open = 0;
     clip_apply = NULL;
