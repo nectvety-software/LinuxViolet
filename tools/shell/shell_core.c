@@ -716,7 +716,6 @@ static const struct { const char *id, *name; } BUILTINS[] = {
     { "weather",   "Weather"   },
     { "iot",       "IoT"       },
     { "ai",        "Nova AI"   },
-    { "browser",   "Browser"   },
     { "settings",  "Settings"  },
     { "files",     "Files"     },
     { "wallpaper", "Wallpaper" },
@@ -897,8 +896,9 @@ void shell_scan_apps(void)
         }
     }
     if(!dock_loaded) {
-        static const char *want[] = { "browser", "camera", "files", "settings" };
-        for(int w = 0; w < 4; w++) {
+        /* No browser tile: Firefox is its own app, not a built-in. */
+        static const char *want[] = { "camera", "files", "settings" };
+        for(int w = 0; w < 3; w++) {
             for(int i = 0; i < napps; i++) {
                 if(strstr(apps[i].id, want[w]) || strstr(apps[i].name, want[w])) {
                     int used = 0;
@@ -1773,7 +1773,7 @@ void shell_init_state(void)
         static const char *demo[] = {
             "files", "camera", "gallery", "music", "terminal", "settings",
             "clock", "notes", "maps", "mail", "calc", "weather",
-            "browser", "store", "phone", "messages"
+            "store", "phone", "messages"
         };
         int n = (int)(sizeof(demo) / sizeof(demo[0]));
         for(int i = 0; i < n && napps < MAX_APPS; i++) {
