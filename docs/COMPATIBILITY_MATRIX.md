@@ -47,6 +47,8 @@ Alpine cũ (không dùng cho native).
 - **QEAF GPU API v12** end-to-end: `gpu_info` → `vendor=0x5143 api=0x0040316b
   drv=Turnip/KGSL dev=Turnip Adreno (TM) 612`; `gpu_fill_test` → `rc=0 first=0xdeadbeef`.
 - Chưa có WSI/swapchain (frame GPU chưa ra panel); backend GPU cho VQEAFEngine chưa làm.
+- **Âm thanh/tai nghe**: service `nova-jackd` (Rust) theo dõi mixer `HPH Type` mỗi 500 ms và tự route tai nghe ↔ loa/mic; `mixer list/get/set` chạy trên sound card thật.
+- **Bluetooth**: `hci0` có trong sysfs nhưng MGMT không có controller (`nova-bt: no Bluetooth controller`) - blocker WCN3990 firmware/GPIO ở kernel.
 | Wi-Fi | qcacld WLAN | Rust `nova-qrtr-ns`, `nova-wlfwprobe`/WLFW QMI, `nova-wifid`, `wifi-join`, `wpa_cli`, DHCP; firmware aliases `/lib/firmware/image` cho pd-mapper/PIL; `wpa_supplicant` upstream 2.11 build musl. **Đo trên máy 2026-12-21:** `wlan0` up, WPA2 tới `TOTOLINK_A720R`, DHCP `192.168.0.7`, NTP OK; SSH qua Wi-Fi `root@192.168.0.7` hoạt động | trang Wi-Fi của shell (đang dùng script cũ) | OK (backend) / PARTIAL (UI) |
 | Rung | haptics PMIC | Console `vibrate [ms]` (nova-device LED haptics: duration + activate) | UI feedback native | OK |
 | Âm thanh | ASoC WCD937x + ADSP | Rust `nova-aplay`, `aplay`/`arecord`/`volume-set`, `nova-audio-route`, `audio-route` (ALSA-uAPI PCM/mixer; C probe against SM6150 4.14 headers), ADSP boot + read-only firmware aliases + TAS2563 overlay firmware | verify card and routes on violet; correct ADSP source if needed | PARTIAL |
