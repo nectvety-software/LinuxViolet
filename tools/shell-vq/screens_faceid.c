@@ -579,10 +579,15 @@ static void fid_remove_faceid(void)
 enum { PS_NONE = 0, PS_VERIFY, PS_NEW, PS_CONFIRM };
 enum { PA_MAIN = 0, PA_ENROLL_NEW = 1, PA_RESET_FACE = 2,
        PA_ALT = 3, PA_CHANGE_PIN = 4, PA_REMOVE_FACE = 5,
-       PA_REMOVE_PIN = 6 };
+       PA_REMOVE_PIN = 6, PA_LENGTH = 7, PA_TIER = 8 };
 static int pin_stage, pin_after, pin_change_was_set;
-static char pin_buf[8], pin_new[8];
+static char pin_buf[12], pin_new[12];
 static int pin_len, pin_bad_msg;
+/* Which passcode tier this flow edits: 1 = device passcode, 2 and 3 are the
+ * extra layers a high-security app can demand. */
+static int pin_tier = 1;
+
+static void fid_pin_start(int stage, int after);
 
 static void fid_pin_clear_entry(void)
 {
@@ -609,6 +614,10 @@ static void fid_pin_submit(void)
         if(vq_pin_check(pin_buf)) {
             if(pin_after == PA_CHANGE_PIN) {
                 fid_pin_start(PS_NEW, PA_CHANGE_PIN);
+            } else if(pin_after == PA_LENGTH) {
+                int next = vq_pin_length_cycle();
+                shell_toast("Độ dài mật mã mới: %d chữ số", next);
+                fid_pin_start(PS_NEW, PA_LENGTH);
             } else if(pin_after == PA_RESET_FACE) {
                 pin_stage = PS_NONE;
                 fid_enroll_begin(FE_RESET);
@@ -648,7 +657,7 @@ static void fid_pin_submit(void)
     }
     if(pin_stage == PS_CONFIRM) {
         if(!strcmp(pin_buf, pin_new)) {
-            vq_pin_set_new(pin_new);
+            vq_pin_tier_set_new(pin_tier, pin_new);
             int after = pin_after;
             int had = pin_change_was_set;
             pin_stage = PS_NONE;
@@ -657,6 +666,10 @@ static void fid_pin_submit(void)
                 /* Setting a passcode never enrolls a face: Face ID is a
                  * separate, optional factor the user turns on later. */
                 shell_toast("Đã đặt mật mã");
+                vq_settings_sub = 20;
+                shell_dirty = 1;
+            } else if(after == PA_TIER) {
+                shell_toast("Đã tạo mật mã tầng %d", pin_tier);
                 vq_settings_sub = 20;
                 shell_dirty = 1;
             } else {
@@ -695,17 +708,27 @@ int vq_faceid_pin_tap(int x, int y)
     }
     if(d == -2) return 1;
     pin_bad_msg = 0;
-    if(pin_len < 4) pin_buf[pin_len++] = (char)('0' + d);
-    if(pin_len == 4) fid_pin_submit();
+    int need = vq_pin_length(pin_tier);
+    if(pin_len < need) pin_buf[pin_len++] = (char)('0' + d);
+    if(pin_len == need) fid_pin_submit();
     shell_dirty = 1;
     return 1;
 }
 
 /* ---------- app launch gate ---------- */
 static int gate_app = -1;
+static int gate_tier = 1;
+
+int vq_pin_secure_tiers(void) { return fid_read_int("pin_tiers", 0) != 0; }
+
+static int gate_tier_needed(void)
+{
+    if(!vq_pin_secure_tiers()) return 1;
+    return vq_pin_tiers();
+}
 static int gate_fallback, gate_pin_len, gate_pin_bad, gate_progress;
 static int gate_failed, gate_unavail;
-static char gate_pin[8];
+static char gate_pin[12];
 static int64_t gate_t0;
 static int gate_bypass_app = -1;
 
@@ -731,6 +754,7 @@ void vq_faceid_gate_open(int app_index)
 {
     if(fid_job.mode == FJ_GATE) fid_job_cancel();
     gate_app = app_index;
+    gate_tier = 1;
     /* A passcode alone protects apps: when no camera-backed face is
      * enrolled the gate opens straight into the PIN pad. */
     gate_fallback = !vq_faceid_real_enrolled() && vq_lock_pin_set();
@@ -823,10 +847,21 @@ int vq_faceid_gate_tap(int x, int y)
         }
         if(d == -2) return 1;
         gate_pin_bad = 0;
-        if(gate_pin_len < 4) gate_pin[gate_pin_len++] = (char)('0' + d);
-        if(gate_pin_len == 4) {
-            gate_pin[4] = 0;
-            if(vq_pin_check(gate_pin)) {
+        int need = vq_pin_length(gate_tier);
+        if(gate_pin_len < need) gate_pin[gate_pin_len++] = (char)('0' + d);
+        if(gate_pin_len == need) {
+            gate_pin[gate_pin_len] = 0;
+            if(vq_pin_tier_check(gate_tier, gate_pin)) {
+                /* High-security apps climb through every configured tier
+                 * before they open. */
+                if(gate_tier < gate_tier_needed()) {
+                    gate_tier++;
+                    gate_pin_len = 0;
+                    gate_pin_bad = 0;
+                    shell_vibrate(8);
+                    shell_dirty = 1;
+                    return 1;
+                }
                 fid_gate_succeed();
             } else {
                 gate_pin_bad = 1;
@@ -1482,20 +1517,43 @@ static vqe_node_t *fid_build_main(vqe_node_t *root)
      * and the privacy shield without any face enrolled. */
     vq_set_head(sl, x, cw, y, "MẬT MÃ KHÓA MÀN HÌNH");
     y += SDP(44);
-    int pin_rows = pin_set ? 2 : 1;
+    int len1 = vq_pin_length(1), len2 = vq_pin_length(2);
+    char vlen[32], vt2[32], vt3[32];
+    snprintf(vlen, sizeof(vlen), "%d chữ số", len1);
+    snprintf(vt2, sizeof(vt2), vq_pin_tier_set(2) ? "Đã đặt" : "Chưa đặt");
+    snprintf(vt3, sizeof(vt3), vq_pin_tier_set(3) ? "Đã đặt" : "Chưa đặt");
+    char sub_pin[96];
+    snprintf(sub_pin, sizeof(sub_pin), pin_set ? "Đổi mã %d chữ số mở khóa"
+                                               : "Tạo mã %d chữ số để khóa máy",
+             len1);
+    int pin_rows = (pin_set ? 2 : 1) + 3;
     vq_fill(sl, x, y, cw, pin_rows * rh, card, 255, SDP(18));
     int py = y;
     py = vq_set_row(sl, x, py, cw, rh, "lock", 0x5F6368,
-                    pin_set ? "Đổi mật mã" : "Đặt mật mã",
-                    pin_set ? "Đổi mã 4 chữ số mở khóa"
-                            : "Tạo mã 4 chữ số để khóa máy",
+                    pin_set ? "Đổi mật mã" : "Đặt mật mã", sub_pin,
                     pin_set ? "Đã đặt" : "Chưa đặt",
-                    0, 0, 1, A_FACEID_CHANGE_PIN, pin_rows == 1);
+                    0, 0, 1, A_FACEID_CHANGE_PIN, 0);
+    py = vq_set_row(sl, x, py, cw, rh, "settings", 0x2A8FA8,
+                    "Độ dài mật mã",
+                    "4, 6 hoặc 8 chữ số - đổi độ dài sẽ xoá mã hiện tại",
+                    vlen, 0, 0, 1, A_PIN_LENGTH, 0);
+    py = vq_set_row(sl, x, py, cw, rh, "security", 0x8A78D8,
+                    "Mật mã tầng 2",
+                    "Lớp thứ hai cho ứng dụng cần bảo mật cấp cao",
+                    vt2, 0, 0, 0, A_PIN_TIER2, 0);
+    py = vq_set_row(sl, x, py, cw, rh, "security", 0x8A78D8,
+                    "Mật mã tầng 3",
+                    "Lớp thứ ba, dùng cùng tầng 1 và tầng 2",
+                    vt3, 0, 0, 0, A_PIN_TIER3, pin_set ? 0 : 0);
     if(pin_set) {
         py = vq_set_row(sl, x, py, cw, rh, "delete", 0xC62828,
                         "Gỡ mật mã",
                         "Máy sẽ không còn khóa bằng mật mã",
                         NULL, 0, 0, 0, A_FACEID_REMOVE_PIN, 1);
+    } else {
+        vq_set_row(sl, x, py, cw, rh, "settings", 0x5F6368,
+                   "Gỡ mật mã", "Chưa có mật mã để gỡ", NULL,
+                   0, 0, 0, 0, 1);
     }
     y += pin_rows * rh + SDP(12);
 
@@ -1623,7 +1681,7 @@ static vqe_node_t *fid_build_access(vqe_node_t *root)
 
     vq_set_head(sl, x, cw, y, "BẢO VỆ ỨNG DỤNG");
     y += SDP(44);
-    vq_fill(sl, x, y, cw, 5 * rh, card, 255, SDP(18));
+    vq_fill(sl, x, y, cw, 6 * rh, card, 255, SDP(18));
     ry = y;
     ry = vq_set_row(sl, x, ry, cw, rh, "security", 0x1E8E3E,
                     "Yêu cầu mật mã khi mở ứng dụng",
@@ -1642,6 +1700,10 @@ static vqe_node_t *fid_build_access(vqe_node_t *root)
                     "Chọn ứng dụng cần bảo vệ", acount,
                     0, 0, 1, A_FACEID_APPS, 0);
     int shield_ok = vq_lock_pin_set();
+    ry = vq_set_row(sl, x, ry, cw, rh, "lock", 0x8A78D8,
+                    "Bảo mật cấp cao",
+                    "Ứng dụng được bảo vệ phải nhập đủ các tầng mật mã", NULL,
+                    1, vq_pin_secure_tiers(), 0, A_PIN_SECURE, 0);
     ry = vq_set_row(sl, x, ry, cw, rh, "security", 0x8A78D8,
                     "Lá chắn bảo mật",
                     "Che toàn bộ nội dung khi để máy không dùng", NULL,
@@ -1652,7 +1714,7 @@ static vqe_node_t *fid_build_access(vqe_node_t *root)
                     "Tự che sau", "Thời gian không chạm trước khi che",
                     to <= 30 ? "30 giây" : to <= 60 ? "1 phút" : "5 phút",
                     0, 0, 1, A_SHIELD_TIMEOUT, 1);
-    y += 5 * rh + SDP(16);
+    y += 6 * rh + SDP(16);
 
     vqe_node_t *note0 = vq_lab(sl,
         "Lá chắn bảo mật phủ kín màn hình sau thời gian chờ.",
@@ -1765,14 +1827,23 @@ static void fid_build_pinpad(vqe_node_t *root)
     int cw = landscape ? SW() / 2 : SW();
     int cx = cw / 2;
 
+    int need = vq_pin_length(pin_tier);
+    char sub_reenter[96], sub_choose[96], sub_create[96], sub_tier[112];
+    snprintf(sub_reenter, sizeof(sub_reenter), "Nhập lại %d chữ số vừa chọn",
+             need);
+    snprintf(sub_choose, sizeof(sub_choose),
+             "Chọn mã %d chữ số dùng để mở khóa", need);
+    snprintf(sub_create, sizeof(sub_create),
+             "Tạo mã %d chữ số để khóa máy", need);
+    snprintf(sub_tier, sizeof(sub_tier), "Mật mã tầng %d (%d chữ số)", pin_tier,
+             need);
     const char *sub = pin_stage == PS_VERIFY
-        ? "Xác nhận mật mã để tiếp tục"
-        : pin_stage == PS_CONFIRM
-          ? "Nhập lại 4 chữ số vừa chọn"
-          : (pin_after == PA_CHANGE_PIN ? "Chọn mã 4 chữ số dùng để mở khóa"
-                                        : "Tạo mã 4 chữ số để khóa máy");
+        ? (pin_tier == 1 ? "Xác nhận mật mã để tiếp tục" : sub_tier)
+        : pin_stage == PS_CONFIRM ? sub_reenter
+        : pin_after == PA_CHANGE_PIN ? sub_choose : sub_create;
     int ty = landscape ? SH() * 16 / 100 : SDP(145);
-    fid_text_center(root, 0, ty, cw, SDP(14), C(0x6E6E6E), sub);
+    fid_text_center(root, 0, ty, cw, SDP(14),
+                    shell_theme_dark ? C(0xA0A0A6) : C(0x6E6E6E), sub);
     if(pin_bad_msg) {
         const char *err = pin_bad_msg == 2 ? "Mật mã mới không khớp - nhập lại"
                                            : "Sai mật mã - thử lại";
@@ -1780,7 +1851,8 @@ static void fid_build_pinpad(vqe_node_t *root)
                         C(0xD9433E), err);
     }
     int dots_y = landscape ? SH() * 38 / 100 : SDP(305);
-    vq_pinpad_dots(root, cx, dots_y, pin_len, pin_bad_msg != 0);
+    vq_pinpad_dots(root, cx, dots_y, pin_len, pin_bad_msg != 0,
+                   vq_pin_length(pin_tier));
     vq_pinpad_draw(root);
     vq_toast(root);
 }
@@ -1807,14 +1879,19 @@ void vq_build_faceid_gate(vqe_node_t *root)
         fid_text_center(root, mx, my + (mh - SDP(12)) / 2, mw, SDP(12),
                         C(0xFFFFFF), "Face ID");
         char line[160];
-        snprintf(line, sizeof(line), "Nhập mật mã để mở %s", a->name);
+        if(gate_tier_needed() > 1)
+            snprintf(line, sizeof(line), "Tầng %d/%d - nhập mật mã để mở %s",
+                     gate_tier, gate_tier_needed(), a->name);
+        else
+            snprintf(line, sizeof(line), "Nhập mật mã để mở %s", a->name);
         int text_y = landscape ? SH() * 16 / 100 : SDP(145);
         fid_text_center(root, 0, text_y, cw, SDP(14), C(0x6E6E6E), line);
         if(gate_pin_bad)
             fid_text_center(root, 0, text_y + SDP(30), cw, SDP(12),
                             C(0xD9433E), "Sai mật mã - thử lại");
         int dots_y = landscape ? SH() * 38 / 100 : SDP(305);
-        vq_pinpad_dots(root, cx, dots_y, gate_pin_len, gate_pin_bad != 0);
+        vq_pinpad_dots(root, cx, dots_y, gate_pin_len, gate_pin_bad != 0,
+                       vq_pin_length(gate_tier));
         vq_pinpad_draw(root);
         vq_toast(root);
         return;
@@ -1898,7 +1975,8 @@ void vq_build_shield(vqe_node_t *root)
             fid_text_center(root, 0, text_y + SDP(30), cw, SDP(12),
                             C(0xD9433E), "Sai mật mã - thử lại");
         int dots_y = landscape ? SH() * 38 / 100 : SDP(305);
-        vq_pinpad_dots(root, cx, dots_y, shield_pin_len, shield_pin_bad != 0);
+        vq_pinpad_dots(root, cx, dots_y, shield_pin_len, shield_pin_bad != 0,
+                       vq_pin_length(1));
         vq_pinpad_draw(root);
         vq_toast(root);
         return;
@@ -2005,7 +2083,8 @@ void vq_faceid_lock_layer(vqe_node_t *root)
     }
 
     int dots_y = landscape ? SH() * 68 / 100 : SH() * 44 / 100;
-    vq_pinpad_dots(root, cx, dots_y, vq_lock_pin_len(), bad);
+    vq_pinpad_dots(root, cx, dots_y, vq_lock_pin_len(), bad,
+                   vq_lock_pin_need());
     vq_pinpad_draw(root);
 }
 
@@ -2073,6 +2152,50 @@ void vq_faceid_action_alt(void)
         return;
     }
     fid_pin_start(PS_VERIFY, PA_ALT);
+}
+
+void vq_faceid_action_pin_length(void)
+{
+    if(!vq_lock_pin_set()) {
+        /* No hash yet: just pick the length the next passcode will use. */
+        int next = vq_pin_length_cycle();
+        shell_toast("Độ dài mật mã: %d chữ số", next);
+        shell_dirty = 1;
+        return;
+    }
+    /* Changing the length invalidates the current passcode, so confirm it
+     * first and then ask for the new one. */
+    pin_change_was_set = 0;
+    pin_tier = 1;
+    fid_pin_start(PS_VERIFY, PA_LENGTH);
+}
+
+void vq_faceid_action_pin_tier(int tier)
+{
+    if(tier < 2 || tier > 3) return;
+    if(vq_pin_tier_set(tier)) {
+        vq_pin_tier_clear(tier);
+        shell_toast("Đã gỡ mật mã tầng %d", tier);
+        shell_dirty = 1;
+        return;
+    }
+    pin_tier = tier;
+    fid_pin_start(PS_NEW, PA_TIER);
+    shell_toast("Tạo mật mã tầng %d (%d chữ số)", tier, vq_pin_length(tier));
+    shell_dirty = 1;
+}
+
+void vq_faceid_action_toggle_secure(void)
+{
+    if(vq_pin_tiers() < 2) {
+        shell_toast("Hãy tạo mật mã tầng 2 trước");
+        shell_dirty = 1;
+        return;
+    }
+    int on = vq_pin_secure_tiers();
+    fid_write_int("pin_tiers", on ? 0 : 1);
+    shell_toast("Bảo mật cấp cao cho ứng dụng: %s", on ? "Tắt" : "Bật");
+    shell_dirty = 1;
 }
 
 void vq_faceid_action_change_pin(void)
@@ -2463,6 +2586,44 @@ int vq_faceid_host_test(void)
     shell_screen = S_SETTINGS;
     vq_settings_sub = 20;
     pin_stage = PS_NONE;
+    /* ---- passcode lengths and multi-tier high-security apps ---- */
+    FCHK(vq_pin_length(1) == 4 && vq_pin_length(2) == 6 && vq_pin_length(3) == 8);
+    FCHK(vq_pin_length_cycle() == 6);
+    FCHK(vq_pin_length(1) == 6);
+    FCHK(vq_pin_length_cycle() == 8);
+    FCHK(vq_pin_length_cycle() == 4);
+    vq_pin_tier_set_new(1, "1111");
+    vq_pin_tier_set_new(2, "111111");
+    vq_pin_tier_set_new(3, "11111111");
+    FCHK(vq_pin_tiers() == 3);
+    FCHK(vq_pin_tier_check(2, "111111") && !vq_pin_tier_check(2, "1111"));
+    FCHK(vq_pin_tier_check(3, "11111111"));
+    fid_write_int("pin_tiers", 1);
+    FCHK(vq_pin_secure_tiers());
+    if(ai2 >= 0) {
+        vq_faceid_app_action(ai2);
+        fid_session_remove(apps[ai2].id);
+        gate_bypass_app = -1;
+        vq_faceid_gate_open(ai2);
+        gate_fallback = 1;          /* PIN path regardless of enrollment */
+        gate_tier = 1;
+        FCHK(gate_tier == 1 && vq_faceid_gate_pin_mode());
+        int gx2, gy2, gw2, gh2, ggx2, ggy2;
+        vq_keypad_geo(&gx2, &gy2, &gw2, &gh2, &ggx2, &ggy2);
+        int kx2 = gx2 + gw2 / 2, ky2 = gy2 + gh2 / 2;
+        for(int i = 0; i < 4; i++) vq_faceid_gate_tap(kx2, ky2);
+        FCHK(vq_faceid_gate_active() && gate_tier == 2 && !gate_pin_bad);
+        for(int i = 0; i < 6; i++) vq_faceid_gate_tap(kx2, ky2);
+        FCHK(vq_faceid_gate_active() && gate_tier == 3 && !gate_pin_bad);
+        for(int i = 0; i < 8; i++) vq_faceid_gate_tap(kx2, ky2);
+        FCHK(!vq_faceid_gate_active() && pending_launch == ai2);
+        pending_launch = -1;
+    }
+    fid_write_int("pin_tiers", 0);
+    vq_pin_tier_clear(2);
+    vq_pin_tier_clear(3);
+    vq_pin_tier_set_new(1, "1234");
+
     /* The passcode can be removed independently of Face ID. */
     vq_faceid_action_remove_pin();
     FCHK(pin_stage == PS_VERIFY && pin_after == PA_REMOVE_PIN);

@@ -35,14 +35,28 @@ def run(client, cmd, timeout=60):
 
 
 def cmd(client, text, gap=0.8):
+    """Write one debug command and wait until the shell has consumed it.
+
+    The shell polls and unlinks the command file, so a second write that lands
+    before the previous read silently replaces it; waiting for the unlink keeps
+    every tap in the sequence.
+    """
     run(client, "printf %s > /opt/state/debug/cmd" % ("'" + text + "'"))
+    for _ in range(30):
+        if "gone" in run(client, "[ -e /opt/state/debug/cmd ] || echo gone"):
+            break
+        time.sleep(0.1)
     print("cmd:", text)
     time.sleep(gap)
 
 
 def frame(client, name):
+    # frame.ppm is only written when the shell presents, and an unchanged
+    # screen is not presented again, so ask for a repaint first.
+    run(client, "printf perf > /opt/state/debug/cmd")
+    time.sleep(0.4)
     run(client, "printf x > /opt/state/debug/want_frame")
-    time.sleep(0.8)
+    time.sleep(1.0)
     run(client, "/usr/bin/mediactl shrink /opt/state/debug/frame.ppm /tmp/vf.ppm 4")
     b64 = run(client, "/usr/bin/mediactl b64 /tmp/vf.ppm", timeout=120)
     data = base64.b64decode("".join(b64.split()))

@@ -1,7 +1,7 @@
-/* Shared light Material-style keypad for the PIN entry screens and the
- * system Phone app.  Matched to the reference dialer template: warm-white
- * background, soft rounded white pills, large black digits with small gray
- * letters, green call pill and gray icon pills.
+/* Shared Material-style keypad for the PIN entry screens and the system
+ * Phone app: warm-white pills on a soft gradient in the light theme, dark
+ * charcoal pills on near-black in the dark theme, so the lock screen, the
+ * app gate and the privacy shield follow the system appearance.
  */
 #include "shell_vq.h"
 #include "screens.h"
@@ -21,6 +21,20 @@
 #define LK_GREEN_EDGE 0x3AAE52u
 #define LK_HANDLE    0xC6C6C2u
 
+#define LKD_BG_TOP    0x121214u
+#define LKD_BG_BOT    0x0A0A0Bu
+#define LKD_SHEET     0x1B1B1Du
+#define LKD_KEY       0x2B2B2Fu
+#define LKD_KEY_EDGE  0x3B3B40u
+#define LKD_INK       0xF2F2F5u
+#define LKD_SUB       0x9C9CA3u
+#define LKD_ICON      0x9C9CA3u
+#define LKD_HANDLE    0x44444Au
+
+static uint32_t lk_ink(void) { return shell_theme_dark ? LKD_INK : LK_INK; }
+static uint32_t lk_sub(void) { return shell_theme_dark ? LKD_SUB : LK_SUB; }
+static uint32_t lk_icon(void) { return shell_theme_dark ? LKD_ICON : LK_ICON; }
+
 static vqe_node_t *key_pill(vqe_node_t *root, int x, int y, int w, int h,
                             uint32_t bg, uint32_t edge)
 {
@@ -39,11 +53,13 @@ static vqe_node_t *key_pill(vqe_node_t *root, int x, int y, int w, int h,
 
 void vq_light_bg(vqe_node_t *root)
 {
-    vqe_node_t *n = vq_fill(root, 0, 0, SW(), SH(), C(LK_BG_TOP), 255, 0);
+    uint32_t top = shell_theme_dark ? LKD_BG_TOP : LK_BG_TOP;
+    uint32_t bot = shell_theme_dark ? LKD_BG_BOT : LK_BG_BOT;
+    vqe_node_t *n = vq_fill(root, 0, 0, SW(), SH(), C(top), 255, 0);
     if(n) {
         n->style.gradient = true;
-        n->style.bg = C(LK_BG_TOP);
-        n->style.bg2 = C(LK_BG_BOT);
+        n->style.bg = C(top);
+        n->style.bg2 = C(bot);
     }
 }
 
@@ -51,16 +67,18 @@ void vq_light_handle(vqe_node_t *root, int y)
 {
     int w = SDP(44), h = SDP(4);
     if(h < 4) h = 4;
-    vq_fill(root, SW() / 2 - w / 2, y, w, h, C(LK_HANDLE), 255, h / 2);
+    vq_fill(root, SW() / 2 - w / 2, y, w, h,
+            shell_theme_dark ? C(LKD_HANDLE) : C(LK_HANDLE), 255, h / 2);
 }
 
 void vq_light_sheet(vqe_node_t *root, int top)
 {
     if(top < 0) top = 0;
     int h = SH() - top + SDP(32);
-    vq_fill(root, 0, top, SW(), h, C(LK_SHEET), 255, SDP(30));
+    uint32_t sheet = shell_theme_dark ? LKD_SHEET : LK_SHEET;
+    vq_fill(root, 0, top, SW(), h, C(sheet), 255, SDP(30));
     vq_fill(root, 0, top + SDP(30), SW(), SH() - top - SDP(30),
-            C(LK_SHEET), 255, 0);
+            C(sheet), 255, 0);
     vq_light_handle(root, top + SDP(12));
 }
 
@@ -81,7 +99,7 @@ static void key_ring(vqe_node_t *root, int cx, int cy, int d, int thick,
  * bottom), mirroring the reference dialer. */
 static void key_voicemail(vqe_node_t *root, int cx, int cy, int size)
 {
-    vqe_color_t col = C(LK_SUB);
+    vqe_color_t col = C(lk_sub());
     int d = size;
     int thick = SDP(1);
     if(thick < 2) thick = 2;
@@ -98,10 +116,12 @@ static void key_voicemail(vqe_node_t *root, int cx, int cy, int size)
 void vq_key_digit(vqe_node_t *root, int x, int y, int w, int h,
                   const char *digit, const char *letters, int voicemail)
 {
-    key_pill(root, x, y, w, h, LK_KEY, LK_KEY_EDGE);
+    key_pill(root, x, y, w, h,
+             shell_theme_dark ? LKD_KEY : LK_KEY,
+             shell_theme_dark ? LKD_KEY_EDGE : LK_KEY_EDGE);
     if(!digit) return;
     int dpx = SDP(24);
-    vqe_node_t *d = vq_lab(root, digit, dpx, C(LK_INK), VQE_TEXT_CENTER);
+    vqe_node_t *d = vq_lab(root, digit, dpx, C(lk_ink()), VQE_TEXT_CENTER);
     if(!d) return;
     int dlh = d->font ? vqe_font_line_height(d->font) : dpx;
 
@@ -114,7 +134,7 @@ void vq_key_digit(vqe_node_t *root, int x, int y, int w, int h,
     int slh = spx;
     vqe_node_t *s = NULL;
     if(letters && letters[0]) {
-        s = vq_lab(root, letters, spx, C(LK_SUB), VQE_TEXT_CENTER);
+        s = vq_lab(root, letters, spx, C(lk_sub()), VQE_TEXT_CENTER);
         if(s && s->font) slh = vqe_font_line_height(s->font);
     } else {
         slh = SDP(4);
@@ -134,17 +154,19 @@ void vq_key_digit(vqe_node_t *root, int x, int y, int w, int h,
 void vq_key_icon(vqe_node_t *root, int x, int y, int w, int h,
                  uint32_t icon_cp, int green)
 {
-    key_pill(root, x, y, w, h, green ? LK_GREEN : LK_KEY,
-             green ? LK_GREEN_EDGE : LK_KEY_EDGE);
+    key_pill(root, x, y, w, h, green ? LK_GREEN : (shell_theme_dark ? LKD_KEY : LK_KEY),
+             green ? LK_GREEN_EDGE : (shell_theme_dark ? LKD_KEY_EDGE : LK_KEY_EDGE));
     int sz = SDP(24);
     vq_icon(root, icon_cp, x + (w - sz) / 2, y + (h - sz) / 2, sz,
-            green ? C(0xFFFFFF) : C(LK_ICON));
+            green ? C(0xFFFFFF) : C(lk_icon()));
 }
 
 /* Dotted dialpad icon pill (bottom-left action in the reference). */
 void vq_key_dialpad(vqe_node_t *root, int x, int y, int w, int h)
 {
-    key_pill(root, x, y, w, h, LK_KEY, LK_KEY_EDGE);
+    key_pill(root, x, y, w, h,
+             shell_theme_dark ? LKD_KEY : LK_KEY,
+             shell_theme_dark ? LKD_KEY_EDGE : LK_KEY_EDGE);
     int dot = SDP(3);
     if(dot < 4) dot = 4;
     int gap = SDP(3);
@@ -159,7 +181,7 @@ void vq_key_dialpad(vqe_node_t *root, int x, int y, int w, int h)
         if(r < 3) { cols = 3; c0 = 0; }
         for(int c = c0; c < c0 + cols; c++) {
             vq_fill(root, x0 + c * (dot + gap), y0 + r * (dot + gap),
-                    dot, dot, C(LK_INK), 255, dot / 2);
+                    dot, dot, C(lk_ink()), 255, dot / 2);
         }
     }
 }
@@ -210,7 +232,8 @@ void vq_keypad_feedback(int x, int y)
         if(x < cx || x >= cx + bw || y < cy || y >= cy + bh) continue;
         int r = bh * 36 / 100;
         if(r < 4) r = 4;
-        vq_feedback_region(cx, cy, bw, bh, r, 0xFCFCFAu, x, y,
+        vq_feedback_region(cx, cy, bw, bh, r,
+                           shell_theme_dark ? LKD_KEY : LK_KEY, x, y,
                            vq_feedback_now_ms(), vq_shell_view_id());
         return;
     }

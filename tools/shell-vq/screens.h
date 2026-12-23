@@ -23,6 +23,7 @@ enum {
     A_FACEID_ALT, A_FACEID_CHANGE_PIN, A_FACEID_APPS, A_FACEID_ACCESS,
     A_FACEID_APP_GATE, A_FACEID_RELOCK, A_FACEID_REMOVE, A_FACEID_REMOVE_PIN,
     A_FACEID_SHIELD, A_SHIELD_TIMEOUT,
+    A_PIN_LENGTH, A_PIN_TIER2, A_PIN_TIER3, A_PIN_SECURE,
     /* Display customization (Settings > Hiển thị > Tùy chỉnh). */
     A_DISPLAY_CUSTOM, A_DISPLAY_ZOOM, A_TRUE_TONE, A_FONT_FAMILY,
     A_FONT_WEIGHT, A_FONT_ITALIC, A_FONT_RESET,
@@ -143,7 +144,20 @@ void vq_pin_set_new(const char *pin);
 void vq_pin_clear(void);
 void vq_pinpad_draw(vqe_node_t *root);
 int  vq_pinpad_hit(int x, int y);
-void vq_pinpad_dots(vqe_node_t *root, int cx, int y, int filled, int bad);
+void vq_pinpad_dots(vqe_node_t *root, int cx, int y, int filled, int bad,
+                    int total);
+int  vq_pin_length(int tier);
+int  vq_pin_length_cycle(void);
+int  vq_pin_tier_set(int tier);
+void vq_pin_tier_clear(int tier);
+int  vq_pin_tiers(void);
+int  vq_pin_tier_check(int tier, const char *pin);
+void vq_pin_tier_set_new(int tier, const char *pin);
+int  vq_lock_pin_need(void);
+void vq_faceid_action_pin_length(void);
+void vq_faceid_action_pin_tier(int tier);
+void vq_faceid_action_toggle_secure(void);
+int  vq_pin_secure_tiers(void);
 
 /* Shared Settings row/sub-screen builders (screens_system.c) */
 int  vq_set_head(vqe_node_t *card, int x, int w, int y, const char *text);

@@ -1876,22 +1876,62 @@ int main(int argc, char **argv)
      * shell itself owns the display. */
     if(argc >= 2 && !strcmp(argv[1], "--pin")) {
         const char *what = argc >= 3 ? argv[2] : "status";
-        if(!strcmp(what, "set") && argc >= 4) {
-            vq_pin_set_new(argv[3]);
-            printf("pin set ok stored=%d\n", vq_lock_pin_set());
-            return vq_lock_pin_set() ? 0 : 1;
+        int tier = 1;
+        int argi = 3;
+        if(argc >= 5 && strlen(argv[3]) == 1 && argv[3][0] >= '1' &&
+           argv[3][0] <= '3') {
+            tier = argv[3][0] - '0';
+            argi = 4;
         }
-        if(!strcmp(what, "check") && argc >= 4) {
-            int ok = vq_pin_check(argv[3]);
-            printf("pin check %s\n", ok ? "ok" : "fail");
+        if(!strcmp(what, "set") && argc > argi) {
+            vq_pin_tier_set_new(tier, argv[argi]);
+            printf("pin tier=%d set ok len=%d stored=%d\n", tier,
+                   vq_pin_length(tier), vq_pin_tier_set(tier));
+            return vq_pin_tier_set(tier) ? 0 : 1;
+        }
+        if(!strcmp(what, "check") && argc > argi) {
+            int ok = vq_pin_tier_check(tier, argv[argi]);
+            printf("pin tier=%d check %s\n", tier, ok ? "ok" : "fail");
             return ok ? 0 : 1;
         }
-        if(!strcmp(what, "clear")) {
-            vq_pin_clear();
-            printf("pin cleared set=%d\n", vq_lock_pin_set());
+        if(!strcmp(what, "len") && argc >= 4) {
+            int want = atoi(argv[3]);
+            char p[512];
+            snprintf(p, sizeof(p), "%s/pin_len", getenv("NOVA_FACEID_DIR")
+                     ? getenv("NOVA_FACEID_DIR") : "/opt/state");
+            FILE *f = fopen(p, "w");
+            if(f) {
+                fprintf(f, "%d\n", want);
+                fclose(f);
+            }
+            printf("pin len=%d\n", vq_pin_length(1));
             return 0;
         }
-        printf("pin set=%d\n", vq_lock_pin_set());
+        if(!strcmp(what, "clear")) {
+            vq_pin_tier_clear(tier);
+            printf("pin tier=%d cleared set=%d\n", tier, vq_pin_tier_set(tier));
+            return 0;
+        }
+        if(!strcmp(what, "secure")) {
+            if(argc >= 4 && (!strcmp(argv[3], "on") || !strcmp(argv[3], "off"))) {
+                int on = !strcmp(argv[3], "on");
+                char sp[512];
+                snprintf(sp, sizeof(sp), "%s/pin_tiers",
+                         getenv("NOVA_FACEID_DIR") ? getenv("NOVA_FACEID_DIR")
+                                                   : "/opt/state");
+                FILE *sf = fopen(sp, "w");
+                if(sf) {
+                    fprintf(sf, "%d\n", on);
+                    fclose(sf);
+                }
+            }
+            printf("pin secure=%d tiers=%d\n", vq_pin_secure_tiers(),
+                   vq_pin_tiers());
+            return 0;
+        }
+        printf("pin set=%d len=%d tiers=%d len2=%d len3=%d\n",
+               vq_lock_pin_set(), vq_pin_length(1), vq_pin_tiers(),
+               vq_pin_length(2), vq_pin_length(3));
         return 0;
     }
 

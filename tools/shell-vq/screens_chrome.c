@@ -1582,6 +1582,18 @@ void vq_action(vqe_node_t *n, void *u)
     case A_FACEID_REMOVE_PIN:
         vq_faceid_action_remove_pin();
         break;
+    case A_PIN_LENGTH:
+        vq_faceid_action_pin_length();
+        break;
+    case A_PIN_TIER2:
+        vq_faceid_action_pin_tier(2);
+        break;
+    case A_PIN_TIER3:
+        vq_faceid_action_pin_tier(3);
+        break;
+    case A_PIN_SECURE:
+        vq_faceid_action_toggle_secure();
+        break;
     case A_FACEID_SHIELD:
         if(!vq_lock_pin_set()) {
             shell_toast("Cần đặt mật mã trước");

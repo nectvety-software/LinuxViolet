@@ -314,34 +314,154 @@ static int pinpad_hit(int x, int y)
     return -3;
 }
 
-static void pin_dots(vqe_node_t *p, int cx, int y, int filled, int bad)
+/* "total" dots follow the passcode length of the tier being entered: 4, 6 or
+ * 8 digits, laid out around the centre and thinned out for 8 so the row still
+ * fits the screen. */
+void vq_pin_dots_draw(vqe_node_t *p, int cx, int y, int filled, int bad,
+                      int total)
 {
-    int r = ob_dp(8);
+    if(total < 4) total = 4;
+    if(total > 8) total = 8;
+    int r = ob_dp(total > 6 ? 7 : 8);
     if(r < 4) r = 4;
-    for(int i = 0; i < 4; i++) {
-        int x = cx + (i - 2) * ob_dp(34) + ob_dp(17);
+    int step = ob_dp(total > 6 ? 26 : 34);
+    int start = cx - (total - 1) * step / 2;
+    uint32_t ink = shell_theme_dark ? 0xF2F2F5u : 0x1C1C1Cu;
+    uint32_t edge = shell_theme_dark ? 0x5A5A60u : 0xB3B3AEu;
+    for(int i = 0; i < total; i++) {
+        int x = start + i * step;
         if(i < filled) {
             vq_fill(p, x - r, y - r, 2 * r, 2 * r,
-                    bad ? C(0xD9433E) : C(0x1C1C1C), 255, r);
+                    bad ? C(0xD9433E) : C(ink), 255, r);
         } else {
             vqe_node_t *n = vq_nd(p);
             vq_box(n, x - r, y - r, 2 * r, 2 * r);
             n->style.radius = (int16_t)r;
             n->style.bg_opa = 0;
-            n->style.border = C(0xB3B3AE);
+            n->style.border = C(edge);
             n->style.border_opa = 255;
             n->style.border_w = 3;
         }
     }
 }
 
-/* ---------- PIN storage shared with the lock screen ---------- */
-static void pin_path(char *out, size_t n)
+static void pin_dots(vqe_node_t *p, int cx, int y, int filled, int bad)
+{
+    vq_pin_dots_draw(p, cx, y, filled, bad, vq_pin_length(1));
+}
+
+/* ---------- PIN storage shared with the lock screen ----------
+ * Three tiers of passcode: tier 1 unlocks the device, tiers 2 and 3 are the
+ * extra layers a high-security app can demand on top of tier 1.  Each tier
+ * keeps its own hash and its own digit count (4, 6 or 8). */
+static void pin_path_tier(int tier, char *out, size_t n)
 {
     const char *d = getenv("NOVA_FACEID_DIR");
     if(!d || !*d) d = "/opt/state";
     mkdir(d, 0755);
-    snprintf(out, n, "%s/pin_sha256", d);
+    const char *name = tier == 2 ? "pin2_sha256"
+                     : tier == 3 ? "pin3_sha256" : "pin_sha256";
+    snprintf(out, n, "%s/%s", d, name);
+}
+
+static void pin_path(char *out, size_t n) { pin_path_tier(1, out, n); }
+
+static void pin_len_path(int tier, char *out, size_t n)
+{
+    const char *d = getenv("NOVA_FACEID_DIR");
+    if(!d || !*d) d = "/opt/state";
+    mkdir(d, 0755);
+    const char *name = tier == 2 ? "pin2_len" : tier == 3 ? "pin3_len" : "pin_len";
+    snprintf(out, n, "%s/%s", d, name);
+}
+
+int vq_pin_length(int tier)
+{
+    int dflt = tier == 3 ? 8 : tier == 2 ? 6 : 4;
+    char p[256];
+    pin_len_path(tier, p, sizeof(p));
+    int v = nv_read_int(p, dflt);
+    return v == 6 || v == 8 ? v : 4;
+}
+
+int vq_pin_length_cycle(void)
+{
+    int next = vq_pin_length(1) == 4 ? 6 : vq_pin_length(1) == 6 ? 8 : 4;
+    char p[256];
+    pin_len_path(1, p, sizeof(p));
+    FILE *f = fopen(p, "w");
+    if(f) {
+        fprintf(f, "%d\n", next);
+        fclose(f);
+    }
+    /* A hash of the old length can never match again. */
+    char h[256];
+    pin_path_tier(1, h, sizeof(h));
+    unlink(h);
+    pin_cached[0] = 0;
+    lock_len = 0;
+    return next;
+}
+
+int vq_pin_tier_set(int tier)
+{
+    char p[256];
+    pin_path_tier(tier, p, sizeof(p));
+    char b[80] = "";
+    nv_read_str(p, b, sizeof(b));
+    return b[0] != 0;
+}
+
+void vq_pin_tier_clear(int tier)
+{
+    char p[256];
+    pin_path_tier(tier, p, sizeof(p));
+    unlink(p);
+    if(tier == 1) pin_cached[0] = 0;
+}
+
+int vq_pin_tiers(void)
+{
+    int n = 1;
+    if(vq_pin_tier_set(2)) n = 2;
+    if(vq_pin_tier_set(3)) n = 3;
+    return n;
+}
+
+int vq_pin_tier_check(int tier, const char *pin)
+{
+    if(!pin) return 0;
+    char p[256], b[80] = "";
+    pin_path_tier(tier, p, sizeof(p));
+    nv_read_str(p, b, sizeof(b));
+    if(!b[0]) return 0;
+    char hex[65];
+    sha256_hex(pin, hex);
+    return !strcmp(hex, b);
+}
+
+void vq_pin_tier_set_new(int tier, const char *pin)
+{
+    if(!pin) return;
+    char hex[65], p[256];
+    sha256_hex(pin, hex);
+    pin_path_tier(tier, p, sizeof(p));
+    FILE *f = fopen(p, "w");
+    if(f) {
+        fprintf(f, "%s\n", hex);
+        fclose(f);
+    }
+    pin_len_path(tier, p, sizeof(p));
+    f = fopen(p, "w");
+    if(f) {
+        fprintf(f, "%d\n", (int)strlen(pin));
+        fclose(f);
+    }
+    if(tier == 1) {
+        snprintf(pin_cached, sizeof(pin_cached), "%s", hex);
+        lock_len = 0;
+        lock_bad_until = 0;
+    }
 }
 
 static void pin_sync(void)
@@ -352,31 +472,9 @@ static void pin_sync(void)
     snprintf(pin_cached, sizeof(pin_cached), "%s", b);
 }
 
-int vq_pin_check(const char *pin)
-{
-    if(!pin) return 0;
-    pin_sync();
-    if(!pin_cached[0]) return 0;
-    char hex[65];
-    sha256_hex(pin, hex);
-    return !strcmp(hex, pin_cached);
-}
+int vq_pin_check(const char *pin) { return vq_pin_tier_check(1, pin); }
 
-void vq_pin_set_new(const char *pin)
-{
-    if(!pin) return;
-    char hex[65], p[256];
-    sha256_hex(pin, hex);
-    pin_path(p, sizeof(p));
-    FILE *f = fopen(p, "w");
-    if(f) {
-        fprintf(f, "%s\n", hex);
-        fclose(f);
-    }
-    snprintf(pin_cached, sizeof(pin_cached), "%s", hex);
-    lock_len = 0;
-    lock_bad_until = 0;
-}
+void vq_pin_set_new(const char *pin) { vq_pin_tier_set_new(1, pin); }
 
 void vq_pin_clear(void)
 {
@@ -389,11 +487,13 @@ void vq_pin_clear(void)
 }
 
 int vq_lock_pin_len(void) { return lock_len; }
+int vq_lock_pin_need(void) { return vq_pin_length(1); }
 void vq_pinpad_draw(vqe_node_t *root) { pinpad_draw(root); }
 int vq_pinpad_hit(int x, int y) { return pinpad_hit(x, y); }
-void vq_pinpad_dots(vqe_node_t *root, int cx, int y, int filled, int bad)
+void vq_pinpad_dots(vqe_node_t *root, int cx, int y, int filled, int bad,
+                    int total)
 {
-    pin_dots(root, cx, y, filled, bad);
+    vq_pin_dots_draw(root, cx, y, filled, bad, total);
 }
 
 int vq_lock_pin_set(void)
@@ -418,14 +518,13 @@ int vq_lock_pin_tap(int x, int y)
         return 1;
     }
     if(d < 0) return 1;
-    if(lock_len < 4) lock_pin[lock_len++] = (char)('0' + d);
-    if(lock_len == 4) {
-        char buf[8], hex[65];
-        snprintf(buf, sizeof(buf), "%c%c%c%c", lock_pin[0], lock_pin[1],
-                 lock_pin[2], lock_pin[3]);
-        sha256_hex(buf, hex);
+    int need = vq_pin_length(1);
+    if(lock_len < need) lock_pin[lock_len++] = (char)('0' + d);
+    if(lock_len == need) {
+        char buf[12];
+        snprintf(buf, sizeof(buf), "%.*s", lock_len, lock_pin);
         lock_len = 0;
-        if(!strcmp(hex, pin_cached)) {
+        if(vq_pin_check(buf)) {
             lock_bad_until = 0;
             shell_dirty = 1;
             return 2;
@@ -441,13 +540,17 @@ void vq_pin_lock_layer(vqe_node_t *root)
     int bad = vq_lock_pin_bad();
     if(SW() > SH()) {
         int lw = SW() / 2;
-        ob_center(root, "Nhập mật mã", 4, C(0x171717), SH() * 24 / 100);
+        ob_center(root, "Nhập mật mã", 4,
+                  shell_theme_dark ? C(0xF2F2F5) : C(0x171717),
+                  SH() * 24 / 100);
         if(bad)
             ob_center(root, "Sai mật mã - thử lại", 2, C(0xD9433E),
                       SH() * 24 / 100 + ob_dp(26));
         pin_dots(root, lw / 2, SH() * 36 / 100, lock_len, bad);
     } else {
-        ob_center(root, "Nhập mật mã", 4, C(0x171717), SH() * 31 / 100);
+        ob_center(root, "Nhập mật mã", 4,
+                  shell_theme_dark ? C(0xF2F2F5) : C(0x171717),
+                  SH() * 31 / 100);
         if(bad)
             ob_center(root, "Sai mật mã - thử lại", 2, C(0xD9433E),
                       SH() * 31 / 100 + ob_dp(26));
