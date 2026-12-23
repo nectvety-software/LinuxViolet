@@ -731,7 +731,10 @@ pub fn js_select_all(editable_only: bool) -> String {
 pub fn js_replace_selection(text: &str) -> String {
     let lit = js_string_literal(text);
     let prelude = format!("const TEXT = {};", lit);
-    let body = r#"
+    let body = format!(
+        "{}{}",
+        JS_COMMON,
+        r#"
   const out = ['ok=1'];
   const active = document.activeElement;
   const host = editableKind(active) ? active : editableHost(active);
@@ -779,8 +782,9 @@ pub fn js_replace_selection(text: &str) -> String {
   }
   out.push('len=' + inserted);
   return out.join('\n');
-"#;
-    wrap_iife(&prelude, body)
+"#
+    );
+    wrap_iife(&prelude, &body)
 }
 
 /// Build the "remove the current selection" script used by Cut *after* the

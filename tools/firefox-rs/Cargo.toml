@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 nova-selection = { path = "../selection-rs" }
+nova-zoom = { path = "../zoom-rs" }
 
 [lib]
 name = "firefox_ui"

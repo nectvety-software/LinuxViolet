@@ -20,6 +20,16 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use nova_selection::clipboard::{ClipboardService, OsClipboard, sanitize_paste};
+use nova_selection::gecko::{
+    js_delete_selection, js_replace_selection, js_select_all, js_select_extend, js_select_word,
+    page_css_rect_to_screen, parse_replace_result, parse_selection_info, screen_to_page_css,
+    GeckoEditable, GeckoSelectionInfo,
+};
+use nova_selection::geom::{Point as SelPoint, Rect as SelRect};
+use nova_selection::toolbar::{place_toolbar, ToolbarAction, ToolbarSpec};
+use nova_selection::viewport::Viewport;
+
 // Shared with Files app (Yêu thích > Tải xuống) and the Firefox download prefs.
 const DOWNLOADS_DIR: &str = "/opt/state/Downloads";
 const NOTIF_DIR: &str = "/opt/state/notif";
@@ -125,6 +135,8 @@ extern "C" {
     fn ffx_map(which: c_int);
     fn ffx_unmap(which: c_int);
     fn ffx_raise(which: c_int);
+    fn ffx_move(which: c_int, x: c_int, y: c_int, w: c_int, h: c_int);
+    fn ffx_shape_round(which: c_int, radius: c_int);
     fn ffx_put(which: c_int);
     fn ffx_shape_hud(which: c_int, expanded: c_int);
     fn ffx_poll(e: *mut FfxEv, timeout_ms: c_int) -> c_int;
@@ -1321,6 +1333,39 @@ struct DlCard {
     shown_until: u64,
 }
 
+// Cửa sổ overlay chọn văn bản (X11 window index trong native/ffx.c).
+const SEL_TOOLBAR_WIN: i32 = 8;
+const SEL_START_WIN: i32 = 9;
+const SEL_END_WIN: i32 = 10;
+const SEL_SCALE: f32 = 2.16; // layout.css.devPixelsPerPx trong profile user.js
+
+#[derive(Clone)]
+struct TextSelectionUi {
+    active: bool,
+    text: String,
+    editable: Option<GeckoEditable>,
+    rects: Vec<SelRect>,
+    anchor_css: SelPoint,
+    toolbar_visible: bool,
+    toolbar_rect: Option<SelRect>,
+    toolbar_items: Vec<ToolbarAction>,
+}
+
+impl Default for TextSelectionUi {
+    fn default() -> Self {
+        TextSelectionUi {
+            active: false,
+            text: String::new(),
+            editable: None,
+            rects: Vec::new(),
+            anchor_css: SelPoint::ZERO,
+            toolbar_visible: false,
+            toolbar_rect: None,
+            toolbar_items: Vec::new(),
+        }
+    }
+}
+
 struct App {
     scr: Screen,
     menu_from: Screen,
@@ -1390,6 +1435,8 @@ struct App {
     // Đường đích của tải xuống đã hiện thẻ "đã xong" (để không hiện lại thẻ
     // đó mỗi lần hết hạn — Gecko vẫn trả mục đã hoàn tất trong danh sách).
     dl_done_path: String,
+    text_sel: TextSelectionUi,
+    sel_scale: f32,
 }
 
 fn now_ms() -> u64 {
@@ -1469,6 +1516,8 @@ impl App {
             dl_link_t: 0,
             dl_gecko_raw: String::new(),
             dl_done_path: String::new(),
+            text_sel: TextSelectionUi::default(),
+            sel_scale: SEL_SCALE,
         }
     }
 
@@ -2102,14 +2151,20 @@ impl App {
                 ffx_firefox_fit(0, TOP_Y + TOP_H, SW, BROWSER_BOT_Y - (TOP_Y + TOP_H));
             }
         }
-        unsafe {
-            if self.kbd_visible {
+        if !browser {
+            self.text_sel = TextSelectionUi::default();
+            self.selection_unmap_windows();
+        }
+        if self.kbd_visible {
+            unsafe {
                 ffx_map(5);
                 ffx_raise(5);
-            } else {
-                ffx_unmap(5);
             }
-            if self.volume_visible {
+        } else {
+            unsafe { ffx_unmap(5) };
+        }
+        if self.volume_visible {
+            unsafe {
                 ffx_map(6);
                 ffx_raise(6);
             }
@@ -2524,6 +2579,7 @@ impl App {
     }
 
     fn open_url(&mut self, url: &str) {
+        self.selection_reset_ui();
         let u = url.to_string();
         if u == "about:downloads" {
             self.clear_download_badge();
@@ -2636,6 +2692,139 @@ fn selection_selftest() -> String {
     )
 }
 
+/// Self-test of the `nova-zoom` crate linked into the browser binary.
+/// Exercised by the debug channel (`zoomselftest`): pinch focal anchor +
+/// settle re-raster, double-tap 1x->2x->1x, selection highlight at 200 %,
+/// rotation at 150 % and the default parameter table.
+fn zoom_selftest() -> String {
+    use nova_selection::*;
+    use nova_zoom::*;
+
+    let content = Rect::new(0.0, 228.0, 1080.0, 1812.0);
+    let doc = Document::new();
+
+    // 1. Pinch at the bottom-right corner: focal doc point stays under fingers.
+    let mut sel = SelectionController::new();
+    let mut ctl = ZoomController::new(content, Size::new(4000.0, 8000.0));
+    ctl.zoom.scroll = Point::new(1000.0, 3000.0);
+    let focal = Point::new(1000.0, 1980.0);
+    let before = ctl.zoom.screen_to_doc(focal);
+    ctl.on_touch(&mut sel, &doc, ZoomTouch::down(0, Point::new(950.0, 1980.0), 0));
+    ctl.on_touch(&mut sel, &doc, ZoomTouch::down(1, Point::new(1050.0, 1980.0), 10));
+    ctl.on_touch(&mut sel, &doc, ZoomTouch::mv(0, Point::new(900.0, 1980.0), 30));
+    ctl.on_touch(&mut sel, &doc, ZoomTouch::mv(1, Point::new(1100.0, 1980.0), 40));
+    let scale1 = ctl.zoom.visual_scale;
+    let after = ctl.zoom.screen_to_doc(focal);
+    ctl.on_touch(&mut sel, &doc, ZoomTouch::up(0, Point::new(900.0, 1980.0), 100));
+    let done = ctl.on_tick(&mut sel, &doc, 220);
+    let reraster = done.iter().filter(|o| matches!(o, ZoomOutput::Reraster(_))).count();
+    let after_settle = ctl.zoom.screen_to_doc(focal);
+    let anchor_err = (after.x - before.x)
+        .abs()
+        .max((after.y - before.y).abs())
+        .max((after_settle.x - before.x).abs());
+    let pinch_ok = (scale1 - 2.0).abs() < 0.01 && anchor_err < 0.01 && reraster == 1;
+
+    // 2. Double-tap 1.0x -> 2.0x, tap again -> 1.0x.
+    let mut ctl2 = ZoomController::new(content, Size::new(4000.0, 8000.0));
+    let mut sel2 = SelectionController::new();
+    let p = Point::new(500.0, 800.0);
+    for (t0, t1) in [(1000u64, 1050u64), (1150, 1200)] {
+        ctl2.on_touch(&mut sel2, &doc, ZoomTouch::down(3, p, t0));
+        ctl2.on_touch(&mut sel2, &doc, ZoomTouch::up(3, p, t1));
+    }
+    let _ = ctl2.on_tick(&mut sel2, &doc, 1420);
+    let zoomed = ctl2.zoom.visual_scale;
+    for (t0, t1) in [(2000u64, 2050u64), (2150, 2200)] {
+        ctl2.on_touch(&mut sel2, &doc, ZoomTouch::down(3, p, t0));
+        ctl2.on_touch(&mut sel2, &doc, ZoomTouch::up(3, p, t1));
+    }
+    let _ = ctl2.on_tick(&mut sel2, &doc, 2420);
+    let back = ctl2.zoom.visual_scale;
+    let dt_ok = (zoomed - 2.0).abs() < 0.01 && (back - 1.0).abs() < 0.01;
+
+    // 3. Selection at 200 %: long-press "chào" and drag End handle; highlight
+    //    rects stay on the exact screen line.
+    let mut tdoc = Document::new();
+    let body = tdoc.add_element(None, 0, ElementData::new("body"));
+    tdoc.add_text(
+        Some(body),
+        0,
+        TextData::wrapped("Xin chào thế giới", Point::new(60.0, 300.0), 900.0, 60.0, 30.0),
+    );
+    let mut sel3 = SelectionController::new();
+    let mut ctl3 = ZoomController::new(content, Size::new(1600.0, 3000.0));
+    ctl3.zoom = ViewportZoom::new(content, Size::new(1600.0, 3000.0))
+        .with_visual_scale(2.0)
+        .with_scroll(40.0, 200.0);
+    let down = ctl3.zoom.doc_to_screen(Point::new(255.0, 330.0));
+    ctl3.on_touch(&mut sel3, &tdoc, ZoomTouch::down(0, down, 1000));
+    let _ = ctl3.on_tick(&mut sel3, &tdoc, 1420);
+    ctl3.on_touch(&mut sel3, &tdoc, ZoomTouch::up(0, down, 1450));
+    let word = sel3.sel.selected_text(&tdoc);
+    let vp3 = ctl3.effective_viewport();
+    let hl = sel3.sel.highlight_rects(&tdoc, &vp3);
+    let (hx, hy, hw, hh) = match hl.first() {
+        Some(r) => (r.rect.x, r.rect.y, r.rect.w, r.rect.h),
+        None => (-1.0, -1.0, 0.0, 0.0),
+    };
+    let sel_ok = word == "chào"
+        && (hx - 280.0).abs() < 0.5
+        && (hy - 428.0).abs() < 0.5
+        && (hw - 240.0).abs() < 0.5
+        && (hh - 120.0).abs() < 0.5;
+
+    // 4. Rotation at 150 %: scroll re-clamped, visible area inside content.
+    let mut z4 = ViewportZoom::new(Rect::new(0.0, 0.0, 720.0, 1560.0), Size::new(1600.0, 3000.0))
+        .with_page_zoom(1.5)
+        .with_scroll(1000.0, 1800.0);
+    z4.set_rotation(Rotation::Deg90, &ZoomLimits::default());
+    let vis = z4.visible_doc_rect();
+    let max4 = z4.max_scroll();
+    let rot_ok = vis.x >= -0.01
+        && vis.y >= -0.01
+        && vis.right() <= 1600.01
+        && vis.bottom() <= 3000.01
+        && z4.scroll.x >= 0.0
+        && z4.scroll.x <= max4.x + 0.01
+        && z4.scroll.y >= 0.0
+        && z4.scroll.y <= max4.y + 0.01;
+
+    let cfg = ZoomConfig::default();
+    let cfg_ok = cfg.min_scale == 0.5
+        && cfg.max_scale == 4.0
+        && cfg.double_tap_ms == 300
+        && cfg.double_tap_slop == 24.0
+        && cfg.reraster_delay_ms == 120
+        && cfg.rubber_band_factor == 0.35;
+
+    format!(
+        "pinch scale={:.2} anchor_err={:.3} reraster={} | dt 2x={:.2} back={:.2} | sel=[{}] hl={:.0},{:.0} {:.0}x{:.0} | rot vis={:.0},{:.0} {:.0}x{:.0} scroll={:.0},{:.0} | cfg={} => {}",
+        scale1,
+        anchor_err,
+        reraster,
+        zoomed,
+        back,
+        word,
+        hx,
+        hy,
+        hw,
+        hh,
+        vis.x,
+        vis.y,
+        vis.w,
+        vis.h,
+        z4.scroll.x,
+        z4.scroll.y,
+        cfg_ok,
+        if pinch_ok && dt_ok && sel_ok && rot_ok && cfg_ok {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    )
+}
+
     // Kênh gỡ lỗi đơn giản: ghi một dòng vào $BASE/dbg.cmd rồi đọc kết quả
     // trong gesture.log. Lệnh: text | eval <js trang> | chrome <js chrome> |
     // open <url>.
@@ -2684,6 +2873,59 @@ fn selection_selftest() -> String {
         } else if line == "selftest" {
             let msg = Self::selection_selftest();
             self.log(&format!("dbg selftest=[{}]", msg));
+        } else if line == "zoomselftest" {
+            let msg = Self::zoom_selftest();
+            self.log(&format!("dbg zoomselftest=[{}]", msg));
+        } else if let Some(rest) = line.strip_prefix("seldown ") {
+            let mut it = rest.split_whitespace();
+            if let (Some(x), Some(y)) = (
+                it.next().and_then(|v| v.parse::<i32>().ok()),
+                it.next().and_then(|v| v.parse::<i32>().ok()),
+            ) {
+                self.selection_touch(1, x, y);
+            }
+        } else if let Some(rest) = line.strip_prefix("selmove ") {
+            let mut it = rest.split_whitespace();
+            if let (Some(x), Some(y)) = (
+                it.next().and_then(|v| v.parse::<i32>().ok()),
+                it.next().and_then(|v| v.parse::<i32>().ok()),
+            ) {
+                self.selection_touch(2, x, y);
+            }
+        } else if line == "selup" {
+            self.selection_touch(3, 0, 0);
+        } else if let Some(rest) = line.strip_prefix("selword ") {
+            let mut it = rest.split_whitespace();
+            if let (Some(x), Some(y)) = (
+                it.next().and_then(|v| v.parse::<i32>().ok()),
+                it.next().and_then(|v| v.parse::<i32>().ok()),
+            ) {
+                self.selection_touch(1, x, y);
+                self.selection_touch(3, x, y);
+            }
+        } else if let Some(rest) = line.strip_prefix("selaction ") {
+            let act = match rest.trim() {
+                "copy" => Some(ToolbarAction::Copy),
+                "cut" => Some(ToolbarAction::Cut),
+                "paste" => Some(ToolbarAction::Paste),
+                "all" => Some(ToolbarAction::SelectAll),
+                _ => None,
+            };
+            if let Some(a) = act {
+                self.selection_action(a);
+            }
+        } else if line == "selclear" {
+            self.selection_clear_js();
+        } else if line == "selinfo" {
+            self.log(&format!(
+                "dbg selinfo active={} text=[{}] editable={:?} rects={} toolbar={:?} items={:?}",
+                self.text_sel.active,
+                trunc(&self.text_sel.text.replace('\n', " "), 1, 160),
+                self.text_sel.editable,
+                self.text_sel.rects.len(),
+                self.text_sel.toolbar_rect,
+                self.text_sel.toolbar_items
+            ));
         } else if line == "dl" {
             let (out, dbg) = match self.mar {
                 Some(ref mut m) => m.eval_async(JS_DL_LIST),
@@ -2864,6 +3106,7 @@ fn selection_selftest() -> String {
     }
 
     fn new_tab(&mut self) {
+        self.selection_reset_ui();
         self.log(&format!("new tab from={:?} n={}", self.scr, self.tabs.len()));
         self.ensure_mar();
         if let Some(ref mut m) = self.mar {
@@ -2920,6 +3163,7 @@ fn selection_selftest() -> String {
     }
 
     fn go_home(&mut self) {
+        self.selection_reset_ui();
         self.log("go home");
         self.scr = Screen::Home;
         self.edit_mode = false;
@@ -2929,9 +3173,388 @@ fn selection_selftest() -> String {
         self.dirty = true;
     }
 
+    // ---- text selection (Gecko long-press -> native toolbar -> clipboard) ----
+
+    fn selection_viewport(&self) -> Viewport {
+        let bottom = if self.kbd_visible { KB_Y } else { BROWSER_BOT_Y };
+        let h = (bottom - (TOP_Y + TOP_H)).max(1) as f32;
+        Viewport::new(SelRect::new(
+            0.0,
+            (TOP_Y + TOP_H) as f32,
+            SW as f32,
+            h,
+        ))
+        .with_scale(self.sel_scale.max(0.5))
+    }
+
+    fn selection_refresh_scale(&mut self) {
+        let resp = match self.mar {
+            Some(ref mut m) => m.eval_content("return String(window.devicePixelRatio || 1);"),
+            None => None,
+        };
+        if let Some(s) = resp {
+            if let Ok(v) = s.trim().parse::<f32>() {
+                if v >= 0.5 && v <= 8.0 {
+                    self.sel_scale = v;
+                }
+            }
+        }
+    }
+
+    fn selection_unmap_windows(&self) {
+        unsafe {
+            ffx_unmap(SEL_TOOLBAR_WIN);
+            ffx_unmap(SEL_START_WIN);
+            ffx_unmap(SEL_END_WIN);
+        }
+    }
+
+    fn selection_reset_ui(&mut self) {
+        self.text_sel = TextSelectionUi::default();
+        self.selection_unmap_windows();
+        self.dirty = true;
+    }
+
+    fn selection_clear_js(&mut self) {
+        if let Some(ref mut m) = self.mar {
+            let _ = m.eval_content(
+                "(() => { try { const s=window.getSelection(); if(s) s.removeAllRanges(); } catch(e) {} try { const a=document.activeElement; if(a && a.setSelectionRange){ const p=(a.selectionEnd||a.selectionStart||0); a.setSelectionRange(p,p); } } catch(e) {} return 'ok=1'; })()",
+            );
+        }
+        self.selection_reset_ui();
+    }
+
+    fn selection_update_toolbar(&mut self, vp: &Viewport) {
+        let editable = self.text_sel.editable.is_some();
+        let has_clip = {
+            let mut clip = ClipboardService::new(OsClipboard::new());
+            clip.has_text()
+        };
+        let actions =
+            nova_selection::toolbar::ToolbarActions::for_state(true, editable, has_clip);
+        let list = actions.list();
+        self.text_sel.toolbar_items = list.clone();
+        self.text_sel.toolbar_rect = None;
+        if self.text_sel.toolbar_visible
+            && !list.is_empty()
+            && !self.text_sel.rects.is_empty()
+        {
+            let mut bbox = self.text_sel.rects[0];
+            for r in &self.text_sel.rects[1..] {
+                bbox = bbox.union(*r);
+            }
+            let spec = ToolbarSpec::default();
+            self.text_sel.toolbar_rect =
+                place_toolbar(vp, bbox, list.len(), &spec).map(|a| a.rect);
+        }
+    }
+
+    fn selection_apply_info(&mut self, info: GeckoSelectionInfo, show_toolbar: bool) {
+        let vp = self.selection_viewport();
+        let mut rects = Vec::new();
+        for r in &info.rects {
+            let sr = page_css_rect_to_screen(&vp, *r);
+            if sr.w > 1.0 && sr.h > 1.0 {
+                rects.push(sr);
+            }
+        }
+        if !info.has_selection || info.text.is_empty() || rects.is_empty() {
+            self.text_sel.active = false;
+            self.text_sel.text.clear();
+            self.text_sel.editable = None;
+            self.text_sel.rects.clear();
+            self.text_sel.toolbar_visible = false;
+            self.text_sel.toolbar_rect = None;
+            self.text_sel.toolbar_items.clear();
+            self.selection_unmap_windows();
+            self.dirty = true;
+            return;
+        }
+        self.text_sel.active = true;
+        self.text_sel.text = info.text;
+        self.text_sel.editable = info.editable;
+        self.text_sel.rects = rects;
+        self.text_sel.toolbar_visible = show_toolbar;
+        self.selection_update_toolbar(&vp);
+        self.dirty = true;
+    }
+
+    fn selection_touch(&mut self, phase: i32, sx: i32, sy: i32) {
+        if self.scr != Screen::Browser {
+            return;
+        }
+        self.ensure_mar();
+        if phase == 1 {
+            self.selection_refresh_scale();
+        }
+        let vp = self.selection_viewport();
+        let css = screen_to_page_css(&vp, SelPoint::new(sx as f32, sy as f32));
+        match phase {
+            1 => {
+                self.text_sel = TextSelectionUi::default();
+                self.selection_unmap_windows();
+                let script = format!("return {};", js_select_word(css.x, css.y));
+                let resp = match self.mar {
+                    Some(ref mut m) => m.eval_content(&script),
+                    None => None,
+                };
+                if let Some(info) = resp.as_deref().and_then(parse_selection_info) {
+                    self.log(&format!(
+                        "sel word ({},{}) has={} text_len={} rects={} editable={:?}",
+                        sx,
+                        sy,
+                        info.has_selection,
+                        info.text.chars().count(),
+                        info.rects.len(),
+                        info.editable
+                    ));
+                    self.text_sel.anchor_css = css;
+                    if info.has_selection && !info.text.is_empty() {
+                        self.selection_apply_info(info, false);
+                    }
+                } else {
+                    self.log(&format!("sel word ({},{}) no reply", sx, sy));
+                }
+            }
+            2 => {
+                if !self.text_sel.active {
+                    return;
+                }
+                let script =
+                    format!("return {};", js_select_extend(self.text_sel.anchor_css, css.x, css.y));
+                let resp = match self.mar {
+                    Some(ref mut m) => m.eval_content(&script),
+                    None => None,
+                };
+                if let Some(info) = resp.as_deref().and_then(parse_selection_info) {
+                    self.selection_apply_info(info, false);
+                }
+            }
+            3 => {
+                if !self.text_sel.active {
+                    return;
+                }
+                self.text_sel.toolbar_visible = true;
+                let vp = self.selection_viewport();
+                self.selection_update_toolbar(&vp);
+                self.log(&format!(
+                    "sel up text_len={} editable={:?} rects={} toolbar={:?}",
+                    self.text_sel.text.chars().count(),
+                    self.text_sel.editable,
+                    self.text_sel.rects.len(),
+                    self.text_sel.toolbar_rect
+                ));
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn selection_action(&mut self, action: ToolbarAction) {
+        match action {
+            ToolbarAction::Copy => {
+                let text = self.text_sel.text.clone();
+                if text.is_empty() {
+                    self.toast("Không có văn bản được chọn");
+                    return;
+                }
+                let mut clip = ClipboardService::new(OsClipboard::new());
+                match clip.user_copy(&text) {
+                    Ok(n) => self.log(&format!("sel copy bytes={}", n)),
+                    Err(e) => self.log(&format!("sel copy err={:?}", e)),
+                }
+                self.toast("Đã sao chép");
+                self.selection_clear_js();
+            }
+            ToolbarAction::Cut => {
+                if self.text_sel.editable.is_none() {
+                    self.toast("Không thể cắt ở đây");
+                    return;
+                }
+                let text = self.text_sel.text.clone();
+                if text.is_empty() {
+                    return;
+                }
+                let mut clip = ClipboardService::new(OsClipboard::new());
+                if let Err(e) = clip.user_copy(&text) {
+                    self.log(&format!("sel cut copy err={:?}", e));
+                    self.toast("Không thể cắt");
+                    return;
+                }
+                let resp = match self.mar {
+                    Some(ref mut m) => {
+                        let script = format!("return {};", js_delete_selection());
+                        m.eval_content(&script)
+                    }
+                    None => None,
+                };
+                let len = resp.as_deref().and_then(parse_replace_result);
+                self.log(&format!("sel cut bytes={} deleted={:?}", text.len(), len));
+                self.toast("Đã cắt");
+                self.selection_clear_js();
+            }
+            ToolbarAction::Paste => {
+                if self.text_sel.editable.is_none() {
+                    self.toast("Không thể dán ở đây");
+                    return;
+                }
+                let mut clip = ClipboardService::new(OsClipboard::new());
+                let raw = clip.user_paste_text(now_ms()).unwrap_or_default();
+                if raw.is_empty() {
+                    self.toast("Clipboard trống");
+                    return;
+                }
+                let multiline = !matches!(
+                    self.text_sel.editable,
+                    Some(GeckoEditable::Input)
+                );
+                let clean = sanitize_paste(&raw, multiline);
+                let resp = match self.mar {
+                    Some(ref mut m) => {
+                        let script = format!("return {};", js_replace_selection(&clean));
+                        m.eval_content(&script)
+                    }
+                    None => None,
+                };
+                let len = resp.as_deref().and_then(parse_replace_result);
+                self.log(&format!(
+                    "sel paste chars={} inserted={:?}",
+                    clean.chars().count(),
+                    len
+                ));
+                self.toast("Đã dán");
+                self.selection_clear_js();
+            }
+            ToolbarAction::SelectAll => {
+                let editable_only = self.text_sel.editable.is_some();
+                let resp = match self.mar {
+                    Some(ref mut m) => {
+                        let script = format!("return {};", js_select_all(editable_only));
+                        m.eval_content(&script)
+                    }
+                    None => None,
+                };
+                if let Some(info) = resp.as_deref().and_then(parse_selection_info) {
+                    self.log(&format!(
+                        "sel all editable_only={} text_len={} rects={}",
+                        editable_only,
+                        info.text.chars().count(),
+                        info.rects.len()
+                    ));
+                    if info.has_selection && !info.text.is_empty() {
+                        self.selection_apply_info(info, true);
+                        return;
+                    }
+                }
+                self.toast("Không có văn bản để chọn");
+            }
+        }
+    }
+
+    fn draw_selection_overlay(&mut self) {
+        if self.scr != Screen::Browser
+            || !self.text_sel.active
+            || self.text_sel.rects.is_empty()
+        {
+            self.selection_unmap_windows();
+            return;
+        }
+        // Tay nắm đầu/cuối (chỉ hiển thị; kéo mở rộng được xử lý trong lúc
+        // giữ ngón tay qua js_select_extend).
+        let handles = match (self.text_sel.rects.first(), self.text_sel.rects.last()) {
+            (Some(&f), Some(&l)) => Some((f, l)),
+            _ => None,
+        };
+        if let Some((f, l)) = handles {
+            let hw = 48;
+            let hh = 72;
+            let mut pts = [(0i32, 0i32); 2];
+            pts[0] = (
+                (f.x - hw as f32 / 2.0).round() as i32,
+                (f.y + f.h - 36.0).round() as i32,
+            );
+            pts[1] = (
+                (l.x + l.w - hw as f32 / 2.0).round() as i32,
+                (l.y + l.h - 36.0).round() as i32,
+            );
+            for (i, win) in [SEL_START_WIN, SEL_END_WIN].iter().enumerate() {
+                let (hx, hy) = pts[i];
+                unsafe {
+                    ffx_move(*win, hx, hy, hw, hh);
+                    ffx_shape_round(*win, 22);
+                }
+                rrect(hx, hy, hw, hh, 22, 0xf4f2f8);
+                rrect_outline(hx, hy, hw, hh, 21, 2, ACCENT);
+                fill(hx + 21, hy + 18, 6, 36, 0x6b58b8);
+                unsafe {
+                    ffx_put(*win);
+                    ffx_map(*win);
+                    ffx_raise(*win);
+                }
+            }
+        } else {
+            unsafe {
+                ffx_unmap(SEL_START_WIN);
+                ffx_unmap(SEL_END_WIN);
+            }
+        }
+        if self.text_sel.toolbar_visible {
+            if let Some(r) = self.text_sel.toolbar_rect {
+                let x = r.x.round() as i32;
+                let y = r.y.round() as i32;
+                let w = r.w.round() as i32;
+                let h = r.h.round() as i32;
+                let items = self.text_sel.toolbar_items.clone();
+                let spec = ToolbarSpec::default();
+                unsafe {
+                    ffx_move(SEL_TOOLBAR_WIN, x, y, w, h);
+                    ffx_shape_round(SEL_TOOLBAR_WIN, 24);
+                }
+                rrect(x, y, w, h, 24, 0x2a2932);
+                rrect_outline(x, y, w, h, 23, 2, 0x4a4854);
+                let item_w = spec.item_w as i32;
+                let pad = spec.pad_x as i32;
+                for (i, act) in items.iter().enumerate() {
+                    let ix = x + pad + i as i32 * item_w;
+                    let cx = ix + item_w / 2;
+                    if i > 0 {
+                        fill(ix, y + 20, 2, h - 40, 0x45424e);
+                    }
+                    text_px_c(cx, y + (h - 26) / 2, 26, TEXT, act.label());
+                }
+                unsafe {
+                    ffx_put(SEL_TOOLBAR_WIN);
+                    ffx_map(SEL_TOOLBAR_WIN);
+                    ffx_raise(SEL_TOOLBAR_WIN);
+                }
+            } else {
+                unsafe { ffx_unmap(SEL_TOOLBAR_WIN) };
+            }
+        } else {
+            unsafe { ffx_unmap(SEL_TOOLBAR_WIN) };
+        }
+    }
+
     // ---- event handling ----
 
     fn tap(&mut self, which: i32, x: i32, y: i32) {
+        if which == SEL_TOOLBAR_WIN {
+            if self.scr == Screen::Browser
+                && self.text_sel.active
+                && self.text_sel.toolbar_visible
+            {
+                let spec = ToolbarSpec::default();
+                let rel = x as f32 - spec.pad_x;
+                if rel >= 0.0 {
+                    let idx = (rel / spec.item_w).floor() as usize;
+                    if let Some(action) = self.text_sel.toolbar_items.get(idx).copied() {
+                        self.selection_action(action);
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         let ax = x;
         let ay = match which {
             2 => y + TOP_Y,
@@ -3192,6 +3815,7 @@ fn selection_selftest() -> String {
 
     // Chọn thẻ `idx` rồi rời khay Thẻ để xem thẻ đó (Trang chủ nếu là tab trống).
     fn select_tab_idx(&mut self, idx: usize) {
+        self.selection_reset_ui();
         if idx >= self.tabs.len() {
             return;
         }
@@ -3414,6 +4038,11 @@ fn selection_selftest() -> String {
             if self.kbd_visible {
                 unsafe { ffx_put(5) };
             }
+        }
+        if self.scr == Screen::Browser {
+            self.draw_selection_overlay();
+        } else {
+            self.selection_unmap_windows();
         }
         self.dirty = false;
     }
@@ -4189,17 +4818,47 @@ pub extern "C" fn firefox_ui_main(argc: c_int, argv: *const *const c_char) -> c_
             0,
         );
         unsafe { ffx_shape_hud(6, 0) };
-        ffx_create(
-            7,
-            0,
-            DL_CARD_Y,
-            SW,
-            DL_CARD_H,
-            cstr("firefox-dlcard").as_ptr(),
-            1,
-        );
-        ffx_map(0);
-        ffx_map(1);
+                ffx_create(
+                    7,
+                    0,
+                    DL_CARD_Y,
+                    SW,
+                    DL_CARD_H,
+                    cstr("firefox-dlcard").as_ptr(),
+                    1,
+                );
+                ffx_create(
+                    8,
+                    0,
+                    0,
+                    596,
+                    96,
+                    cstr("firefox-selection-toolbar").as_ptr(),
+                    1,
+                );
+                ffx_create(
+                    9,
+                    0,
+                    0,
+                    48,
+                    72,
+                    cstr("firefox-selection-start").as_ptr(),
+                    0,
+                );
+                ffx_create(
+                    10,
+                    0,
+                    0,
+                    48,
+                    72,
+                    cstr("firefox-selection-end").as_ptr(),
+                    0,
+                );
+                ffx_shape_round(8, 24);
+                ffx_shape_round(9, 22);
+                ffx_shape_round(10, 22);
+                ffx_map(0);
+                ffx_map(1);
     }
 
     let mut app = App::new(&stopfile, &logfile);
@@ -4267,6 +4926,9 @@ pub extern "C" fn firefox_ui_main(argc: c_int, argv: *const *const c_char) -> c_
                         }
                         app.draw_volume_hud();
                     }
+                }
+                6 => {
+                    app.selection_touch(ev.op, ev.x, ev.y);
                 }
                 _ => {}
             }

@@ -1583,8 +1583,8 @@ void vq_action(vqe_node_t *n, void *u)
         vq_faceid_action_remove_pin();
         break;
     case A_FACEID_SHIELD:
-        if(!vq_faceid_enrolled() || !vq_lock_pin_set()) {
-            shell_toast("Cần Face ID và mật mã trước");
+        if(!vq_lock_pin_set()) {
+            shell_toast("Cần đặt mật mã trước");
             break;
         }
         vq_shield_toggle();

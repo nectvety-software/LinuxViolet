@@ -120,7 +120,10 @@ POWER tắt/mở màn hình, phím VOLUME chỉnh âm lượng.
 - **MTP**: đã đo thật ~35–40 MB/s, hash hai chiều khớp; `GetStorageInfo` 64-bit
   low-word-first (Windows hiển thị ~98 GB trống/106 GB).
 - **Camera nội bộ**: node `cam-req-mgr`, `cam-isp`, sensor/actuator/flash/
-  eeprom đủ; capture chưa chạy (xem `docs/camera.md`).
+  eeprom đủ; capture chưa chạy — kẹt ở CSID/VFE vì gói ISP INIT thiếu
+  `num_hw_update_entries` (xem `docs/camera.md`, kiểm tra lại 2026-12-23).
+  App native `novacam` đã tích hợp chụp **JPEG** + quay **MP4** (FFmpeg 9
+  `dlopen`) cho đường UVC và xuất ảnh RAW của `camctl capture` qua `--raw`.
 - **GPU**: rootfs không có DRI driver/ICD Vulkan; kgsl hoạt động nhưng UI CPU.
 - **Fingerprint**: DT khai báo FPC + Goodix, cmdline `fpsensor=fpc`;
   `/sys/bus/platform/drivers/fpc1020` tồn tại nhưng **không có**
@@ -148,8 +151,8 @@ Báo cáo đầy đủ: `HARDWARE_AUDIT.md`.
 | Suspend / Power | PARTIAL | PARTIAL | `fail=10`, `a600000.ssusb` −16; tìm ra unbind UDC ghi 0 byte, đã sửa (chưa flash) |
 | Power menu | chưa có | VERIFIED (preview) | 5 mục đủ nhãn; sửa lỗi nền nút vẽ đè chữ |
 | Bluetooth | BLOCKED | BLOCKED | Thu hẹp nguyên nhân: cần `btqca` WCN3990 từ mainline + GPIO reset/enable |
-| Camera nội bộ | BLOCKED | PARTIAL | Đủ node Spectra/sensor/actuator/flash/eeprom; capture chưa chạy |
-| Camera UVC | IMPLEMENTED | IMPLEMENTED | Chưa có webcam để test |
+| Camera nội bộ | BLOCKED | PARTIAL | Đủ node Spectra/sensor/actuator/flash/eeprom; capture chưa chạy (CSID/VFE, ISP INIT `num_hw_update_entries=0`); `novacam --raw` đọc RAW từ `camctl capture` |
+| Camera UVC | IMPLEMENTED | IMPLEMENTED | App native `novacam` (V4L2): preview, chụp JPEG, quay MP4 qua FFmpeg dlopen; `nova-camera` fallback; chưa có webcam để test trên máy |
 | Sensors | MISSING | MISSING | Chỉ VADC; chưa có driver cảm biến bind |
 | Modem / SIM | PARTIAL | PARTIAL | UIM GET_CARD_STATUS result=0; chưa có telephony userspace |
 | GNSS | MISSING | MISSING | `CONFIG_GNSS` không bật; modem có QMI LOC tiềm năng |

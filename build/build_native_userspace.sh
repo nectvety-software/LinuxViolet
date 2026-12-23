@@ -40,6 +40,30 @@ if [ -f Cargo.lock ]; then
 fi
 cargo "${ARGS[@]}"
 
+# novacam encodes JPEG photos and MP4 video with the FFmpeg 9 runtime already
+# shipped in the image (dlopen from /usr/lib/ffmpeg). Static musl cannot
+# dlopen, so this single binary is relinked against the dynamic musl loader
+# that the initramfs stages (same pattern as nova-video in make_rootfs.sh).
+MUSL_LINKER=${MUSL_LINKER:-/root/zigcc-aarch64.sh}
+if [ -x "$MUSL_LINKER" ]; then
+    echo "== dynamic musl link: novacam (FFmpeg dlopen) =="
+    (
+        cd "$NATIVE"
+        ARGS=(build --target "$TARGET" -p nova-ui --bin novacam)
+        if [ "$PROFILE" = "release" ]; then
+            ARGS+=(--release)
+        fi
+        if [ -f Cargo.lock ]; then
+            ARGS+=(--locked)
+        fi
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$MUSL_LINKER" \
+        RUSTFLAGS="-C target-feature=-crt-static -C link-self-contained=no" \
+        cargo "${ARGS[@]}"
+    )
+else
+    echo "warning: $MUSL_LINKER missing; novacam stays static (no JPEG/MP4 export)" >&2
+fi
+
 SRC="$NATIVE/target/$TARGET/$PROFILE"
 DEST="$OUT/$PROFILE"
 rm -rf "$DEST"

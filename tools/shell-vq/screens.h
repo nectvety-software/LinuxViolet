@@ -133,6 +133,7 @@ void vq_oobe_back(void);
 int  vq_oobe_active(void);
 int  vq_oobe_step(void);
 int  vq_lock_pin_set(void);
+int  vq_faceid_gate_pin_mode(void);
 int  vq_lock_pin_bad(void);
 int  vq_lock_pin_tap(int x, int y);
 void vq_pin_lock_layer(vqe_node_t *root);

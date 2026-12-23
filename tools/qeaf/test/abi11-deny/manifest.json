@@ -1,0 +1,23 @@
+{
+  "format": "qeapp",
+  "format_version": 2,
+  "abi_version": 11,
+  "runtime": "native",
+  "id": "org.vqeaf.audioprobe",
+  "name": "VQEAF ABI v11 Audio Probe",
+  "version": "1.0.0",
+  "description": "ABI v11 OS-brokered PCM audio service acceptance sample",
+  "publisher": "Qeafivels Software",
+  "author": "VQEAF SDK",
+  "entry": "native/x86_64/app.qen",
+  "font": "roboto",
+  "min_os": "0.3.0",
+  "architecture": [
+    "x86_64"
+  ],
+  "permissions": [
+    "ui.display"
+  ],
+  "dependencies": [],
+  "signature": null
+}

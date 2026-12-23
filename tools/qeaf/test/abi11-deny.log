@@ -1,0 +1,21 @@
+qeaf-run: dir=test/abi11-deny perms=0x1 entry=test/abi11-deny/native/x86_64/app.qen canvas=720x1560
+qeaf-run: abi=11 code=3456 exports=4
+[app] V11-CREATE abi=11
+[app] V11-SERVICE 1
+[app] V11-OPEN-BADRATE -2
+[app] V11-OPEN-BADDIR -3
+[app] V11-CLOSE-BAD -2
+[app] V11-OPEN -2
+[app] V11-CAP-OPEN -2
+[app] V11-VOL-SET -2
+[app] V11-VOL-GET -2
+[app] V11-VOL-BAD -2
+[app] V11-ROUTE -2
+[app] V11-ROUTE-BAD -2
+[app] V11-STATUS-LEN-POS 0
+[app] V11-STATUS 
+[app] V11-START 1
+qeaf-run: start() = 0
+[app] V11-DENY-CLOSE -2
+[app] V11-STOP 1
+qeaf-run: exit

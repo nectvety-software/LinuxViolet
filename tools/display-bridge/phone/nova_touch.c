@@ -67,6 +67,8 @@ extern int XTestFakeKeyEvent(Display *dpy, unsigned int keycode,
 #define TAP_TIME     700     /* ms */
 #define PX_PER_NOTCH 150.0   /* px offset/ngón tay cho 1 nấc bánh xe */
 #define FLING_MAX_MS 1600    /* chặn trên vòng fling */
+#define LONG_PRESS_MS 420    /* giữ yên trên trang để chọn từ */
+#define LONG_PRESS_SLOP 12   /* px di chuyển tối đa trước khi thành cuộn */
 #define MAX_VOL_FD 16
 
 enum { T_NONE = 0, T_APP, T_SYS };
@@ -78,6 +80,7 @@ static int mx = -1, my = -1;
 static const char *lg = "";
 static const char *stopfile = "/opt/state/novabrowser-gecko/run.stop";
 static Atom volume_atom;
+static Atom selection_atom;
 static int vol_fd[MAX_VOL_FD];
 static int vol_n;
 static int vol_hold_code;
@@ -175,6 +178,24 @@ static void volume_notify(int code, int value, int stream)
     ev.xclient.data.l[0] = code;
     ev.xclient.data.l[1] = value;
     ev.xclient.data.l[2] = stream;
+    XSendEvent(d, root, False, StructureNotifyMask, &ev);
+    XFlush(d);
+}
+
+static void selection_notify(int phase, int x, int y)
+{
+    if (!d || !selection_atom)
+        return;
+    XEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.xclient.type = ClientMessage;
+    ev.xclient.display = d;
+    ev.xclient.window = root;
+    ev.xclient.message_type = selection_atom;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = phase;
+    ev.xclient.data.l[1] = x;
+    ev.xclient.data.l[2] = y;
     XSendEvent(d, root, False, StructureNotifyMask, &ev);
     XFlush(d);
 }
@@ -492,6 +513,7 @@ int main(int argc, char **argv)
     sw = DisplayWidth(d, scr);
     sh = DisplayHeight(d, scr);
     volume_atom = XInternAtom(d, "NOVA_VOLUME_KEY", False);
+    selection_atom = XInternAtom(d, "NOVA_SELECTION", False);
     volume_inputs_open(dev);
     (void)nv_vol_active_acquire(NV_VOL_STREAM_MEDIA);
     hide_cursor(d, root);
@@ -529,6 +551,8 @@ int main(int argc, char **argv)
     int sx = 0, sy = 0, lx = 0, ly = 0;
     int scrolling = 0, btn_held = 0;
     int emitted = 0, notch_count = 0;
+    int sel_pending = 0, sel_gesture = 0;
+    long long lp_deadline = 0;
     long long t0 = 0, tlast = 0;
 
     struct input_event ev;
@@ -539,6 +563,14 @@ int main(int argc, char **argv)
             if (errno == EAGAIN || errno == EINTR) {
                 if (gesture_hold_tick(down, mode, zone))
                     mode = T_NONE;
+                if (down && mode == T_APP && content && sel_pending &&
+                    !scrolling && now_ms() >= lp_deadline) {
+                    sel_pending = 0;
+                    sel_gesture = 1;
+                    nv_scroll_touch_cancel(&sc);
+                    selection_notify(1, lx, ly);
+                    glog("touch: longpress (%d,%d)", lx, ly);
+                }
                 usleep(5000);
                 continue;
             }
@@ -587,6 +619,15 @@ int main(int argc, char **argv)
             int x = (int)(((long long)(rawx - xmin) * (sw - 1)) / (xmax - xmin));
             int y = (int)(((long long)(rawy - ymin) * (sh - 1)) / (ymax - ymin));
 
+            if (down && mode == T_APP && content && sel_pending &&
+                !scrolling && now_ms() >= lp_deadline) {
+                sel_pending = 0;
+                sel_gesture = 1;
+                nv_scroll_touch_cancel(&sc);
+                selection_notify(1, lx, ly);
+                glog("touch: longpress (%d,%d)", lx, ly);
+            }
+
             if (pressed && !down) {
                 down = 1;
                 sx = x; sy = y; lx = x; ly = y;
@@ -595,6 +636,8 @@ int main(int argc, char **argv)
                 btn_held = 0;
                 emitted = 0;
                 notch_count = 0;
+                sel_pending = 0;
+                sel_gesture = 0;
                 /* OS gesture engine owns touches starting in its zones */
                 ng_begin(x, y, t0, 1);
                 zone = ng_zone();
@@ -612,6 +655,8 @@ int main(int argc, char **argv)
                         XSync(d, False);
                         nv_scroll_set_offset(&sc, 0);
                         nv_scroll_touch_down(&sc, x, y, t0);
+                        sel_pending = 1;
+                        lp_deadline = t0 + LONG_PRESS_MS;
                     } else {
                         move_ptr(x, y);
                         XSync(d, False);
@@ -630,12 +675,22 @@ int main(int argc, char **argv)
                             mode = T_NONE;
                         }
                     } else if (content) {
-                        if (nv_scroll_touch_move(&sc, x, y, t)) {
-                            if (!scrolling) {
-                                scrolling = 1;
-                                glog("touch: scroll start (%d,%d)", sx, sy);
+                        if (sel_gesture) {
+                            selection_notify(2, x, y);
+                        } else {
+                            if (sel_pending &&
+                                (abs(x - sx) + abs(y - sy) > LONG_PRESS_SLOP)) {
+                                sel_pending = 0;
+                                glog("touch: longpress cancelled by move");
                             }
-                            emit_notches(&emitted, &notch_count);
+                            if (!sel_pending &&
+                                nv_scroll_touch_move(&sc, x, y, t)) {
+                                if (!scrolling) {
+                                    scrolling = 1;
+                                    glog("touch: scroll start (%d,%d)", sx, sy);
+                                }
+                                emit_notches(&emitted, &notch_count);
+                            }
                         }
                     } else {
                         move_ptr(x, y);
@@ -647,7 +702,14 @@ int main(int argc, char **argv)
                 long long t = now_ms();
                 long long dur = t - t0;
                 int dist = abs(lx - sx) + abs(ly - sy);
-                if (mode == T_SYS) {
+                if (sel_gesture) {
+                    selection_notify(3, x, y);
+                    sel_gesture = 0;
+                    sel_pending = 0;
+                    nv_scroll_touch_cancel(&sc);
+                    glog("touch: selection up (%d,%d) dur=%lldms", x, y, dur);
+                    mode = T_NONE;
+                } else if (mode == T_SYS) {
                     int act = ng_end(x, y, t);
                     int tap = dist <= TAP_DIST && dur <= TAP_TIME;
                     switch (act) {

@@ -82,6 +82,7 @@ Snapdragon 675 / SM6150), không dùng Android userspace, không LVGL.
 | [audio.md](audio.md) | Âm thanh: ADSP/Bolero/WCD937x/TAS2563, BlueALSA A2DP (nhạc qua Bluetooth), soundcard nội bộ, chẩn đoán và giới hạn ACDB |
 | [gesture.md](gesture.md) | NovaGesture Core: kiến trúc nhận diện cử chỉ điều hướng, state machine, phân xử xung đột, cấu hình và kiểm thử |
 | [BROWSER_SELECTION.md](BROWSER_SELECTION.md) | Chọn văn bản nhấn giữ & Copy/Cut/Paste/Select All: crate `tools/selection-rs` (`nova-selection`), sơ đồ luồng gesture → hit-test → selection → overlay → clipboard, adapter Gecko L1/L2 (`gecko.rs`), bảo mật clipboard, 48 test |
+| [BROWSER_ZOOM.md](BROWSER_ZOOM.md) | Thu phóng website: Pinch-to-Zoom (2 ngón, focal point), Double-Tap 2×/1×, pan + overscroll đàn hồi, re-raster tile chống nhòe, nút Zoom/Reset, nhớ page zoom theo domain, Force Enable Zoom; crate `tools/zoom-rs` (`nova-zoom`), state machine, bảng thông số, adapter Gecko, 27 test |
 | [http-server.md](http-server.md) | HTTP server `tools/serve.py` phục vụ `out/` (ảnh boot/recovery, store) qua RNDIS: cách chạy, kiểm tra, lỗi thường gặp, prompt mẫu |
 | [http-server-prompt.md](http-server-prompt.md) | Prompt spec ngắn gọn để AI/agent bật và kiểm chứng HTTP server: ràng buộc, tích hợp, định nghĩa hoàn thành |
 | [usb.md](usb.md) | "Use USB for": nhận diện cắm cáp, 3 chế độ charge/MTP/tether, đổi gadget configfs, MTP qua FunctionFS (cây thư mục ảo, không UMS), kiểm chứng và hạn chế |

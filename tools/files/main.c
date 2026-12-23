@@ -33,6 +33,7 @@
 #include "nova-kb.h"
 #include "nova-kb-voice.h"
 #include "nova-clipboard.h"
+#include "nova-copypaste.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
 
@@ -2630,6 +2631,10 @@ static int inp_action;
 static int kb_page, kb_shift;
 static int kb_clip_open, kb_clip_offset;
 static struct kb_geo kb_g;
+/* Shared copy/paste library state for the editor and one-line dialog. */
+static struct nv_cp_sel edit_sel, input_sel;
+static struct nv_cp_toolbar edit_cp_tb, input_cp_tb;
+static int cp_last_mode = -1;
 
 static void ent_full(int i, char *buf, size_t n)
 {
@@ -3455,6 +3460,9 @@ static void open_editor(const char *name)
 	edit_cur = 0;
 	edit_scroll = 0;
 	edit_dirty = 0;
+	nv_cp_clear(&edit_sel);
+	nv_cp_collapse(&edit_sel, 0);
+	nv_cp_toolbar_hide(&edit_cp_tb);
 	mode = M_EDIT;
 	recent_add(p);
 }
@@ -3465,6 +3473,8 @@ static void edit_close(void)
 	edit_buf = NULL;
 	edit_len = edit_cap = edit_cur = 0;
 	edit_dirty = 0;
+	nv_cp_clear(&edit_sel);
+	nv_cp_toolbar_hide(&edit_cp_tb);
 	mode = M_LIST;
 	load_dir();
 }
@@ -3498,10 +3508,168 @@ static int edit_btn_x(int i, int bw)
 	return margin + i * (bw + dp(8));
 }
 
+/* Drop an active selection before typing/replacing; returns 1 if text was
+ * removed so the caller knows the caret/len were updated. */
+static int edit_drop_selection(void)
+{
+	if (!edit_buf || !nv_cp_has_selection(&edit_sel))
+		return 0;
+	nv_cp_delete(&edit_sel, edit_buf, &edit_len);
+	edit_cur = edit_sel.focus;
+	edit_dirty = 1;
+	nv_cp_clear(&edit_sel);
+	nv_cp_collapse(&edit_sel, edit_cur);
+	nv_cp_toolbar_hide(&edit_cp_tb);
+	return 1;
+}
+
+static size_t edit_offset_at(int x, int y)
+{
+	int ty = top_h() + dp(8), lh = dp(20);
+	int li = (y - ty + edit_scroll) / lh;
+	int nlines = edit_line_count();
+	size_t ls = 0, le = 0;
+	int rel;
+	if (!edit_buf)
+		return 0;
+	if (li < 0)
+		li = 0;
+	if (li >= nlines)
+		li = nlines - 1;
+	edit_line_bounds(li, &ls, &le);
+	rel = x - margin;
+	if (rel < 0)
+		rel = 0;
+	return ls + (size_t)nv_cp_hit_offset(edit_buf + ls, le - ls,
+					      rel, 3);
+}
+
+/* Screen bounding box of the current editor selection, used to anchor the
+ * floating toolbar above/below the highlighted lines. */
+static int edit_sel_bbox(int *bx, int *by, int *bw, int *bh)
+{
+	int ty = top_h() + dp(8), lh = dp(20);
+	size_t ss, se, off = 0;
+	int li = 0, any = 0;
+	int xmin = W(), xmax = 0, ytop = 0, ybot = 0;
+	if (!edit_buf || !nv_cp_has_selection(&edit_sel))
+		return 0;
+	nv_cp_range(&edit_sel, &ss, &se);
+	while (off <= edit_len) {
+		size_t ls = off, le = off;
+		int y = ty + li * lh - edit_scroll;
+		while (le < edit_len && edit_buf[le] != '\n')
+			le++;
+		if (se >= ls && ss <= le) {
+			size_t a = ss > ls ? ss : ls;
+			size_t b = se < le ? se : le;
+			int xa = margin + nv_cp_text_width(edit_buf + ls,
+							   a - ls, 3);
+			int xb;
+			if (se > le)
+				xb = margin + nv_cp_text_width(edit_buf + ls,
+							       le - ls, 3) + dp(6);
+			else
+				xb = margin + nv_cp_text_width(edit_buf + ls,
+							       b - ls, 3);
+			if (xb < xa + dp(6))
+				xb = xa + dp(6);
+			if (xa < xmin)
+				xmin = xa;
+			if (xb > xmax)
+				xmax = xb;
+			if (!any) {
+				ytop = y;
+				any = 1;
+			}
+			ybot = y + lh;
+		}
+		if (le >= edit_len)
+			break;
+		off = le + 1;
+		li++;
+	}
+	if (!any)
+		return 0;
+	if (xmin > W() - margin)
+		xmin = W() - margin;
+	if (xmax > W() - margin)
+		xmax = W() - margin;
+	if (xmax < xmin + dp(8))
+		xmax = xmin + dp(8);
+	*bx = xmin;
+	*by = ytop;
+	*bw = xmax - xmin;
+	*bh = ybot - ytop;
+	return 1;
+}
+
+static void edit_cp_toolbar_update(int bottom_limit)
+{
+	int bx, by, bw, bh;
+	if (!nv_cp_has_selection(&edit_sel) || edit_sel.dragging ||
+	    !edit_sel_bbox(&bx, &by, &bw, &bh)) {
+		nv_cp_toolbar_hide(&edit_cp_tb);
+		return;
+	}
+	nv_cp_toolbar_plan(&edit_cp_tb, NULL, bx, by, bw, bh, W(), H(),
+			   top_h() + dp(4), bottom_limit,
+			   1, 1, nv_cp_has_text());
+}
+
+static void edit_cp_apply(int action)
+{
+	int n = -1;
+	if (!edit_buf)
+		return;
+	switch (action) {
+	case NV_CP_ACTION_COPY:
+		n = nv_cp_copy(&edit_sel, edit_buf, edit_len);
+		toast(n >= 0 ? "Đã sao chép" : "Chưa chọn văn bản");
+		break;
+	case NV_CP_ACTION_CUT:
+		n = nv_cp_cut(&edit_sel, edit_buf, &edit_len);
+		if (n >= 0) {
+			edit_cur = edit_sel.focus;
+			edit_dirty = 1;
+			toast("Đã cắt");
+		} else {
+			toast("Chưa chọn văn bản");
+		}
+		break;
+	case NV_CP_ACTION_PASTE:
+		if (!nv_cp_has_selection(&edit_sel))
+			nv_cp_collapse(&edit_sel, edit_cur);
+		n = nv_cp_paste(&edit_sel, edit_buf, &edit_len, edit_cap, 1);
+		if (n >= 0) {
+			edit_cur = edit_sel.focus;
+			edit_dirty = 1;
+			toast("Đã dán");
+		} else {
+			toast("Bảng nhớ trống");
+		}
+		break;
+	case NV_CP_ACTION_SELECT_ALL:
+		n = (int)edit_len;
+		if (edit_len) {
+			nv_cp_select_all(&edit_sel, edit_len);
+			edit_cur = edit_len;
+		}
+		break;
+	default:
+		break;
+	}
+	if (action != NV_CP_ACTION_SELECT_ALL) {
+		nv_cp_collapse(&edit_sel, edit_cur);
+		nv_cp_toolbar_hide(&edit_cp_tb);
+	}
+}
+
 static void edit_insert_text(const char *s, size_t n)
 {
 	if (!edit_buf || !n)
 		return;
+	edit_drop_selection();
 	const size_t maxcap = (1u << 20) + 2;
 	size_t need = edit_len + n + 1;	/* +1 for the terminating NUL */
 	if (need > maxcap) {
@@ -3528,37 +3696,29 @@ static void edit_insert_text(const char *s, size_t n)
 	edit_len += n;
 	edit_cur += n;
 	edit_dirty = 1;
+	nv_cp_collapse(&edit_sel, edit_cur);
+	nv_cp_toolbar_hide(&edit_cp_tb);
 }
 
-/* Paste the newest clipboard text at the caret (CRLF normalised, tabs to
- * spaces like the file loader). */
+/* Paste the newest clipboard text at the caret/selection using the shared
+ * copy-paste library (CRLF normalised, tabs to spaces, control chars
+ * dropped, single buffer-capacity check). */
 static void edit_paste(void)
 {
-	size_t cap = NV_CLIP_TEXT_MAX + 1;
-	char *raw = malloc(cap);
-	if (!raw)
+	int n;
+	if (!edit_buf)
 		return;
-	if (!nv_clip_latest_text(raw, cap) || !raw[0]) {
-		free(raw);
+	if (!nv_cp_has_selection(&edit_sel))
+		nv_cp_collapse(&edit_sel, edit_cur);
+	n = nv_cp_paste(&edit_sel, edit_buf, &edit_len, edit_cap, 1);
+	if (n < 0) {
 		toast("Bảng nhớ trống");
 		return;
 	}
-	char *clean = malloc(cap);
-	if (!clean) {
-		free(raw);
-		return;
-	}
-	size_t o = 0;
-	for (size_t i = 0; raw[i]; i++) {
-		char c = raw[i];
-		if (c == '\r')
-			continue;	/* \n follows in CRLF */
-		clean[o++] = c == '\t' ? ' ' : c;
-	}
-	clean[o] = 0;
-	edit_insert_text(clean, o);
-	free(raw);
-	free(clean);
+	edit_cur = edit_sel.focus;
+	edit_dirty = 1;
+	nv_cp_collapse(&edit_sel, edit_cur);
+	nv_cp_toolbar_hide(&edit_cp_tb);
 	toast("Đã dán");
 }
 
@@ -3600,6 +3760,30 @@ static void draw_edit(void)
 		if (y + lh > ty && y < ty + th) {
 			size_t ll = end - start;
 			char *tmp = malloc(ll + 1);
+			if (nv_cp_has_selection(&edit_sel)) {
+				size_t ss, se;
+				nv_cp_range(&edit_sel, &ss, &se);
+				if (se >= start && ss <= end) {
+					size_t a = ss > start ? ss : start;
+					size_t b = se < end ? se : end;
+					int xa = margin + nv_cp_text_width(
+						edit_buf + start, a - start, 3);
+					int xb;
+					if (se > end)
+						xb = margin + nv_cp_text_width(
+							edit_buf + start, ll, 3) + dp(6);
+					else
+						xb = margin + nv_cp_text_width(
+							edit_buf + start, b - start, 3);
+					if (xb < xa + dp(4))
+						xb = xa + dp(4);
+					if (xb > W() - margin)
+						xb = W() - margin;
+					if (xa < W() - margin)
+						nv_fill(xa, y + dp(2), xb - xa,
+							lh - dp(4), NV_ACCENT_SOFT);
+				}
+			}
 			if (tmp) {
 				memcpy(tmp, edit_buf + start, ll);
 				tmp[ll] = 0;
@@ -3613,8 +3797,8 @@ static void draw_edit(void)
 		if (end >= edit_len)
 			break;
 	}
-	/* caret */
-	{
+	/* caret (hidden while a range is selected) */
+	if (!nv_cp_has_selection(&edit_sel)) {
 		int y = ty + cur_line * lh - edit_scroll;
 		if (y + lh > ty && y < ty + th) {
 			size_t pl = edit_cur - cur_line_start;
@@ -3645,6 +3829,10 @@ static void draw_edit(void)
 		}
 	}
 
+	edit_cp_toolbar_update(by - dp(4));
+	if (edit_cp_tb.visible)
+		nv_cp_toolbar_draw(&edit_cp_tb, 2);
+
 	if (kb_clip_open) {
 		kb_clip_draw(&kb_g, kb_clip_offset);
 	} else {
@@ -3656,6 +3844,9 @@ static void draw_edit(void)
 
 static void edit_insert(int ch)
 {
+	if (edit_drop_selection()) {
+		/* selection removed; insert at its start */
+	}
 	if (edit_len + 1 >= edit_cap) {
 		size_t nc = edit_cap ? edit_cap * 2 : 8192;
 		if (nc > (1u << 20) + 2)
@@ -3674,10 +3865,14 @@ static void edit_insert(int ch)
 	edit_len++;
 	edit_cur++;
 	edit_dirty = 1;
+	nv_cp_collapse(&edit_sel, edit_cur);
+	nv_cp_toolbar_hide(&edit_cp_tb);
 }
 
 static void edit_backspace(void)
 {
+	if (edit_drop_selection())
+		return;
 	if (!edit_cur)
 		return;
 	size_t n = edit_cur - 1;
@@ -3687,6 +3882,7 @@ static void edit_backspace(void)
 	edit_len -= edit_cur - n;
 	edit_cur = n;
 	edit_dirty = 1;
+	nv_cp_collapse(&edit_sel, edit_cur);
 }
 
 static void edit_key(const struct kb_key *k)
@@ -3713,6 +3909,78 @@ static void edit_key(const struct kb_key *k)
 	}
 }
 
+static size_t input_offset_at(int x)
+{
+	size_t len = strlen(inp_text);
+	int rel = x - (margin + dp(14));
+	if (rel < 0)
+		rel = 0;
+	return (size_t)nv_cp_hit_offset(inp_text, len, rel, 3);
+}
+
+static void input_cp_toolbar_update(void)
+{
+	int y = sbh + dp(10) + dp(44);
+	if (!nv_cp_has_selection(&input_sel) || input_sel.dragging) {
+		nv_cp_toolbar_hide(&input_cp_tb);
+		return;
+	}
+	kb_layout(kb_page, dp(24), 1, &kb_g);
+	nv_cp_toolbar_plan(&input_cp_tb, NULL, margin, y, W() - 2 * margin,
+			   dp(52), W(), H(), sbh + dp(4),
+			   kb_g.y - dp(4), 1, 1, nv_cp_has_text());
+}
+
+static void input_cp_apply(int action)
+{
+	size_t len = strlen(inp_text);
+	int n = -1;
+	if (action == NV_CP_ACTION_COPY) {
+		n = nv_cp_copy(&input_sel, inp_text, len);
+		toast(n >= 0 ? "Đã sao chép" : "Chưa chọn văn bản");
+	} else if (action == NV_CP_ACTION_CUT) {
+		n = nv_cp_cut(&input_sel, inp_text, &len);
+		toast(n >= 0 ? "Đã cắt" : "Chưa chọn văn bản");
+	} else if (action == NV_CP_ACTION_PASTE) {
+		if (!nv_cp_has_selection(&input_sel))
+			nv_cp_collapse(&input_sel, len);
+		n = nv_cp_paste(&input_sel, inp_text, &len, sizeof(inp_text), 0);
+		toast(n >= 0 ? "Đã dán" : "Bảng nhớ trống");
+	} else if (action == NV_CP_ACTION_SELECT_ALL) {
+		if (len)
+			nv_cp_select_all(&input_sel, len);
+	}
+	if (action != NV_CP_ACTION_SELECT_ALL) {
+		nv_cp_collapse(&input_sel, strlen(inp_text));
+		nv_cp_toolbar_hide(&input_cp_tb);
+	}
+}
+
+static void input_drop_selection(void)
+{
+	size_t len = strlen(inp_text);
+	if (nv_cp_has_selection(&input_sel))
+		nv_cp_delete(&input_sel, inp_text, &len);
+	nv_cp_toolbar_hide(&input_cp_tb);
+}
+
+static void input_insert_clip(const char *payload)
+{
+	char clean[1024];
+	size_t len = strlen(inp_text);
+	int n = nv_cp_sanitize(payload, strlen(payload), clean, sizeof(clean), 0);
+	if (n <= 0)
+		return;
+	if (!nv_cp_has_selection(&input_sel))
+		nv_cp_collapse(&input_sel, len);
+	if (nv_cp_replace(&input_sel, inp_text, &len, sizeof(inp_text),
+			  clean, (size_t)n, 0) < 0)
+		return;
+	nv_cp_collapse(&input_sel, strlen(inp_text));
+	nv_cp_toolbar_hide(&input_cp_tb);
+	toast("Đã dán");
+}
+
 static void input_key(const struct kb_key *k)
 {
 	if (!k)
@@ -3723,51 +3991,59 @@ static void input_key(const struct kb_key *k)
 			c -= 32;
 			kb_shift = 0;	/* one-shot shift, like the browser */
 		}
+		input_drop_selection();
 		size_t n = strlen(inp_text);
 		if (n + 1 < sizeof(inp_text)) {
 			inp_text[n] = c;
 			inp_text[n + 1] = 0;
 		}
+		nv_cp_collapse(&input_sel, strlen(inp_text));
 	} else if (k->code == K_SHIFT) {
 		kb_shift = !kb_shift;
 	} else if (k->code == K_BACK) {
-		size_t n = strlen(inp_text);
-		if (n) {
-			do {
-				n--;
-			} while (n && ((unsigned char)inp_text[n] & 0xC0) == 0x80);
-			inp_text[n] = 0;
+		if (nv_cp_has_selection(&input_sel)) {
+			input_drop_selection();
+			nv_cp_collapse(&input_sel, strlen(inp_text));
+		} else {
+			size_t n = strlen(inp_text);
+			if (n) {
+				do {
+					n--;
+				} while (n && ((unsigned char)inp_text[n] & 0xC0) == 0x80);
+				inp_text[n] = 0;
+			}
+			nv_cp_collapse(&input_sel, strlen(inp_text));
 		}
 	} else if (k->code == K_PAGE) {
 		kb_page = !kb_page;
 	} else if (k->code == K_SPACE) {
+		input_drop_selection();
 		size_t n = strlen(inp_text);
 		if (n + 1 < sizeof(inp_text)) {
 			inp_text[n] = ' ';
 			inp_text[n + 1] = 0;
 		}
+		nv_cp_collapse(&input_sel, strlen(inp_text));
 	} else if (k->code == K_ENTER) {
 		input_confirm();
 	}
 }
 
-/* Paste the newest clipboard text into the single-line input (newlines
- * become spaces; truncated to the field). */
+/* Paste the newest clipboard text into the single-line input through the
+ * shared copy/paste library (newlines become spaces; truncated to field). */
 static void input_paste(void)
 {
-	static char buf[1024];
-	if (!nv_clip_latest_text(buf, sizeof(buf)) || !buf[0]) {
+	size_t len = strlen(inp_text);
+	int n;
+	if (!nv_cp_has_selection(&input_sel))
+		nv_cp_collapse(&input_sel, len);
+	n = nv_cp_paste(&input_sel, inp_text, &len, sizeof(inp_text), 0);
+	if (n < 0) {
 		toast("Bảng nhớ trống");
 		return;
 	}
-	for (char *p = buf; *p; p++)
-		if (*p == '\n' || *p == '\r' || *p == '\t')
-			*p = ' ';
-	size_t n = strlen(inp_text);
-	size_t room = sizeof(inp_text) - 1 - n;
-	size_t add = strlen(buf) < room ? strlen(buf) : room;
-	memcpy(inp_text + n, buf, add);
-	inp_text[n + add] = 0;
+	nv_cp_collapse(&input_sel, strlen(inp_text));
+	nv_cp_toolbar_hide(&input_cp_tb);
 	toast("Đã dán");
 }
 
@@ -3779,14 +4055,37 @@ static void draw_input(void)
 	int x = margin, w = W() - 2 * margin;
 	nv_text(x, y, 3, NV_TEXT, inp_title);
 	y += dp(44);
+	kb_layout(kb_page, dp(24), 1, &kb_g);
 	nv_rrect(x, y, w, dp(52), dp(12), NV_PANEL);
-	int tw = nv_textw(3, inp_text);
-	while (tw > w - dp(40) && strlen(inp_text) > 1) {
-		memmove(inp_text, inp_text + 1, strlen(inp_text));
-		tw = nv_textw(2, inp_text);
+	size_t ilen = strlen(inp_text);
+	size_t vstart = 0;
+	if (nv_textw(3, inp_text) > w - dp(40)) {
+		while (vstart < ilen &&
+		       nv_textw(3, inp_text + vstart) > w - dp(40))
+			vstart = nv_cp_utf8_next(inp_text, ilen, vstart);
 	}
-	nv_text(x + dp(14), y + dp(18), 3, NV_TEXT, inp_text);
-	nv_fill(x + dp(14) + tw + dp(2), y + dp(18), dp(2), dp(16), NV_ACCENT);
+	const char *vis = inp_text + vstart;
+	int tw = nv_textw(3, vis);
+	int tx = x + dp(14), ty = y + dp(18);
+	if (nv_cp_has_selection(&input_sel)) {
+		size_t ss, se;
+		nv_cp_range(&input_sel, &ss, &se);
+		if (se > vstart) {
+			size_t a = ss > vstart ? ss - vstart : 0;
+			size_t b = se > vstart ? se - vstart : 0;
+			int xa = tx + nv_cp_text_width(vis, a, 3);
+			int xb = tx + nv_cp_text_width(vis, b, 3);
+			if (xb < xa + dp(4))
+				xb = xa + dp(4);
+			if (xb > x + w - dp(8))
+				xb = x + w - dp(8);
+			if (xa < x + w - dp(8))
+				nv_fill(xa, y + dp(8), xb - xa, dp(32),
+					NV_ACCENT_SOFT);
+		}
+	}
+	nv_text(tx, ty, 3, NV_TEXT, vis);
+	nv_fill(tx + tw + dp(2), ty, dp(2), dp(16), NV_ACCENT);
 	int by = y + dp(64);
 	int bw = (w - 2 * dp(8)) / 3;
 	{
@@ -3801,7 +4100,10 @@ static void draw_input(void)
 		}
 	}
 
-	kb_layout(kb_page, dp(24), 1, &kb_g);
+	input_cp_toolbar_update();
+	if (input_cp_tb.visible)
+		nv_cp_toolbar_draw(&input_cp_tb, 2);
+
 	if (kb_clip_open) {
 		kb_clip_draw(&kb_g, kb_clip_offset);
 	} else {
@@ -3835,6 +4137,23 @@ static void draw_confirm(void)
 
 static void draw(void)
 {
+	if (mode != cp_last_mode) {
+		if (mode != M_EDIT) {
+			nv_cp_clear(&edit_sel);
+			nv_cp_toolbar_hide(&edit_cp_tb);
+		} else if (edit_buf) {
+			nv_cp_collapse(&edit_sel, edit_cur);
+			nv_cp_toolbar_hide(&edit_cp_tb);
+		}
+		if (mode != M_INPUT) {
+			nv_cp_clear(&input_sel);
+			nv_cp_toolbar_hide(&input_cp_tb);
+		} else {
+			nv_cp_collapse(&input_sel, strlen(inp_text));
+			nv_cp_toolbar_hide(&input_cp_tb);
+		}
+		cp_last_mode = mode;
+	}
 	switch (mode) {
 	case M_TEXT: draw_text(); break;
 	case M_IMAGE: draw_image(); break;
@@ -4565,7 +4884,17 @@ static void tap(int x, int y)
 	if (mode != M_EDIT && mode != M_INPUT)
 		kb_clip_open = 0;
 	if (mode == M_EDIT) {
+		int cp_act;
 		kb_layout(kb_page, dp(24), 1, &kb_g);
+		cp_act = nv_cp_toolbar_hit(&edit_cp_tb, x, y);
+		if (cp_act) {
+			edit_cp_apply(cp_act);
+			return;
+		}
+		if (nv_cp_has_selection(&edit_sel)) {
+			nv_cp_clear(&edit_sel);
+			nv_cp_toolbar_hide(&edit_cp_tb);
+		}
 		if (y >= kb_g.y) {
 			if (kb_clip_open) {
 				int rows = kb_clip_rows(&kb_g);
@@ -4621,10 +4950,18 @@ static void tap(int x, int y)
 				if (i == 0)
 					edit_close();
 				else if (i == 1) {
-					if (nv_clip_add_text(edit_buf ? edit_buf : "") == 0)
+					if (nv_cp_has_selection(&edit_sel)) {
+						if (nv_cp_copy(&edit_sel, edit_buf,
+							       edit_len) >= 0)
+							toast("Đã sao chép vùng chọn");
+						else
+							toast("Sao chép thất bại");
+					} else if (nv_clip_add_text(edit_buf ? edit_buf : "") == 0)
 						toast("Đã sao chép toàn bộ");
 					else
 						toast("Bảng nhớ trống");
+					nv_cp_clear(&edit_sel);
+					nv_cp_toolbar_hide(&edit_cp_tb);
 				} else if (i == 2)
 					edit_paste();
 				else
@@ -4640,25 +4977,9 @@ static void tap(int x, int y)
 				edit_close();
 			return;
 		}
-		int ty = top_h() + dp(8), lh = dp(20);
-		int li = (y - ty + edit_scroll) / lh;
-		if (li < 0)
-			li = 0;
-		if (li >= edit_line_count())
-			li = edit_line_count() - 1;
-		size_t ls, le;
-		edit_line_bounds(li, &ls, &le);
-		int colx = x - margin;
-		size_t cur = ls;
-		while (cur < le) {
-			char one[2] = { edit_buf[cur], 0 };
-			int wch = nv_textw(3, one);
-			if (wch <= 0 || colx < wch / 2)
-				break;
-			colx -= wch;
-			cur++;
-		}
-		edit_cur = cur;
+		edit_cur = edit_offset_at(x, y);
+		nv_cp_collapse(&edit_sel, edit_cur);
+		nv_cp_toolbar_hide(&edit_cp_tb);
 		return;
 	}
 	if (mode == M_PICK) {
@@ -4756,24 +5077,25 @@ static void tap(int x, int y)
 		return;
 	}
 	if (mode == M_INPUT) {
+		int cp_act;
 		kb_layout(kb_page, dp(24), 1, &kb_g);
+		cp_act = nv_cp_toolbar_hit(&input_cp_tb, x, y);
+		if (cp_act) {
+			input_cp_apply(cp_act);
+			return;
+		}
+		if (nv_cp_has_selection(&input_sel)) {
+			nv_cp_collapse(&input_sel, strlen(inp_text));
+			nv_cp_toolbar_hide(&input_cp_tb);
+		}
 		if (y >= kb_g.y) {
 			if (kb_clip_open) {
 				int rows = kb_clip_rows(&kb_g);
 				int r = kb_clip_tap(&kb_g, kb_clip_offset, x, y);
 				if (r >= 0) {
 					char payload[1024];
-					if (kb_clip_payload(r, payload, sizeof(payload)) == 0) {
-						for (char *p = payload; *p; p++)
-							if (*p == '\n' || *p == '\r' || *p == '\t')
-								*p = ' ';
-						size_t n = strlen(inp_text);
-						size_t room = sizeof(inp_text) - 1 - n;
-						size_t add = strlen(payload) < room ? strlen(payload) : room;
-						memcpy(inp_text + n, payload, add);
-						inp_text[n + add] = 0;
-						toast("Đã dán");
-					}
+					if (kb_clip_payload(r, payload, sizeof(payload)) == 0)
+						input_insert_clip(payload);
 					kb_clip_open = 0;
 				} else if (r == KB_CLIP_PREV) {
 					kb_clip_offset = kb_clip_offset > rows
@@ -5099,6 +5421,105 @@ static void open_ctx_at(int x, int y)
 	}
 }
 
+static void files_cp_long(int x, int y)
+{
+	if (mode == M_EDIT && edit_buf) {
+		size_t off = edit_offset_at(x, y);
+		if (nv_cp_select_word_or_line(&edit_sel, edit_buf, edit_len, off)) {
+			edit_sel.dragging = 1;
+			edit_cur = edit_sel.focus;
+			nv_cp_toolbar_hide(&edit_cp_tb);
+		}
+	} else if (mode == M_INPUT) {
+		size_t len = strlen(inp_text);
+		size_t off = input_offset_at(x);
+		if (nv_cp_select_word_or_line(&input_sel, inp_text, len, off)) {
+			input_sel.dragging = 1;
+			nv_cp_toolbar_hide(&input_cp_tb);
+		}
+	}
+}
+
+static void files_cp_move(int x, int y)
+{
+	if (mode == M_EDIT && edit_buf && edit_sel.dragging) {
+		int ty = top_h() + dp(8), lh = dp(20);
+		int by, bw, bh, th, maxs;
+		edit_btns(&by, &bw, &bh);
+		th = by - dp(12) - ty;
+		if (th > lh) {
+			if (y < ty + dp(18) && edit_scroll > 0)
+				edit_scroll -= dp(20);
+			else if (y > ty + th - dp(18)) {
+				maxs = edit_line_count() * lh - th;
+				if (maxs < 0)
+					maxs = 0;
+				if (edit_scroll < maxs)
+					edit_scroll += dp(20);
+			}
+			if (edit_scroll < 0)
+				edit_scroll = 0;
+			maxs = edit_line_count() * lh - th;
+			if (maxs < 0)
+				maxs = 0;
+			if (edit_scroll > maxs)
+				edit_scroll = maxs;
+		}
+		nv_cp_extend(&edit_sel, edit_offset_at(x, y), edit_len);
+		edit_sel.dragging = 1;
+		edit_cur = edit_sel.focus;
+	} else if (mode == M_INPUT && input_sel.dragging) {
+		nv_cp_extend(&input_sel, input_offset_at(x), strlen(inp_text));
+		input_sel.dragging = 1;
+	}
+}
+
+static void files_cp_drop(void)
+{
+	if (mode == M_EDIT)
+		edit_sel.dragging = 0;
+	else if (mode == M_INPUT)
+		input_sel.dragging = 0;
+}
+
+static void files_cp_action_name(const char *name)
+{
+	int act = 0;
+	if (!strcmp(name, "copy"))
+		act = NV_CP_ACTION_COPY;
+	else if (!strcmp(name, "cut"))
+		act = NV_CP_ACTION_CUT;
+	else if (!strcmp(name, "paste"))
+		act = NV_CP_ACTION_PASTE;
+	else if (!strcmp(name, "all") || !strcmp(name, "selectall"))
+		act = NV_CP_ACTION_SELECT_ALL;
+	if (!act)
+		return;
+	if (mode == M_EDIT)
+		edit_cp_apply(act);
+	else if (mode == M_INPUT)
+		input_cp_apply(act);
+}
+
+static void files_cp_dump(void)
+{
+	FILE *o = fopen(DBG_DIR "/cp.txt", "w");
+	char clip[160];
+	if (!o)
+		return;
+	clip[0] = 0;
+	nv_clip_latest_text(clip, sizeof(clip));
+	fprintf(o, "mode=%d edit_len=%zu edit_cur=%zu edit_sel=%d,%zu,%zu "
+		   "edit_tb=%d,%d,%d,%d,%d input=%s input_sel=%d,%zu,%zu "
+		   "input_tb=%d,%d,%d,%d,%d clip=[%s]\n",
+		mode, edit_len, edit_cur, edit_sel.active, edit_sel.anchor,
+		edit_sel.focus, edit_cp_tb.visible, edit_cp_tb.x, edit_cp_tb.y,
+		edit_cp_tb.w, edit_cp_tb.h, inp_text, input_sel.active,
+		input_sel.anchor, input_sel.focus, input_cp_tb.visible,
+		input_cp_tb.x, input_cp_tb.y, input_cp_tb.w, input_cp_tb.h, clip);
+	fclose(o);
+}
+
 static void debug_cmd(void)
 {
 	FILE *f = fopen(DBG_DIR "/appcmd", "r");
@@ -5117,6 +5538,21 @@ static void debug_cmd(void)
 			draw();
 		} else if (sscanf(buf, "long %d %d", &x, &y) == 2) {
 			open_ctx_at(x, y);
+		} else if (sscanf(buf, "cplong %d %d", &x, &y) == 2) {
+			files_cp_long(x, y);
+			drag_last = -1;
+			draw();
+		} else if (sscanf(buf, "cpmove %d %d", &x, &y) == 2) {
+			files_cp_move(x, y);
+			draw();
+		} else if (!strcmp(buf, "cpdrop")) {
+			files_cp_drop();
+			draw();
+		} else if (!strncmp(buf, "cpact ", 6)) {
+			files_cp_action_name(buf + 6);
+			draw();
+		} else if (!strcmp(buf, "cpdump")) {
+			files_cp_dump();
 		} else if (!strcmp(buf, "quit")) {
 			running = 0;
 		}
@@ -5237,37 +5673,36 @@ int main(void)
 					toast("Sao chép thất bại");
 				draw();
 			} else if (mode == M_EDIT && edit_buf) {
-				/* Long-press in the editor copies the line
-				 * under the finger. */
-				int ty = top_h() + dp(8), lh = dp(20);
-				int li = (y - ty + edit_scroll) / lh;
-				if (li < 0)
-					li = 0;
-				if (li >= edit_line_count())
-					li = edit_line_count() - 1;
-				size_t ls, le;
-				edit_line_bounds(li, &ls, &le);
-				char *line = malloc(le - ls + 1);
-				if (line) {
-					memcpy(line, edit_buf + ls, le - ls);
-					line[le - ls] = 0;
-					if (nv_clip_add_text(line) == 0)
-						toast("Đã sao chép dòng");
-					else
-						toast("Sao chép thất bại");
-					free(line);
-				}
+				files_cp_long(x, y);
+				drag_last = -1;
+				draw();
+			} else if (mode == M_INPUT) {
+				files_cp_long(x, y);
+				drag_last = -1;
 				draw();
 			} else if (mode == M_LIST && tab != TAB_SETTINGS) {
 				open_ctx_at(x, y);
 			}
 		} else if (ev == NV_EV_DRAG) {
-			if ((mode == M_LIST || mode == M_PICK || mode == M_EDIT) && drag_last >= 0) {
+			if (mode == M_EDIT && edit_sel.dragging) {
+				files_cp_move(x, y);
+				drag_last = -1;
+				draw();
+			} else if (mode == M_INPUT && input_sel.dragging) {
+				files_cp_move(x, y);
+				drag_last = -1;
+				draw();
+			} else if ((mode == M_LIST || mode == M_PICK || mode == M_EDIT) && drag_last >= 0) {
 				scroll_by(-(y - drag_last));
 				drag_last = y;
 				draw();
 			}
 		} else if (ev == NV_EV_DROP) {
+			if ((mode == M_EDIT && edit_sel.dragging) ||
+			    (mode == M_INPUT && input_sel.dragging)) {
+				files_cp_drop();
+				draw();
+			}
 			drag_last = -1;
 		} else if (ev == NV_EV_KEY && x == 116) {
 			running = 0;
