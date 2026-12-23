@@ -11,7 +11,7 @@ NATIVE=$ROOT/native
 OUT=${NATIVE_OUT:-$ROOT/out/native}
 TARGET=${NATIVE_TARGET:-aarch64-unknown-linux-musl}
 PROFILE=${NATIVE_PROFILE:-release}
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-audiod nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set nova-telephony nova-cam nova-camraw novacam)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-audiod nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set nova-telephony nova-cam nova-camraw novacam nova-jackd)
 
 need() {
     command -v "$1" >/dev/null 2>&1 || {
@@ -39,6 +39,30 @@ if [ -f Cargo.lock ]; then
     ARGS+=(--locked)
 fi
 cargo "${ARGS[@]}"
+
+# novacam encodes JPEG photos and MP4 video with the FFmpeg 9 runtime already
+# shipped in the image (dlopen from /usr/lib/ffmpeg). Static musl cannot
+# dlopen, so this single binary is relinked against the dynamic musl loader
+# that the initramfs stages (same pattern as nova-video in make_rootfs.sh).
+MUSL_LINKER=${MUSL_LINKER:-/root/zigcc-aarch64.sh}
+if [ -x "$MUSL_LINKER" ]; then
+    echo "== dynamic musl link: novacam (FFmpeg dlopen) =="
+    (
+        cd "$NATIVE"
+        ARGS=(build --target "$TARGET" -p nova-ui --bin novacam)
+        if [ "$PROFILE" = "release" ]; then
+            ARGS+=(--release)
+        fi
+        if [ -f Cargo.lock ]; then
+            ARGS+=(--locked)
+        fi
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$MUSL_LINKER" \
+        RUSTFLAGS="-C target-feature=-crt-static -C link-self-contained=no" \
+        cargo "${ARGS[@]}"
+    )
+else
+    echo "warning: $MUSL_LINKER missing; novacam stays static (no JPEG/MP4 export)" >&2
+fi
 
 SRC="$NATIVE/target/$TARGET/$PROFILE"
 DEST="$OUT/$PROFILE"

@@ -584,6 +584,15 @@ EOF
     fi
 fi
 
+if [ -x "$STAGE/usr/bin/nova-jackd" ]; then
+    cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.jackd]
+exec = "/usr/bin/nova-jackd"
+restart = "always"
+EOF
+fi
+
 # Offline structure checks before packing.
 for b in "${BINS[@]}"; do
     bin="$STAGE/usr/bin/$b"
