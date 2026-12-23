@@ -95,6 +95,17 @@ typedef struct nv_hi_metrics {
     int touch_slop, commit, horizontal_slop, hold_slop;
 } nv_hi_metrics_t;
 
+/* Recent touch samples kept for the hold window: the finger counts as
+ * holding when every sample of the last hold_ms fits in a small box, so a
+ * resting finger's jitter cannot reset the hold clock (a deliberate drag
+ * leaves the box). 48 samples cover 350 ms at 120 Hz with margin. */
+#define NV_HI_HIST 48
+
+typedef struct nv_hi_sample {
+    int x, y;
+    long long t;
+} nv_hi_sample_t;
+
 typedef struct nv_hi_gesture {
     nv_hi_config_t cfg;
     int w, h;
@@ -110,6 +121,8 @@ typedef struct nv_hi_gesture {
     int hold_fired;
     int state;           /* NV_HI_STATE_* */
     int progress;        /* 0..100 */
+    nv_hi_sample_t hist[NV_HI_HIST];
+    int hist_n, hist_i;
 } nv_hi_gesture_t;
 
 void nv_hi_config_default(nv_hi_config_t *cfg);

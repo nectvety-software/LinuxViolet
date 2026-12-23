@@ -138,6 +138,27 @@ int main(void)
     CHECK(up_at(540, 1950, 4100) == NV_HI_ACTION_HOME,
           "slow continuous drag -> HOME, not Recents");
 
+    /* Dense jitter around a parked finger must not reset the hold clock:
+     * each alternating sample exceeds hold_slop on its own, but the whole
+     * window stays inside the box, so the hold still fires Recents. */
+    CHECK(begin(540, 2300, 3500) == NV_HI_CLAIM_SYSTEM, "jitter hold starts");
+    move_to(540, 1900, 3600);              /* crosses commit */
+    for (int i = 1; i <= 12; i++)
+        move_to(540 + (i % 2 ? 15 : -15), 1700 + (i % 2 ? 20 : -20),
+                3600 + 30 * i);
+    CHECK(nv_hi_peek(&G, 4020) == NV_HI_ACTION_RECENTS,
+          "dense jitter inside the hold box still fires Recents");
+    CHECK(up_at(540, 1700, 4050) == NV_HI_ACTION_RECENTS,
+          "release after jittered hold stays Recents");
+
+    /* ... but a continuous drag that keeps leaving the box stays Home. */
+    CHECK(begin(540, 2300, 4500) == NV_HI_CLAIM_SYSTEM, "steady drag starts");
+    move_to(540, 1900, 4600);
+    for (int i = 1; i <= 12; i++)
+        move_to(540, 1700 - 20 * i, 4600 + 30 * i);
+    CHECK(up_at(540, 1460, 5000) == NV_HI_ACTION_HOME,
+          "continuous upward drag is Home, not Recents");
+
     /* Horizontal swipes along the bar -> next/prev app. */
     CHECK(begin(540, 2300, 5000) == NV_HI_CLAIM_SYSTEM,
           "horizontal bar swipe starts");
