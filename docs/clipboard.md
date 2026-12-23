@@ -92,3 +92,46 @@ cd tools/selection-rs && cargo test  # 42 test, gồm 2 test cho ABI C
 
 Kết quả đã chạy: lượt có engine in `engine=1`, lượt fallback `engine=0`, cả hai
 kết thúc `SELTEST OK`; `cargo test` 42/42 pass.
+
+## Kích hoạt toàn OS (kiểu Windows)
+
+Trước đây mỗi app tự quyết định Copy/Cut/Paste, nên một nút hay phím tắt ngoài
+app không làm gì được. Giờ có **kênh yêu cầu** dùng chung: bất kỳ thành phần
+nào (shell, bàn phím ảo, sheet lịch sử clipboard, daemon phím cứng, script)
+ghi một yêu cầu vào `clipboard.d/cmd`, và app **đang giữ ô nhập** thực thi nó.
+
+| Tệp | Nội dung |
+|---|---|
+| `clipboard.d/cmd` | một dòng `<ms>.<pid>	<action>`; app đọc xong thì xoá |
+
+`action`: `1` copy, `2` cut, `3` paste, `4` select-all (trùng số với
+`NV_CP_ACTION_*`). Yêu cầu không ai nhận trong **5 giây** bị bỏ (không có app
+nào đang focus), nên một cú bấm lạc không "nổ" ở app mở sau đó.
+
+API trong `nova-clipboard`:
+
+- `nv_clip_request(action)` — gửi yêu cầu (atomic: ghi `.tmp` rồi `rename`).
+- `nv_clip_take_request()` — app tiêu thụ; trả `0` khi không có gì, an toàn gọi
+  mỗi vòng lặp (đã nối vào vòng lặp của NovaFiles ở cả `M_EDIT` và `M_INPUT`,
+  và khung chat Nova AI).
+- `nv_clip_promote(idx)` — đưa một mục lịch sử lên đầu (hành vi "chọn mục" của
+  Win+V); mục gốc vẫn nằm trong lịch sử, bản trùng nội dung thì gộp chứ không
+  nhân đôi.
+
+### CLI `nova-clip`
+
+Thành phần không link UI điều khiển clipboard qua CLI này (có trong ảnh ở
+`/usr/bin/nova-clip`):
+
+```sh
+nova-clip copy | cut | paste | select-all   # nhắm vào app đang focus
+nova-clip list                              # <idx> <kind> <label> [cut]
+nova-clip text <n>                          # nội dung mục n
+nova-clip pick <n> [--paste]                # đưa mục n lên đầu (rồi dán)
+nova-clip add-text <t> | add-path <p> | add-uri <u>
+nova-clip take                              # yêu cầu đang chờ (0 = không)
+nova-clip clear
+```
+
+Kiểm thử host: `bash tools/clipctl/test-clipctl-host.sh` → `CLIPCTL OK (
+15 checks)` (chạy trong `NOVA_STATE_DIR` tạm, không đụng state thật).

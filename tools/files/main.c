@@ -5672,6 +5672,23 @@ int main(void)
 		}
 		if (voice_changed)
 			draw();
+		/* Ctrl+C/Ctrl+X/Ctrl+V or a clipboard-sheet tap from anywhere in
+		 * the OS becomes a request in clipboard.d/cmd; the app that owns
+		 * the focused field runs it.
+		 */
+		if (mode == M_EDIT && edit_buf) {
+			int rq = nv_clip_take_request();
+			if (rq) {
+				edit_cp_apply(rq);
+				draw();
+			}
+		} else if (mode == M_INPUT) {
+			int rq = nv_clip_take_request();
+			if (rq) {
+				input_cp_apply(rq);
+				draw();
+			}
+		}
 		int x = 0, y = 0;
 		int ev = nv_poll(&x, &y);
 		if (ev == NV_EV_TAP) {

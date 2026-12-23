@@ -75,9 +75,32 @@ int nv_clip_mode(int idx);                   /* NV_CLIP_MODE_* of entry */
 int nv_clip_add_uri(const char *uri);
 /* Remove entry idx (0 = newest) or clear the whole history. */
 int nv_clip_remove(int idx);
+/* Re-add entry `idx` as the newest item (history pick). */
+int nv_clip_promote(int idx);
 void nv_clip_clear(void);
 
 /* 1 when the path ends in a known image extension. */
 int nv_clip_is_image_path(const char *path);
+
+
+/* ---- system-wide trigger channel ---------------------------------------
+ * Any component (shell, on-screen keyboard, clipboard history sheet, a
+ * hardware key daemon) can ask whichever app owns the focused text field to
+ * run an edit action, the way Windows' global Ctrl+C/V do.  The request is a
+ * single line in `<state>/clipboard.d/cmd`; the focused app consumes it with
+ * nv_clip_take_request() from its input loop.
+ */
+enum {
+	NV_CLIP_ACT_COPY = 1,
+	NV_CLIP_ACT_CUT = 2,
+	NV_CLIP_ACT_PASTE = 3,
+	NV_CLIP_ACT_SELECT_ALL = 4
+};
+
+/* Ask the focused app to run `action`. Returns 0 on success. */
+int nv_clip_request(int action);
+
+/* Consume a pending request (0 = none). Safe to call every frame. */
+int nv_clip_take_request(void);
 
 #endif

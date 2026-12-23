@@ -260,7 +260,7 @@ if [ "$GUI" = "1" ]; then
     # native system too. Dynamic ones are skipped (they would need Alpine libs).
     SYSTEM_APPS=(nova-files nova-gallery nova-music nova-camera nova-browser-c
                  nova-wallpaper nova-calendar nova-weather nova-iot nova-ai
-                 nova-mcp nova-media nova-music-player nova-hw camctl mediactl)
+                 nova-mcp nova-media nova-music-player nova-hw camctl mediactl nova-clip)
     for b in "${SYSTEM_APPS[@]}"; do
         f="$LEGACY_RF/usr/bin/$b"
         [ -x "$f" ] || continue

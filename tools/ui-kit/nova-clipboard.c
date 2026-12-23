@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 
 #include "nova-clipboard.h"
 
@@ -676,4 +677,115 @@ int nv_clip_mode(int idx)
 	clip_marker_path(p, sizeof(p), e.seq);
 	struct stat st;
 	return (stat(p, &st) == 0) ? NV_CLIP_MODE_CUT : NV_CLIP_MODE_COPY;
+}
+
+/* ---- system-wide trigger channel (see nova-clipboard.h) ---------------- */
+
+static void clip_cmd_path(char *out, size_t n)
+{
+	snprintf(out, n, "%s/clipboard.d/cmd", clip_base());
+}
+
+int nv_clip_request(int action)
+{
+	if (action < NV_CLIP_ACT_COPY || action > NV_CLIP_ACT_SELECT_ALL)
+		return -1;
+	if (clip_ensure_dir() != 0)
+		return -1;
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	char p[1024], tmp[1088];
+	clip_cmd_path(p, sizeof(p));
+	snprintf(tmp, sizeof(tmp), "%s.tmp", p);
+	FILE *f = fopen(tmp, "wb");
+	if (!f)
+		return -1;
+	/* id keeps a repeated request distinguishable from the one before it */
+	int rc = fprintf(f, "%lld.%ld\t%d\n",
+			 (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000,
+			 (long)getpid(), action) > 0 ? 0 : -1;
+	if (fclose(f) != 0)
+		rc = -1;
+	if (rc == 0 && rename(tmp, p) != 0)
+		rc = -1;
+	if (rc != 0)
+		unlink(tmp);
+	return rc;
+}
+
+int nv_clip_take_request(void)
+{
+	char p[1024];
+	clip_cmd_path(p, sizeof(p));
+	struct stat st;
+	if (stat(p, &st) != 0)
+		return 0;
+	struct timespec now;
+	clock_gettime(CLOCK_REALTIME, &now);
+	/* a request nobody consumed within 5 s is stale (no app had focus) */
+	long age = (long)(now.tv_sec - st.st_mtime);
+	if (age > 5) {
+		unlink(p);
+		return 0;
+	}
+	FILE *f = fopen(p, "rb");
+	if (!f) {
+		unlink(p);
+		return 0;
+	}
+	char buf[128] = { 0 };
+	size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	unlink(p);
+	if (got == 0)
+		return 0;
+	char *tab = strchr(buf, '	');
+	if (!tab)
+		return 0;
+	int action = atoi(tab + 1);
+	return (action >= NV_CLIP_ACT_COPY && action <= NV_CLIP_ACT_SELECT_ALL) ? action : 0;
+}
+
+/* Make entry `idx` the newest clipboard item (the Win+V "pick" behaviour).
+ * The original entry stays in the history; apps then paste the front one. */
+int nv_clip_promote(int idx)
+{
+	struct clip_ent e;
+	if (clip_entry_at(idx, &e) != 0)
+		return -1;
+	if (e.kind == NV_CLIP_TEXT) {
+		char buf[65536];
+		if (nv_clip_text(idx, buf, sizeof(buf)) < 0 || !buf[0])
+			return -1;
+		return nv_clip_add_text(buf);
+	}
+	if (e.kind == NV_CLIP_URI) {
+		char buf[4096];
+		if (nv_clip_text(idx, buf, sizeof(buf)) < 0 || !buf[0])
+			return -1;
+		return nv_clip_add_uri(buf);
+	}
+	if (e.kind == NV_CLIP_FILE || e.kind == NV_CLIP_IMAGE) {
+		char buf[16384];
+		if (nv_clip_paths(idx, buf, sizeof(buf)) != 0)
+			return -1;
+		const char *list[256];
+		int n = 0;
+		char *line = buf;
+		while (line && *line && n < 256) {
+			char *nl = strchr(line, '\n');
+			if (nl)
+				*nl = 0;
+			size_t l = strlen(line);
+			while (l && (line[l - 1] == '\r'))
+				line[--l] = 0;
+			if (*line)
+				list[n++] = line;
+			line = nl ? nl + 1 : NULL;
+		}
+		if (n < 1)
+			return -1;
+		return nv_clip_add_files(list, n);
+	}
+	return -1;
 }

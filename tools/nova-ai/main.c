@@ -2185,6 +2185,14 @@ int main(void)
 				drawn_sig = full_sig();
 				last_draw_ms = now_ms();
 			}
+			/* a copy/cut/paste request from anywhere in the OS */
+			int rq = nv_clip_take_request();
+			if (rq) {
+				ai_cp_apply(rq);
+				draw();
+				drawn_sig = full_sig();
+				last_draw_ms = now_ms();
+			}
 			long long now = now_ms();
 			snapshot();
 			unsigned long long sig = full_sig();
