@@ -876,6 +876,14 @@ static void debug_cmd(const char *cmd)
         for(int i = 1; i <= 10; i++)
             ng_move(x, y0 + (ytop - y0) * i / 10, t + 20 * i);
         int k = ng_end(x, ytop, t + 200 + 400);
+        {
+            FILE *gl = fopen("/opt/state/debug/gest.log", "a");
+            if(gl) {
+                fprintf(gl, "swipehold k=%d zone=%d from=%d,%d to=%d,%d\n", k,
+                        ng_zone(), x, y0, x, ytop);
+                fclose(gl);
+            }
+        }
         if(k == NG_RECENTS) gesture(NV_GESTURE_RECENTS);
         else if(k == NG_HOME) gesture(NV_GESTURE_HOME);
         else shell_toast("swipehold: gesture=%d", k);
@@ -1164,6 +1172,18 @@ static void handle_event(int ev, int x, int y)
             if(fbn)
                 vq_feedback_tap(fbn, x, y, (uint32_t)mono_ms(),
                                 vq_shell_view_id());
+        }
+        if(shell_screen == S_APPS) {
+            vqe_node_t *hit = vq_root() ? vqe_node_hit(vq_root(), x, y) : NULL;
+            FILE *th = fopen("/opt/state/debug/taphit", "a");
+            if(th) {
+                fprintf(th, "tap=%d,%d hit=%p kind=%d rect=%d,%d,%d,%d click=%d\n",
+                        x, y, (void *)hit, hit ? hit->kind : -1,
+                        hit ? hit->x : -1, hit ? hit->y : -1,
+                        hit ? hit->w : -1, hit ? hit->h : -1,
+                        hit ? ((hit->flags & VQE_FLAG_CLICKABLE) ? 1 : 0) : -1);
+                fclose(th);
+            }
         }
         if(shell_screen == S_APPS || shell_screen == S_SETTINGS) {
             if(list_touch_active) {
@@ -1601,6 +1621,13 @@ static void handle_event(int ev, int x, int y)
     else if(ev == NV_EV_GESTURE) {
         unlock_swallowed = 0;
         int g = nv_gesture_kind();
+        {
+            FILE *gl = fopen("/opt/state/debug/gest.log", "a");
+            if(gl) {
+                fprintf(gl, "gest=%d screen=%d\n", g, shell_screen);
+                fclose(gl);
+            }
+        }
         if(shell_screen == S_OOBE ||
            (shell_screen == S_LOCK && vq_lock_pin_set())) {
             gesture(g);
