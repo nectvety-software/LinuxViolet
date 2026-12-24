@@ -1,0 +1,376 @@
+//! Thư viện ảnh: quét đĩa, nhóm theo ngày, tìm kiếm đồng nghĩa, album,
+//! yêu thích, thùng rác và cài đặt bền vững.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::json::FlatJson;
+use crate::model::{Album, Filter, FilterMode, Photo, RecycleItem, Settings, SortMode, SYNONYMS};
+
+pub const ROOTS: &[&str] = &[
+    "/opt/state/DCIM",
+    "/opt/storage/Pictures",
+    "/opt/Pictures",
+    "/opt/DCIM",
+    "/opt/storage/Videos",
+];
+
+pub const STATE_DIR: &str = "/opt/state/gallery";
+
+#[derive(Clone, Debug, Default)]
+pub struct Library {
+    pub photos: Vec<Photo>,
+    pub favorites: Vec<u64>,
+    pub recycle: Vec<RecycleItem>,
+    pub settings: Settings,
+}
+
+impl Library {
+    /// Quét các thư mục ảnh mặc định của NovaLinux.
+    pub fn scan() -> Self {
+        let mut lib = Library::default();
+        for root in ROOTS {
+            lib.scan_dir(Path::new(root), 0);
+        }
+        lib.sort(SortMode::Newest);
+        lib.load_state();
+        lib
+    }
+
+    /// Quét một thư mục tuỳ ý (dùng cho host test và `--root` debug).
+    pub fn scan_dir(&mut self, dir: &Path, depth: usize) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let path = entry.path();
+            if meta.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') {
+                    self.scan_dir(&path, depth + 1);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if let Some(p) = Photo::from_path(path, meta.len(), mtime) {
+                if !self.photos.iter().any(|q| q.id == p.id) {
+                    self.photos.push(p);
+                }
+            }
+        }
+    }
+
+    pub fn sort(&mut self, mode: SortMode) {
+        self.photos.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
+        if mode == SortMode::Oldest {
+            self.photos.reverse();
+        }
+    }
+
+    pub fn visible(&self, filter: Filter) -> Vec<&Photo> {
+        let mut v: Vec<&Photo> = self.photos.iter().collect();
+        match filter.mode {
+            FilterMode::All => {}
+            FilterMode::Favorites => v.retain(|p| self.favorites.contains(&p.id)),
+            FilterMode::Videos => v.retain(|p| p.kind == crate::model::MediaKind::Video),
+        }
+        if filter.sort == SortMode::Oldest {
+            v.reverse();
+        }
+        v
+    }
+
+    pub fn is_favorite(&self, id: u64) -> bool {
+        self.favorites.contains(&id)
+    }
+
+    pub fn toggle_favorite(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.favorites.iter().position(|&x| x == id) {
+            self.favorites.remove(pos);
+            false
+        } else {
+            self.favorites.push(id);
+            true
+        }
+    }
+
+    /// Nhóm các mục liên tiếp theo ngày (để vẽ header ngày như Photon).
+    pub fn date_groups<'a>(&self, list: &[&'a Photo]) -> Vec<(i64, Vec<&'a Photo>)> {
+        let mut groups: Vec<(i64, Vec<&Photo>)> = Vec::new();
+        for p in list {
+            let day = p.mtime.div_euclid(86400);
+            if let Some(last) = groups.last_mut() {
+                if last.0 == day {
+                    last.1.push(p);
+                    continue;
+                }
+            }
+            groups.push((day, vec![p]));
+        }
+        groups
+    }
+
+    /// Album suy từ cây thư mục (DCIM/Camera, Pictures/Screenshots, ...).
+    pub fn albums(&self) -> Vec<Album> {
+        let mut albums: Vec<Album> = Vec::new();
+        for p in &self.photos {
+            let key = p.path.parent().unwrap_or(Path::new("")).to_string_lossy().into_owned();
+            if let Some(a) = albums.iter_mut().find(|a| a.id == key) {
+                a.ids.push(p.id);
+            } else {
+                albums.push(Album {
+                    id: key.clone(),
+                    name: if p.folder.is_empty() { "Pictures".into() } else { p.folder.clone() },
+                    ids: vec![p.id],
+                });
+            }
+        }
+        albums.sort_by(|a, b| b.ids.len().cmp(&a.ids.len()).then_with(|| a.name.cmp(&b.name)));
+        albums
+    }
+
+    pub fn search(&self, query: &str, semantic: bool) -> Vec<&Photo> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.photos.iter().collect();
+        }
+        let mut terms: Vec<String> = q.split_whitespace().map(|s| s.to_string()).collect();
+        if semantic {
+            for (key, syns) in SYNONYMS {
+                if q.contains(key) {
+                    terms.extend(syns.iter().map(|s| (*s).to_string()));
+                }
+            }
+        }
+        self.photos
+            .iter()
+            .filter(|p| {
+                let hay = p.search_tokens().to_ascii_lowercase();
+                terms.iter().any(|t| hay.contains(t))
+            })
+            .collect()
+    }
+
+    pub fn delete(&mut self, ids: &[u64], to_recycle: bool) -> usize {
+        let before = self.photos.len();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut removed = Vec::new();
+        self.photos.retain(|p| {
+            if ids.contains(&p.id) {
+                removed.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if to_recycle {
+            for (i, photo) in removed.iter().enumerate() {
+                self.recycle.insert(
+                    0,
+                    RecycleItem {
+                        key: format!("{}-{}", now, i),
+                        photo: photo.clone(),
+                        deleted_at: now,
+                    },
+                );
+            }
+        }
+        self.favorites.retain(|id| !ids.contains(id));
+        before - self.photos.len()
+    }
+
+    pub fn restore_recycle(&mut self, key: &str) -> Option<Photo> {
+        let pos = self.recycle.iter().position(|r| r.key == key)?;
+        let item = self.recycle.remove(pos);
+        if !self.photos.iter().any(|p| p.id == item.photo.id) {
+            self.photos.push(item.photo.clone());
+            self.sort(self.settings_to_sort());
+        }
+        Some(item.photo)
+    }
+
+    fn settings_to_sort(&self) -> SortMode {
+        SortMode::Newest
+    }
+
+    pub fn empty_recycle(&mut self) {
+        self.recycle.clear();
+    }
+
+    fn state_path() -> PathBuf {
+        PathBuf::from(STATE_DIR).join("state.json")
+    }
+
+    pub fn load_state(&mut self) {
+        let Ok(txt) = fs::read_to_string(Self::state_path()) else { return };
+        let j = FlatJson::parse(&txt);
+        self.settings = settings_from_json(&j);
+        self.favorites = parse_id_list(j.get("favorites").unwrap_or(""));
+        self.recycle.clear();
+        if let Some(raw) = j.get("recycle") {
+            for item in raw.split(';') {
+                if item.is_empty() {
+                    continue;
+                }
+                let mut it = item.split('|');
+                let (Some(key), Some(path), Some(ts)) = (it.next(), it.next(), it.next()) else {
+                    continue;
+                };
+                if let Some(p) = Photo::from_path(PathBuf::from(path), 0, ts.parse().unwrap_or(0)) {
+                    self.recycle.push(RecycleItem {
+                        key: key.into(),
+                        photo: p,
+                        deleted_at: ts.parse().unwrap_or(0),
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn save_state(&self) -> std::io::Result<()> {
+        fs::create_dir_all(STATE_DIR)?;
+        let mut j = settings_to_json(&self.settings);
+        let fav = self
+            .favorites
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        j.set("favorites", fav);
+        let rec = self
+            .recycle
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}|{}|{}",
+                    r.key,
+                    r.photo.path.to_string_lossy(),
+                    r.deleted_at
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        j.set("recycle", rec);
+        fs::write(Self::state_path(), j.to_string_escaped())
+    }
+}
+
+fn parse_id_list(s: &str) -> Vec<u64> {
+    s.split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect()
+}
+
+pub fn settings_from_json(j: &FlatJson) -> Settings {
+    let d = Settings::default();
+    Settings {
+        theme: j.get("theme").unwrap_or(&d.theme).to_string(),
+        date_headers: j.get_bool("dateHeaders", d.date_headers),
+        columns: j.get_i32("columns", d.columns as i32).clamp(2, 6) as u8,
+        album_shape: j.get("albumShape").unwrap_or(&d.album_shape).to_string(),
+        dock_style: j.get("dockStyle").unwrap_or(&d.dock_style).to_string(),
+        haptics: j.get_bool("haptics", d.haptics),
+        autoplay: j.get_bool("autoplay", d.autoplay),
+        confirm_delete: j.get_bool("confirmDelete", d.confirm_delete),
+        semantic_search: j.get_bool("semanticSearch", d.semantic_search),
+        ocr: j.get_bool("ocr", d.ocr),
+        face_clustering: j.get_bool("faceClustering", d.face_clustering),
+        strip_metadata: j.get_bool("stripMetadata", d.strip_metadata),
+        deletion: j.get("deletion").unwrap_or(&d.deletion).to_string(),
+    }
+}
+
+pub fn settings_to_json(s: &Settings) -> FlatJson {
+    let mut j = FlatJson::default();
+    j.set("theme", s.theme.clone());
+    j.set("dateHeaders", s.date_headers.to_string());
+    j.set("columns", s.columns.to_string());
+    j.set("albumShape", s.album_shape.clone());
+    j.set("dockStyle", s.dock_style.clone());
+    j.set("haptics", s.haptics.to_string());
+    j.set("autoplay", s.autoplay.to_string());
+    j.set("confirmDelete", s.confirm_delete.to_string());
+    j.set("semanticSearch", s.semantic_search.to_string());
+    j.set("ocr", s.ocr.to_string());
+    j.set("faceClustering", s.face_clustering.to_string());
+    j.set("stripMetadata", s.strip_metadata.to_string());
+    j.set("deletion", s.deletion.clone());
+    j
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    struct TestDir(PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture() -> (TestDir, Library) {
+        let path = std::env::temp_dir().join(format!("nova_gallery_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let dir = TestDir(path);
+        let dcim = dir.0.join("DCIM");
+        fs::create_dir_all(&dcim).unwrap();
+        for (i, name) in ["IMG_4200.JPG", "IMG_4217.JPG", "Screenshot_01.png", "clip.mp4"]
+            .iter()
+            .enumerate()
+        {
+            let mut f = fs::File::create(dcim.join(name)).unwrap();
+            f.write_all(&[0u8; 16]).unwrap();
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + (i as u64) * 86400);
+            fs::File::set_modified(&f, t).unwrap();
+        }
+        let mut lib = Library::default();
+        lib.scan_dir(&dir.0, 0);
+        lib.sort(SortMode::Newest);
+        (dir, lib)
+    }
+
+    #[test]
+    fn scans_and_groups_by_date() {
+        let (_dir, lib) = fixture();
+        assert_eq!(lib.photos.len(), 4);
+        assert_eq!(lib.visible(Filter::default()).len(), 4);
+        let groups = lib.date_groups(&lib.visible(Filter::default()));
+        assert_eq!(groups.len(), 4);
+        assert_eq!(lib.albums().len(), 1);
+        assert_eq!(lib.albums()[0].ids.len(), 4);
+    }
+
+    #[test]
+    fn filter_search_favorites_recycle() {
+        let (_dir, mut lib) = fixture();
+        let vid = lib.photos.iter().find(|p| p.name == "clip.mp4").unwrap().id;
+        let img = lib.photos.iter().find(|p| p.name == "IMG_4200.JPG").unwrap().id;
+        assert_eq!(lib.visible(Filter { mode: FilterMode::Videos, sort: SortMode::Newest }).len(), 1);
+        assert!(lib.toggle_favorite(img));
+        assert_eq!(lib.visible(Filter { mode: FilterMode::Favorites, sort: SortMode::Newest }).len(), 1);
+        assert_eq!(lib.search("screen", true).len(), 1);
+        assert_eq!(lib.search("camera", true).len(), 2);
+        assert_eq!(lib.delete(&[vid], true), 1);
+        assert_eq!(lib.photos.len(), 3);
+        assert_eq!(lib.recycle.len(), 1);
+        let key = lib.recycle[0].key.clone();
+        assert!(lib.restore_recycle(&key).is_some());
+        assert_eq!(lib.photos.len(), 4);
+    }
+}

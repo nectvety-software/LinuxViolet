@@ -15,6 +15,7 @@ members = [
     "crates/nova-security",
     "crates/nova-recovery",
     "crates/nova-ui",
+    "crates/nova-gallery",
     "crates/nova-telephony",
 ]
 
