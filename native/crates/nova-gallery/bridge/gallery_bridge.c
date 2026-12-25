@@ -17,6 +17,8 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "vendor/stb_image_write.h"
 
 #ifndef GALLERY_HOST
 typedef struct {
@@ -98,3 +100,8 @@ uint8_t *gal_image_load(const char *path, int32_t *w, int32_t *h)
 }
 
 void gal_image_free(uint8_t *px) { stbi_image_free(px); }
+
+int gal_image_save_png(const char *path, const uint8_t *rgba, int w, int h)
+{
+    return stbi_write_png(path, w, h, 4, rgba, w * 4);
+}

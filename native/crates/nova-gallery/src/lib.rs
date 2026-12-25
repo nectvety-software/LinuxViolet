@@ -5,6 +5,7 @@
 //! và thay `/usr/bin/nova-gallery`.
 
 pub mod app;
+pub mod editor;
 pub mod ffi;
 pub mod json;
 pub mod layout;

@@ -373,3 +373,6 @@ int nv_font_scale_percent(void)
     if (pct > 200) pct = 200;
     return pct;
 }
+
+int nv_pinch_dist2(void) { return 0; }
+int nv_pinch_base_dist2(void) { return 0; }

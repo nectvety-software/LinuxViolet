@@ -20,6 +20,10 @@ impl Rect {
     }
 }
 
+pub fn gutter(u: i32) -> i32 {
+    dp(22, u)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {
     pub w: i32,
@@ -140,14 +144,41 @@ impl Geometry {
         (content_h - self.content().h).max(0)
     }
 
+    /// Thanh action-bar 5 nút của Viewer/Editor (phía trên dải cử chỉ).
+    pub fn action_bar(&self) -> Rect {
+        Rect {
+            x: gutter(self.u),
+            y: self.h - SAFE_GESTURE_PX - dp(68, self.u),
+            w: self.w - 2 * gutter(self.u),
+            h: dp(56, self.u),
+        }
+    }
+
+    pub fn action_button(&self, i: usize, n: usize) -> Rect {
+        let b = self.action_bar();
+        let step = b.w / n.max(1) as i32;
+        let s = dp(42, self.u);
+        Rect {
+            x: b.x + i as i32 * step + (step - s) / 2,
+            y: b.y + (b.h - s) / 2,
+            w: s,
+            h: s,
+        }
+    }
+
+    /// Khu vực hiển thị ảnh của Viewer (giữa topbar và action-bar).
+    pub fn stage(&self) -> Rect {
+        Rect {
+            x: dp(6, self.u),
+            y: SAFE_STATUS_PX + dp(60, self.u),
+            w: self.w - dp(12, self.u),
+            h: self.action_bar().y - SAFE_STATUS_PX - dp(72, self.u),
+        }
+    }
+
     /// Ảnh full-screen: fit trong vùng an toàn (không đè status bar / gesture).
     pub fn viewer_rect(&self, img_w: i32, img_h: i32) -> Rect {
-        let area = Rect {
-            x: dp(4, self.u),
-            y: SAFE_STATUS_PX + dp(6, self.u),
-            w: self.w - dp(8, self.u),
-            h: self.dock_y - SAFE_STATUS_PX - dp(12, self.u),
-        };
+        let area = self.stage();
         if img_w <= 0 || img_h <= 0 {
             return area;
         }

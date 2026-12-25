@@ -28,6 +28,14 @@ extern "C" {
     pub fn gal_text_width(text: *const c_char, px: i32) -> i32;
     pub fn gal_image_load(path: *const c_char, w: *mut i32, h: *mut i32) -> *mut u8;
     pub fn gal_image_free(px: *mut u8);
+    pub fn gal_image_save_png(path: *const c_char, rgba: *const u8, w: i32, h: i32) -> i32;
+    pub fn nv_pinch_dist2() -> i32;
+    pub fn nv_pinch_base_dist2() -> i32;
+}
+
+pub fn save_png(path: &std::path::Path, rgba: &[u8], w: i32, h: i32) -> bool {
+    let Ok(cs) = CString::new(path.to_string_lossy().as_bytes()) else { return false };
+    unsafe { gal_image_save_png(cs.as_ptr(), rgba.as_ptr(), w, h) != 0 }
 }
 
 pub const NV_EV_TAP: i32 = 1;
@@ -35,6 +43,7 @@ pub const NV_EV_GESTURE: i32 = 3;
 pub const NV_EV_LONG: i32 = 4;
 pub const NV_EV_DRAG: i32 = 5;
 pub const NV_EV_DROP: i32 = 6;
+pub const NV_EV_PINCH: i32 = 8;
 pub const NV_EV_KEY: i32 = 2;
 
 pub const NV_GESTURE_BACK: i32 = 1;
