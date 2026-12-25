@@ -43,6 +43,15 @@ void nv_ui_release(void) { }
 
 const struct nv_fb *nv_fb(void) { return &FB; }
 
+void gal_fb(gal_fb_t *out)
+{
+    if (!out) return;
+    out->mem = FB.mem;
+    out->w = FB.w;
+    out->h = FB.h;
+    out->stride = FB.bpp > 0 ? (int32_t)(FB.stride / (FB.bpp / 8)) : FB.w;
+}
+
 #ifdef NOVA_HOST_SDL
 /* host_sdl.c: interactive window backend (SDL2). */
 void nv_present_sdl(void);
@@ -355,3 +364,12 @@ void nv_drain_input(void) { }
 
 int nv_theme_is_dark(void) { return 1; }
 int ng_commit_distance(int zone) { (void)zone; return 180; }
+
+/* OS font scale (mirrors nova-ui.c, /opt/state/font_scale). */
+int nv_font_scale_percent(void)
+{
+    int pct = nv_read_int("/opt/state/font_scale", 100);
+    if (pct < 70) pct = 70;
+    if (pct > 200) pct = 200;
+    return pct;
+}

@@ -5,6 +5,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
+typedef struct {
+    void *mem;
+    int32_t w, h, stride;
+} gal_fb_t;
+
+void gal_fb(gal_fb_t *out);
+
 struct nv_fb {
     int fd, w, h, bpp, stride, rgb565, drm, dbl;
     int rot, pw, ph, cur;

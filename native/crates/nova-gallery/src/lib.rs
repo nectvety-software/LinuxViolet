@@ -4,8 +4,11 @@
 //! trên host và cross-build aarch64-musl. Pha sau sẽ nối renderer DRM + TTF
 //! và thay `/usr/bin/nova-gallery`.
 
+pub mod app;
+pub mod ffi;
 pub mod json;
 pub mod layout;
 pub mod library;
 pub mod model;
+pub mod render;
 pub mod theme;

@@ -324,7 +324,7 @@ mod tests {
     }
 
     fn fixture() -> (TestDir, Library) {
-        let path = std::env::temp_dir().join(format!("nova_gallery_test_{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nova_gallery_lib_{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         let dir = TestDir(path);
