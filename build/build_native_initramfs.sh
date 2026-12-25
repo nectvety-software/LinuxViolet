@@ -31,7 +31,7 @@ FFMPEG_STAGE=${FFMPEG_STAGE:-/root/build/ffmpeg/root}
 GPU_STAGE=${GPU_STAGE:-/root/build/gpu-stage}
 OUT=${NATIVE_INITRAMFS_OUT:-$ROOT/out/native/initramfs-nova-native$([ "$GUI" = 1 ] && echo -gui).cpio.lzma}
 MANIFEST_OUT=$OUT.manifest.txt
-BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-audiod nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set nova-telephony nova-cam nova-camraw novacam nova-netprobe)
+BINS=(nova-init nova-serviced nova-service-cli nova-console nova-ui nova-netd nova-wifid nova-hwd nova-aplay nova-bt nova-sh-utils wifi-join nova-klog nova-watchdog nova-app qeaf-install nova-pkg nova-recovery usb-mode nova-sdcard nova-mtp nova-btattach bluetoothctl audio-route nova-audio-route nova-audiod nova-qrtr-ns nova-wlfwprobe wpa_cli aplay arecord volume-set nova-telephony nova-cam nova-camraw novacam nova-netprobe nova-flash)
 GUI_BINS=(nova-shell qeaf-run qeaf-verify)
 
 for b in "${BINS[@]}"; do
