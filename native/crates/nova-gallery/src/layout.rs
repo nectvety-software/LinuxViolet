@@ -4,7 +4,7 @@
 //! và cạnh Back. Mọi toạ độ đều tính từ một `Geometry` chung cho cả vẽ và
 //! hit-test (không nhân đôi toạ độ trong handler).
 
-use crate::theme::{dp, unit, SAFE_GESTURE_PX, SAFE_STATUS_PX};
+use crate::theme::{dp, unit, SAFE_GESTURE_PX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -31,6 +31,7 @@ pub struct Geometry {
     pub u: i32,
     pub margin: i32,
     pub header_h: i32,
+    pub status_h: i32,
     pub icon_btn: i32,
     pub dock_h: i32,
     pub dock_y: i32,
@@ -44,7 +45,8 @@ impl Geometry {
     pub fn new(w: i32, h: i32, columns: u8) -> Self {
         let u = unit(w.max(1) as u32, h.max(1) as u32) as i32;
         let margin = dp(16, u);
-        let header_h = SAFE_STATUS_PX + dp(56, u);
+        let status_h = crate::ffi::status_height();
+        let header_h = status_h + dp(56, u);
         let icon_btn = dp(15, u); // ~45 px @ u=3 (Photon .icon-btn ≈ 43px/430)
         let dock_h = dp(40, u);   // ~120 px @ u=3 (Photon .dock ≈ 47px/430)
         let dock_y = h - SAFE_GESTURE_PX - dp(18, u) - dock_h;
@@ -56,6 +58,7 @@ impl Geometry {
             u,
             margin,
             header_h,
+            status_h,
             icon_btn,
             dock_h,
             dock_y,
@@ -72,12 +75,12 @@ impl Geometry {
 
     pub fn filter_button(&self) -> Rect {
         let s = self.icon_btn;
-        Rect { x: self.w - self.margin - 2 * s - dp(3, self.u), y: SAFE_STATUS_PX + dp(8, self.u), w: s, h: s }
+        Rect { x: self.w - self.margin - 2 * s - dp(3, self.u), y: self.status_h + dp(8, self.u), w: s, h: s }
     }
 
     pub fn settings_button(&self) -> Rect {
         let s = self.icon_btn;
-        Rect { x: self.w - self.margin - s, y: SAFE_STATUS_PX + dp(8, self.u), w: s, h: s }
+        Rect { x: self.w - self.margin - s, y: self.status_h + dp(8, self.u), w: s, h: s }
     }
 
     pub fn content(&self) -> Rect {
@@ -170,9 +173,9 @@ impl Geometry {
     pub fn stage(&self) -> Rect {
         Rect {
             x: dp(6, self.u),
-            y: SAFE_STATUS_PX + dp(60, self.u),
+            y: self.status_h + dp(60, self.u),
             w: self.w - dp(12, self.u),
-            h: self.action_bar().y - SAFE_STATUS_PX - dp(72, self.u),
+            h: self.action_bar().y - self.status_h - dp(72, self.u),
         }
     }
 
@@ -213,7 +216,7 @@ mod tests {
         assert_eq!(g.tile(1, 0).x, g.margin + g.cell_size() + g.gap);
         assert_eq!(g.tile(4, 0).y, g.tile(0, 0).y + g.cell_size() + g.gap);
         assert!(g.dock().y + g.dock().h <= 2340 - SAFE_GESTURE_PX);
-        assert!(g.header().h >= SAFE_STATUS_PX);
+        assert!(g.header().h >= g.status_h);
         assert_eq!(g.dock_tab_at(g.dock_tab(2).x + 5, g.dock_tab(2).y + 5), Some(2));
         assert_eq!(g.dock_tab_at(10, 10), None);
     }
@@ -223,7 +226,7 @@ mod tests {
         let g = Geometry::new(1080, 2340, 4);
         let r = g.viewer_rect(4000, 3000);
         assert_eq!(r.w * 3, r.h * 4);
-        assert!(r.y >= SAFE_STATUS_PX);
+        assert!(r.y >= g.status_h);
         assert!(r.y + r.h <= g.dock_y);
     }
 }

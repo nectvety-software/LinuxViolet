@@ -1,0 +1,20 @@
+{
+  "format": "qeapp",
+  "format_version": 2,
+  "abi_version": 9,
+  "runtime": "native",
+  "id": "org.novalinux.netprobe",
+  "name": "NetProbe",
+  "version": "1.0.0",
+  "description": "Packet capture, wireless audit and BLE scanning over the nova-netprobe host daemon",
+  "publisher": "NovaLinux",
+  "author": "NovaLinux",
+  "entry": "native/arm64/app.qen",
+  "icon": "assets/icon.rgba",
+  "font": "roboto",
+  "min_os": "0.3.0",
+  "architecture": ["arm64"],
+  "permissions": ["ui.display", "input.receive", "net.internet"],
+  "dependencies": [],
+  "signature": null
+}

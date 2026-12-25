@@ -69,6 +69,37 @@ pub struct UiState {
     /// Lưu các snapshot để Undo/Redo.
     pub undo: Vec<EditorState>,
     pub redo: Vec<EditorState>,
+    /// Mở khoá ảnh `.lock` trong phiên bằng PIN của OS.
+    pub pin_target: Option<u64>,
+    pub pin_input: String,
+    pub unlocked: Vec<u64>,
+    /// Trạng thái Stitch / Collage.
+    pub stitch: StitchState,
+}
+
+pub use crate::stitch::StitchDir;
+
+#[derive(Clone, Debug)]
+pub struct StitchState {
+    pub ids: Vec<u64>,
+    pub dir: StitchDir,
+    pub gap: i32, // dp
+    pub bg: u32,
+}
+
+impl Default for StitchState {
+    fn default() -> Self {
+        StitchState {
+            ids: Vec::new(),
+            dir: StitchDir::Horizontal,
+            gap: 4,
+            bg: 0x171b_10,
+        }
+    }
+}
+
+pub fn is_blurred(ui: &UiState, p: &Photo) -> bool {
+    p.locked && !ui.unlocked.contains(&p.id)
 }
 
 impl Default for UiState {
@@ -92,6 +123,10 @@ impl Default for UiState {
             editor_photo_id: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            pin_target: None,
+            pin_input: String::new(),
+            unlocked: Vec::new(),
+            stitch: StitchState::default(),
         }
     }
 }
@@ -128,6 +163,7 @@ impl EditedCache {
 pub fn draw(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState,
             cache: &mut ThumbCache, edited: &mut EditedCache) {
     frame.fill(0, 0, frame.w, frame.h, BG);
+    crate::ffi::draw_statusbar();
     let saved_h = frame.h;
     let clip_content = !matches!(ui.view, View::Onboarding | View::Viewer | View::Video | View::Editor);
     if clip_content {
@@ -157,17 +193,24 @@ pub fn draw(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState,
             draw_collections(frame, g, lib);
         }
         View::Search => {
-            let y = SAFE_STATUS_PX + dp(10, g.u);
-            text("Search", frame, g.margin, y, 28 * g.u, INK_TITLE, ALIGN_LEFT, g.w - 2 * g.margin);
+            let y = g.status_h + dp(10, g.u);
+            text("Search", frame, g.margin, y, 22 * g.u, INK_TITLE, ALIGN_LEFT, g.w - 2 * g.margin);
             draw_search(frame, g, lib, ui, cache);
         }
         View::Viewer | View::Video => draw_viewer(frame, g, lib, ui, cache),
         View::Editor => draw_editor(frame, g, lib, ui, cache, edited),
-        View::Stitch => draw_header(frame, g, "Stitch", false),
+        View::Stitch => {
+            draw_header(frame, g, "Stitch", false);
+            draw_stitch(frame, g, lib, ui, cache);
+        }
     }
     frame.h = saved_h;
-    if clip_content {
+    if clip_content && ui.view != View::Stitch {
         draw_dock(frame, g, ui.view);
+    }
+    if ui.pin_target.is_some() {
+        draw_pin_overlay(frame, g, ui);
+        crate::ffi::draw_statusbar();
     }
     if !ui.toast.is_empty() && now_ms() < ui.toast_until {
         let tw = text_width(&ui.toast, 12 * g.u) + 30 * g.u;
@@ -200,8 +243,8 @@ fn title(v: View) -> &'static str {
 }
 
 fn draw_header(frame: &mut Frame, g: &Geometry, title: &str, actions: bool) {
-    let y = SAFE_STATUS_PX + dp(10, g.u);
-    text(title, frame, g.margin, y, 28 * g.u, INK_TITLE, ALIGN_LEFT, g.w - 2 * g.margin - 3 * g.icon_btn);
+    let y = g.status_h + dp(10, g.u);
+    text(title, frame, g.margin, y, 22 * g.u, INK_TITLE, ALIGN_LEFT, g.w - 2 * g.margin - 3 * g.icon_btn);
     if actions {
         draw_filter_icon(frame, g.filter_button());
         draw_settings_icon(frame, g.settings_button());
@@ -258,11 +301,11 @@ fn draw_onboarding(frame: &mut Frame, g: &Geometry) {
     frame.fill(0, 0, frame.w, frame.h, ONB_BG);
     let tile = 110 * g.u;
     let tx = (g.w - tile) / 2;
-    let ty = SAFE_STATUS_PX + dp(90, g.u);
+    let ty = g.status_h + dp(90, g.u);
     frame.round_rect(tx, ty, tile, tile, 27 * g.u, ONB_CARD);
     frame.circle(tx + tile / 2, ty + tile / 2, tile / 4, ONB_ACCENT);
     text("Welcome to", frame, 0, ty + tile + dp(28, g.u), 12 * g.u, 0xb3d5_e0, ALIGN_CENTER, g.w);
-    text("Photon Gallery", frame, 0, ty + tile + dp(48, g.u), 36 * g.u, INK_TITLE, ALIGN_CENTER, g.w);
+    text("Photon Gallery", frame, 0, ty + tile + dp(48, g.u), 28 * g.u, INK_TITLE, ALIGN_CENTER, g.w);
     text("An open-source gallery to browse, organize, and search your media library.",
          frame, g.margin, ty + tile + dp(112, g.u), 14 * g.u, 0xc7d4_d8, ALIGN_CENTER, g.w - 2 * g.margin);
     let btn = Rect { x: g.margin, y: g.h - SAFE_GESTURE_PX - 70 * g.u, w: g.w - 2 * g.margin, h: 56 * g.u };
@@ -319,7 +362,7 @@ fn draw_grid(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cache
             }
             frame.round_rect(r.x, r.y, r.w, r.h, dp(3, g.u), SURFACE_SOFT);
             if let Some(img) = cache.get(p) {
-                if p.locked {
+                if is_blurred(ui, p) {
                     frame.draw_blurred_cover(img, r, dp(8, g.u));
                     draw_lock_badge(frame, r.x + r.w - dp(22, g.u), r.y + dp(8, g.u), dp(14, g.u));
                 } else {
@@ -441,7 +484,7 @@ fn draw_collections(frame: &mut Frame, g: &Geometry, lib: &Library) {
     }
     let uy = y0 + dp(280, g.u);
     text("Utilities & Tools", frame, g.margin, uy, dp(14, g.u), 0xdfa8_63, ALIGN_LEFT, g.w);
-    for (i, name) in ["Recycle Bin", "Settings"].iter().enumerate() {
+    for (i, name) in ["Stitch & Collage", "Recycle Bin", "Settings"].iter().enumerate() {
         let y = uy + dp(30, g.u) + (i as i32) * dp(64, g.u);
         frame.round_rect(g.margin, y, g.w - 2 * g.margin, dp(54, g.u), dp(14, g.u), SURFACE);
         text(name, frame, g.margin + dp(16, g.u), y + dp(14, g.u), dp(15, g.u), INK, ALIGN_LEFT, g.w - 2 * g.margin);
@@ -450,7 +493,7 @@ fn draw_collections(frame: &mut Frame, g: &Geometry, lib: &Library) {
 
 fn draw_search(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cache: &mut ThumbCache) {
     let q = if ui.query.is_empty() { "Search photos..." } else { &ui.query };
-    let bar = Rect { x: g.margin, y: SAFE_STATUS_PX + dp(56, g.u), w: g.w - 2 * g.margin, h: dp(46, g.u) };
+    let bar = Rect { x: g.margin, y: g.status_h + dp(56, g.u), w: g.w - 2 * g.margin, h: dp(46, g.u) };
     frame.round_rect(bar.x, bar.y, bar.w, bar.h, bar.h / 2, SURFACE);
     text(q, frame, bar.x + dp(18, g.u), bar.y + dp(12, g.u), dp(14, g.u),
          if ui.query.is_empty() { MUTED } else { INK }, ALIGN_LEFT, bar.w - dp(36, g.u));
@@ -470,7 +513,7 @@ fn draw_search(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cac
             if r.y + r.h < bar.y + bar.h || r.y > g.dock_y { continue; }
             frame.round_rect(r.x, r.y, r.w, r.h, dp(3, g.u), SURFACE_SOFT);
             if let Some(img) = cache.get(p) {
-                if p.locked {
+                if is_blurred(ui, p) {
                     frame.draw_blurred_cover(img, r, dp(8, g.u));
                     draw_lock_badge(frame, r.x + r.w - dp(22, g.u), r.y + dp(8, g.u), dp(14, g.u));
                 } else {
@@ -514,7 +557,7 @@ fn draw_viewer(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cac
             r.x = clamp_range(r.x, st.x - max_pan_x, st.x + st.w - nw + max_pan_x);
             r.y = clamp_range(r.y, st.y - max_pan_y, st.y + st.h - nh + max_pan_y);
         }
-        if p.locked {
+        if is_blurred(ui, p) {
             frame.draw_blurred_cover(img, r, dp(12, g.u));
             let badge = dp(26, g.u);
             draw_lock_badge(frame, g.w / 2 - badge / 2, g.h / 2 - badge, badge);
@@ -528,12 +571,12 @@ fn draw_viewer(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cac
     }
 
     // Viewer top (Photon .viewer-top): Back + file-chip + More.
-    let y = SAFE_STATUS_PX + dp(8, g.u);
+    let y = g.status_h + dp(8, g.u);
     let b = draw_circle_button(frame, g, gutter(g.u), y, false);
     draw_back_arrow(frame, g, b);
     let chip = Rect { x: b.x + b.w + dp(10, g.u), y, w: g.w - 2 * (b.x + b.w + dp(10, g.u)), h: b.h };
     frame.round_rect(chip.x, chip.y, chip.w, chip.h, chip.h / 2, 0x2b25_22);
-    let top_label = if p.locked { "Locked photo" } else { &p.name };
+    let top_label = if is_blurred(ui, p) { "Locked photo" } else { &p.name };
     text(top_label, frame, chip.x + dp(14, g.u), chip.y + dp(6, g.u), dp(11, g.u), INK, ALIGN_LEFT, chip.w - dp(28, g.u));
     text(&format!("{} · {}/{}", crate::model::human_size(p.size), cur + 1, list.len()),
          frame, chip.x + dp(14, g.u), chip.y + dp(22, g.u), dp(9, g.u), MUTED, ALIGN_LEFT, chip.w - dp(28, g.u));
@@ -708,7 +751,7 @@ fn draw_editor(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState,
                cache: &mut ThumbCache, edited: &mut EditedCache) {
     frame.fill(0, 0, frame.w, frame.h, BG_DEEP);
     let u = g.u;
-    let top_y = SAFE_STATUS_PX + dp(6, u);
+    let top_y = g.status_h + dp(6, u);
 
     // Top bar
     let back = draw_circle_button(frame, g, gutter(u), top_y, false);
@@ -854,10 +897,10 @@ fn fit_rect(img_w: i32, img_h: i32, stage: Rect) -> Rect {
 
 fn draw_settings(frame: &mut Frame, g: &Geometry, lib: &Library) {
     let u = g.u;
-    let y = SAFE_STATUS_PX + dp(10, u);
+    let y = g.status_h + dp(10, u);
     let back = draw_circle_button(frame, g, gutter(u), y, false);
     draw_back_arrow(frame, g, back);
-    text("Settings", frame, back.x + back.w + dp(12, u), y + dp(8, u), 28 * u, INK_TITLE, ALIGN_LEFT, g.w);
+    text("Settings", frame, back.x + back.w + dp(12, u), y + dp(8, u), 22 * u, INK_TITLE, ALIGN_LEFT, g.w);
 
     let mut cy = g.content().y + dp(12, u);
     let sections: [(&str, &[(&str, bool)]); 2] = [
@@ -902,4 +945,120 @@ fn draw_recycle(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState) {
         text(&item.photo.name, frame, g.margin + dp(14, g.u), y + dp(16, g.u), dp(13, g.u), INK, ALIGN_LEFT, g.w - 2 * g.margin - dp(110, g.u));
         text("Restore", frame, g.w - g.margin - dp(90, g.u), y + dp(16, g.u), dp(13, g.u), ACCENT, ALIGN_RIGHT, dp(80, g.u));
     }
+}
+
+/// Lớp phủ nhập PIN mở khoá ảnh `.lock` (dùng hash PIN của OS).
+fn draw_pin_overlay(frame: &mut Frame, g: &Geometry, ui: &UiState) {
+    let u = g.u;
+    frame.fill(0, 0, frame.w, frame.h, 0x0000_00);
+    let need = crate::sha256::os_pin_len();
+    let title = if crate::sha256::os_pin_hash().is_some() {
+        "Enter passcode to unlock"
+    } else {
+        "Set a device passcode to unlock"
+    };
+    text(title, frame, 0, g.status_h + dp(60, u), dp(13, u), INK, ALIGN_CENTER, g.w);
+    // Dấu chấm PIN
+    let dot_r = dp(8, u);
+    let step = dp(30, u);
+    let x0 = g.w / 2 - (need as i32 - 1) * step / 2;
+    let y = g.status_h + dp(150, u);
+    for i in 0..need {
+        frame.circle(x0 + i as i32 * step, y, dot_r,
+                     if i < ui.pin_input.len() { ACCENT } else { 0x4b42_3c });
+    }
+    // Bàn phím số 3×4 (Photon dark sheet)
+    let bw = dp(74, u);
+    let bh = dp(74, u);
+    let gx = dp(14, u);
+    let gy = dp(14, u);
+    let grid_w = 3 * bw + 2 * gx;
+    let gx0 = (g.w - grid_w) / 2;
+    let gy0 = g.status_h + dp(230, u);
+    let labels = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "C", "0", "⌫"];
+    for (i, lab) in labels.iter().enumerate() {
+        let col = i % 3;
+        let row = i / 3;
+        let r = Rect { x: gx0 + col as i32 * (bw + gx), y: gy0 + row as i32 * (bh + gy), w: bw, h: bh };
+        frame.circle(r.x + r.w / 2, r.y + r.h / 2, bw / 2, SURFACE);
+        let disp = match *lab { "⌫" => "<", "C" => "X", _ => *lab };
+        text(disp, frame, r.x, r.y + bh / 2 - dp(12, u), dp(22, u), INK, ALIGN_CENTER, r.w);
+    }
+    // Cancel
+    let cancel = Rect { x: gx0, y: gy0 + 4 * (bh + gy) + dp(18, u), w: grid_w, h: dp(46, u) };
+    frame.round_rect(cancel.x, cancel.y, cancel.w, cancel.h, cancel.h / 2, SURFACE);
+    text("Cancel", frame, cancel.x, cancel.y + dp(12, u), dp(13, u), MUTED, ALIGN_CENTER, cancel.w);
+}
+
+/// Photon `view-stitch`: chọn ảnh, hướng ngang/dọc, khoảng cách, màu nền, Export.
+fn draw_stitch(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cache: &mut ThumbCache) {
+    let u = g.u;
+    let st = &ui.stitch;
+    let list: Vec<&Photo> = lib.photos.iter().filter(|p| st.ids.contains(&p.id)).collect();
+    let y0 = g.status_h + dp(70, u);
+
+    // Preview ghép
+    let stage = Rect { x: g.margin, y: y0, w: g.w - 2 * g.margin, h: dp(330, u) };
+    frame.round_rect(stage.x, stage.y, stage.w, stage.h, dp(14, u), st.bg);
+    let imgs: Vec<DecodedImage> = list.iter()
+        .filter_map(|p| DecodedImage::load(&p.path)).collect();
+    let refs: Vec<&DecodedImage> = imgs.iter().collect();
+    let cell = if st.dir == StitchDir::Horizontal { stage.h } else { stage.w };
+    if let Some((rgba, ew, eh)) = crate::stitch::compose(&refs, st.dir, st.gap * u, st.bg, cell) {
+        let fit = crate::editor::fit_rect_into(ew, eh, stage);
+        crate::editor::blit_rgba(frame, &rgba, ew, eh, fit);
+    }
+    text(&format!("Stitch {} photos", list.len()), frame, g.margin, y0 + stage.h + dp(14, u),
+         dp(12, u), INK, ALIGN_LEFT, g.w - 2 * g.margin);
+
+    // Direction segmented
+    let cy = y0 + stage.h + dp(48, u);
+    let bw = (g.w - 2 * g.margin - dp(10, u)) / 2;
+    for (i, label) in ["Horizontal", "Vertical"].iter().enumerate() {
+        let r = Rect { x: g.margin + i as i32 * (bw + dp(10, u)), y: cy, w: bw, h: dp(44, u) };
+        let active = (i == 0) == (st.dir == StitchDir::Horizontal);
+        frame.round_rect(r.x, r.y, r.w, r.h, dp(12, u), if active { ACCENT } else { SURFACE });
+        text(label, frame, r.x, r.y + dp(12, u), dp(12, u),
+             if active { ACCENT_INK } else { INK }, ALIGN_CENTER, r.w);
+    }
+    // Gap
+    let gy = cy + dp(60, u);
+    text("Gap", frame, g.margin, gy + dp(10, u), dp(12, u), INK, ALIGN_LEFT, dp(60, u));
+    let bx = g.margin + dp(60, u);
+    let bw2 = g.w - 2 * g.margin - dp(130, u);
+    frame.round_rect(bx, gy + dp(16, u), bw2, dp(8, u), dp(4, u), 0x4b42_3c);
+    frame.circle(bx + st.gap * dp(4, u), gy + dp(20, u), dp(9, u), ACCENT);
+    text(&format!("{}dp", st.gap), frame, g.w - g.margin - dp(60, u), gy + dp(10, u),
+         dp(11, u), MUTED, ALIGN_RIGHT, dp(60, u));
+    // Background swatches
+    let sy = gy + dp(52, u);
+    let sw = dp(36, u);
+    for (i, col) in crate::stitch::BACKGROUNDS.iter().enumerate() {
+        let x = g.margin + (i as i32) * (sw + dp(12, u));
+        frame.round_rect(x, sy, sw, sw, dp(8, u), *col);
+        if *col == st.bg {
+            frame.round_rect(x - dp(3, u), sy - dp(3, u), sw + dp(6, u), sw + dp(6, u), dp(10, u), ACCENT);
+            frame.round_rect(x, sy, sw, sw, dp(8, u), *col);
+        }
+    }
+    // Chọn ảnh (thumbnail strip) + Export
+    let py = sy + dp(58, u);
+    let tw = (g.w - 2 * g.margin - 3 * dp(8, u)) / 4;
+    for (i, p) in lib.photos.iter().take(8).enumerate() {
+        let r = Rect {
+            x: g.margin + (i as i32 % 4) * (tw + dp(8, u)),
+            y: py + (i as i32 / 4) * (tw + dp(8, u)),
+            w: tw, h: tw,
+        };
+        if r.y + r.h > g.h - SAFE_GESTURE_PX { break; }
+        frame.round_rect(r.x, r.y, r.w, r.h, dp(4, u), SURFACE_SOFT);
+        if let Some(img) = cache.get(p) { frame.draw_cover(img, r); }
+        if st.ids.contains(&p.id) {
+            frame.round_rect(r.x, r.y, r.w, dp(6, u), 0, ACCENT);
+        }
+    }
+    let ex = Rect { x: g.w - g.margin - dp(100, u), y: g.h - SAFE_GESTURE_PX - dp(54, u),
+                    w: dp(100, u), h: dp(44, u) };
+    frame.round_rect(ex.x, ex.y, ex.w, ex.h, ex.h / 2, ACCENT);
+    text("Export", frame, ex.x, ex.y + dp(12, u), dp(12, u), ACCENT_INK, ALIGN_CENTER, ex.w);
 }

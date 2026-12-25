@@ -34,6 +34,7 @@ fn main() {
     srcs.push(vqg.join("vqg_gles.c"));
     if host {
         srcs.push(root.join("tools/shell/host_shim.c"));
+        srcs.push(ui.join("nova-status.c"));
         srcs.push(ui.join("nova-gesture.c"));
         srcs.push(ui.join("nova-home-indicator.c"));
         srcs.push(ui.join("nova-status.c"));

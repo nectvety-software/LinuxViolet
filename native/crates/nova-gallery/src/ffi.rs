@@ -31,6 +31,22 @@ extern "C" {
     pub fn gal_image_save_png(path: *const c_char, rgba: *const u8, w: i32, h: i32) -> i32;
     pub fn nv_pinch_dist2() -> i32;
     pub fn nv_pinch_base_dist2() -> i32;
+    pub fn gal_status_height() -> i32;
+    pub fn gal_draw_statusbar(fg: u32, dim: u32);
+    pub fn gal_suspend_app(dest: *const c_char);
+}
+
+pub fn status_height() -> i32 {
+    unsafe { gal_status_height() }.max(72)
+}
+
+pub fn draw_statusbar() {
+    unsafe { gal_draw_statusbar(0xf5f1_ec, 0xb6ac_a3) };
+}
+
+pub fn suspend_app(dest: &str) {
+    let Ok(cs) = CString::new(dest) else { return };
+    unsafe { gal_suspend_app(cs.as_ptr()) };
 }
 
 pub fn save_png(path: &std::path::Path, rgba: &[u8], w: i32, h: i32) -> bool {

@@ -74,6 +74,15 @@ for b in "${BINS[@]}"; do
 done
 
 
+# nova-netprobe is a C daemon (AF_PACKET capture + nl80211 + raw HCI) for the
+# NetProbe QEAPP; it is not part of the cargo workspace.
+ZIG=${ZIG:-/root/zig/zig}
+if [ -x "$ZIG" ]; then
+    "$ZIG" cc -target aarch64-linux-musl -O2         -o "$DEST/nova-netprobe" "$ROOT/tools/netprobe/nova-netprobe.c"
+else
+    echo "warning: $ZIG missing; nova-netprobe not built" >&2
+fi
+
 {
     echo "# Nova Native userspace build manifest"
     echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"

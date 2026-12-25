@@ -12,4 +12,6 @@ pub mod layout;
 pub mod library;
 pub mod model;
 pub mod render;
+pub mod sha256;
+pub mod stitch;
 pub mod theme;

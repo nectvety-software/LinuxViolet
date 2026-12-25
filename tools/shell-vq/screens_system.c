@@ -3130,8 +3130,8 @@ vqe_node_t *vq_build_settings(vqe_node_t *root)
                  "Ngày & giờ", NULL, NULL, 0, 0, 1, A_DT_SETTINGS, 0);
     ry = set_row(sl, x, ry, cw, SET_ROW_H, "settings", 0x8A78D8,
                  "Trợ năng", NULL, NULL, 0, 0, 1, A_ACC_SCREEN, 0);
-    set_row(sl, x, ry, cw, SET_ROW_H, "settings", 0x5F6368,
-            "Tùy chọn nhà phát triển", NULL, NULL, 0, 0, 1, A_DEV_SETTINGS, 1);
+    ry = set_row(sl, x, ry, cw, SET_ROW_H, "settings", 0x5F6368,
+                 "Tùy chọn nhà phát triển", NULL, NULL, 0, 0, 1, A_DEV_SETTINGS, 1);
 
     ry = set_head(sl, x, cw, ry, "Hiệu năng");
     ry = set_row(sl, x, ry, cw, SET_ROW_H, "chip", 0xD93025,

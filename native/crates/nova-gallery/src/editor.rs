@@ -292,6 +292,14 @@ fn draw_strokes(buf: &mut [u8], w: i32, h: i32, ed: &EditorState) {
     }
 }
 
+/// Fit ảnh vào `dst` giữ tỉ lệ (không cắt).
+pub fn fit_rect_into(img_w: i32, img_h: i32, dst: crate::layout::Rect) -> crate::layout::Rect {
+    let scale = (dst.w as f32 / img_w.max(1) as f32).min(dst.h as f32 / img_h.max(1) as f32);
+    let w = (img_w as f32 * scale) as i32;
+    let h = (img_h as f32 * scale) as i32;
+    crate::layout::Rect { x: dst.x + (dst.w - w) / 2, y: dst.y + (dst.h - h) / 2, w, h }
+}
+
 /// RGBA8888 -> `Frame` nhanh (dùng cho preview editor).
 pub fn blit_rgba(frame: &mut crate::ffi::Frame, buf: &[u8], w: i32, h: i32, dst: crate::layout::Rect) {
     let (ox, oy, ow, oh) = crate::layout::Geometry::cover(w, h, dst);
@@ -325,11 +333,15 @@ mod tests {
 
     #[test]
     fn filters_change_pixels() {
+        let dir = std::env::temp_dir().join(format!("nova_editor_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("in.png");
         let mut img = vec![0u8; 4 * 4 * 4];
         for p in img.chunks_exact_mut(4) {
             p[0] = 200; p[1] = 100; p[2] = 50; p[3] = 255;
         }
-        let d = DecodedImage { px: img.as_mut_ptr(), w: 4, h: 4 };
+        assert!(crate::ffi::save_png(&path, &img, 4, 4));
+        let d = DecodedImage::load(&path).unwrap();
         let mut ed = EditorState::default();
         let (base, _, _) = render_edited(&d, &ed);
         ed.filter = FilterPreset::Bw;
@@ -341,7 +353,6 @@ mod tests {
         ed.strokes.push(Stroke { color: 0xff0000, width: 10, points: vec![(100, 100), (900, 900)] });
         let (marked, _, _) = render_edited(&d, &ed);
         assert_eq!(marked[0], 0xff);
-        // Tránh double-free: DecodedImage không sở hữu buffer test.
-        std::mem::forget(d);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

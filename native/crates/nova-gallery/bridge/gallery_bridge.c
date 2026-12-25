@@ -10,8 +10,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
 
 #include "nova-ui.h"
+#include "nova-status.h"
 #include "vqe.h"
 #include "vqe_internal.h"
 
@@ -53,13 +57,28 @@ static int32_t scaled_px(int32_t px)
     return v < 6 ? 6 : v;
 }
 
+/* Opens the OS-selected font family, falling back to the other installed
+ * families and finally Roboto when the chosen family is not installed. The
+ * OS settings list families whose font file may be missing from the image
+ * (e.g. Ubuntu), which used to leave every label in the app without glyphs. */
 static vqe_font_t *open_os_font(int32_t px)
 {
+    int size = scaled_px(px);
+    uint8_t weight = (uint8_t)nv_font_weight();
+    uint8_t italic = (uint8_t)nv_font_italic();
     const char *path = nv_font_family_path(nv_font_family_index());
-    if (!path || !*path) path = "/usr/share/fonts/Roboto.ttf";
-    return vqe_font_open_style(path, scaled_px(px),
-                               (uint8_t)nv_font_weight(),
-                               (uint8_t)nv_font_italic());
+    vqe_font_t *font = NULL;
+    if (path && *path)
+        font = vqe_font_open_style(path, size, weight, italic);
+    for (int i = 0; !font && i < nv_font_family_count(); i++) {
+        const char *p = nv_font_family_path(i);
+        if (p && *p && (!path || strcmp(p, path)))
+            font = vqe_font_open_style(p, size, weight, italic);
+    }
+    if (!font)
+        font = vqe_font_open_style("/usr/share/fonts/Roboto.ttf", size,
+                                   weight, italic);
+    return font;
 }
 
 /* Draw outline TrueType text directly into the live framebuffer using the
@@ -104,4 +123,41 @@ void gal_image_free(uint8_t *px) { stbi_image_free(px); }
 int gal_image_save_png(const char *path, const uint8_t *rgba, int w, int h)
 {
     return stbi_write_png(path, w, h, 4, rgba, w * 4);
+}
+
+/* OS status bar: apps draw it themselves on the logical canvas (nova-status.c).
+ * Returns the real status bar height in pixels for safe-area layout. */
+int gal_status_height(void)
+{
+    return nv_status_height();
+}
+
+void gal_draw_statusbar(uint32_t fg, uint32_t dim)
+{
+    struct nv_status_info si;
+    nv_status_collect(&si);
+    nv_status_bar(&si, fg, dim);
+}
+
+/* Hand off to the shell: write /opt/state/after_app, release DRM and suspend
+ * until resumed (same contract as tools/gallery/main.c:suspend_app). */
+void gal_suspend_app(const char *dest)
+{
+    if (!dest || !*dest) return;
+    if (!strcmp(dest, "control"))
+        nv_save_backdrop();
+    FILE *f = fopen("/opt/state/after_app", "w");
+    if (f) {
+        fprintf(f, "%s\n", dest);
+        fclose(f);
+    }
+    sync();
+    nv_ui_release();
+    raise(SIGSTOP);
+    for (int i = 0; i < 60; i++) {
+        if (nv_ui_init() == 0)
+            break;
+        usleep(100 * 1000);
+    }
+    nv_drain_input();
 }

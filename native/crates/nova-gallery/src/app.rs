@@ -3,13 +3,13 @@
 use std::path::Path;
 
 use crate::editor::{self, CropRatio, EditorState, EditorTool, FilterPreset, Stroke};
-use crate::ffi::{self, Frame, NV_EV_DRAG, NV_EV_DROP, NV_EV_GESTURE, NV_EV_PINCH, NV_EV_TAP,
+use crate::ffi::{self, DecodedImage, Frame, NV_EV_DRAG, NV_EV_DROP, NV_EV_GESTURE, NV_EV_PINCH, NV_EV_TAP,
                  NV_GESTURE_BACK, NV_GESTURE_HOME, NV_GESTURE_NOTIF, NV_GESTURE_SCROLL_DOWN,
                  NV_GESTURE_SCROLL_UP};
 use crate::layout::{gutter, Geometry, Rect};
 use crate::library::Library;
 use crate::model::{FilterMode, Photo, SortMode, View};
-use crate::render::{draw, EditedCache, ThumbCache, UiState};
+use crate::render::{draw, EditedCache, StitchDir, ThumbCache, UiState};
 use crate::theme::*;
 
 pub struct App {
@@ -93,7 +93,15 @@ impl App {
     }
 
     pub fn tap(&mut self, x: i32, y: i32) {
+        if self.ui.pin_target.is_some() {
+            self.pin_tap(x, y);
+            return;
+        }
         let g = self.geo;
+        if self.ui.view == View::Stitch {
+            self.stitch_tap(x, y);
+            return;
+        }
         if self.ui.view == View::Editor {
             self.editor_tap(x, y);
             return;
@@ -112,7 +120,7 @@ impl App {
             self.show(v);
             return;
         }
-        if y < SAFE_STATUS_PX || y > g.h - SAFE_GESTURE_PX {
+        if y < g.status_h || y > g.h - SAFE_GESTURE_PX {
             return;
         }
         match self.ui.view {
@@ -154,8 +162,9 @@ impl App {
                 let y0 = g.content().y + dp(12, g.u);
                 let uy = y0 + dp(280, g.u);
                 let rect = |i: i32| Rect { x: g.margin, y: uy + dp(30, g.u) + i * dp(64, g.u), w: g.w - 2 * g.margin, h: dp(54, g.u) };
-                if rect(0).contains(x, y) { self.show(View::Recycle); }
-                else if rect(1).contains(x, y) { self.show(View::Settings); }
+                if rect(0).contains(x, y) { self.show(View::Stitch); }
+                else if rect(1).contains(x, y) { self.show(View::Recycle); }
+                else if rect(2).contains(x, y) { self.show(View::Settings); }
                 else if y >= y0 && y < y0 + dp(260, g.u) {
                     match (y - y0) / dp(64, g.u) {
                         2 => { self.ui.filter_mode = FilterMode::Videos; self.show(View::Photos); }
@@ -165,7 +174,7 @@ impl App {
                 }
             }
             View::Search => {
-                let bar = Rect { x: g.margin, y: SAFE_STATUS_PX + dp(56, g.u), w: g.w - 2 * g.margin, h: dp(46, g.u) };
+                let bar = Rect { x: g.margin, y: g.status_h + dp(56, g.u), w: g.w - 2 * g.margin, h: dp(46, g.u) };
                 if bar.contains(x, y) {
                     self.ui.query = match self.ui.query.as_str() {
                         "" => "camera".into(),
@@ -193,7 +202,7 @@ impl App {
                 }
             }
             View::Settings => {
-                let back = Rect { x: gutter(g.u), y: SAFE_STATUS_PX + dp(10, g.u), w: g.icon_btn, h: g.icon_btn };
+                let back = Rect { x: gutter(g.u), y: g.status_h + dp(10, g.u), w: g.icon_btn, h: g.icon_btn };
                 if back.contains(x, y) { self.back(); return; }
                 let rows = ["date_headers", "columns", "haptics", "confirm_delete", "semantic_search"];
                 let mut cy = g.content().y + dp(12, g.u) + dp(28, g.u);
@@ -236,7 +245,7 @@ impl App {
         if zi.contains(x, y) { self.ui.zoom = (self.ui.zoom / 1.4).max(1.0); return; }
 
         // Top bar: back + more.
-        let top_y = SAFE_STATUS_PX + dp(8, g.u);
+        let top_y = g.status_h + dp(8, g.u);
         if (Rect { x: gutter(g.u), y: top_y, w: g.icon_btn, h: g.icon_btn }).contains(x, y) {
             self.back(); return;
         }
@@ -255,7 +264,11 @@ impl App {
                     let _ = self.lib.save_state();
                 }
                 2 => {
-                    if locked { self.toast("Unlock photo to edit"); return; }
+                    if crate::render::is_blurred(&self.ui, p) {
+                        self.ui.pin_target = Some(pid);
+                        self.ui.pin_input.clear();
+                        return;
+                    }
                     self.ui.editor = EditorState::default();
                     self.ui.editor_photo_id = pid;
                     self.ui.undo.clear();
@@ -301,7 +314,7 @@ impl App {
     fn editor_tap(&mut self, x: i32, y: i32) {
         let g = self.geo;
         let u = g.u;
-        let top_y = SAFE_STATUS_PX + dp(6, u);
+        let top_y = g.status_h + dp(6, u);
         if (Rect { x: gutter(u), y: top_y, w: g.icon_btn, h: g.icon_btn }).contains(x, y) {
             self.back(); return;
         }
@@ -461,7 +474,7 @@ impl App {
         };
         let c = g.cell_size();
         let y0 = if self.ui.view == View::Search {
-            SAFE_STATUS_PX + dp(56, g.u) + dp(46, g.u) + dp(18, g.u)
+            g.status_h + dp(56, g.u) + dp(46, g.u) + dp(18, g.u)
         } else {
             g.content().y
         };
@@ -479,6 +492,9 @@ impl App {
                 } else {
                     self.ui.selection.push(id);
                 }
+            } else if crate::render::is_blurred(&self.ui, p) {
+                self.ui.pin_target = Some(id);
+                self.ui.pin_input.clear();
             } else {
                 self.ui.cursor = idx;
                 self.show(View::Viewer);
@@ -486,8 +502,134 @@ impl App {
         }
     }
 
+    fn pin_tap(&mut self, x: i32, y: i32) {
+        let g = self.geo;
+        let u = g.u;
+        let need = crate::sha256::os_pin_len();
+        let bw = dp(74, u);
+        let bh = dp(74, u);
+        let gx = dp(14, u);
+        let gy = dp(14, u);
+        let gx0 = (g.w - (3 * bw + 2 * gx)) / 2;
+        let gy0 = g.status_h + dp(230, u);
+        let labels = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "C", "0", "<"];
+        for (i, lab) in labels.iter().enumerate() {
+            let r = Rect { x: gx0 + (i % 3) as i32 * (bw + gx), y: gy0 + (i / 3) as i32 * (bh + gy), w: bw, h: bh };
+            if !r.contains(x, y) { continue; }
+            match *lab {
+                "<" => { self.ui.pin_input.pop(); }
+                "C" => { self.ui.pin_input.clear(); }
+                d => {
+                    if self.ui.pin_input.len() < need {
+                        self.ui.pin_input.push_str(d);
+                    }
+                    if self.ui.pin_input.len() == need {
+                        let pin = self.ui.pin_input.clone();
+                        let ok = match crate::sha256::os_pin_hash() {
+                            Some(hash) => crate::sha256::sha256_hex(&pin) == hash,
+                            None => true, // chưa đặt mật mã máy: cho mở trong phiên
+                        };
+                        if ok {
+                            if let Some(id) = self.ui.pin_target {
+                                if !self.ui.unlocked.contains(&id) { self.ui.unlocked.push(id); }
+                            }
+                            self.ui.pin_target = None;
+                            self.ui.pin_input.clear();
+                            self.toast("Photo unlocked");
+                        } else {
+                            self.ui.pin_input.clear();
+                            self.toast("Incorrect passcode");
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let cancel = Rect { x: gx0, y: gy0 + 4 * (bh + gy) + dp(18, u),
+                            w: 3 * bw + 2 * gx, h: dp(46, u) };
+        if cancel.contains(x, y) {
+            self.ui.pin_target = None;
+            self.ui.pin_input.clear();
+        }
+    }
+
+    fn stitch_tap(&mut self, x: i32, y: i32) {
+        let g = self.geo;
+        let u = g.u;
+        let y0 = g.status_h + dp(70, u);
+        let st = &mut self.ui.stitch;
+        if (Rect { x: gutter(u), y: g.status_h + dp(10, u), w: g.icon_btn, h: g.icon_btn }).contains(x, y) {
+            self.back(); return;
+        }
+        let cy = y0 + dp(330, u) + dp(48, u);
+        let bw = (g.w - 2 * g.margin - dp(10, u)) / 2;
+        if y >= cy && y < cy + dp(44, u) {
+            st.dir = if x < g.margin + bw { StitchDir::Horizontal } else { StitchDir::Vertical };
+            return;
+        }
+        let gy = cy + dp(60, u);
+        if y >= gy && y < gy + dp(36, u) {
+            let bx = g.margin + dp(60, u);
+            let bw2 = g.w - 2 * g.margin - dp(130, u);
+            st.gap = (((x - bx).max(0) / dp(4, u)).min(24)).max(0);
+            return;
+        }
+        let sy = gy + dp(52, u);
+        if y >= sy && y < sy + dp(36, u) {
+            let i = (x - g.margin) / (dp(36, u) + dp(12, u));
+            if i >= 0 && (i as usize) < crate::stitch::BACKGROUNDS.len() {
+                st.bg = crate::stitch::BACKGROUNDS[i as usize];
+            }
+            return;
+        }
+        let py = sy + dp(58, u);
+        let tw = (g.w - 2 * g.margin - 3 * dp(8, u)) / 4;
+        if y >= py && y < g.h - SAFE_GESTURE_PX {
+            let col = (x - g.margin) / (tw + dp(8, u));
+            let row = (y - py) / (tw + dp(8, u));
+            if col >= 0 && col < 4 && row >= 0 {
+                let idx = (row as usize) * 4 + col as usize;
+                let photos: Vec<u64> = self.lib.photos.iter().take(8).map(|p| p.id).collect();
+                if let Some(&id) = photos.get(idx) {
+                    if let Some(pos) = st.ids.iter().position(|&v| v == id) { st.ids.remove(pos); }
+                    else { st.ids.push(id); }
+                    if st.ids.len() > 4 { st.ids.remove(0); }
+                }
+                return;
+            }
+        }
+        let ex = Rect { x: g.w - g.margin - dp(100, u), y: g.h - SAFE_GESTURE_PX - dp(54, u),
+                        w: dp(100, u), h: dp(44, u) };
+        if ex.contains(x, y) {
+            self.save_stitch();
+        }
+    }
+
+    fn save_stitch(&mut self) {
+        let ids = self.ui.stitch.ids.clone();
+        if ids.len() < 2 { self.toast("Pick at least 2 photos"); return; }
+        let st = self.ui.stitch.clone();
+        let photos: Vec<Photo> = self.lib.photos.iter().filter(|p| ids.contains(&p.id)).cloned().collect();
+        let imgs: Vec<DecodedImage> = photos.iter().filter_map(|p| DecodedImage::load(&p.path)).collect();
+        let refs: Vec<&DecodedImage> = imgs.iter().collect();
+        let cell = if st.dir == StitchDir::Horizontal { dp(330, self.geo.u) } else { self.geo.w - 2 * self.geo.margin };
+        let Some((rgba, w, h)) = crate::stitch::compose(&refs, st.dir, st.gap * self.geo.u, st.bg, cell) else {
+            self.toast("Stitch failed"); return;
+        };
+        let path = Path::new("/opt/storage/Pictures").join(format!("Stitch_{}.png", now_ms()));
+        if ffi::save_png(&path, &rgba, w, h) {
+            self.toast("Stitch exported");
+            self.lib.scan_dir(Path::new("/opt/storage/Pictures"), 0);
+            self.lib.sort(SortMode::Newest);
+            self.cache.clear();
+        } else {
+            self.toast("Export failed");
+        }
+    }
+
     /// Nhận sự kiện kéo/zoom từ nv_poll (pinch, pan, vẽ).
     pub fn motion(&mut self, ev: i32, x: i32, y: i32) {
+        let g = self.geo;
         if ev == NV_EV_PINCH {
             let base = unsafe { ffi::nv_pinch_base_dist2() };
             let dist = unsafe { ffi::nv_pinch_dist2() };
@@ -504,10 +646,10 @@ impl App {
                 let Some(p) = list.get(self.ui.cursor.min(list.len().saturating_sub(1))) else { return };
                 let Some(img) = self.cache.get(p) else { return };
                 let (_, ew, eh) = editor::render_edited(img, &self.ui.editor);
-                let stage = Rect { x: dp(10, self.geo.u), y: SAFE_STATUS_PX + dp(6, self.geo.u) + self.geo.icon_btn + dp(10, self.geo.u),
+                let stage = Rect { x: dp(10, self.geo.u), y: g.status_h + dp(6, self.geo.u) + self.geo.icon_btn + dp(10, self.geo.u),
                                    w: self.geo.w - dp(20, self.geo.u),
                                    h: self.geo.h - SAFE_GESTURE_PX - dp(58, self.geo.u) - dp(104, self.geo.u)
-                                       - SAFE_STATUS_PX - dp(6, self.geo.u) - self.geo.icon_btn - dp(24, self.geo.u) };
+                                       - g.status_h - dp(6, self.geo.u) - self.geo.icon_btn - dp(24, self.geo.u) };
                 let fit = fit_rect(ew, eh, stage);
                 if !fit.contains(x, y) { return; }
                 let nx = ((x - fit.x) as i64 * 1000 / fit.w.max(1) as i64).clamp(0, 1000) as i32;
@@ -544,13 +686,16 @@ impl App {
     pub fn gesture(&mut self, kind: i32, x: i32, y: i32) {
         let g = self.geo;
         match kind {
-            NV_GESTURE_BACK => self.back(),
-            NV_GESTURE_HOME => {
-                self.ui.view = View::Photos;
-                self.ui.scroll = 0;
-                self.ui.stack.clear();
+            NV_GESTURE_BACK => {
+                if self.ui.stack.is_empty() && self.ui.view == View::Photos {
+                    // Thoát về Home như app C (shell sẽ vẽ màn hình chính).
+                    std::process::exit(0);
+                }
+                self.back();
             }
-            NV_GESTURE_NOTIF => {}
+            NV_GESTURE_HOME => ffi::suspend_app("home"),
+            NV_GESTURE_RECENTS => ffi::suspend_app("recents"),
+            NV_GESTURE_NOTIF => ffi::suspend_app("control"),
             NV_GESTURE_SCROLL_UP | NV_GESTURE_SCROLL_DOWN => {
                 let dir = if kind == NV_GESTURE_SCROLL_UP { 1 } else { -1 };
                 let content_h = g.grid_height(self.visible_list().len(), 0);
@@ -586,6 +731,33 @@ fn now_ms() -> i64 {
 }
 
 /// Chạy vòng lặp trên máy hoặc render một khung hình preview trên host.
+/// Saves the live framebuffer as PNG when /opt/state/debug/gal_shot exists,
+/// so the device rendering can be inspected without a debugger. The trigger
+/// file is consumed once.
+fn debug_shot(frame: &Frame) {
+    let trigger = std::path::Path::new("/opt/state/debug/gal_shot");
+    if !trigger.exists() {
+        return;
+    }
+    let _ = std::fs::remove_file(trigger);
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let stride = frame.stride as usize;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = y * stride;
+        for x in 0..w {
+            let v = frame.px[row + x];
+            rgba.push((v >> 16) as u8);
+            rgba.push((v >> 8) as u8);
+            rgba.push(v as u8);
+            rgba.push(0xff);
+        }
+    }
+    let _ = ffi::save_png(std::path::Path::new("/opt/state/gal-shot.png"), &rgba,
+                          frame.w, frame.h);
+}
+
 pub fn run() -> i32 {
     let root = std::env::var("GALLERY_ROOT").ok();
     let mut app = App::new(root.as_deref());
@@ -644,6 +816,7 @@ pub fn run() -> i32 {
                 app.sync_geo(fr.w, fr.h);
                 app.render(&mut fr);
                 ffi::gal_present();
+                debug_shot(&fr);
             }
         }
     }
