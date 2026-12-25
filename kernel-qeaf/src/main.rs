@@ -110,16 +110,87 @@ fn gicv3_init() {
     }
 }
 
+/* ---------- boot splash framebuffer (ABL continuous splash) ----------
+ * The bootloader leaves the boot logo scanning out of the reserved
+ * `cont_splash_region` at 0x9c0_0000 (15 MiB, sm6150.dtsi). Painting into it
+ * gives kernel QEAF its first visible output before it owns the DPU. */
+const SPLASH: usize = 0x9c00_0000;
+const SCR_W: usize = 1080;
+const SCR_H: usize = 2340;
+
+const GLYPHS: [[u8; 7]; 6] = [
+    [0b01110, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101, 0b00000], // Q
+    [0b11111, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000, 0b00000], // E
+    [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b00000], // A
+    [0b11111, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000, 0b00000], // F
+    [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b00000], // P
+    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b01110, 0b00000], // 1
+];
+
+fn splash_pixel(x: usize, y: usize, rgb: u32) {
+    if x >= SCR_W || y >= SCR_H {
+        return;
+    }
+    unsafe {
+        core::ptr::write_volatile((SPLASH as *mut u32).add(y * SCR_W + x), 0xff00_0000 | rgb);
+    }
+}
+
+fn splash_fill(x: usize, y: usize, w: usize, h: usize, rgb: u32) {
+    for py in y..(y + h).min(SCR_H) {
+        for px in x..(x + w).min(SCR_W) {
+            splash_pixel(px, py, rgb);
+        }
+    }
+}
+
+fn splash_text(text: &[u8], x0: usize, y0: usize, scale: usize, rgb: u32) {
+    let mut cx = x0;
+    for &ch in text {
+        if ch == b' ' {
+            cx += 4 * scale;
+            continue;
+        }
+        let idx = match ch {
+            b'Q' => 0,
+            b'E' => 1,
+            b'A' => 2,
+            b'F' => 3,
+            b'P' => 4,
+            b'1' => 5,
+            _ => continue,
+        };
+        for (row, bits) in GLYPHS[idx].iter().enumerate() {
+            for col in 0..5 {
+                if bits & (0x10 >> col) != 0 {
+                    splash_fill(cx + col * scale, y0 + row * scale, scale, scale, rgb);
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+/// P1.5: show a boot card on the panel the bootloader left scanning out.
+fn splash_show() {
+    splash_fill(0, 0, SCR_W, SCR_H, 0x0010_1418);
+    splash_fill(0, SCR_H * 3 / 4, SCR_W, SCR_H / 4, 0x0f3f_6f);
+    splash_text(b"QEAF 1", 120, 900, 24, 0x00f0_60a0);
+    splash_text(b"EAF", 120, 1300, 14, 0x00ff_ffff);
+}
+
 #[no_mangle]
 pub extern "C" fn rust_main() -> ! {
     uart_puts(b"\r\nkernel QEAF 0.1 - Rust no_std bring-up on SM6150\r\n");
     uart_puts(b"P0: Image header valid, stack up, UART alive.\r\n");
 
     gicv3_init();
+    splash_show();
+    uart_puts(b"P1.5: splash painted into 0x9c000000\r\n");
     let freq = arch_counter_freq();
     let start = arch_counter();
-    let deadline = start.saturating_add(freq.saturating_mul(5));
-    uart_puts(b"P1: GICv3 distributor enabled, waiting 5 s on the arch timer\r\n");
+    let deadline = start.saturating_add(freq.saturating_mul(20));
+    uart_puts(b"P1: GICv3 enabled, waiting 20 s on the arch timer\r\n");
     while arch_counter() < deadline {
         unsafe { core::arch::asm!("nop") };
     }
@@ -130,7 +201,7 @@ pub extern "C" fn rust_main() -> ! {
     loop {
         let _ = psci_system_reset();
         let t = arch_counter();
-        while arch_counter() < t.saturating_add(freq.saturating_mul(5)) {
+        while arch_counter() < t.saturating_add(freq.saturating_mul(20)) {
             unsafe { core::arch::asm!("nop") };
         }
     }
