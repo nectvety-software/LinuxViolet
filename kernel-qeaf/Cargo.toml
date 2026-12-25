@@ -1,0 +1,13 @@
+[package]
+name = "kernel-qeaf"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "kernel-qeaf"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
