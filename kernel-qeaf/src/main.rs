@@ -69,13 +69,70 @@ fn uart_puts(bytes: &[u8]) {
     }
 }
 
+/// ARM generic timer counter (`CNTPCT_EL0`) and its frequency (`CNTFRQ_EL0`).
+fn arch_counter() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {0}, cntpct_el0", out(reg) v) };
+    v
+}
+
+fn arch_counter_freq() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {0}, cntfrq_el0", out(reg) v) };
+    v
+}
+
+/// PSCI 0.2+ SYSTEM_RESET over SMC (the device tree declares the conduit as
+/// `method = "smc"`). Returns only if firmware refused the call.
+fn psci_system_reset() -> i64 {
+    let mut ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "smc #0",
+            inout("x0") 0x8400_0009u64 => ret,
+            inout("x1") 0u64 => _,
+            inout("x2") 0u64 => _,
+            inout("x3") 0u64 => _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+/// Minimal GICv3 distributor enable (SM6150: GICD at 0x17a00000). Enough for
+/// later phases to route the architected timer PPI; no interrupt is unmasked
+/// yet, so this only proves the MMIO mapping works without faulting.
+fn gicv3_init() {
+    const GICD_CTLR: usize = 0x17a0_0000;
+    unsafe {
+        let ctlr = core::ptr::read_volatile(GICD_CTLR as *const u32);
+        core::ptr::write_volatile(GICD_CTLR as *mut u32, ctlr | 0x2); // EnableGrp1NS
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn rust_main() -> ! {
     uart_puts(b"\r\nkernel QEAF 0.1 - Rust no_std bring-up on SM6150\r\n");
     uart_puts(b"P0: Image header valid, stack up, UART alive.\r\n");
-    uart_puts(b"Halted (P1 adds GIC, timer, PMIC reboot).\r\n");
+
+    gicv3_init();
+    let freq = arch_counter_freq();
+    let start = arch_counter();
+    let deadline = start.saturating_add(freq.saturating_mul(5));
+    uart_puts(b"P1: GICv3 distributor enabled, waiting 5 s on the arch timer\r\n");
+    while arch_counter() < deadline {
+        unsafe { core::arch::asm!("nop") };
+    }
+    uart_puts(b"P1: PSCI SYSTEM_RESET (smc 0x84000009)\r\n");
+    let rc = psci_system_reset();
+    uart_puts(b"P1: PSCI reset returned, retrying\r\n");
+    let _ = rc;
     loop {
-        unsafe { core::arch::asm!("wfi") };
+        let _ = psci_system_reset();
+        let t = arch_counter();
+        while arch_counter() < t.saturating_add(freq.saturating_mul(5)) {
+            unsafe { core::arch::asm!("nop") };
+        }
     }
 }
 
