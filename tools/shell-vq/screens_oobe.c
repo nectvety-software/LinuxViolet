@@ -727,7 +727,7 @@ vqe_node_t *vq_build_oobe(vqe_node_t *root)
 
     if(ob_step == OB_WELCOME) {
         ob_center(root, "Welcome", 7, P->ink, SH() * 28 / 100);
-        ob_center(root, "NovaLinux", 5, P->accent,
+        ob_center(root, "QEAF Os", 5, P->accent,
                   SH() * 28 / 100 + 7 * 16 + ob_dp(10));
         ob_center(root, "A few quick steps and your", 3, P->ink2,
                   SH() * 42 / 100);
@@ -805,7 +805,7 @@ vqe_node_t *vq_build_oobe(vqe_node_t *root)
         nv_read_str("/proc/sys/kernel/osrelease", rel, sizeof(rel));
         snprintf(kl, sizeof(kl), "Kernel: %s", rel);
         const char *lines[] = {
-            "NovaLinux 0.1 for violet (SM6150)", kl,
+            "QEAF Os 0.1 for violet (SM6150)", kl,
             "Updates are delivered as OS images written from a PC;",
             "no over-the-air update service is configured.",
             "",
@@ -834,7 +834,7 @@ vqe_node_t *vq_build_oobe(vqe_node_t *root)
                 VQE_TEXT_LEFT);
         ob_text(root, "Microsoft, Google and similar cloud", 2, P->ink2,
                 OB_M, cy + ob_dp(130), SW() - 2 * OB_M, VQE_TEXT_LEFT);
-        ob_text(root, "accounts are not available on NovaLinux", 2, P->ink2,
+        ob_text(root, "accounts are not available on QEAF Os", 2, P->ink2,
                 OB_M, cy + ob_dp(152), SW() - 2 * OB_M, VQE_TEXT_LEFT);
         ob_text(root, "yet. You can add one in a later release.", 2, P->ink2,
                 OB_M, cy + ob_dp(174), SW() - 2 * OB_M, VQE_TEXT_LEFT);
@@ -895,13 +895,13 @@ vqe_node_t *vq_build_oobe(vqe_node_t *root)
     }
     case OB_DONE: {
         ob_center(root, "You're all set", 6, P->accent, SH() * 30 / 100);
-        ob_center(root, "NovaLinux is ready", 3, P->ink,
+        ob_center(root, "QEAF Os is ready", 3, P->ink,
                   SH() * 30 / 100 + 6 * 16 + ob_dp(12));
         ob_center(root, "Language, region, keyboard and time zone were saved.",
                   2, P->ink2, SH() * 30 / 100 + 6 * 16 + ob_dp(52));
         int w = ob_dp(300), h = ob_dp(60), cx = (SW() - w) / 2;
         ob_button(root, cx, SH() - ob_dp(160), w, h,
-                  "Start using NovaLinux", 1);
+                  "Start using QEAF Os", 1);
         break;
     }
     }

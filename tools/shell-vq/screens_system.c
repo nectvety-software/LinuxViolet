@@ -2279,7 +2279,7 @@ vqe_node_t *vq_build_display_custom(vqe_node_t *root)
     vqe_node_t *big = vq_lab(sl, "Aa", SDP(34), P->ink, VQE_TEXT_LEFT);
     vq_text_in(big, x + SDP(20), y + SDP(12), SDP(90), SDP(48),
                VQE_TEXT_LEFT);
-    vqe_node_t *sm = vq_lab(sl, "NovaLinux · Điện thoại",
+    vqe_node_t *sm = vq_lab(sl, "QEAF Os · Điện thoại",
                             SDP(14), P->ink2, VQE_TEXT_LEFT);
     vq_text_in(sm, x + SDP(20), y + SDP(62), cw - SDP(40), SDP(26),
                VQE_TEXT_LEFT);
@@ -3147,7 +3147,7 @@ vqe_node_t *vq_build_settings(vqe_node_t *root)
     vq_fill(sl, SDP(28), fy, SW() - SDP(56), SET_ROW_H, card_col, 255,
             SDP(18));
     set_row(sl, SDP(28), fy, SW() - SDP(56), SET_ROW_H, "info",
-            0x1A73E8, "Về NovaLinux", NULL, "NovaLinux violet",
+            0x1A73E8, "Về QEAF Os", NULL, "QEAF Os violet",
             0, 0, 1, A_INFO, 1);
     /* Bottom breathing room for the scrolled list. */
     vq_fill(sl, 0, fy + SET_ROW_H, SW(), SDP(20), C(0), 0, 0);

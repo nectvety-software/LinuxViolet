@@ -1813,7 +1813,7 @@ void vq_action(vqe_node_t *n, void *u)
         shell_dirty = 1;
         break;
     case A_INFO:
-        shell_toast("NovaLinux violet · VQGraphies");
+        shell_toast("QEAF Os violet · VQGraphies");
         shell_dirty = 1;
         break;
     case A_HAPTIC:
@@ -1994,7 +1994,7 @@ void vq_status_bar(vqe_node_t *root, int dark_ink)
 
 void vq_status_bar_lock(vqe_node_t *root)
 {
-    status_bar_common(root, 1, "NovaLinux");
+    status_bar_common(root, 1, "QEAF Os");
 }
 
 /* Fixed dark ink for the forced-light keypad/Phone screens. */
@@ -2005,7 +2005,7 @@ void vq_status_bar_light(vqe_node_t *root)
 
 void vq_status_bar_lock_light(vqe_node_t *root)
 {
-    status_bar_ex(root, C(0x171717), C(0x767676), "NovaLinux");
+    status_bar_ex(root, C(0x171717), C(0x767676), "QEAF Os");
 }
 
 void vq_toast(vqe_node_t *root)

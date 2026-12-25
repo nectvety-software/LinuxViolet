@@ -221,7 +221,7 @@ static void screen_main(vqe_node_t *page)
     uint32_t ink = ((uint32_t)t->text.r << 16) | ((uint32_t)t->text.g << 8) | t->text.b;
     uint32_t dim = ((uint32_t)t->muted.r << 16) | ((uint32_t)t->muted.g << 8) | t->muted.b;
 
-    header(page, "NovaLinux Recovery", "violet · sm6150 · QEAF native");
+    header(page, "QEAF Os Recovery", "violet · sm6150 · QEAF native");
 
     qeaf_card_t c = qeaf_card(page, "Thiết bị");
     qeaf_rs_label(c.body, "Kernel: Linux 4.14 (recovery ramdisk)", 13, ink);

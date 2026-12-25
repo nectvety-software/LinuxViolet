@@ -219,7 +219,7 @@ impl App {
     }
 
     fn draw_home(&self, c: &mut Canvas) {
-        self.header(c, "NovaLinux");
+        self.header(c, "QEAF Os");
         let labels = ["Services", "Log", "Reboot", "Power off"];
         let glyphs = ["S", "L", "R", "P"];
         let colors = [ACCENT, GOOD, rgb(255, 190, 90), DANGER];

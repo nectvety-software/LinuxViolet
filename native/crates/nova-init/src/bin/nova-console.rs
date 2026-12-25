@@ -411,7 +411,7 @@ fn main() {
             Box::new(std::io::stdout()),
         ),
     };
-    let _ = writeln!(out, "\nNovaLinux native console");
+    let _ = writeln!(out, "\nQEAF Os native console");
     let _ = writeln!(out, "gõ 'help' để xem lệnh, 'exit' để thoát");
     let _ = write!(out, "nova> ");
     let _ = out.flush();

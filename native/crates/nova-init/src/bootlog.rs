@@ -81,7 +81,7 @@ impl BootLog {
         let cx = W as i32 / 2;
         c.rounded_rect(cx - 96, 520, 192, 192, 44, PANEL);
         c.text_centered(cx, 566, 11, ACCENT, "N");
-        c.text_centered(cx, 780, 6, INK, "NovaLinux");
+        c.text_centered(cx, 780, 6, INK, "QEAF Os");
         c.text_centered(cx, 862, 2, DIM, "Nova Native Userspace");
     }
 
@@ -117,7 +117,7 @@ impl BootLog {
         let x = 24 + Canvas::text_width(3, prompt);
         self.canvas.text(x, 24, 3, INK, cmd);
         let x2 = x + Canvas::text_width(3, cmd);
-        let tag = "  - NovaLinux terminal - SM6150";
+        let tag = "  - QEAF Os terminal - SM6150";
         if x2 + Canvas::text_width(2, tag) < W as i32 - 24 {
             self.canvas.text(x2, 32, 2, DIM, tag);
         }

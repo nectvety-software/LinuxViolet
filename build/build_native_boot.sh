@@ -9,6 +9,9 @@ OUT=${NATIVE_BOOT_OUT:-$ROOT/out/boot-nova-native.img}
 KERNEL=${NATIVE_KERNEL:-/root/build/violet-kernel/arch/arm64/boot/Image.gz}
 # The kernel build tree was cleaned; keep a copy of the shipped Linux
 # Image.gz in out/ so boot images can still be assembled.
+if [ ! -f "$KERNEL" ] && [ -f "$ROOT/linux/kernel-Image.gz" ]; then
+    KERNEL="$ROOT/linux/kernel-Image.gz"
+fi
 if [ ! -f "$KERNEL" ] && [ -f "$ROOT/out/kernel-Image.gz" ]; then
     KERNEL="$ROOT/out/kernel-Image.gz"
 fi
