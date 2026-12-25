@@ -49,23 +49,19 @@ static int helper_spawn(void)
 
 static int read_line(char *reply, size_t cap)
 {
-    size_t n = 0;
-    while (n + 1 < cap) {
-        struct pollfd pfd = { s_sock, POLLIN, 0 };
-        int rc = poll(&pfd, 1, IPC_TIMEOUT_MS);
-        if (rc <= 0)
-            return -1;
-        char c;
-        ssize_t r = read(s_sock, &c, 1);
-        if (r <= 0)
-            return -1;
-        if (c == '\n') {
-            reply[n] = 0;
-            return 0;
-        }
-        reply[n++] = c;
-    }
-    reply[cap - 1] = 0;
+    /* SOCK_SEQPACKET is record-oriented: a 1-byte read discards the rest of
+     * the datagram, so the reply must be read in one recv() call. */
+    struct pollfd pfd = { s_sock, POLLIN, 0 };
+    int rc = poll(&pfd, 1, IPC_TIMEOUT_MS);
+    if (rc <= 0)
+        return -1;
+    ssize_t n = recv(s_sock, reply, cap - 1, 0);
+    if (n <= 0)
+        return -1;
+    reply[n] = 0;
+    char *nl = strchr(reply, '\n');
+    if (nl)
+        *nl = 0;
     return 0;
 }
 

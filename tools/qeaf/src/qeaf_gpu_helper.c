@@ -405,6 +405,65 @@ static int gpu_buffer(uint32_t size)
     return fd;
 }
 
+/* Fills the exported dma-buf with a 32-bit pattern via a GPU compute/copy
+ * job and waits for the fence so the display can flip it immediately (WSI W2).
+ * Returns 0 on success, negative QEAF_GPU_ERR_* on failure. */
+static int gpu_fill_export(uint32_t pattern)
+{
+    if (!gpu_init() || g_export_buf == VK_NULL_HANDLE ||
+        g_export_mem == VK_NULL_HANDLE)
+        return -8;
+    if (g_export_size < 4)
+        return -4;
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)
+        g_gipa(g_inst, "vkGetDeviceProcAddr");
+    PFN_vkAllocateCommandBuffers acb = (PFN_vkAllocateCommandBuffers)
+        gdpa(g_dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer bcb = (PFN_vkBeginCommandBuffer)
+        gdpa(g_dev, "vkBeginCommandBuffer");
+    PFN_vkCmdFillBuffer cfb = (PFN_vkCmdFillBuffer)
+        gdpa(g_dev, "vkCmdFillBuffer");
+    PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)
+        gdpa(g_dev, "vkEndCommandBuffer");
+    if (!acb || !bcb || !cfb || !ecb)
+        return -8;
+    VkCommandBufferAllocateInfo cbi;
+    memset(&cbi, 0, sizeof(cbi));
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbi.commandPool = g_pool;
+    cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbi.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (acb(g_dev, &cbi, &cmd) != VK_SUCCESS)
+        return -7;
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bcb(cmd, &bi);
+    cfb(cmd, g_export_buf, 0, g_export_size, pattern);
+    ecb(cmd);
+    /* gpu_submit_fill waits the fence, frees cmd; pass NULL (no readback). */
+    return gpu_submit_fill(cmd, g_export_mem, NULL);
+}
+
+static void gpu_release_export(void)
+{
+    if (!gpu_init())
+        return;
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)
+        g_gipa(g_inst, "vkGetDeviceProcAddr");
+    PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gdpa(g_dev, "vkDestroyBuffer");
+    PFN_vkFreeMemory fm = (PFN_vkFreeMemory)gdpa(g_dev, "vkFreeMemory");
+    if (g_export_buf != VK_NULL_HANDLE && db)
+        db(g_dev, g_export_buf, NULL);
+    if (g_export_mem != VK_NULL_HANDLE && fm)
+        fm(g_dev, g_export_mem, NULL);
+    g_export_buf = VK_NULL_HANDLE;
+    g_export_mem = VK_NULL_HANDLE;
+    g_export_size = 0;
+}
+
 int main(void)
 {
     char line[160];
@@ -442,6 +501,20 @@ int main(void)
                 }
                 printf("ERR %d\n", fd);
             }
+        } else if (strncmp(line, "FILL_EXPORT ", 12) == 0) {
+            unsigned pattern = 0;
+            if (sscanf(line + 12, "%u", &pattern) != 1) {
+                printf("ERR -3\n");
+            } else {
+                int rc = gpu_fill_export(pattern);
+                if (rc == 0)
+                    printf("OK\n");
+                else
+                    printf("ERR %d\n", rc);
+            }
+        } else if (strncmp(line, "RELEASE", 7) == 0) {
+            gpu_release_export();
+            printf("OK\n");
         } else if (strncmp(line, "QUIT", 4) == 0) {
             return 0;
         } else {

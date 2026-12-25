@@ -20,6 +20,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-gallery"
+version = "0.1.0"
+
+[[package]]
 name = "nova-init"
 version = "0.1.0"
 dependencies = [

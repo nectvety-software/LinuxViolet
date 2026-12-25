@@ -29,13 +29,29 @@ const SKIP_DIRS: &[&str] = &[
 ];
 
 pub const STATE_DIR: &str = "/opt/state/gallery";
+pub const DEFAULT_TRASH_DIR: &str = "/opt/state/gallery/trash";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Library {
     pub photos: Vec<Photo>,
     pub favorites: Vec<u64>,
     pub recycle: Vec<RecycleItem>,
     pub settings: Settings,
+    pub trash_dir: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Library {
+            photos: Vec::new(),
+            favorites: Vec::new(),
+            recycle: Vec::new(),
+            settings: Settings::default(),
+            trash_dir: PathBuf::from(DEFAULT_TRASH_DIR),
+            state_dir: PathBuf::from(STATE_DIR),
+        }
+    }
 }
 
 impl Library {
@@ -72,6 +88,13 @@ impl Library {
             let path = entry.path();
             if meta.is_dir() {
                 let name = entry.file_name().to_string_lossy().into_owned();
+                // Không bao giờ quét lại thùng rác / thư mục trạng thái của app.
+                if path.starts_with(STATE_DIR)
+                    || (!self.trash_dir.as_os_str().is_empty() && path.starts_with(&self.trash_dir))
+                    || (!self.state_dir.as_os_str().is_empty() && path.starts_with(&self.state_dir))
+                {
+                    continue;
+                }
                 if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
                     self.scan_dir(&path, depth + 1);
                 }
@@ -186,6 +209,15 @@ impl Library {
     }
 
     pub fn delete(&mut self, ids: &[u64], to_recycle: bool) -> usize {
+        let dir = self.trash_dir.clone();
+        self.delete_in(ids, to_recycle, &dir)
+    }
+
+    /// Xoá có kiểm soát: mặc định di chuyển tệp thật vào `trash_dir` (cùng phân
+    /// vùng `/opt/state` → `rename` nguyên tử), rồi mới ghi mục thùng rác.
+    /// Nếu không rename được (thẻ SD khác phân vùng, tệp test ảo...) vẫn giữ mục
+    /// thùng rác trong bộ nhớ như trước để không mất tính năng khôi phục.
+    pub fn delete_in(&mut self, ids: &[u64], to_recycle: bool, trash_dir: &Path) -> usize {
         let before = self.photos.len();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -201,15 +233,43 @@ impl Library {
             }
         });
         if to_recycle {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let base = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if !trash_dir.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(trash_dir);
+            }
             for (i, photo) in removed.iter().enumerate() {
+                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let key = format!("t{}-{}-{}", base, seq, i);
+                let dst = trash_dir.join(&key);
+                let moved = !trash_dir.as_os_str().is_empty()
+                    && photo.path.exists()
+                    && fs::rename(&photo.path, &dst).is_ok();
+                let mut meta_photo = photo.clone();
+                if moved {
+                    if let Ok(m) = fs::metadata(&dst) {
+                        meta_photo.size = m.len();
+                    }
+                }
                 self.recycle.insert(
                     0,
                     RecycleItem {
-                        key: format!("{}-{}", now, i),
-                        photo: photo.clone(),
+                        key,
+                        photo: meta_photo,
                         deleted_at: now,
                     },
                 );
+            }
+        } else {
+            // Chỉ xoá vĩnh viễn khi đường dẫn nằm ngoài trash hoặc đúng tệp user chọn;
+            // tệp trong thùng rác chỉ bị xoá bởi empty_recycle.
+            for photo in &removed {
+                if photo.path.exists() {
+                    let _ = fs::remove_file(&photo.path);
+                }
             }
         }
         self.favorites.retain(|id| !ids.contains(id));
@@ -217,29 +277,75 @@ impl Library {
     }
 
     pub fn restore_recycle(&mut self, key: &str) -> Option<Photo> {
+        let dir = self.trash_dir.clone();
+        self.restore_recycle_in(key, &dir)
+    }
+
+    pub fn restore_recycle_in(&mut self, key: &str, trash_dir: &Path) -> Option<Photo> {
         let pos = self.recycle.iter().position(|r| r.key == key)?;
-        let item = self.recycle.remove(pos);
-        if !self.photos.iter().any(|p| p.id == item.photo.id) {
-            self.photos.push(item.photo.clone());
-            self.sort(self.settings_to_sort());
+        let item = self.recycle[pos].clone();
+        let trashed = trash_dir.join(&item.key);
+        if trashed.is_file() {
+            // Nếu tệp gốc bị lỗi khi đưa về: giữ nguyên mục trong thùng rác.
+            if item.photo.path.exists() {
+                return None;
+            }
+            if let Some(parent) = item.photo.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::rename(&trashed, &item.photo.path).is_err() {
+                return None;
+            }
         }
-        Some(item.photo)
+        self.recycle.remove(pos);
+        let meta = fs::metadata(&item.photo.path).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(item.photo.size);
+        let mtime = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(item.photo.mtime);
+        if let Some(mut p) = Photo::from_path(item.photo.path.clone(), size, mtime) {
+            p.locked = item.photo.locked;
+            if !self.photos.iter().any(|q| q.id == p.id) {
+                self.photos.push(p.clone());
+                self.sort(self.settings_to_sort());
+            }
+            self.photos.iter().find(|q| q.id == p.id).cloned()
+        } else {
+            if !self.photos.iter().any(|q| q.id == item.photo.id) {
+                self.photos.push(item.photo.clone());
+            }
+            Some(item.photo)
+        }
     }
 
     fn settings_to_sort(&self) -> SortMode {
         SortMode::Newest
     }
 
+    /// Dọn sạch thùng rác: chỉ xoá tệp nằm TRONG `trash_dir`, tuyệt đối không đụng
+    /// đường dẫn ảnh gốc ngoài thư mục này.
     pub fn empty_recycle(&mut self) {
+        self.empty_recycle_in(&self.trash_dir.clone());
+    }
+
+    pub fn empty_recycle_in(&mut self, trash_dir: &Path) {
+        for r in &self.recycle {
+            let trashed = trash_dir.join(&r.key);
+            if trashed.starts_with(trash_dir) && trashed.is_file() {
+                let _ = fs::remove_file(trashed);
+            }
+        }
         self.recycle.clear();
     }
 
-    fn state_path() -> PathBuf {
-        PathBuf::from(STATE_DIR).join("state.json")
+    fn state_path(&self) -> PathBuf {
+        self.state_dir.join("state.json")
     }
 
     pub fn load_state(&mut self) {
-        let Ok(txt) = fs::read_to_string(Self::state_path()) else { return };
+        let Ok(txt) = fs::read_to_string(self.state_path()) else { return };
         let j = FlatJson::parse(&txt);
         self.settings = settings_from_json(&j);
         self.favorites = parse_id_list(j.get("favorites").unwrap_or(""));
@@ -253,7 +359,8 @@ impl Library {
                 let (Some(key), Some(path), Some(ts)) = (it.next(), it.next(), it.next()) else {
                     continue;
                 };
-                if let Some(p) = Photo::from_path(PathBuf::from(path), 0, ts.parse().unwrap_or(0)) {
+                let size = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                if let Some(p) = Photo::from_path(PathBuf::from(path), size, ts.parse().unwrap_or(0)) {
                     self.recycle.push(RecycleItem {
                         key: key.into(),
                         photo: p,
@@ -265,7 +372,7 @@ impl Library {
     }
 
     pub fn save_state(&self) -> std::io::Result<()> {
-        fs::create_dir_all(STATE_DIR)?;
+        fs::create_dir_all(&self.state_dir)?;
         let mut j = settings_to_json(&self.settings);
         let fav = self
             .favorites
@@ -279,16 +386,17 @@ impl Library {
             .iter()
             .map(|r| {
                 format!(
-                    "{}|{}|{}",
+                    "{}|{}|{}|{}",
                     r.key,
                     r.photo.path.to_string_lossy(),
-                    r.deleted_at
+                    r.deleted_at,
+                    r.photo.size
                 )
             })
             .collect::<Vec<_>>()
             .join(";");
         j.set("recycle", rec);
-        fs::write(Self::state_path(), j.to_string_escaped())
+        fs::write(self.state_path(), j.to_string_escaped())
     }
 }
 
@@ -364,6 +472,8 @@ mod tests {
             fs::File::set_modified(&f, t).unwrap();
         }
         let mut lib = Library::default();
+        lib.trash_dir = dir.0.join("trash");
+        lib.state_dir = dir.0.join("state");
         lib.scan_dir(&dir.0, 0);
         lib.sort(SortMode::Newest);
         (dir, lib)
@@ -409,5 +519,33 @@ mod tests {
         let key = lib.recycle[0].key.clone();
         assert!(lib.restore_recycle(&key).is_some());
         assert_eq!(lib.photos.len(), 4);
+    }
+
+    #[test]
+    fn recycle_disk_roundtrip_across_rescan() {
+        let (dir, mut lib) = fixture("disktrash");
+        let dcim = dir.0.join("DCIM");
+        let victim = dcim.join("IMG_4200.JPG");
+        let id = lib.photos.iter().find(|p| p.path == victim).unwrap().id;
+        assert_eq!(lib.delete(&[id], true), 1);
+        assert!(!victim.exists(), "deleted file must move out of DCIM");
+
+        // Quét lại từ đĩa (như mở lại app): ảnh đã xoá không xuất hiện lại.
+        let mut fresh = Library::default();
+        fresh.trash_dir = lib.trash_dir.clone();
+        fresh.state_dir = lib.state_dir.clone();
+        fresh.scan_dir(&dir.0, 0);
+        fresh.load_state();
+        assert!(fresh.photos.iter().all(|p| p.path != victim));
+
+        let key = lib.recycle[0].key.clone();
+        assert!(lib.restore_recycle(&key).is_some());
+        assert!(victim.exists(), "restored file must be back at original path");
+        assert!(lib.photos.iter().any(|p| p.path == victim));
+
+        // Empty recycle chỉ xoá file trong thùng rác, không đụng ảnh đã khôi phục.
+        lib.empty_recycle();
+        assert!(victim.exists());
+        assert!(lib.recycle.is_empty());
     }
 }

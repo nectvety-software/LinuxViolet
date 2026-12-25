@@ -98,3 +98,38 @@ Long-press on a Home icon then hold/move streams `NV_EV_LONG` + `NV_EV_DRAG` +
 gestures and uses a 28 dp edge zone (16–40 dp) with 450 ms dwell to flip pages
 or create a new page at the last page; `shell debug drag x y` / `drop x y` can
 replay the sequence. See `docs/ui.md` §15.21 and `CHANGELOG/2026-12-18.md`.
+
+## Landscape QEAF game touch arbitration (2026-12-24)
+
+Fixed "joystick in landscape games spontaneously triggering the Gesture Bar /
+Home Indicator" (reported on Pier Six: Night Tide, `org.vqeaf.ben-sau`). Three
+root causes in `tools/qeaf/src/qeaf-run.c`:
+
+1. **Old binary on device** — the `qeaf_pill_band` patch built into WSL staging
+   was never packed into the flashed initramfs; the device still ran the
+   2026-12-23 `qeaf-run` (`d62f7459…`) whose entire 171 px bottom strip claimed
+   Home/Recents/App-switch on every width.
+2. **Single-touch state machine** — all pointers were emitted with `code = 0`
+   and shared one `g_tx/g_ty`/`g_touch_active` state, so a second finger
+   (fire button) overwrote the joystick coordinates and cancelled its contact.
+3. **Wrong touch coordinate mapping** — `view_rect()` letterboxed into
+   `top=72..h-72` while `qeaf_host_present()` (`canvas_view`) draws the canvas
+   full-bleed, shifting touches by ~40 px X / ~35 px Y.
+
+New input core in `qeaf-run.c`: per-`(device, slot)` `struct mt_finger` with
+MT protocol B tracking, a unique `pointer id` per contact (`QEAF_INPUT_TOUCH`
+`code = pid`, matching `qeaf_gamepad_feed` / Pier Six `ev->code & 3`),
+`F_APP`/`F_SYS`/`F_IME`/`F_OVERLAY`/`F_IGNORE` ownership, automatic
+`ng_cancel()` when ≥2 fingers are down (multi-touch always yields to the app),
+and `finger_map_pos()`/`view_rect()` aligned with `canvas_view()`.
+
+In landscape, the bottom system gesture is claimed **only** inside the centred
+Home Indicator pill safe strip (`landscape_pill_zone()`: `y ∈ [lh-safe_bottom, lh)`
+and `x ∈ [bar_x - bar_w/4, bar_x + bar_w + bar_w/4]`); joysticks/buttons along
+the rest of the bottom edge are delivered straight to the app from touch-down.
+
+Tests: `tools/qeaf/test-input-mt.sh` (`23 checks, 0 failures`), plus
+`test_home_indicator` / `test_gesture` regression. Verified on device with
+`mtuinput` (uinput MT protocol B) driving Pier Six scenarios A1 (joystick
+sideways steer + push-up-hold), A2 (joystick + fire 2-finger), A3 (long
+horizontal steer), A4 (deliberate pill swipe-up → Home still works).

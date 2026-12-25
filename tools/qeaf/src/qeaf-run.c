@@ -24,12 +24,15 @@
 #include <unistd.h>
 #include <linux/input.h>
 #include <sys/ioctl.h>
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
 
 #include "nova-ui.h"
 #include "nova-status.h"
 #include "nova-gesture.h"
 #include "nova-home-indicator.h"
 #include "qeaf_host.h"
+#include "qeaf_gpu_ipc.h"
 #include "qeaf_perf.h"
 #include "pkg_container.h"
 #include "pkg_select.h"
@@ -877,18 +880,58 @@ static int g_fd[MAX_DEV];
 static int g_ndev;
 static int g_ax_min[MAX_DEV], g_ax_max[MAX_DEV];
 static int g_ay_min[MAX_DEV], g_ay_max[MAX_DEV];
-static int g_tx, g_ty;
-static int g_rx, g_ry;       /* raw panel position */
-static int g_tx0, g_ty0;     /* touch down position in logical display */
-static int g_touch_active;
-static int g_touch_seen;     /* first SYN of the current contact recorded */
-static int g_sent_down;      /* down event actually delivered to the app */
-static int g_last_tx, g_last_ty; /* last canvas point delivered while held */
-static int g_sys_touch;      /* touch started in a NovaGesture zone */
-static int g_sys_zone;       /* zone captured at touch-down */
-static int g_ime_touch;      /* swallowed because the shared keyboard took it */
-static int g_overlay_touch;  /* swallowed by the OS overlay pill (v10) */
-static int g_nav_fired;      /* live Recent Apps already triggered on hold */
+
+/* Per-contact multi-touch tracking (MT protocol B).  The panel exposes 10
+ * slots; each physical finger keeps its slot from down to up and receives
+ * its own QEAF pointer id (ev.code) so a second finger never moves, steals
+ * or releases the joystick finger.  Only one finger at a time may own a
+ * NovaGesture sequence (g_sys_idx); a second contact cancels it. */
+#define MT_SLOTS 10
+#define MT_FINGERS (MAX_DEV * MT_SLOTS)
+
+enum {
+    F_NONE = 0,
+    F_APP,       /* touch owned by the app; pointer id delivered in ev.code */
+    F_SYS,       /* NovaGesture candidate owned by this single finger */
+    F_OVERLAY,   /* OS overlay pill (v10) */
+    F_IME,       /* shared OS keyboard */
+    F_IGNORE     /* cancelled system finger swallowed until it lifts */
+};
+
+struct mt_finger {
+    int hw_down;     /* kernel currently reports a contact on this slot */
+    int hw_tid;      /* last non-negative ABS_MT_TRACKING_ID */
+    int seq_active;  /* we are tracking a contact sequence for this slot */
+    int seq_tid;     /* contact id this sequence belongs to */
+    int owner;       /* F_APP / F_SYS / F_OVERLAY / F_IME / F_IGNORE */
+    int pid;         /* pointer id passed as qeaf_input_event_t.code */
+    int rx, ry;      /* scaled physical panel coords */
+    int lx, ly;      /* latest logical coords */
+    int ex, ey;      /* last logical coords sent to the app */
+    int pos_fresh;   /* position reported since last TRACKING_ID change */
+};
+
+static struct mt_finger g_f[MT_FINGERS];
+static int g_cur_slot[MAX_DEV];  /* current ABS_MT_SLOT per open input fd */
+static int g_is_mt[MAX_DEV];     /* device reports ABS_MT_TRACKING_ID */
+static int g_pid_busy[MT_FINGERS];
+static int g_sys_idx = -1;       /* index in g_f[] of the F_SYS finger */
+static int g_sys_touch;          /* a NovaGesture system sequence is active */
+static int g_sys_zone;           /* zone captured at touch-down */
+static int g_nav_fired;          /* live Recent Apps already triggered on hold */
+static int g_manifest_landscape; /* manifest asked for landscape orientation */
+
+#ifdef QEAF_INPUT_TEST
+static int g_test_pw, g_test_ph, g_test_fw, g_test_fh, g_test_rot;
+void qeaf_test_screen(int pw, int ph, int rot)
+{
+    g_test_pw = pw;
+    g_test_ph = ph;
+    g_test_rot = rot;
+    g_test_fw = (rot == 90 || rot == 270) ? ph : pw;
+    g_test_fh = (rot == 90 || rot == 270) ? pw : ph;
+}
+#endif
 
 /* QEAF_PERF=1: on_tick cost, present cost, the real frame period and how
  * late each tick ran against its deadline. */
@@ -928,6 +971,13 @@ static int axis_scale(int v, int mn, int mx, int out_sz)
 static void panel_dims_q(int *pw, int *ph)
 {
     const struct nv_fb *fb = nv_fb();
+#ifdef QEAF_INPUT_TEST
+    if (g_test_pw > 0 && g_test_ph > 0) {
+        *pw = g_test_pw;
+        *ph = g_test_ph;
+        return;
+    }
+#endif
     int w = fb->pw > 0 ? fb->pw
         : ((fb->rot == 90 || fb->rot == 270) ? fb->h : fb->w);
     int h = fb->ph > 0 ? fb->ph
@@ -956,6 +1006,11 @@ static void input_open(void)
         read_abs_range(fd, ABS_MT_POSITION_Y, &g_ay_min[k], &g_ay_max[k]);
         if (g_ay_max[k] <= g_ay_min[k])
             read_abs_range(fd, ABS_Y, &g_ay_min[k], &g_ay_max[k]);
+        struct input_absinfo tid_ai;
+        memset(&tid_ai, 0, sizeof(tid_ai));
+        g_is_mt[k] = (ioctl(fd, EVIOCGABS(ABS_MT_TRACKING_ID), &tid_ai) == 0 &&
+                      tid_ai.maximum > tid_ai.minimum) ? 1 : 0;
+        g_cur_slot[k] = 0;
         g_fd[g_ndev++] = fd;
     }
 }
@@ -968,42 +1023,45 @@ static void input_close(void)
 
 static void input_reset_gesture_state(void)
 {
-    g_touch_active = 0;
-    g_touch_seen = 0;
-    g_sent_down = 0;
+    memset(g_f, 0, sizeof(g_f));
+    memset(g_pid_busy, 0, sizeof(g_pid_busy));
+    memset(g_cur_slot, 0, sizeof(g_cur_slot));
+    g_sys_idx = -1;
     g_sys_touch = 0;
     g_sys_zone = NG_ZONE_NONE;
-    g_ime_touch = 0;
     g_nav_fired = 0;
-    g_last_tx = g_last_ty = 0;
     ng_cancel();
+    ng_set_multitouch(0);
 }
 
-/* same letterbox as qeaf_host_present(): below the reserved status band
- * and above the Home Indicator safe-area band */
+/* Same letterbox as qeaf_host_present()'s canvas_view(): the canvas fills
+ * the logical panel and the status bar / Home Indicator are drawn as
+ * overlays above it.  Touch-to-canvas mapping must use this exact rect or
+ * touches land tens of pixels away from the drawn buttons/joystick. */
 static void view_rect(int *ox, int *oy, int *vw, int *vh)
 {
     const struct nv_fb *fb = nv_fb();
     int fw = fb->w > 0 ? fb->w : 1080, fh = fb->h > 0 ? fb->h : 2340;
-    int top = nv_status_height();
-    int bottom = nv_hi_default_safe_bottom(fw, fh);
-    int ah = fh - top - bottom;
-    if (ah < 1) {
-        top = 0;
-        ah = fh;
+#ifdef QEAF_INPUT_TEST
+    if (g_test_fw > 0 && g_test_fh > 0) {
+        fw = g_test_fw;
+        fh = g_test_fh;
     }
+#endif
     int cw = qeaf_host_canvas_w();
     int ch = qeaf_host_canvas_h();
-    *vh = ah;
-    *vw = (int)((int64_t)cw * ah / ch);
-    if (*vw > fw) {
-        *vw = fw;
-        *vh = (int)((int64_t)ch * fw / cw);
+    if (cw < 1) cw = 720;
+    if (ch < 1) ch = 1560;
+    *vw = fw;
+    *vh = (int)((int64_t)ch * fw / cw);
+    if (*vh > fh) {
+        *vh = fh;
+        *vw = (int)((int64_t)cw * fh / ch);
     }
     if (*vw < 1) *vw = 1;
     if (*vh < 1) *vh = 1;
     *ox = (fw - *vw) / 2;
-    *oy = top + (ah - *vh) / 2;
+    *oy = (fh - *vh) / 2;
 }
 
 static int to_canvas_x(int lx)
@@ -1061,29 +1119,86 @@ static void request_handoff(const char *dest)
         snprintf(g_handoff_dest, sizeof(g_handoff_dest), "%s", dest);
 }
 
-/* The touch began in a system zone but did not become a navigation gesture
- * (a tap or short drag near an edge/bottom). Replay it to the app so buttons
- * and joysticks near the edge remain usable; the reserved top status band is
- * never replayed. */
-static void replay_touch_to_app(struct input_ctx *ctx)
+static void logical_dims(int *lw, int *lh)
 {
-    if (ctx->on_input == NULL || !g_input_allowed) return;
-    if (g_ime_touch || g_sys_zone == NG_ZONE_TOP) return;
-    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx0),
-               to_canvas_y(g_ty0), 1u);
-    if (g_tx != g_tx0 || g_ty != g_ty0)
-        emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
-                   to_canvas_y(g_ty), 1u);
-    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
-               to_canvas_y(g_ty), 0u);
+    const struct nv_fb *f = nv_fb();
+#ifdef QEAF_INPUT_TEST
+    if (g_test_fw > 0 && g_test_fh > 0) {
+        *lw = g_test_fw;
+        *lh = g_test_fh;
+        return;
+    }
+#endif
+    *lw = f->w > 0 ? f->w : 1080;
+    *lh = f->h > 0 ? f->h : 2340;
 }
 
-/* Live Recent Apps: bottom swipe-up that crosses the commit distance and is
- * then held stationary for recent_hold_ms (350 ms) fires before release. */
+/* Rotate scaled physical panel coordinates (rx, ry) into logical screen
+ * coordinates.  Mirrors nv_touch_map() for the live fb.rot/fb.w/fb.h. */
+static void finger_map_pos(struct mt_finger *fp)
+{
+    int lw, lh, pw, ph;
+    logical_dims(&lw, &lh);
+    panel_dims_q(&pw, &ph);
+#ifdef QEAF_INPUT_TEST
+    int rot = g_test_rot;
+#else
+    int rot = nv_fb()->rot;
+#endif
+    int rx = fp->rx, ry = fp->ry;
+    if (rx < 0) rx = 0;
+    if (rx >= pw) rx = pw - 1;
+    if (ry < 0) ry = 0;
+    if (ry >= ph) ry = ph - 1;
+    switch (rot) {
+    case 90:  fp->lx = ry;          fp->ly = lh - 1 - rx; break;
+    case 180: fp->lx = lw - 1 - rx; fp->ly = lh - 1 - ry; break;
+    case 270: fp->lx = lw - 1 - ry; fp->ly = rx;          break;
+    default:  fp->lx = rx;          fp->ly = ry;          break;
+    }
+    if (fp->lx < 0) fp->lx = 0;
+    if (fp->lx >= lw) fp->lx = lw - 1;
+    if (fp->ly < 0) fp->ly = 0;
+    if (fp->ly >= lh) fp->ly = lh - 1;
+}
+
+static int is_landscape_now(void)
+{
+    int lw, lh;
+    logical_dims(&lw, &lh);
+    if (lw > 0 && lh > 0) return lw > lh;
+    return g_manifest_landscape;
+}
+
+/* Landscape bottom navigation is claimed ONLY inside the Home Indicator
+ * safe-area strip at the very bottom edge AND within a narrow horizontal
+ * band around the centred pill (pill width + 25% margin on each side).
+ * Touches starting anywhere else on the bottom edge — including the whole
+ * game canvas above the safe strip — belong to the app immediately and can
+ * never arm a Home/Recents/App-switch gesture. */
+static int landscape_pill_zone(int x, int y)
+{
+    int lw, lh;
+    logical_dims(&lw, &lh);
+    nv_hi_config_t cfg;
+    nv_hi_metrics_t m;
+    nv_hi_config_default(&cfg);
+    nv_hi_metrics(&cfg, lw, lh, &m);
+    int margin = m.bar_w / 4;
+    int x0 = m.bar_x - margin;
+    int x1 = m.bar_x + m.bar_w + margin;
+    int safe_top = m.safe_bottom > 0 ? lh - m.safe_bottom : lh;
+    int inset_top = lh - ng_bottom_height();
+    int top = safe_top > inset_top ? safe_top : inset_top;
+    return y >= top && y < lh && x >= x0 && x <= x1;
+}
+
 static void live_gesture_peek(void)
 {
-    if (!g_touch_seen || !g_touch_active || !g_sys_touch ||
-        g_ime_touch || g_nav_fired)
+    if (g_sys_idx < 0 || g_sys_idx >= MT_FINGERS) return;
+    const struct mt_finger *fp = &g_f[g_sys_idx];
+    if (!fp->seq_active || fp->owner != F_SYS || !g_sys_touch ||
+        g_nav_fired)
         return;
     if (g_sys_zone != NG_ZONE_BOTTOM || ng_zone() != NG_ZONE_BOTTOM)
         return;
@@ -1093,32 +1208,235 @@ static void live_gesture_peek(void)
     }
 }
 
+static void dispatch_nav_action(struct input_ctx *ctx, int act)
+{
+    if (act == NG_NOTIF) {
+        fprintf(stderr, "qeaf-run: control handoff\n");
+        request_handoff("control");
+    } else if (act == NG_HOME) {
+        fprintf(stderr, "qeaf-run: home handoff\n");
+        request_handoff("home");
+    } else if (act == NG_RECENTS) {
+        fprintf(stderr, "qeaf-run: recents handoff\n");
+        request_handoff("recents");
+    } else if (act == NG_PREV_APP) {
+        fprintf(stderr, "qeaf-run: prev app handoff\n");
+        request_handoff("prev");
+    } else if (act == NG_NEXT_APP) {
+        fprintf(stderr, "qeaf-run: next app handoff\n");
+        request_handoff("next");
+    } else if (act == NG_BACK) {
+        /* Back stays inside the app: it decides what to do. */
+        emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 1u);
+        emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 0u);
+        fprintf(stderr, "qeaf-run: back gesture\n");
+    }
+}
+
+static void seq_end(struct input_ctx *ctx, struct mt_finger *fp, long long now)
+{
+    if (fp->owner == F_APP) {
+        emit_event(ctx, QEAF_INPUT_TOUCH, (uint32_t)fp->pid,
+                   to_canvas_x(fp->lx), to_canvas_y(fp->ly), 0u);
+    } else if (fp->owner == F_SYS) {
+        if (g_sys_idx >= 0 && &g_f[g_sys_idx] == fp && !g_nav_fired)
+            dispatch_nav_action(ctx, ng_end(fp->lx, fp->ly, now));
+        else
+            ng_cancel();
+        if (g_sys_idx >= 0 && &g_f[g_sys_idx] == fp) {
+            g_sys_idx = -1;
+            g_sys_touch = 0;
+            g_sys_zone = NG_ZONE_NONE;
+            g_nav_fired = 0;
+        }
+    } else if (fp->owner == F_OVERLAY) {
+        qeaf_host_overlay_touch(to_canvas_x(fp->lx),
+                                to_canvas_y(fp->ly), 0);
+        ctx->dirty = 1;
+    }
+    if (fp->pid >= 0 && fp->pid < MT_FINGERS)
+        g_pid_busy[fp->pid] = 0;
+    fp->seq_active = 0;
+    fp->seq_tid = -1;
+    fp->owner = F_NONE;
+    fp->pid = -1;
+}
+
+static void seq_begin(struct input_ctx *ctx, struct mt_finger *fp, long long now,
+                      int n_hw_active)
+{
+    int pid = -1;
+    for (int i = 0; i < MT_FINGERS; i++) {
+        if (!g_pid_busy[i]) {
+            pid = i;
+            break;
+        }
+    }
+    if (pid < 0) {
+        fp->seq_active = 1;
+        fp->seq_tid = fp->hw_tid;
+        fp->owner = F_IGNORE;
+        fp->pid = -1;
+        return;
+    }
+    g_pid_busy[pid] = 1;
+    fp->seq_active = 1;
+    fp->seq_tid = fp->hw_tid;
+    fp->owner = F_APP;
+    fp->pid = pid;
+    fp->ex = fp->lx;
+    fp->ey = fp->ly;
+
+    /* The shared OS keyboard overlay owns touches inside it. */
+    if (qeaf_host_ime_touch(fp->lx, fp->ly)) {
+        fp->owner = F_IME;
+        ctx->dirty = 1;
+        return;
+    }
+    if (n_hw_active == 1 &&
+        qeaf_host_overlay_touch(to_canvas_x(fp->lx), to_canvas_y(fp->ly), 1)) {
+        fp->owner = F_OVERLAY;
+        ctx->dirty = 1;
+        return;
+    }
+
+    /* Only a single-contact touch that begins inside an activation zone is
+     * a NovaGesture candidate.  Landscape bottom candidates outside the
+     * centred pill strip are app touches right from touch-down (no replay
+     * lag and no chance of becoming a gesture later). */
+    if (n_hw_active == 1) {
+        ng_set_multitouch(0);
+        ng_begin(fp->lx, fp->ly, now, 1);
+        int z = ng_zone();
+        if (z == NG_ZONE_BOTTOM && is_landscape_now() &&
+            !landscape_pill_zone(fp->lx, fp->ly)) {
+            ng_cancel();
+            z = NG_ZONE_NONE;
+        }
+        if (z != NG_ZONE_NONE) {
+            fp->owner = F_SYS;
+            g_sys_idx = (int)(fp - g_f);
+            g_sys_touch = 1;
+            g_sys_zone = z;
+            g_nav_fired = 0;
+            return;
+        }
+        ng_cancel();
+    }
+
+    fp->owner = F_APP;
+    emit_event(ctx, QEAF_INPUT_TOUCH, (uint32_t)fp->pid,
+               to_canvas_x(fp->lx), to_canvas_y(fp->ly), 1u);
+}
+
+/* Called on SYN_REPORT once all slot updates of a frame are known. */
+static void sync_fingers(struct input_ctx *ctx, long long now)
+{
+    /* 1. Releases / tracking-id changes for previously tracked sequences. */
+    for (int i = 0; i < MT_FINGERS; i++) {
+        struct mt_finger *fp = &g_f[i];
+        if (fp->seq_active &&
+            (!fp->hw_down || fp->hw_tid != fp->seq_tid))
+            seq_end(ctx, fp, now);
+    }
+
+    int n_hw_active = 0;
+    for (int i = 0; i < MT_FINGERS; i++)
+        if (g_f[i].hw_down) n_hw_active++;
+
+    /* 2. New contacts (a simultaneous 2-finger touch is gameplay, never a
+     * system gesture: n_hw_active > 1 routes straight to the app). */
+    for (int i = 0; i < MT_FINGERS; i++) {
+        struct mt_finger *fp = &g_f[i];
+        if (fp->hw_down && !fp->seq_active)
+            seq_begin(ctx, fp, now, n_hw_active);
+    }
+
+    /* 3. Moves for already-tracked contacts, each with its own pointer id. */
+    for (int i = 0; i < MT_FINGERS; i++) {
+        struct mt_finger *fp = &g_f[i];
+        if (!fp->hw_down || !fp->seq_active) continue;
+        if (fp->owner == F_APP) {
+            if (fp->lx != fp->ex || fp->ly != fp->ey) {
+                emit_event(ctx, QEAF_INPUT_TOUCH, (uint32_t)fp->pid,
+                           to_canvas_x(fp->lx), to_canvas_y(fp->ly), 1u);
+                fp->ex = fp->lx;
+                fp->ey = fp->ly;
+            }
+        } else if (fp->owner == F_SYS) {
+            if (&g_f[g_sys_idx] == fp && !g_nav_fired)
+                ng_move(fp->lx, fp->ly, now);
+        } else if (fp->owner == F_OVERLAY) {
+            if (fp->lx != fp->ex || fp->ly != fp->ey) {
+                qeaf_host_overlay_touch(to_canvas_x(fp->lx),
+                                        to_canvas_y(fp->ly), 2);
+                fp->ex = fp->lx;
+                fp->ey = fp->ly;
+                ctx->dirty = 1;
+            }
+        }
+    }
+
+    /* 4. >=2 fingers down cancel any in-flight navigation gesture (same
+     * arbitration rule as NovaGesture docs: multi-touch yields to the app
+     * and never turns a joystick/aim second finger into Home or Recents). */
+    if (n_hw_active > 1 && g_sys_idx >= 0) {
+        struct mt_finger *sf = &g_f[g_sys_idx];
+        if (sf->seq_active && sf->owner == F_SYS) {
+            ng_cancel();
+            ng_set_multitouch(1);
+            sf->owner = F_IGNORE;
+        }
+        g_sys_idx = -1;
+        g_sys_touch = 0;
+        g_sys_zone = NG_ZONE_NONE;
+        g_nav_fired = 0;
+    }
+}
+
 static void handle_events(struct input_ctx *ctx, int idx, int fd)
 {
+    if (idx < 0 || idx >= MAX_DEV) return;
     struct input_event ev;
     int pw, ph;
     panel_dims_q(&pw, &ph);
-    long long now = (long long)monotonic_ms();
     while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type == EV_ABS) {
-            if (ev.code == ABS_MT_TRACKING_ID) {
-                g_touch_active = ev.value != -1;
-            } else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
-                /* Scale raw panel range into physical pixels first, then
-                 * nv_touch_map() rotates into the live logical canvas. */
-                g_rx = axis_scale(ev.value, g_ax_min[idx], g_ax_max[idx], pw);
-                g_tx = g_rx;
-                g_ty = g_ry;
-                nv_touch_map(&g_tx, &g_ty);
-            } else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
-                g_ry = axis_scale(ev.value, g_ay_min[idx], g_ay_max[idx], ph);
-                g_tx = g_rx;
-                g_ty = g_ry;
-                nv_touch_map(&g_tx, &g_ty);
+            if (ev.code == ABS_MT_SLOT) {
+                if (ev.value >= 0 && ev.value < MT_SLOTS)
+                    g_cur_slot[idx] = ev.value;
+            } else if (ev.code == ABS_MT_TRACKING_ID) {
+                int s = g_cur_slot[idx];
+                if (s < 0 || s >= MT_SLOTS) s = 0;
+                struct mt_finger *fp = &g_f[idx * MT_SLOTS + s];
+                fp->hw_down = (ev.value != -1) ? 1 : 0;
+                fp->hw_tid = ev.value;
+                fp->pos_fresh = 0;
+            } else if (ev.code == ABS_MT_POSITION_X ||
+                       (!g_is_mt[idx] && ev.code == ABS_X)) {
+                int s = g_is_mt[idx] ? g_cur_slot[idx] : 0;
+                if (s < 0 || s >= MT_SLOTS) s = 0;
+                struct mt_finger *fp = &g_f[idx * MT_SLOTS + s];
+                fp->rx = axis_scale(ev.value, g_ax_min[idx], g_ax_max[idx], pw);
+                finger_map_pos(fp);
+                fp->pos_fresh = 1;
+            } else if (ev.code == ABS_MT_POSITION_Y ||
+                       (!g_is_mt[idx] && ev.code == ABS_Y)) {
+                int s = g_is_mt[idx] ? g_cur_slot[idx] : 0;
+                if (s < 0 || s >= MT_SLOTS) s = 0;
+                struct mt_finger *fp = &g_f[idx * MT_SLOTS + s];
+                fp->ry = axis_scale(ev.value, g_ay_min[idx], g_ay_max[idx], ph);
+                finger_map_pos(fp);
+                fp->pos_fresh = 1;
             }
         } else if (ev.type == EV_KEY) {
             if (ev.code == BTN_TOUCH) {
-                g_touch_active = ev.value != 0;
+                /* MT protocol B uses TRACKING_ID per slot; BTN_TOUCH is an
+                 * aggregate across fingers and must not touch slot state. */
+                if (!g_is_mt[idx]) {
+                    g_f[idx * MT_SLOTS].hw_down = ev.value != 0 ? 1 : 0;
+                    if (ev.value) g_f[idx * MT_SLOTS].hw_tid = 0;
+                }
             } else if (ev.code == KEY_POWER && ev.value == 1) {
                 fprintf(stderr, "qeaf-run: power key, exiting\n");
                 g_exit = 1;
@@ -1132,142 +1450,8 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                            ev.value ? 1u : 0u);
             }
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-            now = (long long)monotonic_ms();
-            if (g_touch_active) {
-                if (!g_touch_seen) {
-                    g_touch_seen = 1;
-                    g_sys_touch = 0;
-                    g_sys_zone = NG_ZONE_NONE;
-                    g_ime_touch = 0;
-                    g_overlay_touch = 0;
-                    g_nav_fired = 0;
-                    g_sent_down = 0;
-                    g_tx0 = g_tx;
-                    g_ty0 = g_ty;
-                    /* The shared OS keyboard overlay owns touches inside it. */
-                    if (qeaf_host_ime_touch(g_tx, g_ty)) {
-                        g_ime_touch = 1;
-                        ctx->dirty = 1;
-                    } else if (qeaf_host_overlay_touch(to_canvas_x(g_tx),
-                                                      to_canvas_y(g_ty), 1)) {
-                        /* The OS overlay pill is above the app canvas. */
-                        g_overlay_touch = 1;
-                        ctx->dirty = 1;
-                    } else {
-                        /* NovaGesture owns system zones: top -> Control
-                         * Center, bottom -> Home/Recents, sides -> Back.
-                         * Middle-screen touches stay with the app/game. */
-                        ng_begin(g_tx, g_ty, now, 1);
-                        g_sys_zone = ng_zone();
-                        if (g_sys_zone != NG_ZONE_NONE) {
-                            g_sys_touch = 1;
-                            /* The bottom strip doubles as game controls:
-                             * deliver the press and forward moves to the app
-                             * until (unless) a navigation gesture fires. The
-                             * home-indicator band itself stays system-only. */
-                            if (g_sys_zone == NG_ZONE_BOTTOM) {
-                                const struct nv_fb *f = nv_fb();
-                                int ind_top = f->h - nv_hi_default_safe_bottom(f->w, f->h);
-                                if (g_ty < ind_top) {
-                                    emit_event(ctx, QEAF_INPUT_TOUCH, 0,
-                                               to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
-                                    g_sent_down = 1;
-                                    g_last_tx = g_tx;
-                                    g_last_ty = g_ty;
-                                }
-                            }
-                        } else {
-                            emit_event(ctx, QEAF_INPUT_TOUCH, 0,
-                                       to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
-                            g_sent_down = 1;
-                            g_last_tx = g_tx;
-                            g_last_ty = g_ty;
-                        }
-                    }
-                } else if (g_sys_touch) {
-                    if (!g_nav_fired) {
-                        ng_move(g_tx, g_ty, now);
-                        /* Bottom-zone drags keep reaching the app while the
-                         * gesture is still ambiguous (no nav fired). */
-                        if (g_sys_zone == NG_ZONE_BOTTOM && g_sent_down &&
-                            ng_zone() == NG_ZONE_BOTTOM &&
-                            (g_tx != g_last_tx || g_ty != g_last_ty)) {
-                            emit_event(ctx, QEAF_INPUT_TOUCH, 0,
-                                       to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
-                            g_last_tx = g_tx;
-                            g_last_ty = g_ty;
-                        }
-                    }
-                } else if (g_overlay_touch) {
-                    qeaf_host_overlay_touch(to_canvas_x(g_tx),
-                                            to_canvas_y(g_ty), 2);
-                } else if (g_sent_down) {
-                    /* A finger that moves while held is a pointer move, not
-                     * a new press: joysticks and drags need this. */
-                    if (g_tx != g_last_tx || g_ty != g_last_ty) {
-                        emit_event(ctx, QEAF_INPUT_TOUCH, 0,
-                                   to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
-                        g_last_tx = g_tx;
-                        g_last_ty = g_ty;
-                    }
-                }
-            } else if (g_touch_seen) {
-                if (g_overlay_touch) {
-                    qeaf_host_overlay_touch(to_canvas_x(g_tx),
-                                            to_canvas_y(g_ty), 0);
-                    ctx->dirty = 1;
-                } else if (g_sys_touch) {
-                    if (!g_nav_fired) {
-                        int act = ng_end(g_tx, g_ty, now);
-                        /* Once the app owns the touch, a steering drag must
-                         * not turn into Home/Recents; the indicator band at
-                         * the very bottom still navigates. */
-                        if (g_sent_down && (act == NG_HOME || act == NG_RECENTS))
-                            act = NG_CANCEL;
-                        if (act == NG_NOTIF) {
-                            /* Keep the exact current frame as the opaque
-                             * Control Center backdrop; app/game stays alive. */
-                            fprintf(stderr, "qeaf-run: control handoff\n");
-                            request_handoff("control");
-                        } else if (act == NG_HOME) {
-                            fprintf(stderr, "qeaf-run: home handoff\n");
-                            request_handoff("home");
-                        } else if (act == NG_RECENTS) {
-                            fprintf(stderr, "qeaf-run: recents handoff\n");
-                            request_handoff("recents");
-                        } else if (act == NG_PREV_APP) {
-                            fprintf(stderr, "qeaf-run: prev app handoff\n");
-                            request_handoff("prev");
-                        } else if (act == NG_NEXT_APP) {
-                            fprintf(stderr, "qeaf-run: next app handoff\n");
-                            request_handoff("next");
-                        } else if (act == NG_BACK) {
-                            /* Back stays inside the app: it decides what to
-                             * do (close a dialog/screen, navigate back). */
-                            emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 1u);
-                            emit_event(ctx, QEAF_INPUT_KEY, KEY_BACK, 0, 0, 0u);
-                            fprintf(stderr, "qeaf-run: back gesture\n");
-                        } else if (!g_sent_down) {
-                            replay_touch_to_app(ctx);
-                        }
-                    }
-                    if (g_sent_down)
-                        emit_event(ctx, QEAF_INPUT_TOUCH, 0,
-                                   to_canvas_x(g_tx), to_canvas_y(g_ty), 0u);
-                } else if (g_sent_down) {
-                    /* Report the release: a gesture must never leave the
-                     * app holding a finger that is already gone. */
-                    emit_event(ctx, QEAF_INPUT_TOUCH, 0,
-                               to_canvas_x(g_tx), to_canvas_y(g_ty), 0u);
-                }
-                g_touch_seen = 0;
-                g_sys_touch = 0;
-                g_sys_zone = NG_ZONE_NONE;
-                g_ime_touch = 0;
-                g_overlay_touch = 0;
-                g_nav_fired = 0;
-                g_sent_down = 0;
-            }
+            long long now = (long long)monotonic_ms();
+            sync_fingers(ctx, now);
         }
     }
 }
@@ -1290,6 +1474,61 @@ static void inject_test_touches(void *handle, input_cb_fn on_input)
     }
 }
 
+/* WSI W2 smoke test: when /opt/state/wsi_test exists, ask the GPU helper for
+ * a dma-buf, fill it with GPU jobs in distinct solid colours, and page-flip
+ * each onto the live panel through nv_flip_dmabuf(). Writes `DONE <seq>`
+ * lines to /opt/state/debug/wsi.log as evidence. Strictly opt-in and never
+ * touches the normal CPU present path; the flag is consumed on first use. */
+static void wsi_test_run(void)
+{
+    const char *flag = "/opt/state/wsi_test";
+    if (access(flag, F_OK) != 0)
+        return;
+    unlink(flag);
+    FILE *log = fopen("/opt/state/debug/wsi.log", "w");
+    const struct nv_fb *f = nv_fb();
+    int pw = f ? f->pw : 0, ph = f ? f->ph : 0;
+    int fd = -1;
+    uint32_t sz = 0;
+    char cmd[128], reply[192];
+    if (log) fprintf(log, "START pw=%d ph=%d\n", pw, ph);
+    if (pw <= 0 || ph <= 0) {
+        if (log) fprintf(log, "ERR no-panel\n");
+        goto out;
+    }
+    snprintf(cmd, sizeof(cmd), "BUFFER %u", pw * ph * 4u);
+    int rc = qeaf_gpu_ipc_request_fd(cmd, &fd, &sz);
+    if (log) fprintf(log, "BUFFER rc=%d fd=%d size=%u\n", rc, fd, sz);
+    if (rc != 0 || fd < 0)
+        goto out;
+    static const uint32_t colors[3] = { 0xffcc6633u, 0xff3366ccu, 0xff33cc66u };
+    for (uint32_t seq = 1; seq <= 3; seq++) {
+        snprintf(cmd, sizeof(cmd), "FILL_EXPORT %u", colors[seq - 1]);
+        rc = qeaf_gpu_ipc_request(cmd, reply, sizeof(reply));
+        int frc = nv_flip_dmabuf(fd, (uint32_t)pw, (uint32_t)ph,
+                                 (uint32_t)pw * 4u);
+        uint32_t wsi_id = nv_wsi_fb_id();
+        uint32_t crtc_fb = 0;
+        struct drm_mode_crtc crt;
+        memset(&crt, 0, sizeof(crt));
+        crt.crtc_id = f->pf_crtc;
+        if (ioctl(f->fd, DRM_IOCTL_MODE_GETCRTC, &crt) == 0)
+            crtc_fb = crt.fb_id;
+        if (log)
+            fprintf(log, "seq=%u fill=%s(%s) flip=%d wsi_fb=%u crtc_fb=%u "
+                         "match=%d DONE %u\n", seq,
+                    rc == 0 ? "ok" : "err", reply, frc, wsi_id, crtc_fb,
+                    crtc_fb == wsi_id && wsi_id != 0, seq);
+        if (log) fflush(log);
+        usleep(1500000);
+    }
+    (void)qeaf_gpu_ipc_request("RELEASE", reply, sizeof(reply));
+    if (fd >= 0) close(fd);
+out:
+    qeaf_gpu_ipc_shutdown();
+    if (log) { fprintf(log, "END\n"); fclose(log); }
+}
+
 static int run_app(const char *dir)
 {
     char entry[700];
@@ -1300,6 +1539,7 @@ static int run_app(const char *dir)
     uint32_t granted = qeaf_host_permissions(dir);
     g_input_allowed = (granted & QEAF_PERM_INPUT_RECEIVE) != 0u;
     int landscape = manifest_landscape(dir);
+    g_manifest_landscape = landscape;
     char app_name[128] = "";
     manifest_name(dir, app_name, sizeof(app_name));
     int fullscreen = manifest_flag(dir, "fullscreen");
@@ -1428,6 +1668,8 @@ static int run_app(const char *dir)
         qeaf_host_present();
         pm_last_present_us = qeaf_perf_us();
     }
+    if (!headless)
+        wsi_test_run();
 
     const char *snap = getenv("QEAF_SNAPSHOT");
     if (snap != NULL && snap[0] != 0) {
@@ -1485,7 +1727,7 @@ static int run_app(const char *dir)
                               : 0;
             }
             /* Bottom hold needs a short timeout so 350 ms fires promptly. */
-            if (g_touch_seen && g_touch_active && g_sys_touch &&
+            if (g_sys_idx >= 0 && g_sys_touch &&
                 !g_nav_fired && g_sys_zone == NG_ZONE_BOTTOM && wait_ms > 20)
                 wait_ms = 20;
             if (nv_volume_holding() && wait_ms > 20)

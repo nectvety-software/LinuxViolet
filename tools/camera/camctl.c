@@ -1909,7 +1909,11 @@ static int cmd_capture(int argc, char **argv)
 	}
 
 	uint32_t wait_result = 0;
-	rc = cam_sync_wait_fence(sync_fd, wait_fence, 3000, &wait_result);
+	uint64_t fence_ms = 3000;
+	const char *ms_env = getenv("CAMCTL_FENCE_MS");
+	if (ms_env)
+		fence_ms = strtoull(ms_env, NULL, 0);
+	rc = cam_sync_wait_fence(sync_fd, wait_fence, fence_ms, &wait_result);
 	if (rc < 0) {
 		printf("sync wait ioctl failed: %s\n", strerror(-rc));
 	} else if (wait_result) {

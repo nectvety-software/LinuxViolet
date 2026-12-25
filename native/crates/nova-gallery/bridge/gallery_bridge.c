@@ -13,9 +13,12 @@
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <sys/wait.h>
 
 #include "nova-ui.h"
 #include "nova-status.h"
+#include "nova-kb.h"
 #include "vqe.h"
 #include "vqe_internal.h"
 
@@ -160,4 +163,141 @@ void gal_suspend_app(const char *dest)
         usleep(100 * 1000);
     }
     nv_drain_input();
+}
+
+/* ---------- OS on-screen keyboard (nova-kb.c) ---------- */
+
+void gal_kb_geom(int page, int bottom_px, int *top_y, int *kb_h)
+{
+    struct kb_geo g;
+    kb_layout(page, bottom_px, 0, &g);
+    if (top_y) *top_y = g.y;
+    if (kb_h) *kb_h = g.h;
+}
+
+void gal_kb_draw(int page, int bottom_px, int shift, int vi)
+{
+    /* Draw exclusively through the OS keyboard component (nova-kb.c), using
+     * the exact same background + kb_draw calls as Files and Launcher. */
+    struct kb_geo g;
+    kb_layout(page, bottom_px, 0, &g);
+    const struct nv_fb *f = nv_fb();
+    if (f) nv_fill(0, g.y, f->w, g.h, NV_BG);
+    kb_draw(&g, page, shift, vi, NULL);
+}
+
+int gal_kb_hit(int page, int bottom_px, int x, int y, int *code, int *ch)
+{
+    struct kb_geo g;
+    kb_layout(page, bottom_px, 0, &g);
+    const struct kb_key *k = kb_hit(&g, page, x, y);
+    if (!k) return 0;
+    if (code) *code = k->code;
+    if (ch) *ch = (k->code == K_CHAR && k->label) ? (unsigned char)k->label[0] : 0;
+    return 1;
+}
+
+void gal_kb_telex_key(void *t, char *text, int *len, int cap, char c)
+{
+    kb_telex_key((struct kb_telex *)t, text, len, cap, c);
+}
+
+void gal_kb_telex_backspace(void *t, char *text, int *len, int cap)
+{
+    kb_telex_backspace((struct kb_telex *)t, text, len, cap);
+}
+
+void gal_kb_telex_end(void *t)
+{
+    kb_telex_end((struct kb_telex *)t);
+}
+
+/* ---------- External video player handoff (/usr/bin/nova-video) ----------
+ * Mirrors tools/files/main.c:play_external so Gallery releases DRM before the
+ * player starts, follows Home/Recents/Control handoffs cleanly, and re-acquires
+ * DRM only when the user returns to Gallery.
+ * Returns 0 when the player finished normally and Gallery owns the screen again,
+ * 1 when the shell took over after resume (Gallery should stop redrawing), or
+ * -1 when the player binary is missing / could not start.
+ */
+int gal_play_video(const char *path)
+{
+#ifdef GALLERY_HOST
+    (void)path;
+    return -1;
+#else
+    const char *bin = "/usr/bin/nova-video";
+    if (!path || access(bin, X_OK) != 0)
+        return -1;
+    unlink("/opt/state/after_app");
+    nv_ui_release();
+    pid_t p = fork();
+    if (p == 0) {
+        execl(bin, bin, path, (char *)NULL);
+        _exit(127);
+    }
+    if (p < 0) {
+        nv_ui_init();
+        nv_drain_input();
+        return -1;
+    }
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid(p, &st, WUNTRACED);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r == p && WIFSTOPPED(st)) {
+            char dest[16] = "control";
+            FILE *pf = fopen("/opt/state/after_app", "r");
+            if (pf) {
+                char line[16] = "";
+                if (fgets(line, sizeof(line), pf)) {
+                    char *nl = strchr(line, '\n');
+                    if (nl) *nl = 0;
+                    if (!strcmp(line, "home") || !strcmp(line, "recents") ||
+                        !strcmp(line, "control"))
+                        snprintf(dest, sizeof(dest), "%s", line);
+                }
+                fclose(pf);
+            }
+            FILE *wf = fopen("/opt/state/after_app", "w");
+            if (wf) {
+                fprintf(wf, "%s\n", dest);
+                fclose(wf);
+            }
+            sync();
+            raise(SIGSTOP);
+            kill(p, SIGCONT);
+            continue;
+        }
+        break;
+    }
+
+    char nx[16] = "";
+    FILE *f = fopen("/opt/state/after_app", "r");
+    if (f) {
+        if (fgets(nx, sizeof(nx), f)) {
+            char *nl = strchr(nx, '\n');
+            if (nl) *nl = 0;
+        }
+        fclose(f);
+    }
+    int handoff = (!strcmp(nx, "control") || !strcmp(nx, "recents") ||
+                   !strcmp(nx, "home"));
+    if (handoff) {
+        /* Leave the handoff destination for the shell, suspend ourselves so
+         * we never steal DRM from the shell. When shell resumes us via recents
+         * we fall through and re-acquire the display. */
+        sync();
+        raise(SIGSTOP);
+    }
+    unlink("/opt/state/after_app");
+    for (int i = 0; i < 60; i++) {
+        if (nv_ui_init() == 0)
+            break;
+        usleep(100 * 1000);
+    }
+    nv_drain_input();
+    return handoff;
+#endif
 }

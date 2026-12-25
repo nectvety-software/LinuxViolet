@@ -86,9 +86,11 @@ fn main() {
             .arg("-o").arg(&obj);
         if host {
             cmd.arg("-DNOVA_SHELL_HOST").arg("-DGALLERY_HOST");
-        } else {
-            cmd.arg("-DNOVA_UI_NO_TTF");
         }
+        // Device build keeps nova-ui.c TTF + Material Icons enabled so kb_draw
+        // labels and key icons (backspace/shift/enter) render as outline glyphs
+        // and icons, never pixel bitmaps or blank keys. Font files are staged at
+        // /usr/share/fonts/Roboto.ttf and MaterialIcons.ttf.
         let status = cmd.status().expect("spawn C compiler");
         assert!(status.success(), "C compile failed: {}", src.display());
         objs.push(obj);

@@ -9,6 +9,8 @@
 #![no_main]
 
 use core::arch::global_asm;
+
+mod usb;
 use core::panic::PanicInfo;
 
 const UART_BASE: usize = 0x0088_0000;
@@ -118,13 +120,23 @@ const SPLASH: usize = 0x9c00_0000;
 const SCR_W: usize = 1080;
 const SCR_H: usize = 2340;
 
-const GLYPHS: [[u8; 7]; 6] = [
-    [0b01110, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101, 0b00000], // Q
-    [0b11111, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000, 0b00000], // E
-    [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b00000], // A
-    [0b11111, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000, 0b00000], // F
-    [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b00000], // P
-    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b01110, 0b00000], // 1
+const FONT: [[u8; 7]; 16] = [
+    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
+    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
+    [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111], // 2
+    [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110], // 3
+    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
+    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
+    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110], // 6
+    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
+    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
+    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100], // 9
+    [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001], // A
+    [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110], // B
+    [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110], // C
+    [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110], // D
+    [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111], // E
+    [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000], // F
 ];
 
 fn splash_pixel(x: usize, y: usize, rgb: u32) {
@@ -144,6 +156,15 @@ fn splash_fill(x: usize, y: usize, w: usize, h: usize, rgb: u32) {
     }
 }
 
+fn glyph_index(ch: u8) -> Option<usize> {
+    match ch {
+        b'0'..=b'9' => Some((ch - b'0') as usize),
+        b'a'..=b'f' => Some((ch - b'a' + 10) as usize),
+        b'A'..=b'F' => Some((ch - b'A' + 10) as usize),
+        _ => None,
+    }
+}
+
 fn splash_text(text: &[u8], x0: usize, y0: usize, scale: usize, rgb: u32) {
     let mut cx = x0;
     for &ch in text {
@@ -151,16 +172,8 @@ fn splash_text(text: &[u8], x0: usize, y0: usize, scale: usize, rgb: u32) {
             cx += 4 * scale;
             continue;
         }
-        let idx = match ch {
-            b'Q' => 0,
-            b'E' => 1,
-            b'A' => 2,
-            b'F' => 3,
-            b'P' => 4,
-            b'1' => 5,
-            _ => continue,
-        };
-        for (row, bits) in GLYPHS[idx].iter().enumerate() {
+        let Some(idx) = glyph_index(ch) else { continue };
+        for (row, bits) in FONT[idx].iter().enumerate() {
             for col in 0..5 {
                 if bits & (0x10 >> col) != 0 {
                     splash_fill(cx + col * scale, y0 + row * scale, scale, scale, rgb);
@@ -171,12 +184,24 @@ fn splash_text(text: &[u8], x0: usize, y0: usize, scale: usize, rgb: u32) {
     }
 }
 
+fn splash_hex(v: u32, x0: usize, y0: usize, scale: usize, rgb: u32) {
+    let mut buf = [0u8; 8];
+    for i in 0..8 {
+        let nib = ((v >> (28 - i * 4)) & 0xf) as u8;
+        buf[i] = if nib < 10 { b'0' + nib } else { b'a' + (nib - 10) };
+    }
+    splash_text(&buf, x0, y0, scale, rgb);
+}
+
 /// P1.5: show a boot card on the panel the bootloader left scanning out.
-fn splash_show() {
+fn splash_show(id: u32, hw: u32) {
     splash_fill(0, 0, SCR_W, SCR_H, 0x0010_1418);
     splash_fill(0, SCR_H * 3 / 4, SCR_W, SCR_H / 4, 0x0f3f_6f);
-    splash_text(b"QEAF 1", 120, 900, 24, 0x00f0_60a0);
-    splash_text(b"EAF", 120, 1300, 14, 0x00ff_ffff);
+    splash_text(b"QEAF B1", 80, 700, 14, 0x00f0_60a0);
+    splash_text(b"ID", 80, 1000, 10, 0x00ff_ffff);
+    splash_hex(id, 300, 1000, 10, 0x00ff_ff88);
+    splash_text(b"HW0", 80, 1150, 10, 0x00ff_ffff);
+    splash_hex(hw, 380, 1150, 10, 0x00ff_ff88);
 }
 
 #[no_mangle]
@@ -185,8 +210,10 @@ pub extern "C" fn rust_main() -> ! {
     uart_puts(b"P0: Image header valid, stack up, UART alive.\r\n");
 
     gicv3_init();
-    splash_show();
-    uart_puts(b"P1.5: splash painted into 0x9c000000\r\n");
+    usb::clock_init();
+    let probe = usb::probe();
+    splash_show(probe.gsnpsid, probe.ghwparams0);
+    uart_puts(b"B1: dwc3 probe, GSNPSID / GHWPARAMS0 on the boot card\r\n");
     let freq = arch_counter_freq();
     let start = arch_counter();
     let deadline = start.saturating_add(freq.saturating_mul(20));

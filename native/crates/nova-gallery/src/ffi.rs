@@ -34,6 +34,111 @@ extern "C" {
     pub fn gal_status_height() -> i32;
     pub fn gal_draw_statusbar(fg: u32, dim: u32);
     pub fn gal_suspend_app(dest: *const c_char);
+    pub fn gal_kb_geom(page: i32, bottom_px: i32, top_y: *mut i32, kb_h: *mut i32);
+    pub fn gal_kb_draw(page: i32, bottom_px: i32, shift: i32, vi: i32);
+    pub fn gal_kb_hit(page: i32, bottom_px: i32, x: i32, y: i32, code: *mut i32, ch: *mut i32) -> i32;
+    pub fn gal_kb_telex_key(t: *mut KbTelex, text: *mut c_char, len: *mut i32, cap: i32, c: c_char);
+    pub fn gal_kb_telex_backspace(t: *mut KbTelex, text: *mut c_char, len: *mut i32, cap: i32);
+    pub fn gal_kb_telex_end(t: *mut KbTelex);
+    pub fn gal_play_video(path: *const c_char) -> i32;
+}
+
+/// ABI khớp `struct kb_telex` trong `nova-kb.h`.
+#[repr(C)]
+#[derive(Clone)]
+pub struct KbTelex {
+    pub active: i32,
+    pub start: i32,
+    pub raw: [u8; 48],
+}
+
+impl std::fmt::Debug for KbTelex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KbTelex").field("active", &self.active).finish()
+    }
+}
+
+impl Default for KbTelex {
+    fn default() -> Self {
+        KbTelex { active: 0, start: 0, raw: [0u8; 48] }
+    }
+}
+
+/// Mã phím của `nova-kb.h` (`enum { K_CHAR, K_SHIFT, ... }`).
+pub mod kb_code {
+    pub const CHAR: i32 = 0;
+    pub const SHIFT: i32 = 1;
+    pub const BACK: i32 = 2;
+    pub const PAGE: i32 = 3;
+    pub const GLOBE: i32 = 4;
+    pub const SPACE: i32 = 5;
+    pub const ENTER: i32 = 6;
+    pub const EMOJI: i32 = 7;
+    pub const LANG: i32 = 8;
+}
+
+/// Khoảng cách đáy bàn phím tới mép dưới màn hình (px), tránh dải Home/Recents.
+pub const KB_BOTTOM_PX: i32 = 171;
+
+pub fn kb_geom(page: i32) -> (i32, i32) {
+    let mut y = 0;
+    let mut h = 0;
+    unsafe { gal_kb_geom(page, KB_BOTTOM_PX, &mut y, &mut h) };
+    // Trước khi nv_ui_init chạy (unit test host), nv_fb()->h = 0 nên kb_layout
+    // tính y âm; fallback về khung 1080×2340 để kiểm thử xác định.
+    if y <= 0 {
+        y = 2340 - KB_BOTTOM_PX - h.max(0);
+    }
+    (y, h)
+}
+
+pub fn kb_draw(page: i32, shift: bool, vi: bool) {
+    unsafe { gal_kb_draw(page, KB_BOTTOM_PX, shift as i32, vi as i32) };
+}
+
+pub fn kb_hit(page: i32, x: i32, y: i32) -> Option<(i32, char)> {
+    let mut code = 0;
+    let mut ch = 0;
+    let ok = unsafe { gal_kb_hit(page, KB_BOTTOM_PX, x, y, &mut code, &mut ch) };
+    if ok == 0 {
+        None
+    } else {
+        Some((code, ch as u8 as char))
+    }
+}
+
+fn query_to_buf(q: &str) -> (Vec<u8>, i32) {
+    let mut buf = vec![0u8; 256];
+    let b = q.as_bytes();
+    let n = b.len().min(255);
+    buf[..n].copy_from_slice(&b[..n]);
+    (buf, n as i32)
+}
+
+pub fn kb_telex_key(t: &mut KbTelex, query: &mut String, c: char) {
+    if !c.is_ascii() {
+        return;
+    }
+    let (mut buf, mut len) = query_to_buf(query);
+    unsafe { gal_kb_telex_key(t, buf.as_mut_ptr() as *mut c_char, &mut len, 255, c as c_char) };
+    *query = String::from_utf8_lossy(&buf[..(len.max(0) as usize).min(255)]).into_owned();
+}
+
+pub fn kb_telex_backspace(t: &mut KbTelex, query: &mut String) {
+    let (mut buf, mut len) = query_to_buf(query);
+    unsafe { gal_kb_telex_backspace(t, buf.as_mut_ptr() as *mut c_char, &mut len, 255) };
+    *query = String::from_utf8_lossy(&buf[..(len.max(0) as usize).min(255)]).into_owned();
+}
+
+pub fn kb_telex_end(t: &mut KbTelex) {
+    unsafe { gal_kb_telex_end(t) };
+}
+
+/// Mở trình phát video của OS. Trả 0 (chạy xong, Gallery giữ màn hình),
+/// 1 (bàn phím/shell đã tiếp quản sau resume), hoặc <0 nếu không có player.
+pub fn play_video(path: &std::path::Path) -> i32 {
+    let Ok(cs) = CString::new(path.to_string_lossy().as_bytes()) else { return -1 };
+    unsafe { gal_play_video(cs.as_ptr()) }
 }
 
 pub fn status_height() -> i32 {
@@ -66,6 +171,8 @@ pub const NV_GESTURE_BACK: i32 = 1;
 pub const NV_GESTURE_HOME: i32 = 2;
 pub const NV_GESTURE_RECENTS: i32 = 3;
 pub const NV_GESTURE_NOTIF: i32 = 4;
+pub const NV_GESTURE_PAGE_NEXT: i32 = 5;
+pub const NV_GESTURE_PAGE_PREV: i32 = 6;
 pub const NV_GESTURE_SCROLL_UP: i32 = 7;
 pub const NV_GESTURE_SCROLL_DOWN: i32 = 8;
 

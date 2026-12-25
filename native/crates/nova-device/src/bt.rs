@@ -22,6 +22,7 @@ pub const MGMT_OP_READ_VERSION: u16 = 0x0001;
 pub const MGMT_OP_READ_INDEX_LIST: u16 = 0x0003;
 pub const MGMT_OP_READ_INFO: u16 = 0x0004;
 pub const MGMT_OP_SET_POWERED: u16 = 0x0005;
+pub const MGMT_OP_SET_LE: u16 = 0x000D;
 pub const MGMT_OP_PAIR_DEVICE: u16 = 0x0019;
 pub const MGMT_OP_START_DISCOVERY: u16 = 0x0023;
 pub const MGMT_OP_STOP_DISCOVERY: u16 = 0x0024;
@@ -47,7 +48,9 @@ pub const MGMT_EV_DEVICE_UNPAIRED: u16 = 0x0016;
 pub const MGMT_EV_DEVICE_ADDED: u16 = 0x001A;
 
 /// Magic bitmask for discovery: BR/EDR | LE.
-pub const DISCOVERY_BREDR_LE: u8 = 0x03;
+// Kernel DISCOV_TYPE_INTERLEAVED = BIT(BDADDR_BREDR=0) | BIT(BDADDR_LE_PUBLIC=1) |
+// BIT(BDADDR_LE_RANDOM=2) = 0x07 (requires HCI_LE_ENABLED via MGMT_OP_SET_LE).
+pub const DISCOVERY_BREDR_LE: u8 = 0x07;
 pub const MGMT_SETTING_POWERED: u32 = 0x0000_0001;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,10 +306,19 @@ impl Mgmt {
             match self.recv(3000)? {
                 Some(ev)
                     if (ev.opcode == MGMT_EV_CMD_COMPLETE || ev.opcode == MGMT_EV_CMD_STATUS)
-                        && ev.data.len() >= 2
+                        && ev.data.len() >= 3
                         && le16(&ev.data, 0) == opcode =>
                 {
-                    return Ok(ev)
+                    if ev.data[2] != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!(
+                                "mgmt command 0x{opcode:04x} failed with status 0x{:02x}",
+                                ev.data[2]
+                            ),
+                        ));
+                    }
+                    return Ok(ev);
                 }
                 Some(_) => continue,
                 None => {
@@ -320,7 +332,9 @@ impl Mgmt {
     }
 
     pub fn index_list(&self) -> io::Result<Vec<u16>> {
-        let ev = self.command(MGMT_OP_READ_INDEX_LIST, 0, &[])?;
+        // READ_INDEX_LIST is a global MGMT command and must use MGMT_INDEX_NONE
+        // (0xffff); index 0 returns CMD_STATUS INVALID_INDEX (0x11).
+        let ev = self.command(MGMT_OP_READ_INDEX_LIST, 0xffff, &[])?;
         Ok(parse_index_list(&ev.data))
     }
 
@@ -336,7 +350,15 @@ impl Mgmt {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short SET_POWERED reply"))
     }
 
+    pub fn set_le(&self, index: u16, on: bool) -> io::Result<()> {
+        self.command(MGMT_OP_SET_LE, index, &[on as u8])?;
+        Ok(())
+    }
+
     pub fn start_discovery(&self, index: u16) -> io::Result<()> {
+        // Set HCI_LE_ENABLED so interleaved BR/EDR+LE discovery (0x07) is accepted
+        // by discovery_type_is_valid(); best-effort for controllers without LE.
+        let _ = self.set_le(index, true);
         self.command(MGMT_OP_START_DISCOVERY, index, &[DISCOVERY_BREDR_LE])?;
         Ok(())
     }
@@ -432,6 +454,25 @@ mod tests {
         assert_eq!(ev.data, vec![0xaa, 0xbb]);
         assert!(parse_event(&[0x01]).is_none());
         assert!(parse_event(&[0x01, 0, 0, 0, 5, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn real_wcn3990_index_list_and_info() {
+        // Captured live from WCN3990 hci0 MGMT command-complete payload
+        // (opcode u16, status u8, num u16, index[0] u16).
+        let raw = [0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+        assert_eq!(parse_index_list(&raw), vec![0]);
+        // Captured READ_INFO payload prefix for BD_ADDR 00:02:5B:A6:37:7A.
+        let mut info = vec![0x04, 0x00, 0x00, 0x7a, 0x37, 0xa6, 0x5b, 0x02, 0x00, 0x09, 0x1d, 0x00];
+        info.extend_from_slice(&0xffffu32.to_le_bytes());
+        info.extend_from_slice(&0x81u32.to_le_bytes());
+        let ci = parse_read_info(&info).expect("valid READ_INFO");
+        assert_eq!(ci.address, "00:02:5B:A6:37:7A");
+        assert_eq!(ci.version, 9);
+        assert_eq!(ci.manufacturer, 29);
+        assert_eq!(ci.supported_settings, 0xffff);
+        assert_eq!(ci.current_settings, 0x81);
+        assert_eq!(ci.current_settings & MGMT_SETTING_POWERED, MGMT_SETTING_POWERED);
     }
 
     #[test]

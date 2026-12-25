@@ -1291,6 +1291,16 @@ static void handle_event(int ev, int x, int y)
            nv_read_int("/opt/state/home_dtap", 0) &&
            !vqe_node_hit(vq_root(), x, y)) {
             int64_t nowm = mono_ms();
+            {
+                FILE *dl = fopen("/opt/state/debug/dtap.log", "a");
+                if(dl) {
+                    fprintf(dl, "home tap x=%d y=%d gap=%lld ybot=%d\n",
+                            x, y, (long long)(last_empty_tap ?
+                            nowm - last_empty_tap : -1),
+                            SH() - nv_gesture_strip_height());
+                    fclose(dl);
+                }
+            }
             if(last_empty_tap && nowm - last_empty_tap < 400 &&
                abs(x - last_empty_x) < SDP(40) &&
                abs(y - last_empty_y) < SDP(40)) {
@@ -1639,6 +1649,9 @@ static void handle_event(int ev, int x, int y)
             return;
         }
         gesture(g);
+        /* A navigation gesture ends the touch: it must never pair with an
+         * earlier empty-space tap and trip the double-tap panel lock. */
+        last_empty_tap = 0;
     }
     else if(ev == NV_EV_KEY) {
         if(x == 116) {
@@ -2562,6 +2575,11 @@ int main(int argc, char **argv)
 #else
                 int prev_screen = shell_screen;
                 shell_launch(i);
+                /* An app session can last far longer than the screen timeout;
+                 * the last input sample is the tap that launched it, so the
+                 * idle check right below would blank the panel the instant the
+                 * app returns Home. The return itself counts as activity. */
+                last_input_ms = mono_ms();
                 if(shell_screen == S_CONTROL) {
                     if(prev_screen != S_CONTROL)
                         cc_prev_screen = prev_screen;

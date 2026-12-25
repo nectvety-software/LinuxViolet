@@ -14,7 +14,19 @@
 #include <string.h>
 #include <termios.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+
+#ifndef AF_BLUETOOTH
+#define AF_BLUETOOTH 31
+#endif
+#ifndef BTPROTO_HCI
+#define BTPROTO_HCI 1
+#endif
+#ifndef HCIDEVUP
+#define HCIDEVUP _IOW('H', 201, int)
+#endif
 
 #ifndef N_HCI
 #define N_HCI 15
@@ -392,6 +404,20 @@ int main(int argc, char **argv)
 	}
 	printf("btattach: attached (proto QCA)\n");
 	fflush(stdout);
+
+	/* Bring the registered controller up once so MGMT sees it powered. */
+	int hfd = socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI);
+	if (hfd >= 0) {
+		for (int attempt = 0; attempt < 15; attempt++) {
+			if (ioctl(hfd, HCIDEVUP, 0) == 0) {
+				printf("btattach: hci0 up (HCIDEVUP ok)\n");
+				fflush(stdout);
+				break;
+			}
+			sleep(1);
+		}
+		close(hfd);
+	}
 
 	/* keep the port open so the line discipline stays attached */
 	for (;;)

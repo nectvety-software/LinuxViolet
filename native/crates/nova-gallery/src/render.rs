@@ -75,6 +75,12 @@ pub struct UiState {
     pub unlocked: Vec<u64>,
     /// Trạng thái Stitch / Collage.
     pub stitch: StitchState,
+    /// Bàn phím OS cho màn Search (`nova-kb.c`).
+    pub kb_open: bool,
+    pub kb_shift: bool,
+    pub kb_vi: bool,
+    pub kb_page: i32,
+    pub kb_telex: crate::ffi::KbTelex,
 }
 
 pub use crate::stitch::StitchDir;
@@ -127,6 +133,11 @@ impl Default for UiState {
             pin_input: String::new(),
             unlocked: Vec::new(),
             stitch: StitchState::default(),
+            kb_open: false,
+            kb_shift: false,
+            kb_vi: true,
+            kb_page: 0,
+            kb_telex: crate::ffi::KbTelex::default(),
         }
     }
 }
@@ -165,9 +176,11 @@ pub fn draw(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState,
     frame.fill(0, 0, frame.w, frame.h, BG);
     crate::ffi::draw_statusbar();
     let saved_h = frame.h;
+    let kb_active = ui.view == View::Search && ui.kb_open;
     let clip_content = !matches!(ui.view, View::Onboarding | View::Viewer | View::Video | View::Editor);
     if clip_content {
-        frame.h = g.dock_y; // không vẽ ảnh/content đè lên dock hay dải cử chỉ
+        // Không vẽ ảnh/content đè lên dock, bàn phím hay dải cử chỉ.
+        frame.h = if kb_active { kb_top().max(g.status_h) } else { g.dock_y };
     }
     match ui.view {
         View::Onboarding => draw_onboarding(frame, g),
@@ -205,8 +218,11 @@ pub fn draw(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState,
         }
     }
     frame.h = saved_h;
-    if clip_content && ui.view != View::Stitch {
+    if clip_content && ui.view != View::Stitch && !kb_active {
         draw_dock(frame, g, ui.view);
+    }
+    if kb_active {
+        crate::ffi::kb_draw(ui.kb_page, ui.kb_shift, ui.kb_vi);
     }
     if ui.pin_target.is_some() {
         draw_pin_overlay(frame, g, ui);
@@ -324,69 +340,131 @@ fn visible_list<'a>(lib: &'a Library, ui: &UiState) -> Vec<&'a Photo> {
     }
 }
 
+pub fn search_bar(g: &Geometry) -> Rect {
+    Rect { x: g.margin, y: g.status_h + dp(56, g.u), w: g.w - 2 * g.margin, h: dp(46, g.u) }
+}
+
+/// Nhãn nút xoá nhanh nằm trong phần phải của thanh tìm kiếm.
+pub fn search_clear_rect(g: &Geometry) -> Rect {
+    let bar = search_bar(g);
+    Rect { x: bar.x + bar.w - dp(76, g.u), y: bar.y, w: dp(76, g.u), h: bar.h }
+}
+
+pub fn search_grid_top(g: &Geometry) -> i32 {
+    let bar = search_bar(g);
+    bar.y + bar.h + dp(18, g.u)
+}
+
+pub fn kb_top() -> i32 {
+    crate::ffi::kb_geom(0).0
+}
+
+pub fn search_view_bottom(g: &Geometry, ui: &UiState) -> i32 {
+    if ui.kb_open { kb_top() } else { g.dock_y }
+}
+
+/// Toạ độ nền chung cho vẽ và hit-test lưới. Trả `(scroll_thực_tế, rects)` với
+/// `rects[i]` là ô chữ nhật của phần tử `items[i]` theo đúng thứ tự danh sách.
+/// Khớp chính xác cách chia group theo ngày (kể cả hàng cuối thiếu cột) và chiều
+/// cao header ngày, tránh lỗi bấm nhầm ảnh sang dòng khác.
+pub fn grid_layout(
+    g: &Geometry,
+    groups: &[(i64, Vec<&Photo>)],
+    show_headers: bool,
+    scroll: i32,
+    view_top: i32,
+    view_bottom: i32,
+) -> (i32, Vec<Rect>) {
+    let c = g.cell_size();
+    let cols = g.columns.max(1) as i32;
+    let header_h = if show_headers { dp(30, g.u) } else { 0 };
+    let step = c + g.gap;
+    let mut total_h = dp(48, g.u);
+    for (_, items) in groups {
+        if items.is_empty() { continue; }
+        let rows = (items.len() as i32 + cols - 1) / cols;
+        total_h += header_h + rows * step;
+    }
+    let max_scroll = (total_h - (view_bottom - view_top).max(0)).max(0);
+    let s = scroll.clamp(0, max_scroll);
+    let mut rects = Vec::with_capacity(groups.iter().map(|(_, v)| v.len()).sum());
+    let mut y = view_top - s;
+    for (_, items) in groups {
+        if items.is_empty() { continue; }
+        y += header_h;
+        for (k, _) in items.iter().enumerate() {
+            let row = k as i32 / cols;
+            let col = k as i32 % cols;
+            rects.push(Rect { x: g.margin + col * step, y: y + row * step, w: c, h: c });
+        }
+        let rows = (items.len() as i32 + cols - 1) / cols;
+        y += rows * step;
+    }
+    (s, rects)
+}
+
 fn draw_grid(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cache: &mut ThumbCache) {
     let list = visible_list(lib, ui);
     let groups = lib.date_groups(&list);
-    let groups_n = if lib.settings.date_headers { groups.len() } else { 0 };
-    let content_h = g.grid_height(list.len(), groups_n);
-    let max_scroll = g.max_scroll(content_h);
-    let scroll = ui.scroll.clamp(0, max_scroll);
+    let view_top = g.content().y;
+    let view_bottom = g.dock_y;
+    let (scroll, rects) = grid_layout(g, &groups, lib.settings.date_headers, ui.scroll, view_top, view_bottom);
 
-    let day_h = dp(30, g.u);
-    let mut y_extra = 0i32;
-    let mut scroll_left = scroll;
-    for (day, items) in &groups {
-        let header_h = if lib.settings.date_headers { day_h } else { 0 };
-        let rows = (items.len() as i32 + g.columns as i32 - 1) / g.columns as i32;
-        let block_h = header_h + rows * (g.cell_size() + g.gap);
-        if scroll_left >= block_h {
-            scroll_left -= block_h;
+    // Vẽ tiêu đề ngày tại đúng vị trí nhóm đã dùng trong grid_layout.
+    if lib.settings.date_headers {
+        let day_h = dp(30, g.u);
+        let mut block_y = view_top - scroll;
+        for (day, items) in &groups {
+            if items.is_empty() { continue; }
+            text(&format_day(*day), frame, g.margin, block_y + day_h / 2 - dp(6, g.u),
+                 dp(12, g.u), MUTED, ALIGN_LEFT, g.w);
+            let cols = g.columns.max(1) as i32;
+            let rows = (items.len() as i32 + cols - 1) / cols;
+            block_y += day_h + rows * (g.cell_size() + g.gap);
+        }
+    }
+
+    for (i, p) in list.iter().enumerate() {
+        let Some(&r) = rects.get(i) else { continue };
+        if r.y + r.h < view_top || r.y > view_bottom {
             continue;
         }
-        let start_y = g.content().y - scroll_left + y_extra;
-        if lib.settings.date_headers {
-            text(&format_day(*day), frame, g.margin, start_y + day_h / 2 - dp(6, g.u),
-                 dp(12, g.u), MUTED, ALIGN_LEFT, g.w);
-        }
-        for (k, p) in items.iter().enumerate() {
-            let row = k as i32 / g.columns as i32;
-            let col = k as i32 % g.columns as i32;
-            let c = g.cell_size();
-            let r = Rect {
-                x: g.margin + col * (c + g.gap),
-                y: start_y + header_h + row * (c + g.gap),
-                w: c, h: c,
-            };
-            if r.y + r.h < g.content().y || r.y > g.dock_y {
-                continue;
-            }
-            frame.round_rect(r.x, r.y, r.w, r.h, dp(3, g.u), SURFACE_SOFT);
-            if let Some(img) = cache.get(p) {
-                if is_blurred(ui, p) {
-                    frame.draw_blurred_cover(img, r, dp(8, g.u));
-                    draw_lock_badge(frame, r.x + r.w - dp(22, g.u), r.y + dp(8, g.u), dp(14, g.u));
-                } else {
-                    frame.draw_cover(img, r);
-                }
-            }
-            if p.kind == crate::model::MediaKind::Video {
-                frame.circle(r.x + r.w - dp(16, g.u), r.y + dp(16, g.u), dp(10, g.u), 0x120e_0c);
-                frame.fill(r.x + r.w - dp(18, g.u), r.y + dp(11, g.u), dp(3, g.u), dp(10, g.u), INK);
-            }
-            if lib.is_favorite(p.id) {
-                draw_heart(frame, r.x + dp(8, g.u), r.y + r.h - dp(18, g.u), dp(10, g.u), 0xf3a7_c7);
-            }
-            if ui.view == View::Select {
-                let sel = ui.selection.contains(&p.id);
-                let cr = dp(10, g.u);
-                frame.circle(r.x + r.w - cr - dp(5, g.u), r.y + cr + dp(5, g.u), cr,
-                             if sel { 0xf5ca_de } else { 0x4b3e_3b });
+        frame.round_rect(r.x, r.y, r.w, r.h, dp(3, g.u), SURFACE_SOFT);
+        if let Some(img) = cache.get(p) {
+            if is_blurred(ui, p) {
+                frame.draw_blurred_cover(img, r, dp(8, g.u));
+                draw_lock_badge(frame, r.x + r.w - dp(22, g.u), r.y + dp(8, g.u), dp(14, g.u));
+            } else {
+                frame.draw_cover(img, r);
             }
         }
-        y_extra += block_h;
+        if p.kind == crate::model::MediaKind::Video {
+            draw_video_badge(frame, r, g.u);
+        }
+        if lib.is_favorite(p.id) {
+            draw_heart(frame, r.x + dp(8, g.u), r.y + r.h - dp(18, g.u), dp(10, g.u), 0xf3a7_c7);
+        }
+        if ui.view == View::Select {
+            let sel = ui.selection.contains(&p.id);
+            let cr = dp(10, g.u);
+            frame.circle(r.x + r.w - cr - dp(5, g.u), r.y + cr + dp(5, g.u), cr,
+                         if sel { 0xf5ca_de } else { 0x4b3e_3b });
+        }
     }
     if list.is_empty() {
-        text("No photos yet", frame, 0, g.content().y + dp(80, g.u), dp(16, g.u), MUTED, ALIGN_CENTER, g.w);
+        text("No photos yet", frame, 0, view_top + dp(80, g.u), dp(16, g.u), MUTED, ALIGN_CENTER, g.w);
+    }
+}
+
+fn draw_video_badge(frame: &mut Frame, r: Rect, u: i32) {
+    frame.circle(r.x + r.w - dp(16, u), r.y + dp(16, u), dp(10, u), 0x120e_0c);
+    draw_play_triangle(frame, r.x + r.w - dp(15, u), r.y + dp(16, u), dp(5, u), INK);
+}
+
+fn draw_play_triangle(frame: &mut Frame, cx: i32, cy: i32, r: i32, col: u32) {
+    let h = r.max(2);
+    for dy in -h..=h {
+        frame.fill(cx - h / 2, cy + dy, (h - dy.abs()).max(1), 1, col);
     }
 }
 
@@ -415,12 +493,48 @@ fn format_day(day: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn civil_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19623), (2023, 9, 23));
         assert!(format_day(20657).contains("2026"));
+    }
+
+    #[test]
+    fn grid_layout_hit_test_matches_rendered_positions_with_headers() {
+        let g = Geometry::new(1080, 2340, 4);
+        let mk = |name: &str, day_offset: i64| {
+            Photo::from_path(
+                PathBuf::from(format!("/tmp/{}", name)),
+                10,
+                1_700_000_000 + day_offset * 86_400,
+            ).unwrap()
+        };
+        // 5 ảnh ngày 1 (2 hàng: 4 + 1) và 3 ảnh ngày 2 (1 hàng).
+        let items: Vec<Photo> = vec![
+            mk("a1.jpg", 2), mk("a2.jpg", 2), mk("a3.jpg", 2), mk("a4.jpg", 2), mk("a5.jpg", 2),
+            mk("b1.jpg", 1), mk("b2.jpg", 1), mk("b3.jpg", 1),
+        ];
+        let lib = Library { photos: items, ..Library::default() };
+        let refs: Vec<&Photo> = lib.photos.iter().collect();
+        let groups = lib.date_groups(&refs);
+        let view_top = g.content().y;
+        let view_bottom = g.dock_y;
+        let (s, rects) = grid_layout(&g, &groups, true, 0, view_top, view_bottom);
+        assert_eq!(rects.len(), 8);
+        // Phần tử thứ 5 (b1, index 5) nằm sau hàng cuối chỉ có 1 ô của nhóm đầu + header ngày 2.
+        let expected_y = view_top - s + (dp(30, g.u) + 2 * (g.cell_size() + g.gap)) + dp(30, g.u);
+        assert_eq!(rects[5].y, expected_y);
+        // Điểm giữa ô rects[i] không được lệch sang ô lân cận.
+        for (i, r) in rects.iter().enumerate() {
+            let hits: Vec<usize> = rects.iter().enumerate()
+                .filter(|(_, q)| q.contains(r.x + r.w / 2, r.y + r.h / 2))
+                .map(|(j, _)| j)
+                .collect();
+            assert_eq!(hits, vec![i], "cell center must map uniquely to index {}", i);
+        }
     }
 }
 
@@ -493,38 +607,43 @@ fn draw_collections(frame: &mut Frame, g: &Geometry, lib: &Library) {
 
 fn draw_search(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cache: &mut ThumbCache) {
     let q = if ui.query.is_empty() { "Search photos..." } else { &ui.query };
-    let bar = Rect { x: g.margin, y: g.status_h + dp(56, g.u), w: g.w - 2 * g.margin, h: dp(46, g.u) };
+    let bar = search_bar(g);
     frame.round_rect(bar.x, bar.y, bar.w, bar.h, bar.h / 2, SURFACE);
+    if ui.kb_open {
+        frame.round_rect(bar.x, bar.y, bar.w, bar.h, bar.h / 2, 0x3a31_2b);
+        frame.round_rect(bar.x + dp(1, g.u), bar.y + dp(1, g.u), bar.w - dp(2, g.u), bar.h - dp(2, g.u), bar.h / 2, SURFACE);
+    }
+    let right_reserve = if ui.query.is_empty() { dp(18, g.u) } else { dp(82, g.u) };
     text(q, frame, bar.x + dp(18, g.u), bar.y + dp(12, g.u), dp(14, g.u),
-         if ui.query.is_empty() { MUTED } else { INK }, ALIGN_LEFT, bar.w - dp(36, g.u));
+         if ui.query.is_empty() { MUTED } else { INK }, ALIGN_LEFT, bar.w - right_reserve);
+    if !ui.query.is_empty() {
+        let cr = search_clear_rect(g);
+        text("Clear", frame, cr.x, bar.y + dp(13, g.u), dp(12, g.u),
+             ACCENT, ALIGN_CENTER, cr.w);
+    }
     let results = lib.search(&ui.query, lib.settings.semantic_search);
     let groups = lib.date_groups(&results);
-    let mut y = bar.y + bar.h + dp(18, g.u) - ui.scroll;
-    let c = g.cell_size();
-    for (_day, items) in groups {
-        for (k, p) in items.iter().enumerate() {
-            let col = k as i32 % g.columns as i32;
-            let row = k as i32 / g.columns as i32;
-            let r = Rect {
-                x: g.margin + col * (c + g.gap),
-                y: y + row * (c + g.gap),
-                w: c, h: c,
-            };
-            if r.y + r.h < bar.y + bar.h || r.y > g.dock_y { continue; }
-            frame.round_rect(r.x, r.y, r.w, r.h, dp(3, g.u), SURFACE_SOFT);
-            if let Some(img) = cache.get(p) {
-                if is_blurred(ui, p) {
-                    frame.draw_blurred_cover(img, r, dp(8, g.u));
-                    draw_lock_badge(frame, r.x + r.w - dp(22, g.u), r.y + dp(8, g.u), dp(14, g.u));
-                } else {
-                    frame.draw_cover(img, r);
-                }
+    let view_top = search_grid_top(g);
+    let view_bottom = search_view_bottom(g, ui);
+    let (_s, rects) = grid_layout(g, &groups, false, ui.scroll, view_top, view_bottom);
+    for (i, p) in results.iter().enumerate() {
+        let Some(&r) = rects.get(i) else { continue };
+        if r.y + r.h < view_top || r.y > view_bottom { continue; }
+        frame.round_rect(r.x, r.y, r.w, r.h, dp(3, g.u), SURFACE_SOFT);
+        if let Some(img) = cache.get(p) {
+            if is_blurred(ui, p) {
+                frame.draw_blurred_cover(img, r, dp(8, g.u));
+                draw_lock_badge(frame, r.x + r.w - dp(22, g.u), r.y + dp(8, g.u), dp(14, g.u));
+            } else {
+                frame.draw_cover(img, r);
             }
         }
-        y += ((items.len() as i32 + g.columns as i32 - 1) / g.columns as i32) * (c + g.gap);
+        if p.kind == crate::model::MediaKind::Video {
+            draw_video_badge(frame, r, g.u);
+        }
     }
     if results.is_empty() {
-        text("No matching photos", frame, 0, bar.y + dp(100, g.u), dp(14, g.u), MUTED, ALIGN_CENTER, g.w);
+        text("No matching photos", frame, 0, view_top + dp(60, g.u), dp(14, g.u), MUTED, ALIGN_CENTER, g.w);
     }
 }
 
@@ -603,10 +722,20 @@ fn draw_viewer(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cac
             0 => draw_share_icon(frame, g, r),
             1 => draw_heart(frame, r.x + r.w / 2 - dp(8, g.u), r.y + r.h / 2 - dp(7, g.u), dp(8, g.u),
                             if lib.is_favorite(p.id) { 0xf3a7_c7 } else { INK }),
+            2 if p.kind == crate::model::MediaKind::Video => {
+                draw_play_triangle(frame, r.x + r.w / 2, r.y + r.h / 2, r.w / 4, INK);
+            }
             2 => draw_edit_icon(frame, g, r),
             3 => draw_info_icon(frame, g, r),
             _ => draw_trash_icon(frame, g, r),
         }
+    }
+    if p.kind == crate::model::MediaKind::Video {
+        let pr = viewer_play_rect(g);
+        frame.circle(pr.x + pr.w / 2, pr.y + pr.h / 2, pr.w / 2, 0x342b_26);
+        frame.circle(pr.x + pr.w / 2, pr.y + pr.h / 2, pr.w / 2 - dp(3, g.u), DOCK_ACTIVE);
+        draw_play_triangle(frame, pr.x + pr.w / 2, pr.y + pr.h / 2, pr.w / 5, ACCENT_INK);
+        text("Play video", frame, 0, pr.y + pr.h + dp(12, g.u), dp(14, g.u), INK, ALIGN_CENTER, g.w);
     }
     // Nút zoom +/- nhỏ gọn ở góc trên phải của action-bar (phóng to/thu nhỏ).
     let zv = dp(34, g.u);
@@ -616,6 +745,12 @@ fn draw_viewer(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cac
         frame.circle(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, SURFACE);
         text(sym, frame, r.x, r.y + dp(3, g.u), dp(16, g.u), INK, ALIGN_CENTER, r.w);
     }
+}
+
+/// Nút Play lớn ở giữa stage khi xem video (`draw_viewer` và `viewer_tap` cùng dùng).
+pub fn viewer_play_rect(g: &Geometry) -> Rect {
+    let s = dp(100, g.u);
+    Rect { x: g.w / 2 - s / 2, y: g.stage().y + g.stage().h / 2 - s / 2, w: s, h: s }
 }
 
 fn draw_circle_button(frame: &mut Frame, g: &Geometry, x: i32, y: i32, active: bool) -> Rect {

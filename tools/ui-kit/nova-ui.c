@@ -1566,6 +1566,87 @@ void nv_present(void)
 	qeaf_pm_report("nova-ui", &pm_ui_last_ms, pm_ui, 4);
 }
 
+/* WSI: one imported dma-buf fb at a time. Freed before the next import and
+ * on nv_ui_release(); never destroy an fb that is still being scanned out
+ * (wait_vblank() in nv_flip_dmabuf guarantees the flip has committed). */
+static uint32_t wsi_fb_id;
+static uint32_t wsi_gem_handle;
+
+uint32_t nv_wsi_fb_id(void)
+{
+	return wsi_fb_id;
+}
+
+static void wsi_drop_fb(void)
+{
+	if (!use_drm || fb.fd < 0) {
+		wsi_fb_id = 0;
+		wsi_gem_handle = 0;
+		return;
+	}
+	if (wsi_fb_id) {
+		struct drm_mode_fb_cmd2 d;
+		memset(&d, 0, sizeof(d));
+		d.fb_id = wsi_fb_id;
+		ioctl(fb.fd, _IOWR('D', 0xB9, struct drm_mode_fb_cmd2), &d);
+		wsi_fb_id = 0;
+	}
+	if (wsi_gem_handle) {
+		struct drm_gem_close gc;
+		memset(&gc, 0, sizeof(gc));
+		gc.handle = wsi_gem_handle;
+		ioctl(fb.fd, DRM_IOCTL_GEM_CLOSE, &gc);
+		wsi_gem_handle = 0;
+	}
+}
+
+int nv_flip_dmabuf(int dmabuf_fd, uint32_t width, uint32_t height,
+                   uint32_t pitch)
+{
+	if (!use_drm || fb.fd < 0 || fb.pf_crtc == 0 || dmabuf_fd < 0 ||
+	    width == 0 || height == 0 || pitch == 0)
+		return -1;
+	/* The previous imported fb may still be bound to a queued flip; dropping
+	 * it before the new one avoids leaking GEM handles across WSI frames. */
+	wsi_drop_fb();
+	struct drm_prime_handle ph;
+	memset(&ph, 0, sizeof(ph));
+	ph.fd = dmabuf_fd;
+	if (ioctl(fb.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph) != 0 ||
+	    ph.handle == 0)
+		return -1;
+	wsi_gem_handle = ph.handle;
+	struct drm_mode_fb_cmd2 f;
+	memset(&f, 0, sizeof(f));
+	f.width = width;
+	f.height = height;
+	f.pixel_format = DRM_FORMAT_XRGB8888;
+	f.handles[0] = ph.handle;
+	f.pitches[0] = pitch;
+	f.offsets[0] = 0;
+	if (ioctl(fb.fd, DRM_IOCTL_MODE_ADDFB2, &f) != 0 || f.fb_id == 0) {
+		wsi_drop_fb();
+		return -1;
+	}
+	wsi_fb_id = f.fb_id;
+	if (page_flip(wsi_fb_id) != 0) {
+		wsi_drop_fb();
+		return -1;
+	}
+	wait_vblank();
+	/* Confirm the CRTC is actually scanning out the imported dma-buf fb. */
+	{
+		struct drm_mode_crtc crt;
+		memset(&crt, 0, sizeof(crt));
+		crt.crtc_id = fb.pf_crtc;
+		if (ioctl(fb.fd, DRM_IOCTL_MODE_GETCRTC, &crt) == 0)
+			fprintf(stderr, "wsi: crtc=%u fb_id=%u expect=%u match=%d\n",
+				crt.crtc_id, crt.fb_id, wsi_fb_id,
+				crt.fb_id == wsi_fb_id);
+	}
+	return 0;
+}
+
 void nv_save_backdrop(void)
 {
 	if (!use_drm || !fb.mem || fb.w <= 0 || fb.h <= 0 || fb.bpp != 32 ||
@@ -2689,6 +2770,7 @@ int nv_ui_init(void)
 
 void nv_ui_release(void)
 {
+	wsi_drop_fb();
 	if (fb.drm && fb.fd >= 0) {
 		drm_free_bufs(fb.fd);
 		if (fb_logical_heap) free(fb.mem);

@@ -3,13 +3,17 @@
 use std::path::Path;
 
 use crate::editor::{self, CropRatio, EditorState, EditorTool, FilterPreset, Stroke};
-use crate::ffi::{self, DecodedImage, Frame, NV_EV_DRAG, NV_EV_DROP, NV_EV_GESTURE, NV_EV_PINCH, NV_EV_TAP,
-                 NV_GESTURE_BACK, NV_GESTURE_HOME, NV_GESTURE_NOTIF, NV_GESTURE_SCROLL_DOWN,
-                 NV_GESTURE_SCROLL_UP};
+use crate::ffi::{self, kb_code, DecodedImage, Frame, NV_EV_DRAG, NV_EV_DROP, NV_EV_GESTURE, NV_EV_KEY,
+                 NV_EV_PINCH, NV_EV_TAP, NV_GESTURE_BACK, NV_GESTURE_HOME, NV_GESTURE_NOTIF,
+                 NV_GESTURE_PAGE_NEXT, NV_GESTURE_PAGE_PREV, NV_GESTURE_RECENTS,
+                 NV_GESTURE_SCROLL_DOWN, NV_GESTURE_SCROLL_UP};
 use crate::layout::{gutter, Geometry, Rect};
 use crate::library::Library;
-use crate::model::{FilterMode, Photo, SortMode, View};
-use crate::render::{draw, EditedCache, StitchDir, ThumbCache, UiState};
+use crate::model::{FilterMode, MediaKind, Photo, SortMode, View};
+use crate::render::{
+    self, draw, kb_top, search_bar, search_clear_rect, search_grid_top, search_view_bottom,
+    viewer_play_rect, EditedCache, StitchDir, ThumbCache, UiState,
+};
 use crate::theme::*;
 
 pub struct App {
@@ -22,6 +26,8 @@ pub struct App {
     last_tap_pos: (i32, i32),
     drag_start: Option<(i32, i32)>,
     drawing: bool,
+    /// Bấm xoá lần 1 đặt `(photo_id, thởi_điểm_ms)` chờ bấm lần 2 trong 3 s.
+    pending_delete: Option<(u64, i64)>,
 }
 
 impl App {
@@ -29,13 +35,23 @@ impl App {
         let mut lib = match root {
             Some(r) => {
                 let mut l = Library::default();
-                l.scan_dir(Path::new(r), 0);
+                if cfg!(test) {
+                    // Cô lập hoàn toàn test khỏi /opt/state/gallery thật trên host.
+                    let base = Path::new(r).join(".gallery-test-state");
+                    l.state_dir = base.join("state");
+                    l.trash_dir = base.join("trash");
+                    l.scan_dir(Path::new(r), 0);
+                } else {
+                    l.scan_dir(Path::new(r), 0);
+                }
                 l.sort(SortMode::Newest);
                 l
             }
             None => Library::scan(),
         };
-        lib.load_state();
+        if !cfg!(test) {
+            lib.load_state();
+        }
         let mut ui = UiState::default();
         ui.onboarding_done = lib.photos.len() > 0
             || std::path::Path::new("/opt/state/gallery/oobe_done").exists();
@@ -52,6 +68,7 @@ impl App {
             last_tap_pos: (-999, -999),
             drag_start: None,
             drawing: false,
+            pending_delete: None,
         }
     }
 
@@ -63,9 +80,12 @@ impl App {
         if self.ui.view != v {
             self.ui.stack.push(self.ui.view);
         }
+        if v != View::Search {
+            self.ui.kb_open = false;
+        }
         self.ui.view = v;
         self.ui.scroll = 0;
-        if v == View::Viewer {
+        if v == View::Viewer || v == View::Video {
             self.ui.zoom = 1.0;
             self.ui.pan_x = 0;
             self.ui.pan_y = 0;
@@ -112,12 +132,33 @@ impl App {
                 self.ui.onboarding_done = true;
                 self.ui.view = View::Photos;
                 self.cache.clear();
+                let dir = std::path::Path::new(crate::library::STATE_DIR);
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(dir.join("oobe_done"), b"1\n");
             }
             return;
         }
-        if let Some(i) = g.dock_tab_at(x, y) {
+        // Bàn phím OS mở trên màn Search: bắt sự kiện trong vùng phím trước dock.
+        if self.ui.view == View::Search && self.ui.kb_open {
+            let kt = kb_top();
+            if y >= kt - dp(4, g.u) {
+                self.search_key_tap(x, y);
+                return;
+            }
+        }
+        // Chỉ bắt hit-test dock ở các màn có vẽ dock. Viewer/Video dùng chung toạ
+        // độ vùng dưới với dock vô hình nếu kiểm tra mù sẽ nuốt nút Share/Edit/Play/Delete.
+        let dock_visible = !matches!(
+            self.ui.view,
+            View::Onboarding | View::Viewer | View::Video | View::Editor | View::Stitch
+        );
+        if let Some(i) = if dock_visible { g.dock_tab_at(x, y) } else { None } {
             let v = match i { 0 => View::Photos, 1 => View::Albums, 2 => View::Collections, _ => View::Search };
             self.show(v);
+            if v == View::Search {
+                self.ui.kb_open = true;
+                self.ui.kb_shift = false;
+            }
             return;
         }
         if y < g.status_h || y > g.h - SAFE_GESTURE_PX {
@@ -161,27 +202,32 @@ impl App {
             View::Collections => {
                 let y0 = g.content().y + dp(12, g.u);
                 let uy = y0 + dp(280, g.u);
+                let row = |i: i32| Rect { x: g.margin, y: y0 + i * dp(64, g.u), w: g.w - 2 * g.margin, h: dp(54, g.u) };
                 let rect = |i: i32| Rect { x: g.margin, y: uy + dp(30, g.u) + i * dp(64, g.u), w: g.w - 2 * g.margin, h: dp(54, g.u) };
                 if rect(0).contains(x, y) { self.show(View::Stitch); }
                 else if rect(1).contains(x, y) { self.show(View::Recycle); }
                 else if rect(2).contains(x, y) { self.show(View::Settings); }
-                else if y >= y0 && y < y0 + dp(260, g.u) {
-                    match (y - y0) / dp(64, g.u) {
-                        2 => { self.ui.filter_mode = FilterMode::Videos; self.show(View::Photos); }
-                        3 => { self.ui.filter_mode = FilterMode::Favorites; self.show(View::Photos); }
-                        _ => {}
-                    }
+                else if row(1).contains(x, y) { self.show(View::Albums); }
+                else if row(2).contains(x, y) {
+                    self.ui.filter_mode = FilterMode::Videos;
+                    self.show(View::Photos);
+                } else if row(3).contains(x, y) {
+                    self.ui.filter_mode = FilterMode::Favorites;
+                    self.show(View::Photos);
+                } else if row(0).contains(x, y) {
+                    self.toast("Face grouping is not enabled yet");
                 }
             }
             View::Search => {
-                let bar = Rect { x: g.margin, y: g.status_h + dp(56, g.u), w: g.w - 2 * g.margin, h: dp(46, g.u) };
+                let bar = search_bar(&g);
                 if bar.contains(x, y) {
-                    self.ui.query = match self.ui.query.as_str() {
-                        "" => "camera".into(),
-                        "camera" => "screenshot".into(),
-                        _ => String::new(),
-                    };
-                    self.ui.scroll = 0;
+                    if !self.ui.query.is_empty() && search_clear_rect(&g).contains(x, y) {
+                        self.ui.query.clear();
+                        ffi::kb_telex_end(&mut self.ui.kb_telex);
+                        self.ui.scroll = 0;
+                    } else {
+                        self.ui.kb_open = true;
+                    }
                     return;
                 }
                 self.tap_tile(x, y);
@@ -237,12 +283,21 @@ impl App {
         let size = crate::model::human_size(p.size);
         let locked = p.locked;
 
-        // Nút zoom +/- (góc trên phải của action-bar).
+        let is_video = p.kind == MediaKind::Video;
+        if is_video {
+            let pr = viewer_play_rect(&g);
+            if pr.contains(x, y) {
+                self.play_current_video();
+                return;
+            }
+        }
+
+        // Nút zoom +/- (góc trên phải của action-bar) — chỉ áp dụng cho ảnh.
         let zv = dp(34, g.u);
         let zo = Rect { x: g.w - gutter(g.u) - 2 * zv - dp(8, g.u), y: g.action_bar().y - zv - dp(10, g.u), w: zv, h: zv };
         let zi = Rect { x: zo.x + zv + dp(8, g.u), y: zo.y, w: zv, h: zv };
-        if zo.contains(x, y) { self.ui.zoom = (self.ui.zoom * 1.4).min(4.0); return; }
-        if zi.contains(x, y) { self.ui.zoom = (self.ui.zoom / 1.4).max(1.0); return; }
+        if !is_video && zo.contains(x, y) { self.ui.zoom = (self.ui.zoom * 1.4).min(4.0); return; }
+        if !is_video && zi.contains(x, y) { self.ui.zoom = (self.ui.zoom / 1.4).max(1.0); return; }
 
         // Top bar: back + more.
         let top_y = g.status_h + dp(8, g.u);
@@ -253,15 +308,20 @@ impl App {
             self.toast(if locked { "Passcode protected" } else { "Photo options" }); return;
         }
 
-        // Action-bar 5 nút: Share / Favorite / Edit / Info / Delete.
+        // Action-bar 5 nút: Share / Favorite / Edit (hoặc Play video) / Info / Delete.
         let ab = g.action_bar();
         if (Rect { x: ab.x, y: ab.y, w: ab.w, h: ab.h }).contains(x, y) {
-            match (x - g.action_bar().x) / (g.action_bar().w / 5) {
+            let slot = (x - g.action_bar().x) / (g.action_bar().w / 5).max(1);
+            if slot != 4 { self.pending_delete = None; }
+            match slot {
                 0 => self.toast("Share unavailable"),
                 1 => {
                     if self.lib.toggle_favorite(pid) { self.toast("Added to favorites"); }
                     else { self.toast("Removed from favorites"); }
                     let _ = self.lib.save_state();
+                }
+                2 if is_video => {
+                    self.play_current_video();
                 }
                 2 => {
                     if crate::render::is_blurred(&self.ui, p) {
@@ -277,11 +337,24 @@ impl App {
                 }
                 3 => self.toast(format!("{} · {} · {}", name, size, if locked { "locked" } else { "ok" })),
                 _ => {
+                    let to_recycle = self.lib.settings.deletion == "recycle";
                     if self.lib.settings.confirm_delete {
-                        self.toast("Delete: tap again to confirm");
-                        return;
+                        let now = now_ms();
+                        let confirmed = matches!(self.pending_delete, Some((id, t)) if id == pid && now - t < 3000);
+                        if !confirmed {
+                            self.pending_delete = Some((pid, now));
+                            let msg = if to_recycle {
+                                "Tap Delete again to move to Recycle Bin"
+                            } else {
+                                "Tap Delete again to delete permanently"
+                            };
+                            self.toast(msg);
+                            return;
+                        }
                     }
-                    self.lib.delete(&[pid], self.lib.settings.deletion == "recycle");
+                    self.pending_delete = None;
+                    let trash_dir = self.lib.trash_dir.clone();
+                    self.lib.delete_in(&[pid], to_recycle, &trash_dir);
                     let _ = self.lib.save_state();
                     self.cache.clear();
                     self.back();
@@ -289,6 +362,7 @@ impl App {
             }
             return;
         }
+        self.pending_delete = None;
 
         // Double-tap để bật/tắt zoom 2.2x.
         let now = now_ms();
@@ -467,38 +541,164 @@ impl App {
 
     fn tap_tile(&mut self, x: i32, y: i32) {
         let g = self.geo;
-        let list = if self.ui.view == View::Search {
+        let is_search = self.ui.view == View::Search;
+        let list = if is_search {
             self.lib.search(&self.ui.query, self.lib.settings.semantic_search)
         } else {
             self.visible_list()
         };
-        let c = g.cell_size();
-        let y0 = if self.ui.view == View::Search {
-            g.status_h + dp(56, g.u) + dp(46, g.u) + dp(18, g.u)
-        } else {
-            g.content().y
-        };
-        let rel_y = y - y0 + self.ui.scroll;
-        if rel_y < 0 { return; }
-        let row = rel_y / (c + g.gap);
-        let col = (x - g.margin) / (c + g.gap);
-        if col < 0 || col >= g.columns as i32 { return; }
-        let idx = (row as usize) * (g.columns as usize) + (col as usize);
-        if let Some(p) = list.get(idx) {
-            let id = p.id;
+        let view_top = if is_search { search_grid_top(&g) } else { g.content().y };
+        let view_bottom = if is_search { search_view_bottom(&g, &self.ui) } else { g.dock_y };
+        if y < view_top || y > view_bottom { return; }
+
+        let groups = self.lib.date_groups(&list);
+        let show_headers = !is_search && self.lib.settings.date_headers;
+        let (_s, rects) = render::grid_layout(&g, &groups, show_headers, self.ui.scroll, view_top, view_bottom);
+        let Some(idx) = rects.iter().position(|r| r.contains(x, y)) else { return };
+
+        let target = list.get(idx).map(|p| (p.id, p.kind, crate::render::is_blurred(&self.ui, p)));
+        if let Some((id, kind, blurred)) = target {
             if self.ui.view == View::Select {
                 if let Some(pos) = self.ui.selection.iter().position(|&v| v == id) {
                     self.ui.selection.remove(pos);
                 } else {
                     self.ui.selection.push(id);
                 }
-            } else if crate::render::is_blurred(&self.ui, p) {
+            } else if blurred {
                 self.ui.pin_target = Some(id);
                 self.ui.pin_input.clear();
             } else {
                 self.ui.cursor = idx;
-                self.show(View::Viewer);
+                if kind == MediaKind::Video {
+                    self.show(View::Video);
+                } else {
+                    self.show(View::Viewer);
+                }
             }
+        }
+    }
+
+    fn play_current_video(&mut self) {
+        let list = self.visible_photos();
+        let cur = self.ui.cursor.min(list.len().saturating_sub(1));
+        let Some(p) = list.get(cur) else { return };
+        let path = p.path.clone();
+        let rc = ffi::play_video(&path);
+        if rc < 0 {
+            self.toast("Video player unavailable");
+        } else {
+            // Player chiếm DRM; khung hình của Gallery vẽ lại ngay sau khi nhận lại.
+            self.ui.zoom = 1.0;
+            self.ui.pan_x = 0;
+            self.ui.pan_y = 0;
+        }
+    }
+
+    fn search_key_tap(&mut self, x: i32, y: i32) {
+        let Some((code, ch)) = ffi::kb_hit(self.ui.kb_page, x, y) else { return };
+        self.apply_search_key(code, ch);
+    }
+
+    fn apply_search_key(&mut self, code: i32, ch: char) {
+        match code {
+            kb_code::CHAR => {
+                if self.ui.kb_vi && ch.is_ascii_alphabetic() {
+                    ffi::kb_telex_key(&mut self.ui.kb_telex, &mut self.ui.query, ch);
+                } else {
+                    let out = if self.ui.kb_shift && ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    if self.ui.query.len() < 120 { self.ui.query.push(out); }
+                }
+                self.ui.scroll = 0;
+            }
+            kb_code::SPACE => {
+                ffi::kb_telex_end(&mut self.ui.kb_telex);
+                if self.ui.query.len() < 120 { self.ui.query.push(' '); }
+                self.ui.scroll = 0;
+            }
+            kb_code::BACK => {
+                if self.ui.kb_vi && self.ui.kb_telex.active != 0 {
+                    ffi::kb_telex_backspace(&mut self.ui.kb_telex, &mut self.ui.query);
+                } else {
+                    self.ui.query.pop();
+                    ffi::kb_telex_end(&mut self.ui.kb_telex);
+                }
+                self.ui.scroll = 0;
+            }
+            kb_code::SHIFT => {
+                if self.ui.kb_page != 0 {
+                    // Hàng số dùng vị trí phím Shift cho nút "ABC".
+                    self.ui.kb_page = 0;
+                    self.ui.kb_shift = false;
+                } else {
+                    self.ui.kb_shift = !self.ui.kb_shift;
+                }
+            }
+            kb_code::PAGE => {
+                self.ui.kb_page = 1 - self.ui.kb_page;
+                self.ui.kb_shift = false;
+            }
+            kb_code::LANG | kb_code::GLOBE => {
+                self.ui.kb_vi = !self.ui.kb_vi;
+                if !self.ui.kb_vi { ffi::kb_telex_end(&mut self.ui.kb_telex); }
+            }
+            kb_code::ENTER => {
+                ffi::kb_telex_end(&mut self.ui.kb_telex);
+                self.ui.kb_open = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Phím cứng / bàn phím rờ ngoài: `code` là Linux input keycode (`ev.code`).
+    pub fn handle_key(&mut self, code: i32) {
+        if self.ui.pin_target.is_some() {
+            if code == 14 {
+                self.ui.pin_input.pop();
+            } else if code == 1 {
+                self.ui.pin_target = None;
+                self.ui.pin_input.clear();
+            }
+            return;
+        }
+        match self.ui.view {
+            View::Search => match code {
+                14 => self.apply_search_key(kb_code::BACK, '\0'),     // KEY_BACKSPACE
+                28 => self.apply_search_key(kb_code::ENTER, '\0'),     // KEY_ENTER
+                1 => {                                                // KEY_ESC
+                    if self.ui.kb_open { self.ui.kb_open = false; } else { self.back(); }
+                }
+                57 => self.apply_search_key(kb_code::SPACE, ' '),      // KEY_SPACE
+                _ => {
+                    if let Some(c) = evdev_char(code) {
+                        self.apply_search_key(kb_code::CHAR, c);
+                    }
+                }
+            },
+            View::Viewer | View::Video => match code {
+                105 => self.step_cursor(-1),                          // KEY_LEFT
+                106 => self.step_cursor(1),                           // KEY_RIGHT
+                1 => self.back(),                                     // KEY_ESC
+                _ => {}
+            },
+            _ => {
+                if code == 1 { self.back(); }
+            }
+        }
+    }
+
+    fn step_cursor(&mut self, delta: isize) {
+        let len = self.visible_list().len();
+        if len == 0 { return; }
+        let cur = self.ui.cursor.min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.ui.cursor = next;
+        if self.ui.view == View::Video {
+            let first_kind = self.visible_list().get(next).map(|p| p.kind);
+            if first_kind != Some(MediaKind::Video) { self.ui.view = View::Viewer; }
         }
     }
 
@@ -570,7 +770,6 @@ impl App {
         let gy = cy + dp(60, u);
         if y >= gy && y < gy + dp(36, u) {
             let bx = g.margin + dp(60, u);
-            let bw2 = g.w - 2 * g.margin - dp(130, u);
             st.gap = (((x - bx).max(0) / dp(4, u)).min(24)).max(0);
             return;
         }
@@ -684,9 +883,20 @@ impl App {
     }
 
     pub fn gesture(&mut self, kind: i32, x: i32, y: i32) {
+        let _ = (x, y);
         let g = self.geo;
         match kind {
             NV_GESTURE_BACK => {
+                if self.ui.pin_target.is_some() {
+                    self.ui.pin_target = None;
+                    self.ui.pin_input.clear();
+                    return;
+                }
+                if self.ui.view == View::Search && self.ui.kb_open {
+                    ffi::kb_telex_end(&mut self.ui.kb_telex);
+                    self.ui.kb_open = false;
+                    return;
+                }
                 if self.ui.stack.is_empty() && self.ui.view == View::Photos {
                     // Thoát về Home như app C (shell sẽ vẽ màn hình chính).
                     std::process::exit(0);
@@ -696,24 +906,53 @@ impl App {
             NV_GESTURE_HOME => ffi::suspend_app("home"),
             NV_GESTURE_RECENTS => ffi::suspend_app("recents"),
             NV_GESTURE_NOTIF => ffi::suspend_app("control"),
-            NV_GESTURE_SCROLL_UP | NV_GESTURE_SCROLL_DOWN => {
-                let dir = if kind == NV_GESTURE_SCROLL_UP { 1 } else { -1 };
-                let content_h = g.grid_height(self.visible_list().len(), 0);
-                let max = g.max_scroll(content_h);
-                self.ui.scroll = (self.ui.scroll + dir * g.content().h / 2).clamp(0, max);
-            }
-            _ => {
-                if self.ui.view == View::Viewer {
-                    if x > g.w - 120 { self.gesture(NV_GESTURE_BACK, x, y); }
-                    else if x < 120 && self.ui.cursor > 0 { self.ui.cursor -= 1; }
+            NV_GESTURE_PAGE_NEXT | NV_GESTURE_PAGE_PREV => {
+                if matches!(self.ui.view, View::Viewer | View::Video) {
+                    self.step_cursor(if kind == NV_GESTURE_PAGE_NEXT { 1 } else { -1 });
                 }
             }
+            NV_GESTURE_SCROLL_UP | NV_GESTURE_SCROLL_DOWN => {
+                let dir = if kind == NV_GESTURE_SCROLL_UP { 1 } else { -1 };
+                let step = g.content().h / 2;
+                if self.ui.view == View::Search {
+                    let list = self.lib.search(&self.ui.query, self.lib.settings.semantic_search);
+                    let groups = self.lib.date_groups(&list);
+                    let vt = search_grid_top(&g);
+                    let vb = search_view_bottom(&g, &self.ui);
+                    let (_, rects) = render::grid_layout(&g, &groups, false, 0, vt, vb);
+                    let last_bottom = rects.last().map(|r| r.y + r.h).unwrap_or(vt);
+                    let content_h = (last_bottom - vt).max(0) + dp(48, g.u);
+                    let max = (content_h - (vb - vt).max(0)).max(0);
+                    self.ui.scroll = (self.ui.scroll + dir * step).clamp(0, max);
+                } else {
+                    let content_h = g.grid_height(self.visible_list().len(), 0);
+                    let max = g.max_scroll(content_h);
+                    self.ui.scroll = (self.ui.scroll + dir * step).clamp(0, max);
+                }
+            }
+            _ => {}
         }
     }
 
     pub fn render(&mut self, frame: &mut Frame) {
         draw(frame, &self.geo, &self.lib, &self.ui, &mut self.cache, &mut self.edited);
     }
+}
+
+/// Ánh xạ Linux input keycode bàn phím QWERTY (evdev) sang ký tự ASCII thường.
+fn evdev_char(code: i32) -> Option<char> {
+    const ROW_Q: &[u8] = b"qwertyuiop";
+    const ROW_A: &[u8] = b"asdfghjkl";
+    const ROW_Z: &[u8] = b"zxcvbnm";
+    const DIGITS: &[u8] = b"1234567890";
+    let ch = match code {
+        2..=11 => DIGITS.get((code - 2) as usize),
+        16..=25 => ROW_Q.get((code - 16) as usize),
+        30..=38 => ROW_A.get((code - 30) as usize),
+        44..=50 => ROW_Z.get((code - 44) as usize),
+        _ => None,
+    };
+    ch.map(|&c| c as char)
 }
 
 fn fit_rect(img_w: i32, img_h: i32, stage: Rect) -> Rect {
@@ -780,6 +1019,9 @@ pub fn run() -> i32 {
     if let Ok(z) = std::env::var("GALLERY_ZOOM") {
         app.ui.zoom = z.parse::<f32>().unwrap_or(1.0).clamp(1.0f32, 4.0f32);
     }
+    if std::env::var("GALLERY_KB").is_ok() {
+        app.ui.kb_open = true;
+    }
     unsafe {
         if ffi::gal_init() != 0 {
             eprintln!("novagallery: cannot initialize display");
@@ -798,25 +1040,51 @@ pub fn run() -> i32 {
         if std::env::var("GALLERY_SHOT").is_ok() {
             return 0;
         }
-        let mut tick = 0u32;
+        let mut last_lock_ms = now_ms();
+        let mut last_toast_shown = false;
         loop {
-            ffi::gal_wait(16);
-            tick = tick.wrapping_add(1);
-            if tick % 30 == 0 {
-                app.lib.refresh_locks();
+            ffi::gal_wait(25);
+            let mut dirty = false;
+            // Xử lý gộp các sự kiện đang chờ rồi chỉ vẽ/flip một lần.
+            for _ in 0..8 {
+                let mut x = 0;
+                let mut y = 0;
+                let ev = ffi::gal_poll(&mut x, &mut y);
+                if ev == 0 { break; }
+                match ev {
+                    NV_EV_TAP => app.tap(x, y),
+                    NV_EV_GESTURE => { let k = ffi::gal_gesture_kind(); app.gesture(k, x, y); }
+                    NV_EV_PINCH | NV_EV_DRAG | NV_EV_DROP => app.motion(ev, x, y),
+                    NV_EV_KEY => app.handle_key(x),
+                    _ => {}
+                }
+                dirty = true;
             }
-            let mut x = 0;
-            let mut y = 0;
-            let ev = ffi::gal_poll(&mut x, &mut y);
-            if ev == NV_EV_TAP { app.tap(x, y); }
-            else if ev == NV_EV_GESTURE { let k = ffi::gal_gesture_kind(); app.gesture(k, x, y); }
-            else if ev == NV_EV_PINCH || ev == NV_EV_DRAG || ev == NV_EV_DROP { app.motion(ev, x, y); }
-            ffi::gal_fb(&mut f);
-            if let Some(mut fr) = Frame::from_fb(f) {
-                app.sync_geo(fr.w, fr.h);
-                app.render(&mut fr);
-                ffi::gal_present();
-                debug_shot(&fr);
+            let now = now_ms();
+            if now - last_lock_ms >= 500 {
+                last_lock_ms = now;
+                let before: Vec<bool> = app.lib.photos.iter().map(|p| p.locked).collect();
+                app.lib.refresh_locks();
+                let after: Vec<bool> = app.lib.photos.iter().map(|p| p.locked).collect();
+                if before != after { dirty = true; }
+            }
+            let toast_shown = !app.ui.toast.is_empty() && now < app.ui.toast_until;
+            if toast_shown != last_toast_shown || toast_shown {
+                dirty = true;
+            }
+            last_toast_shown = toast_shown;
+            if std::path::Path::new("/opt/state/debug/gal_shot").exists() {
+                dirty = true;
+            }
+
+            if dirty {
+                ffi::gal_fb(&mut f);
+                if let Some(mut fr) = Frame::from_fb(f) {
+                    app.sync_geo(fr.w, fr.h);
+                    app.render(&mut fr);
+                    ffi::gal_present();
+                    debug_shot(&fr);
+                }
             }
         }
     }
@@ -846,5 +1114,100 @@ mod tests {
         app.tap(f.x + 5, f.y + 5);
         assert_eq!(app.ui.filter_mode, FilterMode::Favorites);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_keyboard_typing_clear_and_back() {
+        let dir = std::env::temp_dir().join(format!("nova_gallery_search_kb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("camera_cat.jpg"), b"x").unwrap();
+        fs::write(dir.join("beach_sunset.jpg"), b"x").unwrap();
+
+        let mut app = App::new(dir.to_str());
+        app.ui.onboarding_done = true;
+        app.ui.view = View::Photos;
+        let g = app.geo;
+        let tab = g.dock_tab(3);
+        app.tap(tab.x + 5, tab.y + 5);
+        assert_eq!(app.ui.view, View::Search);
+        assert!(app.ui.kb_open, "entering Search via dock opens the OS keyboard");
+
+        for ch in ['c', 'a', 't'] {
+            app.apply_search_key(kb_code::CHAR, ch);
+        }
+        assert_eq!(app.ui.query, "cat");
+        assert_eq!(app.lib.search(&app.ui.query, true).len(), 1);
+        app.apply_search_key(kb_code::BACK, '\0');
+        assert_eq!(app.ui.query, "ca");
+
+        // Bấm nút Clear trên thanh tìm kiếm không bị bàn phím nuốt sự kiện.
+        let cr = search_clear_rect(&app.geo);
+        app.tap(cr.x + cr.w / 2, cr.y + cr.h / 2);
+        assert!(app.ui.query.is_empty(), "Clear button empties query while keyboard open");
+        assert!(app.ui.kb_open);
+
+        // Cử chỉ Back đóng bàn phím trước, không pop màn hình.
+        app.gesture(NV_GESTURE_BACK, 10, 10);
+        assert!(!app.ui.kb_open);
+        assert_eq!(app.ui.view, View::Search);
+
+        // Bấm vào thanh tìm kiếm mở lại bàn phím (không chèn chuỗi mẫu cứng).
+        let bar = search_bar(&app.geo);
+        app.tap(bar.x + 20, bar.y + bar.h / 2);
+        assert!(app.ui.kb_open);
+        assert!(app.ui.query.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewer_delete_double_tap_confirm_moves_file() {
+        let dir = std::env::temp_dir().join(format!("nova_gallery_del_conf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("IMG_100.jpg");
+        let p2 = dir.join("IMG_101.jpg");
+        fs::write(&p1, b"aaaa").unwrap();
+        fs::write(&p2, b"bbbb").unwrap();
+
+        let mut app = App::new(dir.to_str());
+        app.lib.trash_dir = dir.join(".gallery-test-state/trash");
+        app.ui.onboarding_done = true;
+        app.ui.view = View::Photos;
+        app.lib.sort(SortMode::Newest);
+        app.ui.cursor = 0;
+        app.show(View::Viewer);
+        let target = app.visible_photos()[0].path.clone();
+
+        let ab = app.geo.action_bar();
+        let tx = ab.x + 4 * (ab.w / 5) + ab.w / 10;
+        let ty = ab.y + ab.h / 2;
+
+        app.tap(tx, ty);
+        assert!(target.exists(), "first Delete tap only asks confirmation");
+        assert_eq!(app.lib.photos.len(), 2);
+
+        app.tap(tx, ty);
+        assert!(!target.exists(), "second Delete tap moves file out of library");
+        assert_eq!(app.lib.photos.len(), 1);
+        assert_eq!(app.lib.recycle.len(), 1);
+        assert_eq!(app.ui.view, View::Photos);
+
+        // Khôi phục từ thùng rác hoạt động trên tệp thật.
+        let key = app.lib.recycle[0].key.clone();
+        assert!(app.lib.restore_recycle(&key).is_some());
+        assert!(target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evdev_keymap_basic() {
+        assert_eq!(evdev_char(16), Some('q'));
+        assert_eq!(evdev_char(30), Some('a'));
+        assert_eq!(evdev_char(44), Some('z'));
+        assert_eq!(evdev_char(2), Some('1'));
+        assert_eq!(evdev_char(11), Some('0'));
+        assert_eq!(evdev_char(999), None);
     }
 }

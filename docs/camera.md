@@ -440,3 +440,36 @@ Lỗi thường gặp:
 - Không flash, không zoom số, không chỉnh phơi sáng; phụ thuộc khả năng
   của webcam.
 - MJPEG full-size có thể > 8 MB/frame — buffer frame cap 8 MB.
+
+### Chẩn đoán sâu CSID RX RDI0 (2026-12-24, kernel #25–#28)
+
+Đi từ `camctl capture 1 /tmp/test.raw` → `fence not signalled: -110`, dùng
+`/opt/kread` + debug runtime `cam_debug_util/parameters/debug_mdl` và
+`CONFIG_DEBUG_FS` (kernel #28 tạm thời) để bác bỏ từng giả thuyết:
+
+| Thành phần | Kết quả đo | Kết luận |
+|---|---|---|
+| CDM `config_done wait rc=9` | `rc=9` > 0 = **9 jiffies còn lại = THÀNH CÔNG**, không phải timeout (`msecs_to_jiffies(30)=9`). `cam_cdm_notify_clients: Calling client=ife cb cookie=0` bắn `complete()`. | Đã hiểu nhầm từ trước: CDM config **chạy xong**. |
+| CDM regrandom `reg_val_pair` (`NOVA bus: pair[]`) | `pair[0] 0x221c=0xff01`, `pair[1] 0x2214=0xdf000000` (image_addr), `pair[2] 0x2258=0xe53f80` (frame_inc), `pair[3] 0x2208=0x3` (cfg); `changebase mem_cam_base=0xc4000`, `cmd_buf_addr` hợp lệ, BL tag 9/10/11 commit + inline IRQ `0xb`. | Lệnh CDM đúng, được thực thi. |
+| `wm hw ... addr=0x0` | Ghi trực tiếp `cam_io_w_mb(0xdf000000, mem_base+0x2214)` trong `update_wm` rồi đọc lại ở `start_wm` **vẫn 0x0**, dù `w=0xff01`/`cfg=0x3` ghi qua cùng `mem_base` đọc đúng. | `image_addr` là thanh ghi shadowed/đặc biệt; **readback 0x0 là red herring**, không chứng minh CDM hỏng. |
+| CSID RX `status RX` | `0xd000ff` / `0xc000ff` / `0xc00000`: bit 0–7 = cả 4 lane SOT+EOT; bit 20 `ECC`, **bit 22 `UNMAPPED_VC_DT`**, bit 23 `STREAM_UNDERFLOW` luôn bật. `status RDI0: 0`, `err 6` (non-fatal). | Không có **một gói CSI-2 hợp lệ nào** được giải mã tới RDI0 dù PHY bắt được SOT/EOT. |
+| `ife_csid_debug=63` (bit 4/5 = short/long pkt capture) + quét **toàn bộ 4 VC × 64 DT = 256 tổ hợp** (`CAMCTL_ISP_VC`, `CAMCTL_ISP_DT`, `CAMCTL_FENCE_MS=120`) | **0 lần** `LONG_PKT_CAPTURED`, **0 lần** `status RDI0 != 0`, **mọi** IRQ đều có `UNMAPPED_VC_DT`. | Loại trừ sai VC/DT và sai rate (960/1140/1440 Mbps). Việc quét 24 hoán vị lane (`CAMCTL_ISP_LANE_CFG`) **đã thử nhưng không hoàn tất** do Dropbear ngắt kết nối (`Socket exception 10054`), nên lane map chưa bị loại trừ hoàn toàn. |
+| Test pattern cảm biến (`CAMCTL_TESTPAT=1`) từ trước | Cùng dấu `UNMAPPED_VC_DT` + timeout. | Không phải bảng mode cảm biến. |
+
+**Kết luận:** điểm chặn nằm ở **tầng MIPI CSI-2 PHY / giải mã packet header**,
+trước cả CSID RDI mapping lẫn VFE WM: 4 lane data đảo được (SOT/EOT), nhưng
+header gói không bao giờ giải mã thành VC/DT hợp lệ (`UNMAPPED_VC_DT` trên
+mọi VC/DT). CDM, WM, `image_addr`, `frame_inc`, changebase, link sensor+ISP,
+CSIPHY config/start đều đã đúng. Muốn có frame RAW cần cấu hình CSIPHY v2.0
+hiệu chuẩn theo vendor + bảng thanh ghi IMX586 chính xác từ blob vendor
+(hiện không có trong cây kernel OSS này); không thể sửa chỉ bằng register
+VC/DT/CDM.
+
+**Vệ sinh sau thử nghiệm:** mọi thay đổi kernel thử nghiệm (#26–#28: debug
+`pair[]`, `direct img_addr`, `NOVA top: changebase`, `CONFIG_DEBUG_FS=y`) đã
+revert; `camctl.c` giữ lại biến môi trường `CAMCTL_FENCE_MS` (mặc định 3000 ms,
+không đổi hành vi) để quét nhanh sau này; rebuild helper `/opt/mntdbg3` (mount
+debugfs) và `/tmp/camctl_sweep` chỉ nằm trên máy, không trong initramfs.
+Đã flash lại **`out/boot-wsi.img`** `d9751b8e…` (kernel #25) và xác minh
+PC raw readback; `nova-bt info` = `powered=true`, pin 100%, BT/pin/gesture/
+WSI giữ nguyên. `misc` không đổi `9c2c7c8e…`, `out/boot-safe.img` không đổi.

@@ -83,6 +83,17 @@ void nv_ui_release(void);
 const struct nv_fb *nv_fb(void);
 void nv_present(void);
 
+/* WSI: import an external dma-buf (e.g. GPU-rendered, exported via
+ * VK_KHR_external_memory_fd / SCM_RIGHTS) into a DRM framebuffer on the
+ * master fd and page-flip it to the panel, waiting for vblank. `width`,
+ * `height` and `pitch` are the buffer's physical pixel geometry. Returns 0
+ * on success, -1 on failure. The imported fb/handle are tracked and released
+ * on the next call or on nv_ui_release(). */
+int nv_flip_dmabuf(int dmabuf_fd, uint32_t width, uint32_t height,
+                   uint32_t pitch);
+/* DRM framebuffer id of the last imported dma-buf (0 if none). */
+uint32_t nv_wsi_fb_id(void);
+
 /* Interval between the last two vblanks, in microseconds, measured from the
  * timestamps DRM_IOCTL_WAIT_VBLANK returns (0 until the first flip waits on
  * one). Use it to pace app ticks to the panel instead of assuming 60.00 Hz:

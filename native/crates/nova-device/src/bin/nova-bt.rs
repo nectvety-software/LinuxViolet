@@ -25,7 +25,10 @@ fn run(args: &[String]) -> Result<(), String> {
     let index = *indexes.first().ok_or("no Bluetooth controller")?;
     match args.first().map(String::as_str) {
         Some("info") => {
-            let i = mgmt.info(index).map_err(|e| e.to_string())?;
+            let mut i = mgmt.info(index).map_err(|e| e.to_string())?;
+            if i.current_settings & MGMT_SETTING_POWERED == 0 {
+                i = mgmt.set_powered(index, true).map_err(|e| e.to_string())?;
+            }
             println!("index={index}");
             println!("address={}", i.address);
             println!("version={}", i.version);
