@@ -1,6 +1,6 @@
 //! Photon Gallery data model (ported from `js/app.js` state + DEFAULT_SETTINGS).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -101,6 +101,19 @@ pub struct Photo {
     pub mtime: i64,
     /// Thư mục chứa (tên album suy ra từ cây thư mục).
     pub folder: String,
+    /// Có tệp sidecar `.lock` cạnh ảnh (hình ảnh có cài đặt mật mã).
+    pub locked: bool,
+}
+
+/// Cờ mật mã có sẵn: tệp `<đường dẫn ảnh>.lock` hoặc `<tên không đuôi>.lock`
+/// nằm cạnh ảnh. Không đọc nội dung tệp, chỉ cần tồn tại.
+pub fn has_lock_flag(path: &Path) -> bool {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(".lock");
+    if Path::new(&sidecar).is_file() {
+        return true;
+    }
+    path.with_extension("lock").is_file()
 }
 
 impl Photo {
@@ -114,7 +127,8 @@ impl Photo {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Pictures".into());
         let id = fnv1a64(path.to_string_lossy().as_bytes());
-        Some(Photo { id, path, name, kind, size, mtime, folder })
+        let locked = has_lock_flag(&path);
+        Some(Photo { id, path, name, kind, size, mtime, folder, locked })
     }
 
     /// Từ khoá tìm kiếm: tên file + thư mục + loại.
@@ -256,6 +270,7 @@ pub fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn photo_from_path_and_id() {
@@ -264,7 +279,25 @@ mod tests {
         assert_eq!(p.folder, "DCIM");
         assert_eq!(p.id, fnv1a64(b"/opt/state/DCIM/IMG_4200.JPG"));
         assert!(p.search_tokens().contains("camera"));
+        assert!(!p.locked);
         assert!(Photo::from_path(PathBuf::from("/tmp/notes.txt"), 1, 0).is_none());
+    }
+
+    #[test]
+    fn lock_sidecar_detection() {
+        let dir = std::env::temp_dir().join(format!("nova_gallery_lock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("IMG_1.JPG");
+        fs::write(&img, b"x").unwrap();
+        assert!(!has_lock_flag(&img));
+        fs::write(dir.join("IMG_1.JPG.lock"), b"").unwrap();
+        assert!(has_lock_flag(&img));
+        assert!(Photo::from_path(img.clone(), 1, 0).unwrap().locked);
+        fs::remove_file(dir.join("IMG_1.JPG.lock")).unwrap();
+        fs::write(dir.join("IMG_1.lock"), b"").unwrap();
+        assert!(has_lock_flag(&img));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

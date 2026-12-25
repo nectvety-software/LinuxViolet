@@ -263,7 +263,12 @@ fn draw_grid(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cache
             }
             frame.round_rect(r.x, r.y, r.w, r.h, dp(3, g.u), SURFACE_SOFT);
             if let Some(img) = cache.get(p) {
-                frame.draw_cover(img, r);
+                if p.locked {
+                    frame.draw_blurred_cover(img, r, dp(8, g.u));
+                    draw_lock_badge(frame, r.x + r.w - dp(22, g.u), r.y + dp(8, g.u), dp(14, g.u));
+                } else {
+                    frame.draw_cover(img, r);
+                }
             }
             if p.kind == crate::model::MediaKind::Video {
                 frame.circle(r.x + r.w - dp(16, g.u), r.y + dp(16, g.u), dp(10, g.u), 0x120e_0c);
@@ -318,6 +323,15 @@ mod tests {
         assert_eq!(civil_from_days(19623), (2023, 9, 23));
         assert!(format_day(20657).contains("2026"));
     }
+}
+
+/// Biểu tượng ổ khoá vẽ bằng hình học (không phải font pixel).
+fn draw_lock_badge(frame: &mut Frame, x: i32, y: i32, s: i32) {
+    frame.round_rect(x, y + s / 2, s, s - s / 2, s / 8, 0x120e_0c);
+    // vòng cung cửa khoá
+    frame.fill(x + s / 4, y + s / 8, s / 2, s / 3, 0x120e_0c);
+    frame.fill(x + s / 3, y + s / 6, s / 3, s / 3, SURFACE);
+    frame.circle(x + s / 2, y + s * 3 / 4, s / 10, ACCENT);
 }
 
 fn draw_heart(frame: &mut Frame, x: i32, y: i32, r: i32, col: u32) {
@@ -399,7 +413,14 @@ fn draw_search(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cac
             };
             if r.y + r.h < bar.y + bar.h || r.y > g.dock_y { continue; }
             frame.round_rect(r.x, r.y, r.w, r.h, dp(3, g.u), SURFACE_SOFT);
-            if let Some(img) = cache.get(p) { frame.draw_cover(img, r); }
+            if let Some(img) = cache.get(p) {
+                if p.locked {
+                    frame.draw_blurred_cover(img, r, dp(8, g.u));
+                    draw_lock_badge(frame, r.x + r.w - dp(22, g.u), r.y + dp(8, g.u), dp(14, g.u));
+                } else {
+                    frame.draw_cover(img, r);
+                }
+            }
         }
         y += ((items.len() as i32 + g.columns as i32 - 1) / g.columns as i32) * (c + g.gap);
     }
@@ -418,8 +439,15 @@ fn draw_viewer(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cac
     frame.fill(0, 0, frame.w, frame.h, BG_DEEP);
     if let Some(img) = cache.set_full(p) {
         let r = g.viewer_rect(img.w, img.h);
-        frame.draw_cover(img, r);
-        let _ = r;
+        if p.locked {
+            frame.draw_blurred_cover(img, r, dp(12, g.u));
+            let badge = dp(26, g.u);
+            draw_lock_badge(frame, g.w / 2 - badge / 2, g.h / 2 - badge, badge);
+            text("Locked by passcode", frame, 0, g.h / 2 + dp(18, g.u),
+                 dp(13, g.u), INK, ALIGN_CENTER, g.w);
+        } else {
+            frame.draw_cover(img, r);
+        }
     }
     // Thanh trên: Back + tên file + tim.
     let y = SAFE_STATUS_PX + dp(8, g.u);
@@ -428,14 +456,19 @@ fn draw_viewer(frame: &mut Frame, g: &Geometry, lib: &Library, ui: &UiState, cac
     frame.fill(b.x + b.w / 3, b.y + b.h / 2 - 2 * g.u, b.w / 3, 4 * g.u, INK);
     frame.fill(b.x + b.w / 3, b.y + b.h / 2 - 2 * g.u, 2 * g.u, 2 * g.u, INK);
     frame.fill(b.x + b.w / 3, b.y + b.h / 2 + 2 * g.u, 2 * g.u, 2 * g.u, INK);
-    text(&p.name, frame, b.x + b.w + dp(8, g.u), y + dp(12, g.u), dp(12, g.u), INK, ALIGN_LEFT, g.w - 3 * g.icon_btn - 4 * g.margin);
+    let top_label = if p.locked { "Locked photo" } else { &p.name };
+    text(top_label, frame, b.x + b.w + dp(8, g.u), y + dp(12, g.u), dp(12, g.u), INK, ALIGN_LEFT, g.w - 3 * g.icon_btn - 4 * g.margin);
     let fav = Rect { x: g.w - g.margin - g.icon_btn, y, w: g.icon_btn, h: g.icon_btn };
     frame.round_rect(fav.x, fav.y, fav.w, fav.h, fav.h / 2, 0x2b25_22);
     draw_heart(frame, fav.x + fav.w / 2 - dp(7, g.u), fav.y + fav.h / 2 - dp(6, g.u), dp(8, g.u),
                if lib.is_favorite(p.id) { 0xf3a7_c7 } else { MUTED });
     // Thông tin đáy (trên vùng cử chỉ).
-    text(&format!("{} · {}", p.name, crate::model::human_size(p.size)),
-         frame, g.margin, g.dock_y - dp(30, g.u), dp(11, g.u), INK, ALIGN_LEFT, g.w - 2 * g.margin);
+    let info = if p.locked {
+        "Passcode protected".to_string()
+    } else {
+        format!("{} · {}", p.name, crate::model::human_size(p.size))
+    };
+    text(&info, frame, g.margin, g.dock_y - dp(30, g.u), dp(11, g.u), INK, ALIGN_LEFT, g.w - 2 * g.margin);
     text(&format!("{}/{}", cur + 1, list.len()),
          frame, g.margin, g.dock_y - dp(52, g.u), dp(11, g.u), MUTED, ALIGN_LEFT, g.w - 2 * g.margin);
 }

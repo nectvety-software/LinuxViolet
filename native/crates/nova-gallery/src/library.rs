@@ -5,14 +5,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::json::FlatJson;
-use crate::model::{Album, Filter, FilterMode, Photo, RecycleItem, Settings, SortMode, SYNONYMS};
+use crate::model::{
+    has_lock_flag, Album, Filter, FilterMode, Photo, RecycleItem, Settings, SortMode, SYNONYMS,
+};
 
+/// Quét toàn bộ bộ nhớ thiết bị nơi ảnh có thể nằm (DCIM, /opt/storage,
+/// thẻ nhớ, thư mục tải xuống/ảnh/state). Có thể override bằng GALLERY_ROOTS
+/// (phân cách ':' ) cho host preview / test.
 pub const ROOTS: &[&str] = &[
     "/opt/state/DCIM",
-    "/opt/storage/Pictures",
+    "/opt/state",
+    "/opt/storage",
     "/opt/Pictures",
     "/opt/DCIM",
-    "/opt/storage/Videos",
+    "/mnt/sdcard",
+    "/sdcard",
+];
+
+/// Thư mục không phải nội dung người dùng, bỏ qua khi quét sâu /opt/state.
+const SKIP_DIRS: &[&str] = &[
+    "debug", "cache", ".cache", "novabrowser-gecko", "geckoroot",
+    "ffmpeg", "llama", "model", "modem", "vendor", "backups",
 ];
 
 pub const STATE_DIR: &str = "/opt/state/gallery";
@@ -26,10 +39,14 @@ pub struct Library {
 }
 
 impl Library {
-    /// Quét các thư mục ảnh mặc định của NovaLinux.
+    /// Quét toàn bộ ảnh trên thiết bị (hoặc GALLERY_ROOTS khi chạy host).
     pub fn scan() -> Self {
         let mut lib = Library::default();
-        for root in ROOTS {
+        let roots: Vec<String> = match std::env::var("GALLERY_ROOTS") {
+            Ok(s) if !s.trim().is_empty() => s.split(':').map(|x| x.trim().to_string()).collect(),
+            _ => ROOTS.iter().map(|s| (*s).to_string()).collect(),
+        };
+        for root in &roots {
             lib.scan_dir(Path::new(root), 0);
         }
         lib.sort(SortMode::Newest);
@@ -37,9 +54,16 @@ impl Library {
         lib
     }
 
-    /// Quét một thư mục tuỳ ý (dùng cho host test và `--root` debug).
+    /// Cập nhật lại cờ `.lock` cho mọi ảnh đã quét mà không phải decode lại.
+    pub fn refresh_locks(&mut self) {
+        for p in &mut self.photos {
+            p.locked = has_lock_flag(&p.path);
+        }
+    }
+
+    /// Quét một thư mục tuỳ ý (dùng cho host test và GALLERY_ROOTS).
     pub fn scan_dir(&mut self, dir: &Path, depth: usize) {
-        if depth > 3 {
+        if depth > 5 {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else { return };
@@ -48,7 +72,7 @@ impl Library {
             let path = entry.path();
             if meta.is_dir() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.starts_with('.') {
+                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
                     self.scan_dir(&path, depth + 1);
                 }
                 continue;
@@ -323,8 +347,8 @@ mod tests {
         }
     }
 
-    fn fixture() -> (TestDir, Library) {
-        let path = std::env::temp_dir().join(format!("nova_gallery_lib_{}", std::process::id()));
+    fn fixture(tag: &str) -> (TestDir, Library) {
+        let path = std::env::temp_dir().join(format!("nova_gallery_lib_{}_{}", std::process::id(), tag));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         let dir = TestDir(path);
@@ -347,7 +371,7 @@ mod tests {
 
     #[test]
     fn scans_and_groups_by_date() {
-        let (_dir, lib) = fixture();
+        let (_dir, lib) = fixture("scan");
         assert_eq!(lib.photos.len(), 4);
         assert_eq!(lib.visible(Filter::default()).len(), 4);
         let groups = lib.date_groups(&lib.visible(Filter::default()));
@@ -357,8 +381,21 @@ mod tests {
     }
 
     #[test]
+    fn scan_detects_lock_sidecar_and_refresh() {
+        let (_dir, mut lib) = fixture("lock");
+        let img = lib.photos.iter().find(|p| p.name == "IMG_4200.JPG").unwrap().path.clone();
+        assert!(lib.photos.iter().all(|p| !p.locked));
+        fs::write(format!("{}.lock", img.display()), b"").unwrap();
+        lib.refresh_locks();
+        assert!(lib.photos.iter().find(|p| p.path == img).unwrap().locked);
+        fs::remove_file(format!("{}.lock", img.display())).unwrap();
+        lib.refresh_locks();
+        assert!(lib.photos.iter().all(|p| !p.locked));
+    }
+
+    #[test]
     fn filter_search_favorites_recycle() {
-        let (_dir, mut lib) = fixture();
+        let (_dir, mut lib) = fixture("filter");
         let vid = lib.photos.iter().find(|p| p.name == "clip.mp4").unwrap().id;
         let img = lib.photos.iter().find(|p| p.name == "IMG_4200.JPG").unwrap().id;
         assert_eq!(lib.visible(Filter { mode: FilterMode::Videos, sort: SortMode::Newest }).len(), 1);

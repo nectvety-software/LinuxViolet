@@ -168,6 +168,51 @@ impl Frame {
         }
     }
 
+    /// Ảnh bị khoá bằng mật mã: lấy màu trung bình từng ô lớn rồi pha với
+    /// nền tối theo theme (làm mờ mạnh, `docs/ui.md`), không lộ chi tiết.
+    pub fn draw_blurred_cover(&mut self, img: &DecodedImage, dst: crate::layout::Rect, block: i32) {
+        let (ox, oy, ow, oh) = crate::layout::Geometry::cover(img.w, img.h, dst);
+        let src = unsafe { std::slice::from_raw_parts(img.px, (img.w as usize) * (img.h as usize) * 4) };
+        let block = block.max(4);
+        for by in (0..oh).step_by(block as usize) {
+            let bh = block.min(oh - by);
+            for bx in (0..ow).step_by(block as usize) {
+                let bw = block.min(ow - bx);
+                let mut sr = 0u64;
+                let mut sg = 0u64;
+                let mut sb = 0u64;
+                let mut n = 0u64;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let dx = ox + bx + sx * bw / 4;
+                        let dy = oy + by + sy * bh / 4;
+                        if dx < ox || dx >= ox + ow || dy < oy || dy >= oy + oh {
+                            continue;
+                        }
+                        let ix = ((dx - ox) as i64 * img.w as i64 / ow as i64)
+                            .clamp(0, img.w as i64 - 1) as usize;
+                        let iy = ((dy - oy) as i64 * img.h as i64 / oh as i64)
+                            .clamp(0, img.h as i64 - 1) as usize;
+                        let i = (iy * img.w as usize + ix) * 4;
+                        sr += src[i] as u64;
+                        sg += src[i + 1] as u64;
+                        sb += src[i + 2] as u64;
+                        n += 1;
+                    }
+                }
+                if n == 0 {
+                    continue;
+                }
+                // 65% màu trung bình + 35% nền tối #1c1714
+                let r = ((sr / n) * 65 + 0x1c * 35) / 100;
+                let g = ((sg / n) * 65 + 0x17 * 35) / 100;
+                let b = ((sb / n) * 65 + 0x14 * 35) / 100;
+                let c = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                self.fill(ox + bx, oy + by, bw, bh, c);
+            }
+        }
+    }
+
     /// Vẽ ảnh RGBA vào `dst` theo kiểu `object-fit: cover` (cắt giữa).
     pub fn draw_cover(&mut self, img: &DecodedImage, dst: crate::layout::Rect) {
         let (ox, oy, ow, oh) = crate::layout::Geometry::cover(img.w, img.h, dst);

@@ -366,8 +366,14 @@ pub fn run() -> i32 {
             // host_shim::nv_present() ghi PPM rồi exit(0).
             return 0;
         }
+        let mut tick = 0u32;
         loop {
             ffi::gal_wait(16);
+            tick = tick.wrapping_add(1);
+            if tick % 30 == 0 {
+                // Cờ .lock có thể được thêm/xoá từ ngoài app; cập nhật trực tiếp.
+                app.lib.refresh_locks();
+            }
             let mut x = 0;
             let mut y = 0;
             let ev = ffi::gal_poll(&mut x, &mut y);
