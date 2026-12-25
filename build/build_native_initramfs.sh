@@ -22,6 +22,7 @@ MESA=${NATIVE_MESA:-0}
 MEDIA=${NATIVE_MEDIA:-0}
 TURNIP=${NATIVE_TURNIP:-0}
 GPU=${NATIVE_GPU:-0}
+RECOVERY=${NATIVE_RECOVERY:-0}
 SSH_DIR=$ROOT/out/native/ssh
 DRV_DIR=$ROOT/out/native/drivers
 LEGACY_RF=${NATIVE_LEGACY_ROOTFS:-/root/build/rootfs}
@@ -235,7 +236,18 @@ exec = "/usr/bin/nova-watchdog"
 after = "serviced"
 restart = "on-failure"
 EOF
-if [ "$GUI" = "1" ]; then
+if [ "$RECOVERY" = "1" ]; then
+    # Recovery build: the VQGraphies recovery screen replaces the shell.
+    install -m 0755 "$ROOT/out/native/nova-recovery-vq" \
+        "$STAGE/usr/bin/nova-recovery-vq"
+    cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.recovery]
+exec = "/usr/bin/nova-recovery-vq"
+after = "serviced"
+restart = "always"
+EOF
+elif [ "$GUI" = "1" ]; then
     cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
 
 [service.shell]
