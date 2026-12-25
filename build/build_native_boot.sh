@@ -7,6 +7,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 INITRD=${NATIVE_INITRAMFS:-$ROOT/out/native/initramfs-nova-native.cpio.lzma}
 OUT=${NATIVE_BOOT_OUT:-$ROOT/out/boot-nova-native.img}
 KERNEL=${NATIVE_KERNEL:-/root/build/violet-kernel/arch/arm64/boot/Image.gz}
+# The kernel build tree was cleaned; keep a copy of the shipped Linux
+# Image.gz in out/ so boot images can still be assembled.
+if [ ! -f "$KERNEL" ] && [ -f "$ROOT/out/kernel-Image.gz" ]; then
+    KERNEL="$ROOT/out/kernel-Image.gz"
+fi
 TEMPLATE=${NATIVE_BOOT_TEMPLATE:-/root/build/violet-ota/boot.img}
 DTB=${NATIVE_DTB:-/root/build/violet-ota/dtb.img}
 CMD=${NATIVE_CMDLINE:-"console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000 androidboot.hardware=qcom androidboot.console=ttyMSM0 service_locator.enable=1 lpm_levels.sleep_disabled=1 loop.max_part=7 androidboot.fstab_suffix=emmc"}
