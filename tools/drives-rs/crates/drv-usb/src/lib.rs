@@ -1,10 +1,13 @@
 //! USB peripheral stack for violet.
 //!
-//! Violet wires only the high-speed QUSB2 PHY to the second DWC3 instance:
-//! * DWC3 `0xa800000` (USB2), QUSB2 PHY `0x88e3000`
-//! * USB3 instance `0xa600000` + PHY `0x88e2000`/`0x88e6000` is not used
-//!   (`maximum-speed = "high-speed"`, `dr_mode = "peripheral"`)
-//! * VDD from PM6150 LDO4, 1.8 V from LDO11, 3.0 V from LDO17
+//! Violet OTA DTB (`/root/build/violet-ota/dtb.img`) enables the **primary**
+//! DWC3 controller, not the secondary one:
+//! * `ssusb@a600000` (`status = "okay"`), child `dwc3@a600000` (`snps,dwc3`)
+//! * QUSB2 PHY `qusb_phy0` at `0x88e2000` (`qusb@88e2000`), QMP SS PHY `0x88e6000`
+//! * Secondary `hsusb@a800000` has `status = "disabled"` (even though its child
+//!   `dwc3@a800000` says `okay` — check ancestor status too!). Its PHY is
+//!   `0x88e3000` and is unused on the USB-C port.
+//! * VDD from PM6150 LDO4, 1.8 V from LDO11, 3.0 V from LDO17.
 //!
 //! The DWC3 register block, the USB descriptors and the gadget state machine
 //! are all specification-defined; the QUSB2 PHY tuning values come from the
@@ -24,6 +27,14 @@ pub mod regs {
     pub const DEVTEN: u32 = 0xc708;
     pub const DSTS: u32 = 0xc70c;
     pub const DGCMD: u32 = 0xc710;
+    /// Modern per-event-buffer registers (DWC3 core.h, event buffer 0).
+    pub const GEVNTADRLO: u32 = 0xc400;
+    pub const GEVNTADRHI: u32 = 0xc404;
+    pub const GEVNTSIZ: u32 = 0xc408;
+    pub const GEVNTCOUNT: u32 = 0xc40c;
+    /// Event buffer size register with interrupt mask bit 31.
+    pub const GEVNTSIZ_INTMASK: u32 = 1 << 31;
+    /// Legacy aliases kept for callers of older builds.
     pub const DGEVNTSIZ: u32 = 0xc718;
     pub const DGEVNTCOUNT: u32 = 0xc71c;
     /// Device endpoint registers: base + ep * 0x10.
@@ -45,9 +56,10 @@ pub mod fields {
     pub const CSFT_RST: Field = Field::new(30, 1);
     /// DCFG.DevAddr
     pub const DEV_ADDR: Field = Field::new(3, 7);
-    /// DCFG.DevSpd: 1 = high speed, 3 = super speed.
-    pub const DEV_SPD: Field = Field::new(1, 3);
-    pub const DEV_SPD_HIGH: u32 = 1;
+    /// DCFG.DevSpd bits [2:0] per Synopsys DWC3 core.h: HS = 0, FS = 1, SS = 4.
+    pub const DEV_SPD: Field = Field::new(0, 3);
+    pub const DEV_SPD_HIGH: u32 = 0;
+    pub const DEV_SPD_FULL: u32 = 1;
     /// GUSB2PHYCFG.SUSPHY
     pub const SUSPHY: Field = Field::new(6, 1);
     /// GUSB2PHYCFG.PHYSOFTRST
@@ -57,7 +69,8 @@ pub mod fields {
     /// DSTS.SUSPEND
     pub const SUSPEND: Field = Field::new(0, 1);
     /// DSTS.CONNECTSPD
-    pub const CONNECT_SPD: Field = Field::new(17, 3);
+    /// DSTS.CONNECTSPD bits [2:0] per DWC3 core.h (`DWC3_DSTS_CONNECTSPD = 7 << 0`).
+    pub const CONNECT_SPD: Field = Field::new(0, 3);
     /// DEPCMD command field.
     pub const DEP_CMD: Field = Field::new(0, 4);
     /// DEPCMD parameter field.
@@ -382,7 +395,7 @@ impl Dwc3 {
     pub fn dcfg(&self) -> u32 {
         let spd = match self.speed {
             Speed::High => fields::DEV_SPD_HIGH,
-            Speed::Full => 3,
+            Speed::Full => fields::DEV_SPD_FULL,
         };
         fields::DEV_SPD.set(0, spd)
     }
@@ -496,7 +509,9 @@ mod tests {
     fn dwc3_start_and_address() {
         let mut d = Dwc3::new(Speed::High);
         assert!(!d.is_running());
-        assert_eq!(d.dcfg() & (0x7 << 1), 1 << 1); // high speed
+        assert_eq!(d.dcfg() & 0x7, 0); // DCFG_SPEED: high speed = 0 (DWC3 core.h)
+        assert_eq!(Dwc3::new(Speed::Full).dcfg() & 0x7, 1); // full speed = 1
+        assert_eq!(fields::CONNECT_SPD.get(0x4), 4); // bits [2:0]
         assert_eq!(d.start(), Ok(1));
         assert_eq!(d.start(), Err(Error::Busy));
         assert_eq!(d.stop(), 0);
