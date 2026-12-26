@@ -1,30 +1,39 @@
 #!/bin/bash
-# Assemble a test boot image for the Nova Native initramfs and verify it
-# offline. Uses the same proven Android boot header v2 tool as the legacy
-# build; nothing here depends on Alpine.
+# Assemble a QEAF boot image from a Rust-built ARM64 kernel Image.gz (or the
+# stage-2 QEAF bootloader) + initramfs + vendor DTB.
+#
+# Linux kernel packaging is intentionally removed:
+#   - never falls back to Image.gz / kernel-Image.gz from Linux builds;
+#   - requires the QEAF build manifest (`<kernel>.qeaf-manifest`) whose sha256
+#     must match the selected kernel file byte-for-byte.
+#
+# Nothing flashed here: this script only writes an .img file to `out/` and
+# verifies header v2 + kernel + ramdisk byte-for-byte offline.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 INITRD=${NATIVE_INITRAMFS:-$ROOT/out/native/initramfs-nova-native.cpio.lzma}
-OUT=${NATIVE_BOOT_OUT:-$ROOT/out/boot-nova-native.img}
-KERNEL=${NATIVE_KERNEL:-/root/build/violet-kernel/arch/arm64/boot/Image.gz}
-# The kernel build tree was cleaned; keep a copy of the shipped Linux
-# Image.gz in out/ so boot images can still be assembled.
-if [ ! -f "$KERNEL" ] && [ -f "$ROOT/../linux/kernel-Image.gz" ]; then
-    KERNEL="$ROOT/../linux/kernel-Image.gz"
-fi
-if [ ! -f "$KERNEL" ] && [ -f "$ROOT/linux/kernel-Image.gz" ]; then
-    KERNEL="$ROOT/linux/kernel-Image.gz"
-fi
-if [ ! -f "$KERNEL" ] && [ -f "$ROOT/out/kernel-Image.gz" ]; then
-    KERNEL="$ROOT/out/kernel-Image.gz"
-fi
+OUT=${NATIVE_BOOT_OUT:-$ROOT/out/boot-qeaf.img}
+KERNEL=${NATIVE_KERNEL:-$ROOT/out/kernel-qeaf/Image.gz}
+MANIFEST=${QEAF_KERNEL_MANIFEST:-$KERNEL.qeaf-manifest}
 TEMPLATE=${NATIVE_BOOT_TEMPLATE:-/root/build/violet-ota/boot.img}
 DTB=${NATIVE_DTB:-/root/build/violet-ota/dtb.img}
-CMD=${NATIVE_CMDLINE:-"console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000 androidboot.hardware=qcom androidboot.console=ttyMSM0 service_locator.enable=1 lpm_levels.sleep_disabled=1 loop.max_part=7 androidboot.fstab_suffix=emmc"}
+CMD=${NATIVE_CMDLINE:-"console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000 qeaf.kernel=1"}
 
-for f in "$INITRD" "$KERNEL" "$TEMPLATE" "$DTB"; do
+for f in "$INITRD" "$KERNEL" "$MANIFEST" "$TEMPLATE" "$DTB"; do
     [ -f "$f" ] || { echo "missing input: $f" >&2; exit 1; }
 done
+
+# Reject any kernel that is not produced and hashed by a QEAF build script.
+grep -qx 'qeaf_kernel=1' "$MANIFEST" || {
+    echo "kernel manifest $MANIFEST does not declare qeaf_kernel=1 (Linux kernel rejected)" >&2
+    exit 1
+}
+WANT_GZ_SHA=$(grep '^gz_sha256=' "$MANIFEST" | head -1 | cut -d= -f2)
+GOT_GZ_SHA=$(sha256sum "$KERNEL" | cut -d' ' -f1)
+if [ -z "$WANT_GZ_SHA" ] || [ "$WANT_GZ_SHA" != "$GOT_GZ_SHA" ]; then
+    echo "kernel sha256 mismatch with QEAF manifest ($GOT_GZ_SHA != $WANT_GZ_SHA)" >&2
+    exit 1
+fi
 
 mkdir -p "$(dirname "$OUT")"
 python3 "$ROOT/tools/mkbootimg.py" \
@@ -35,14 +44,13 @@ python3 "$ROOT/tools/mkbootimg.py" \
     --cmdline "$CMD" \
     --out "$OUT"
 
-# Offline verification: parse header v2 and compare the embedded ramdisk
-# byte-for-byte with the initramfs we just built.
-python3 - "$OUT" "$INITRD" <<'PY'
+# Offline verification: parse header v2 and compare kernel + ramdisk byte-for-byte.
+python3 - "$OUT" "$KERNEL" "$INITRD" "$DTB" <<'PY'
 import hashlib
 import struct
 import sys
 
-image, initrd = sys.argv[1], sys.argv[2]
+image, kernel_path, initrd_path, dtb_path = sys.argv[1:5]
 data = open(image, "rb").read()
 assert data[:8] == b"ANDROID!", "not an Android boot image"
 page = struct.unpack_from("<I", data, 36)[0]
@@ -52,21 +60,26 @@ ramdisk_size = struct.unpack_from("<I", data, 16)[0]
 dtb_size = struct.unpack_from("<I", data, 1648)[0]
 cmdline = data[64:576].split(b"\0")[0].decode()
 assert header_version == 2, header_version
-assert cmdline.startswith("console=ttyMSM0"), cmdline
 kernel_off = page
 ramdisk_off = kernel_off + ((kernel_size + page - 1) // page) * page
-rot = data[ramdisk_off:ramdisk_off + ramdisk_size]
-want = open(initrd, "rb").read()
-assert rot == want, "embedded ramdisk differs from the initramfs"
+dtb_off = ramdisk_off + ((ramdisk_size + page - 1) // page) * page
+got_kernel = data[kernel_off:kernel_off + kernel_size]
+got_ramdisk = data[ramdisk_off:ramdisk_off + ramdisk_size]
+got_dtb = data[dtb_off:dtb_off + dtb_size]
+assert got_kernel == open(kernel_path, "rb").read(), "embedded kernel differs from QEAF kernel"
+assert got_ramdisk == open(initrd_path, "rb").read(), "embedded ramdisk differs from initramfs"
+assert got_dtb == open(dtb_path, "rb").read(), "embedded DTB differs from input DTB"
 print("page=%d header_v2 kernel=%d ramdisk=%d dtb=%d" %
       (page, kernel_size, ramdisk_size, dtb_size))
 print("cmdline=%s" % cmdline)
-print("ramdisk_sha256=%s" % hashlib.sha256(rot).hexdigest())
+print("kernel_sha256=%s" % hashlib.sha256(got_kernel).hexdigest())
+print("ramdisk_sha256=%s" % hashlib.sha256(got_ramdisk).hexdigest())
 print("boot_verify=OK")
 PY
 
 {
     echo "boot_image=$OUT"
+    echo "kernel=$KERNEL"
     echo "sha256=$(sha256sum "$OUT" | cut -d' ' -f1)"
     echo "size=$(stat -c %s "$OUT")"
 } | tee "$OUT.sha256"

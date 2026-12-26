@@ -56,3 +56,8 @@ tools/firefox-harness-rs/target/
 tools/nat-router-rs/target/
 tools/selection-rs/target/
 tools/zoom-rs/target/
+
+# local Linux boot/recovery images staged in kernel/ (never push binaries)
+/kernel/*.img
+/kernel/*.img.sha256
+/kernel/*.gz

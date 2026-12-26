@@ -64,11 +64,10 @@ if ($Flash) {
     Step 'check device'
     if (-not (PhoneUp)) { throw 'phone not reachable over USB' }
 
-    Step 'build rootfs + boot image'
-    InvokeWsl "cd $Repo && bash build/make_rootfs.sh > /tmp/mkrootfs.log 2>&1 && bash build/build_boot.sh > /tmp/mkboot.log 2>&1"
-    InvokeWsl "cd $Repo/out && cp -f boot-novalinux.img boot-novalinux.prev.img && cp -f /root/build/out/boot-novalinux.img boot-novalinux.img"
-    $sha = (InvokeWsl "sha256sum $Repo/out/boot-novalinux.img" $false).Split(' ')[0]
-    Write-Host "boot image sha256: $sha"
+    # Linux kernel build/pack scripts (build/build_kernel.sh, build/build_boot.sh)
+    # were removed. QEAF boot images must come from kernel-qeaf + the manifest
+    # verified by build/build_native_boot.sh.
+    throw 'Legacy Linux flash pipeline removed. Build out/boot-qeaf.img via kernel-qeaf/build.sh + build/build_native_boot.sh; flashing is only done manually after explicit confirmation.'
 
     Step 'ask the bootloader for recovery (misc boot-recovery)'
     $null = Phone 'dd if=/dev/mmcblk0p50 of=/opt/misc_bcb.bak bs=1024 count=2 2>/dev/null; echo backed-up'
