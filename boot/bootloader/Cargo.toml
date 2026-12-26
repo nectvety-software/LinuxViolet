@@ -1,0 +1,15 @@
+[package]
+name = "qeaf-bootloader"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "qeaf-bootloader"
+path = "src/main.rs"
+
+[dependencies]
+qeaf-sha256 = { path = "../crates/qeaf-sha256" }
+qeaf-boot-protocol = { path = "../crates/qeaf-boot-protocol" }
+qeaf-cpio = { path = "../crates/qeaf-cpio" }
+qeaf-fdt = { path = "../crates/qeaf-fdt" }

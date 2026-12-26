@@ -1,0 +1,14 @@
+[package]
+name = "qeaf-uefi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "qeaf-uefi"
+path = "src/main.rs"
+
+[dependencies]
+qeaf-sha256 = { path = "../crates/qeaf-sha256" }
+qeaf-boot-protocol = { path = "../crates/qeaf-boot-protocol" }
+qeaf-fdt = { path = "../crates/qeaf-fdt" }

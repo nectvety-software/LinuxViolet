@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qeaf-sha256",
+    "crates/qeaf-boot-protocol",
+    "crates/qeaf-cpio",
+    "crates/qeaf-fdt",
+    "crates/qeaf-sparse",
+    "crates/qeaf-fastboot",
+    "bootloader",
+    "uefi",
+]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
