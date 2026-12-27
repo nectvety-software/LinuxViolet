@@ -36,12 +36,17 @@ if [ -z "$WANT_GZ_SHA" ] || [ "$WANT_GZ_SHA" != "$GOT_GZ_SHA" ]; then
 fi
 
 mkdir -p "$(dirname "$OUT")"
+EXTRA_ADDR_ARGS=()
+if [ -n "${NATIVE_KERNEL_ADDR:-}" ]; then EXTRA_ADDR_ARGS+=(--kernel-addr "$NATIVE_KERNEL_ADDR"); fi
+if [ -n "${NATIVE_RAMDISK_ADDR:-}" ]; then EXTRA_ADDR_ARGS+=(--ramdisk-addr "$NATIVE_RAMDISK_ADDR"); fi
+if [ -n "${NATIVE_DTB_ADDR:-}" ]; then EXTRA_ADDR_ARGS+=(--dtb-addr "$NATIVE_DTB_ADDR"); fi
 python3 "$ROOT/tools/mkbootimg.py" \
     --template "$TEMPLATE" \
     --kernel "$KERNEL" \
     --ramdisk "$INITRD" \
     --dtb "$DTB" \
     --cmdline "$CMD" \
+    "${EXTRA_ADDR_ARGS[@]}" \
     --out "$OUT"
 
 # Offline verification: parse header v2 and compare kernel + ramdisk byte-for-byte.

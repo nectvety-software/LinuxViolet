@@ -140,6 +140,7 @@ impl ResponseBuf {
         self.push_prefixed(b"DATA", &hdr[4..]);
     }
 
+    #[cfg(test)]
     fn last_is_okay(&self) -> bool {
         self.count > 0 && &self.items[self.count - 1][..4] == b"OKAY"
     }

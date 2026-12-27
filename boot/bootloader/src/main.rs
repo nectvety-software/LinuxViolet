@@ -42,11 +42,6 @@ fn main() {}
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     r#"
-    .section .head, "ax"
-    .global _start
-_head:
-    b       _start
-
     .section .text.boot, "ax"
     .global _start
     .global jump_to_kernel

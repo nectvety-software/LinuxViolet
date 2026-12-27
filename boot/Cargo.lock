@@ -29,6 +29,10 @@ name = "qeaf-fdt"
 version = "0.1.0"
 
 [[package]]
+name = "qeaf-ixfs"
+version = "0.1.0"
+
+[[package]]
 name = "qeaf-sha256"
 version = "0.1.0"
 

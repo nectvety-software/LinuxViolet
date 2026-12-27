@@ -1,0 +1,31 @@
+[package]
+name = "kernel-qeaf"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace]
+
+[lib]
+name = "qeaf_kernel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kernel-qeaf"
+path = "src/main.rs"
+
+[dependencies]
+qeaf-sha256 = { path = "../boot/crates/qeaf-sha256" }
+qeaf-boot-protocol = { path = "../boot/crates/qeaf-boot-protocol" }
+qeaf-cpio = { path = "../boot/crates/qeaf-cpio" }
+qeaf-fdt = { path = "../boot/crates/qeaf-fdt" }
+qeaf-fastboot = { path = "../boot/crates/qeaf-fastboot" }
+qeaf-sparse = { path = "../boot/crates/qeaf-sparse" }
+drv-core = { path = "../tools/drives-rs/crates/drv-core" }
+drv-usb = { path = "../tools/drives-rs/crates/drv-usb" }
+drv-wireless = { path = "../tools/drives-rs/crates/drv-wireless" }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true

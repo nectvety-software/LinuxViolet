@@ -1,0 +1,9 @@
+[package]
+name = "qeaf-ixfs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "qeaf_ixfs"
+path = "src/lib.rs"

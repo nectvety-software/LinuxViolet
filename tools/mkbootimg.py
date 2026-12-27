@@ -16,6 +16,9 @@ def main():
     ap.add_argument("--dtb", required=True)
     ap.add_argument("--cmdline", default=None)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--kernel-addr", type=lambda s: int(s, 0), default=None)
+    ap.add_argument("--ramdisk-addr", type=lambda s: int(s, 0), default=None)
+    ap.add_argument("--dtb-addr", type=lambda s: int(s, 0), default=None)
     a = ap.parse_args()
 
     tmpl = open(a.template, "rb").read()
@@ -32,6 +35,12 @@ def main():
     struct.pack_into("<I", hdr, 8, len(kernel))
     struct.pack_into("<I", hdr, 16, len(ramdisk))
     struct.pack_into("<I", hdr, 1648, len(dtb))
+    if a.kernel_addr is not None:
+        struct.pack_into("<I", hdr, 12, a.kernel_addr)
+    if a.ramdisk_addr is not None:
+        struct.pack_into("<I", hdr, 20, a.ramdisk_addr)
+    if a.dtb_addr is not None:
+        struct.pack_into("<I", hdr, 1652, a.dtb_addr)
     if a.cmdline is not None:
         cb = a.cmdline.encode() + b"\0"
         assert len(cb) <= 512
