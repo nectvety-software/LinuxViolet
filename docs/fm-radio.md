@@ -107,3 +107,37 @@ Nguồn: `kernel/fm/qca-fm.c`; vá: `kernel/fm/kernel-fm.patch`;
 3. **Đài thật/anten:** cắm tai nghe 3.5 mm làm anten để có `serv_avble=1`,
    RSSI dương; hiện `rssi=-115, serv=0`.
 4. Có thể bổ sung `VIDIOC_S_HW_FREQ_SEEK`/scan và tự động chọn tuyến audio.
+
+## FM1 hardening — 2027-01-02 (continuation)
+
+- Hardened the V4L2/FM-HCI driver source:
+  - Require the complete four-byte CMD_COMPLETE payload before reading opcode/status; reject truncated events.
+  - Propagate FM IBS wake (0xFD) transport failures instead of continuing with a command that may never reach the controller.
+  - Arm the command completion before transmission and read command status under the FM state spinlock.
+  - After a timeout, send one wake and wait for the buffered command response; do not blindly transmit a duplicate tune/config command.
+  - Protect the tuned-frequency read with the FM command mutex.
+- Hardened the QCA UART FM mux:
+  - Serialize qca_fm_hu publication, send, and close with a mutex so FM commands cannot dereference a UART context while qca_close() frees it.
+  - Validate outbound FM packet length/data and use process-context allocation.
+  - Restore QCA UART speeds to init_speed=115200, oper_speed=3000000; the previous 0/0 values were not retained.
+- Build checks:
+  - drivers/media/radio/qca-fm.o and drivers/bluetooth/hci_qca.o compiled successfully with the Violet ARM64 GCC 12 toolchain.
+  - CONFIG_RADIO_QCA_FM=y; System.map exports qca_fm_hci_send and includes qca_fm_hci_rx.
+  - Full Image.gz rebuild is still running; the existing out/boot-novalinux-fm.img remains the previous artifact until the full build and repack gates pass.
+- Live read-only audio checks on the currently booted kernel:
+  - ALSA MultiMedia1 capture opens at 48 kHz, stereo, S16_LE and captured 49,152 frames in one second.
+  - INTERNAL_FM_RX Audio Mixer MultiMedia1 is currently Off, Off; Internal FM RX Volume reads 0.
+  - This validates PCM capture only, not audible FM output. Do not change mixer state until the FM receiver is active and route rollback is defined.
+- No boot/recovery/DTBO/firmware partition was flashed by this continuation.
+
+## FM1 build gate result — 2027-01-02 06:21 (UTC+7)
+
+- Full ARM64 kernel build completed: Image.gz size 19,267,154 bytes, SHA-256 `584e082eae414e29eb97f4b3db207b75a45bd5c0c4c3a85aa7a2bd87543b3dc8`.
+- Kernel config confirms CONFIG_RADIO_QCA_FM=y; System.map contains qca_fm_hci_send. The qca-fm and hci_qca objects also passed the direct target build.
+- Repacked a separate test image, preserving the previous FM image:
+  - `out/boot-novalinux-fm-hardening.img`
+  - 49,049,600 bytes
+  - SHA-256 `19c0fffed1c69b6c9a982b6d35bdb742942596f6020564a59ccf9a09a9cc7850`
+  - boot header/cmdline validation passed (`console=ttyMSM0`, no ttyGS console).
+- Existing `out/boot-novalinux-fm.img` was not overwritten. The new image is still not flashed.
+- Live phone log currently reports QCA patch 0x2 already loaded and QCA UART setup completed; `/dev/radio0` is still absent because the phone is running the old 4.14.357-openela kernel. The current `/tmp/qca-fwload.log` path is absent, so NVM success is based on the earlier documented probe, not a new log read in this continuation.
