@@ -4,7 +4,12 @@
  *        arcs, text, and the node draw walk.
  */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "vqe_internal.h"
+#include "vqg_gles.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -18,6 +23,17 @@
 static inline uint32_t pack(vqe_color_t c)
 {
     return ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.b;
+}
+
+static inline uint32_t gpu_color(vqe_color_t c)
+{
+    return 0xFF000000u | pack(c);
+}
+
+static inline void gpu_state(vqe_canvas_t * c)
+{
+    vqg_gles_set_state(c->clip.x1, c->clip.y1, c->clip.x2, c->clip.y2,
+                       c->clip_radius, c->opa);
 }
 
 void vqe__put_px(vqe_canvas_t * c, int32_t x, int32_t y,
@@ -84,6 +100,7 @@ void vqe__canvas_init(vqe_canvas_t * c, uint32_t * fb, int32_t w, int32_t h)
     c->clip.y2 = h - 1;
     c->clip_radius = 0;
     c->opa = 255;
+    c->gpu = 0;
 }
 
 void vqe__canvas_set_stride(vqe_canvas_t * c, int32_t stride)
@@ -153,6 +170,13 @@ void vqe__canvas_fill(vqe_canvas_t * c, vqe_area_t area, vqe_color_t colour)
     vqe_area_t a = vqe__clip_intersect(area, c->clip);
     if(vqe__clip_empty(a)) return;
 
+    if(c->gpu) {
+        gpu_state(c);
+        vqg_gles_fill_rounded(a.x1, a.y1, vqe_area_w(a), vqe_area_h(a), 0,
+                              gpu_color(colour), 255);
+        return;
+    }
+
     uint32_t px = pack(colour);
     for(int32_t y = a.y1; y <= a.y2; y++) {
         uint32_t * row = &c->fb[(size_t)y * (size_t)c->stride];
@@ -188,6 +212,13 @@ static void rect_impl(vqe_canvas_t * c, vqe_area_t area, int16_t radius,
 
     vqe_area_t a = vqe__clip_intersect(area, c->clip);
     if(vqe__clip_empty(a)) return;
+
+    if(c->gpu) {
+        gpu_state(c);
+        vqg_gles_fill_rounded(area.x1, area.y1, vqe_area_w(area),
+                              vqe_area_h(area), radius, gpu_color(colour), opa);
+        return;
+    }
 
     int32_t alpha = c->opa < 255 ? (opa * c->opa) / 255 : opa;
     if(alpha == 0) return;
@@ -275,6 +306,14 @@ void vqe__canvas_border(vqe_canvas_t * c, vqe_area_t area, int16_t radius,
     vqe_area_t a = vqe__clip_intersect(area, c->clip);
     if(vqe__clip_empty(a)) return;
 
+    if(c->gpu) {
+        gpu_state(c);
+        vqg_gles_draw_border(area.x1, area.y1, vqe_area_w(area),
+                             vqe_area_h(area), radius, width,
+                             gpu_color(colour), opa);
+        return;
+    }
+
     vqe_area_t inner;
     inner.x1 = area.x1 + width;
     inner.y1 = area.y1 + width;
@@ -327,6 +366,12 @@ void vqe__canvas_circle(vqe_canvas_t * c, int32_t cx, int32_t cy, int32_t r,
 
     a = vqe__clip_intersect(a, c->clip);
     if(vqe__clip_empty(a)) return;
+
+    if(c->gpu) {
+        gpu_state(c);
+        vqg_gles_fill_circle(cx, cy, r, gpu_color(colour), opa);
+        return;
+    }
 
     if(c->clip_radius > 0) {
         float rr0 = (float)r;
@@ -409,6 +454,11 @@ void vqe__canvas_line(vqe_canvas_t * c, int32_t x1, int32_t y1,
                       vqe_color_t colour, uint8_t opa)
 {
     if(width < 1) width = 1;
+    if(c->gpu) {
+        gpu_state(c);
+        vqg_gles_draw_line(x1, y1, x2, y2, width, gpu_color(colour), opa);
+        return;
+    }
 
     int32_t dx = x2 - x1;
     int32_t dy = y2 - y1;
@@ -434,6 +484,12 @@ void vqe__canvas_arc(vqe_canvas_t * c, int32_t cx, int32_t cy, int32_t r,
 {
     if(width < 1) width = 1;
     if(r <= width / 2) return;
+    if(c->gpu) {
+        gpu_state(c);
+        vqg_gles_draw_arc(cx, cy, r, start_deg, end_deg, width,
+                          gpu_color(colour), opa);
+        return;
+    }
 
     int32_t steps = (end_deg - start_deg);
     if(steps < 0) steps = -steps;
@@ -514,6 +570,14 @@ void vqe__canvas_grad(vqe_canvas_t * c, vqe_area_t area, int16_t radius,
 
     vqe_area_t a = vqe__clip_intersect(area, c->clip);
     if(vqe__clip_empty(a)) return;
+
+    if(c->gpu) {
+        gpu_state(c);
+        vqg_gles_fill_grad(area.x1, area.y1, vqe_area_w(area),
+                           vqe_area_h(area), radius, gpu_color(top),
+                           gpu_color(bottom), opa);
+        return;
+    }
 
     int32_t h = vqe_area_h(area);
     if(h < 1) h = 1;
@@ -758,6 +822,16 @@ static void draw_image(vqe_canvas_t * c, vqe_node_t * n, vqe_area_t area)
 
     vqe_area_t a = vqe__clip_intersect(area, c->clip);
     if(vqe__clip_empty(a)) return;
+
+    if(c->gpu) {
+        gpu_state(c);
+        uint32_t tint = n->img_mode == 1 ? gpu_color(n->img_tint)
+                                         : 0xFFFFFFFFu;
+        vqg_gles_draw_image(area.x1, area.y1, vqe_area_w(area),
+                            vqe_area_h(area), n->img_data, n->img_w,
+                            n->img_h, n->img_mode, tint);
+        return;
+    }
 
     int32_t dw = n->w, dh = n->h;
 

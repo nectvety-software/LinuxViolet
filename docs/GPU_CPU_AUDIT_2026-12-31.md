@@ -11,7 +11,7 @@ trên máy ngày 2026-12-31 (qua SSH `root@192.168.42.1`).
 |---|---|
 | GPU Adreno 612 (KGSL) | **Đã hoạt động** sau khi đưa firmware vào `/lib/firmware` |
 | Vulkan (Turnip over KGSL) | **Đã hoạt động**: `pixel_check=PASS`, 200 submit trung bình 0,718 ms (~1393 fps), `gpubusy` tăng |
-| OpenGL ES/EGL (`freedreno`) | **Không khả thi** trên kernel 4.14 vendor (KGSL, không có `drm/msm` GPU) → fallback CPU (đúng thiết kế) |
+| OpenGL ES/EGL | **ĐÃ MỞ KHOÁ 2027-01-01**: không cần `freedreno` — GLES chạy qua **Mesa Zink** trên Turnip-KGSL (EGL 1.5 + `OpenGL ES 3.2 Mesa 26.3.2`, `GL_RENDERER=zink Vulkan 1.3(Turnip Adreno (TM) 612)`); UI vẫn mặc định CPU vì đường GPU chậm hơn (xem §6) |
 | Hiển thị DRM/KMS (SDE) | **Đang chạy**: `card0`, `renderD128`, `sde-crtc-0..2`, `DSI-1`; shell vẽ dumb buffer (CPU) |
 | CPU cpufreq | **Lỗi đã sửa**: `scaling_min_freq` bị ghim bằng `max` sau khi app bị kill giữa boost → CPU luôn ở xung max |
 | Thermal | Bình thường: SoC/GPU 35–41 °C, trip `passive` 125 °C (`gpu-step` 95 °C) |
@@ -69,7 +69,8 @@ done | grep -E 'gpu|cpu'
 | Firmware `a612_zap.*` | **THIẾU → ĐÃ SỬA** | Sau khi chép: `subsys-pil-tz ... a612_zap: loading ... Brought out of reset` |
 | Firmware `a612_rgmu.bin` | **THIẾU → ĐÃ SỬA** | Đã chép cùng bộ (3.072 B) |
 | Mesa Turnip (Vulkan, backend KGSL) | ĐẠT | `kgsl_vk_probe`: `vkCreateInstance rc=0` (1.4.363), `pixel_check=PASS`, `iterations=200 avg_wait_ms=0.718 fps=1393.0`, `gpubusy=1048187132` |
-| Mesa freedreno (GLES/EGL) | KHÔNG KHẢ THI | `gles_frame_test` → `backend=cpu blit_rc=-1 fallback=OK`; `vqg_gles_test` → `backend=cpu renderer=none`. Lý do: freedreno cần `drm/msm` GPU, kernel này chỉ có KGSL |
+| Mesa freedreno (gallium GLES/EGL) | KHÔNG KHẢ THI | Driver gallium `freedreno` cần `drm/msm` GPU (kernel này chỉ có KGSL). **Không cần**: GLES/EGL đi qua Zink + Turnip — xem §6 |
+| Mesa Zink (GLES/EGL trên Turnip-KGSL) | **ĐẠT (2027-01-01)** | `egl_info`: EGL 1.5, `GL_RENDERER=zink Vulkan 1.3(Turnip Adreno (TM) 612 (MESA_TURNIP))`, `GL_VERSION=OpenGL ES 3.2 Mesa 26.3.2`, FBO clear+readback đúng pixel; `VQG_BACKEND=gles gles_frame_test` → `blit_rc=0 bad_samples=0`; `VQG_BACKEND=gles vqg_gles_test` → 60 frame, 21–24 FPS ở 720×1560. Lưu ý: trước đó test chạy **thiếu `VQG_BACKEND=gles`** (mặc định CPU) nên in `backend=cpu blit_rc=-1 fallback=OK` — không phải lỗi EGL |
 | WSI (swapchain/display) | CHƯA CÓ | Turnip chạy compute/offscreen; chưa nối dma-buf sang KMS |
 
 ### C. CPU (Kryo 460)
@@ -139,7 +140,7 @@ khôi phục. Hết boost → trả về 300 MHz thay vì giữ max.
 |---|---|---|
 | `ls /dev/dri/` có `card0` + `renderD128` | ĐẠT | `ls -l /dev/dri/` |
 | dmesg không thiếu firmware / lỗi khởi tạo GPU | ĐẠT sau khi chép firmware | `a612_zap: Brought out of reset`; không còn `request_firmware ... failed` |
-| Renderer GPU = Adreno 612 (không llvmpipe) | ĐẠT cho Vulkan | `kgsl_vk_probe` `pixel_check=PASS`, `avg_wait_ms=0.718`, `gpubusy` tăng; GLES không có (fallback CPU) |
+| Renderer GPU = Adreno 612 (không llvmpipe) | ĐẠT cho Vulkan và GLES | `kgsl_vk_probe` `pixel_check=PASS`, `avg_wait_ms=0.718`, `gpubusy` tăng; `egl_info`/`vqg_gles_test`/`gles_frame_test` với `VQG_BACKEND=gles` → `zink Vulkan 1.3(Turnip Adreno (TM) 612)` (§6) |
 | CPU xung tăng/giảm theo tải, không throttle sớm | ĐẠT sau sửa | Idle 300 MHz/1.2 GHz ↔ tải 2.016 GHz; nhiệt 36–41 °C, trip 125 °C |
 
 ## 5. Việc còn lại (không nằm trong lần này)
@@ -150,3 +151,49 @@ khôi phục. Hết boost → trả về 300 MHz thay vì giữ max.
 2. **Flash rootfs mới** (firmware + Turnip + init mới) — chỉ sau khi người
    dùng xác nhận; hiện các thay đổi runtime nằm trong RAM, mất khi reboot.
 3. Turnip chưa có WSI/swapchain; probe hiện là offscreen + readback.
+
+## 6. Cập nhật 2027-01-01 — OpenGL ES / EGL đã mở khoá qua Zink
+
+Kết luận «GLES/EGL không khả thi» ở §2.B chỉ đúng cho **gallium `freedreno`**
+(cần `drm/msm` GPU). Mesa 26.3.2 trong rootfs được build với
+`-Dgallium-drivers=zink -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl
+-Degl=enabled -Dgles2=enabled`, nên GLES/EGL chạy được qua **Zink** trên
+**Turnip-KGSL** mà không cần driver kernel mới. Các test cũ báo
+`backend=cpu blit_rc=-1 fallback=OK` vì chạy **không đặt `VQG_BACKEND=gles`**
+(backend mặc định là CPU) — không phải lỗi EGL.
+
+Đã port backend GLES đầy đủ và các probe từ nhánh backup `08f005c` vào `main`
+(`tools/vqgraphies/src/vqg_gles.{c,h}`, hook `c->gpu` trong
+`vqe_display.c`/`vqe_draw.c`/`vqe_font.c`/`vqe_internal.h`, hook
+`NOVA_UI_GLES` trong `nova-ui.c`, `tools/gpu/{build_vqg_gles.sh, vqg_gles_test.c,
+gles_frame_test.c, kgsl_vk_probe.c, stage_gpu_runtime.sh}`; tài liệu build:
+`docs/GPU_ACCELERATION_AARCH64.md`, số đo: `docs/performance/GPU_ACCELERATION_REPORT.md`).
+
+Kết quả chạy trên điện thoại (2027-01-01; đo trước flash trên boot `6654902e…`
+với probe ở `/tmp`, sau đó lặp lại trên boot `4e06d4cb…` đã đưa probe vào
+`/usr/bin` — `egl_info` và `VQG_BACKEND=gles gles_frame_test` PASS, entry
+`CHANGELOG/2027-01-01.md` 17:00):
+
+| Phép thử | Lệnh | Kết quả |
+|---|---|---|
+| EGL client + devices | `STAGES=2 /tmp/egl_info` | 1 device `drm=/dev/dri/card0 render=/dev/dri/renderD128 driver=msm_drm` |
+| EGL display + context | `EGL_PLATFORM=surfaceless STAGES=5 /tmp/egl_info` | EGL 1.5 Mesa, `GL_RENDERER=zink Vulkan 1.3(Turnip Adreno (TM) 612 (MESA_TURNIP))`, `GL_VERSION=OpenGL ES 3.2 Mesa 26.3.2`, `max_tex=16384`, readback `64,128,191,255` → `EGL_GL_OK` |
+| Nova UI present hook | `VQG_BACKEND=gles gles_frame_test` | `backend=gles renderer=zink Vulkan 1.3(Turnip Adreno (TM) 612 …) blit_rc=0 bad_samples=0` |
+| VQE GLES backend | `VQG_BACKEND=gles vqg_gles_test` | `frames=60 avg_ms=41.6–47.5 fps=21–24 nonblack=1123188` (720×1560) |
+| So sánh CPU | `VQG_BACKEND=cpu vqg_gles_test` | `frames=60 avg_ms=14.5 fps=68.8` |
+
+- Chỉ cần `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json`
+  (init đã export `VK_DRIVER_FILES`/`VK_ICD_FILENAMES`); **không cần**
+  `EGL_PLATFORM` hay `GALLIUM_DRIVER`/`MESA_LOADER_DRIVER_OVERRIDE` (mặc định
+  tự chọn Zink).
+- **UI vẫn mặc định CPU**: đường GPU qua Zink+readback chậm hơn CPU
+  (21–24 FPS so với 69 FPS trên cảnh test 720×1560 vì ~200 draw call/frame +
+  `glReadPixels` toàn khung). `VQG_BACKEND=gles` bật GPU cho VQE (cây có
+  `VQE_NODE_PATH` tự fallback CPU toàn frame); build tĩnh không định nghĩa
+  `VQG_ENABLE_GLES`/`NOVA_UI_GLES` nên shell/apps vẫn CPU như cũ. Muốn UI 60 FPS
+  bằng GPU cần trình bày trực tiếp dma-buf → KMS (hoặc `VK_KHR_display`) thay
+  cho readback — vẫn nằm trong §5 mục 1.
+- Ba probe `vqg_gles_test`, `gles_frame_test`, `egl_info` được build bởi
+  `tools/gpu/build_vqg_gles.sh` (aarch64 musl dynamic, `-DVQG_ENABLE_GLES`)
+  và (khi có trong `out/gpu`) được `build/make_rootfs.sh` chép vào `/usr/bin`
+  cạnh `kgsl_vk_probe`/`gpu-vk-probe`.

@@ -345,7 +345,7 @@ static void load_conf(void)
 }
 
 /* ---------- actions ---------- */
-enum { ACT_FLASH, ACT_PARTS, ACT_REBOOT, ACT_POWEROFF };
+enum { ACT_FLASH, ACT_PARTS, ACT_SHELL, ACT_REBOOT, ACT_POWEROFF };
 struct action {
     const char *label;
     const char *sub;
@@ -360,6 +360,7 @@ static struct action actions[] = {
     { "Install NovaLinux recovery", "recovery (p77) - this UI", ACT_FLASH, "recovery", nova_rec_url,  nova_rec_sha  },
     { "Restore LineageOS recovery", "recovery (p77) - Lineage", ACT_FLASH, "recovery", lin_rec_url,   lin_rec_sha   },
     { "Show partitions",    "GPT table of /dev/mmcblk0",        ACT_PARTS, NULL, NULL, NULL },
+    { "Fastboot Shell",     "touch terminal + fastboot commands", ACT_SHELL, NULL, NULL, NULL },
     { "Reboot",             "restart the device",               ACT_REBOOT, NULL, NULL, NULL },
     { "Power off",          "shut down",                        ACT_POWEROFF, NULL, NULL, NULL },
 };
@@ -699,6 +700,40 @@ static void poweroff_now(void)
     while (1) pause();
 }
 
+/* Hand the display (fb0/DRM master) to /usr/bin/fastboot-shell, wait until it
+ * exits (its Exit key), then take the display back and redraw the menu. */
+static void fb_release(void)
+{
+    if (fb.mem && fb.mem != MAP_FAILED)
+        munmap(fb.mem, fb.len);
+    if (fb.fd >= 0)
+        close(fb.fd);
+    fb.mem = NULL;
+    fb.fd = -1;
+    use_drm = 0;
+}
+
+static void launch_fastboot_shell(void)
+{
+    sync();
+    fb_release();
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/usr/bin/fastboot-shell", "fastboot-shell", NULL);
+        _exit(127);
+    }
+    if (pid > 0)
+        waitpid(pid, NULL, 0);
+    if (fb_init() < 0) {
+        fprintf(stderr, "recovery-ui: display re-init failed after fastboot-shell\n");
+        _exit(1);
+    }
+    input_scan();
+    screen = SCR_MENU;
+    selected = 0;
+    draw_menu();
+}
+
 static void activate(int i)
 {
     const struct action *a = &actions[i];
@@ -710,6 +745,8 @@ static void activate(int i)
         draw_confirm();
     } else if (a->kind == ACT_PARTS) {
         do_parts();
+    } else if (a->kind == ACT_SHELL) {
+        launch_fastboot_shell();
     } else if (a->kind == ACT_REBOOT) {
         reboot_now();
     } else if (a->kind == ACT_POWEROFF) {

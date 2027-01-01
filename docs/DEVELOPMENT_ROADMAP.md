@@ -94,7 +94,10 @@ Thứ tự ưu tiên (không đổi): BT → audio → sensor → camera → GPU
    không hỗ trợ.
 4. **Camera**: UVC là đường chính; camera nội bộ chỉ khi có HAL/pipeline.
 5. **GPU**: đánh giá Mesa/Adreno 612 trên 4.14; nếu không khả thi, giữ CPU và
-   ghi quyết định.
+   ghi quyết định. **Đã đánh giá 2026-12-22/2027-01-01:** Turnip KGSL +
+   Vulkan loader + Mesa Zink/EGL/GLES2 chạy thật (OpenGL ES 3.2 qua Zink);
+   đường UI GPU qua readback chậm hơn CPU nên UI vẫn CPU, chờ dma-buf→KMS
+   (`docs/GPU_CPU_AUDIT_2026-12-31.md` §6).
 
 Acceptance mỗi driver: log trước/sau, lệnh kiểm tra, tiêu chí pass, ảnh
 chụp/âm thanh/thiết bị thật. Không đánh VERIFIED nếu chỉ thấy node.
@@ -195,6 +198,9 @@ S < 1 ngày, M 1–3 ngày, L 1–2 tuần, XL > 2 tuần (ước lượng kỹ 
 - File: `build/make_rootfs.sh` (package GLES), `tools/ui-kit/nova-ui.c`.
 - Dependency: H1; có phép đo.
 - Rủi ro: Mesa cần kernel ABI mới; nếu không khả thi, giữ CPU và ghi quyết định.
+  **Trạng thái 2027-01-01:** không cần kernel ABI mới — Turnip KGSL (Vulkan) +
+  Mesa Zink cho OpenGL ES 3.2 đã chạy; UI GPU cần dma-buf→KMS thay
+  `glReadPixels` (đo 21–24 FPS GPU vs 69 FPS CPU ở 720×1560).
 - Nguồn: Mesa freedreno (A612 thuộc a6xx_gen1_low), mainline drm/msm A612
   series; LineageOS kgsl.
 - Kiểm thử: `eglinfo`/`glmark` nếu có; FPS UI.

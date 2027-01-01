@@ -48,7 +48,7 @@ chạy trên runtime QEAF (ABI v2–v9; hiện hành v9, thêm socket TCP/UDP `n
 - **Recovery** (`rootfs-overlay-recovery`): flash boot/recovery với xác minh
   SHA-256 và đọc lại.
 
-## Trạng thái phần cứng (đo trên máy 2027-01-01 08:40 UTC+7)
+## Trạng thái phần cứng (đo trên máy 2027-01-01 08:40 UTC+7; cập nhật 17:15 UTC+7)
 
 Chi tiết từng mục và bằng chứng:
 [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md),
@@ -58,6 +58,16 @@ Kernel `4.14.357-openela-perf-ge03e5ba22586-dirty #10` (build 31/12 13:43 UTC);
 đo qua SSH RNDIS `192.168.42.1` và Wi-Fi `192.168.0.7`, `uptime` 2 phút lúc đo
 (máy vừa reboot trong lúc kiểm tra).
 
+Cập nhật 17:15 UTC+7 sau khi flash **boot `4e06d4cb4983215c…`** (`out/boot-novalinux-gles.img`,
+49.000.448 B, Alpine legacy build từ `main`, `flash-image boot` `VERIFIED`):
+ảnh gồm vân tay (`nova-fingerprint`/`nova-fptouch`), kho bảo mật (`nova-vault`),
+Files/Gallery/Shell mới, backend GLES và probe `egl_info`/`gles_frame_test`/
+`vqg_gles_test` trong `/usr/bin`; các dòng GPU / OpenGL ES–EGL / Vân tay dưới
+đây đã đối chiếu lại trên ảnh mới (`violet-linux`, `nova-shell` + `nova-fptouch`
+chạy, `nova-fingerprint status` `READY enrolled=0`, `nova-vault status`
+`INIT n=0`). Chi tiết build/flash: `CHANGELOG/2027-01-01.md` mục 13:45, 15:40,
+17:00; backup `D:\backups\violet-before-flash-gles-20270101`.
+
 | Nhóm tính năng | Trạng thái thực đo |
 |---|---|
 | Màn hình, cảm ứng, phím nguồn/âm lượng | **OK** — DSI-1 `nt36672a` 1080×2340, backlight `4095/4095`; `NVTCapacitiveTouchScreen` (`event1`), `qpnp_pon` (`event0`), `gpio-keys` (`event2`) |
@@ -65,7 +75,7 @@ Kernel `4.14.357-openela-perf-ge03e5ba22586-dirty #10` (build 31/12 13:43 UTC);
 | Wi-Fi | **OK** — `wlan0` WPA2-PSK `TOTOLINK_A720R` 2,4 GHz (CCMP), DHCP `192.168.0.7`, ping gateway `192.168.0.1` mất 0% |
 | Bluetooth | **OK (controller)** — `hci0` trên `ttyHS0` (WCN3990), `02:A9:B9:2A:EF:DC`, tên `LinuxViolet-Phone`, Powered/Discoverable/Pairable, UUID Audio Source; A2DP với headset thật chưa kiểm chứng |
 | GPU KGSL / Vulkan (Adreno 612) | **OK** — `/dev/kgsl-3d0` `Adreno612v1`, `/dev/dri/card0` + `renderD128`; `gpu-vk-probe` Turnip `pixel_check=PASS`, 200 submit trung bình `0,297 ms` (~3365 fps), devfreq `290–845 MHz`, governor `msm-adreno-tz` |
-| OpenGL ES / EGL (Mesa freedreno) | **BLOCKED** — kernel 4.14 vendor chỉ có KGSL, không có `drm/msm` GPU; UI vẫn render CPU (`gles_frame_test` fallback) |
+| OpenGL ES / EGL (Mesa Zink + Turnip KGSL) | **OK** — `freedreno` gallium cần `drm/msm` GPU (không có) nhưng **Zink** (GLES trên Vulkan) chạy qua Turnip-KGSL: EGL 1.5 + `OpenGL ES 3.2 Mesa 26.3.2`, `GL_RENDERER=zink Vulkan 1.3(Turnip Adreno (TM) 612)`; trên ảnh flash `4e06d4cb…`: `/usr/bin/egl_info` → `EGL_GL_OK` (FBO readback `64,128,191,255`), `VQG_BACKEND=gles /usr/bin/gles_frame_test` → `blit_rc=0 bad_samples=0`, `vqg_gles_test` (60 frame, 720×1560) `21–24 FPS` GPU so với `69 FPS` CPU. **UI vẫn mặc định CPU** vì đường GPU hiện chậm hơn (per-draw Zink + `glReadPixels`); bật bằng `VQG_BACKEND=gles` (VQE backend) hoặc build với `-DVQG_ENABLE_GLES -DNOVA_UI_GLES` |
 | Đèn pin, flash, rung | **OK** — `led:torch_0|1` (`100/900`), `led:flash_0|1` (`900/1500`), `led:switch_0|1`, `vibrator`; `nova-hw torch/vibrate`, Control Center, màn hình khóa |
 | Âm thanh | **PARTIAL** — card 0 `sm6150idpsndcar`, `aplay -l` có playback, `/dev/snd/*`, ADSP `ONLINE`, jack `event3/4/5` (`Headset/Button/USB_3_5 Jack`); route loa TAS2563 + ACDB cal và UI còn thiếu |
 | Bộ nhớ / userdata `/opt` | **OK** — eMMC `mmcblk0p87` ext4 rw `11166 MB/109024 MB` (10%); `/` là initramfs RAM |
@@ -73,7 +83,8 @@ Kernel `4.14.357-openela-perf-ge03e5ba22586-dirty #10` (build 31/12 13:43 UTC);
 | Nhiệt độ | **OK** — nhiều `thermal_zone*` đọc được; `nova-hw status` `max_temp=75,0 °C` (CPU 42–43 °C lúc đo) |
 | USB gadget | **OK** — `udc.state=configured`, RNDIS + `/dev/ttyGS0`; MTP FunctionFS có mã, chưa đo truyền file trong lần này |
 | Camera | **PARTIAL** — `/dev/video0..2,32,33`, `/dev/media0..1`, 27 `v4l-subdev*`; dmesg rear `imx586` (`0x586`, slave `0x34`) `Probe/ACQUIRE/START_DEV Success`; chưa có app chụp/CamX HAL trên musl, cảm biến trước (`0xd8`) chưa xác định |
-| Vân tay | **PARTIAL** — QSEECOM nạp `fpctzapp` TA (`fpsensor=fpc`), `nova-fptouch` chạm cảm biến → rung; chưa capture/matching, chưa `/dev/fingerprint` |
+| Vân tay | **PARTIAL** — QSEECOM nạp `fpctzapp` TA (`fpsensor=fpc`); `nova-fingerprint` (daemon socket `/tmp/nova-fpd.sock`, tên cũ `nova-fptouch`) enroll/verify/list/remove + DB `/opt/state/fingerprint/db.bin`, rung khi chạm; đã nối vào Cài đặt → Face ID & Mật mã, khoá màn hình, khoá ứng dụng, Kho bảo mật (`nova-vault`); **đã flash trong boot `4e06d4cb…`** (init chạy `/usr/bin/nova-fptouch 30`, log `sensor init (10,0): OK`, `daemon ready`, `nova-fingerprint status` `READY enrolled=0`); chưa `/dev/fingerprint`, chờ nghiệm thu enroll/verify bằng ngón tay thật (chưa có ngón nào đăng ký) |
+| Kho bảo mật (`nova-vault`) | **OK (phần mềm)** — mã hoá ChaCha20-Poly1305 (tự viết, `selftest` PASS trên arm64 lẫn host, 3,4 s/`selftest` trên máy), `/usr/bin/nova-vault` có trong ảnh flash `4e06d4cb…`, `nova-vault status` `INIT n=0` (chưa tạo kho); UI: Cài đặt → `KHO BẢO MẬT`, Files → tab `Kho`, Gallery → `Khoá`/`Đã khoá`; chưa tạo kho/PIN/vân tay trên máy |
 | Modem / cuộc gọi, SMS, data | **PARTIAL** — `subsys.modem=ONLINE`, `qmi.smdcntl8=present`; chưa có daemon QMI telephony |
 | Cảm biến, xoay tự động | **BLOCKED** — IIO chỉ 2 VADC PMIC (`pm6150`, `pm6150l`), ADSP `sensor_pd` ONLINE nhưng không accel/gyro/prox/light |
 | Ngủ sâu | **MISSING** — `kernel_low_power=off`, `power_states=freeze mem`, `ui_deep_sleep=0`, `suspend.success=0` |
@@ -83,6 +94,13 @@ Kernel `4.14.357-openela-perf-ge03e5ba22586-dirty #10` (build 31/12 13:43 UTC);
 Ghi chú: máy tự reboot trong lúc đo; bản sửa `cpufreq` ngày 31/12 chưa giữ
 `min < max` qua reboot (xem `docs/GPU_CPU_AUDIT_2026-12-31.md`), cần đưa vào
 init/boot để bền vững.
+
+Ghi chú 17:15 UTC+7: điện thoại chạy ổn định trên boot `4e06d4cb…`
+(`/bin/sh /init`, `nova-shell` + `nova-fptouch 30` chạy, `READY enrolled=0`,
+`nova-vault` `INIT n=0`, pin 100%). Trước đó máy mất kết nối ~14:30–16:55
+UTC+7 sau khi chạy các probe GLES/Zink (người dùng giữ nguồn để khởi động lại;
+PMIC ghi `Power-off reason: KPDPWR_N (Long Power Key Hold)`); nguyên nhân chưa
+xác định — theo dõi nếu tái diễn khi dùng `VQG_BACKEND=gles`.
 
 ## Build và nạp
 

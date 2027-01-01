@@ -86,14 +86,24 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
   `pixel_check=PASS`, 200 submit trung bình 0,718 ms (~1393 fps), `gpubusy`
   tăng; cần `a630_sqe.fw`, `a612_zap.*`, `a612_rgmu.bin` trong
   `/lib/firmware`.
-- **GLES/EGL freedreno: không khả thi** — `gles_frame_test` →
-  `backend=cpu blit_rc=-1 fallback=OK`, `vqg_gles_test` → `backend=cpu
-  renderer=none`. Kernel 4.14 vendor chỉ có KGSL, không có `drm/msm` GPU mà
-  freedreno cần; fallback CPU là đúng thiết kế.
-- UI vẫn render CPU; mọi tuyên bố "tăng tốc GPU" phải kèm phép đo FPS/CPU.
+- **GLES/EGL qua Mesa Zink trên Turnip-KGSL: ĐẠT (2027-01-01)** — gallium
+  `freedreno` không khả thi (cần `drm/msm` GPU) nhưng không cần: Zink chạy được
+  trên Turnip. `egl_info` → EGL 1.5, `GL_RENDERER=zink Vulkan 1.3(Turnip Adreno
+  (TM) 612 (MESA_TURNIP))`, `GL_VERSION=OpenGL ES 3.2 Mesa 26.3.2`, FBO
+  clear+readback đúng pixel; `VQG_BACKEND=gles gles_frame_test` →
+  `blit_rc=0 bad_samples=0`; `VQG_BACKEND=gles vqg_gles_test` → 21–24 FPS
+  (720×1560) so với 69 FPS của CPU. Lưu ý: gọi `gles_frame_test`/`vqg_gles_test`
+  **không** đặt `VQG_BACKEND=gles` sẽ ra `backend=cpu blit_rc=-1` (fallback CPU,
+  không phải lỗi EGL). Chỉ cần `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/
+  freedreno_icd.aarch64.json` (init đã export).
+- UI vẫn render CPU mặc định (đường GPU+`glReadPixels` chậm hơn); mọi tuyên bố
+  "tăng tốc GPU" phải kèm phép đo FPS/CPU. Bật GPU cho VQE bằng
+  `VQG_BACKEND=gles` (bản biên dịch `-DVQG_ENABLE_GLES`); `nova-ui` có hook
+  `-DNOVA_UI_GLES`.
 - Điều khiển được: `devfreq/governor` (`msm-adreno-tz`, `performance`,
   `simple_ondemand`, `powersave`) và `devfreq/max_freq` (845…290 MHz) qua
-  `nova-hw gpu`. Audit đầy đủ: `docs/GPU_CPU_AUDIT_2026-12-31.md`.
+  `nova-hw gpu`. Audit đầy đủ: `docs/GPU_CPU_AUDIT_2026-12-31.md` (§6),
+  `docs/GPU_ACCELERATION_AUDIT.md`, `docs/GPU_ACCELERATION_AARCH64.md`.
 
 ### 2.5 nova-hw (điều khiển phần cứng native)
 
@@ -134,12 +144,16 @@ POWER tắt/mở màn hình, phím VOLUME chỉnh âm lượng.
   low-word-first (Windows hiển thị ~98 GB trống/106 GB).
 - **Camera nội bộ**: node `cam-req-mgr`, `cam-isp`, sensor/actuator/flash/
   eeprom đủ; capture chưa chạy (xem `docs/camera.md`).
-- **GPU**: kgsl hoạt động; Vulkan Turnip chạy được, GLES/EGL freedreno không khả thi (kernel chỉ có KGSL) → fallback CPU; UI CPU.
+- **GPU**: kgsl hoạt động; Vulkan Turnip chạy được; OpenGL ES/EGL chạy qua Zink trên Turnip-KGSL (GLES 3.2, `VQG_BACKEND=gles`, đo 21–24 FPS ở 720×1560 so với 69 FPS CPU) → UI vẫn mặc định CPU.
 - **Fingerprint**: DT khai báo FPC + Goodix, cmdline `fpsensor=fpc`; driver
   `fpc1020` chỉ lái nguồn/reset/IRQ (SPI nằm trong TrustZone, không có node
-  `/dev/fpc1020`). Daemon `nova-fptouch` nạp trustlet `fpctzapp` qua
-  `/dev/qseecom`, kích hoạt phát hiện ngón tay → **chạm cảm biến → rung** chạy
-  trên máy thật (2027-01-01); chưa capture/matching. Xem `docs/fingerprint.md`.
+  `/dev/fpc1020`). `nova-fingerprint` (daemon độc quyền giữ TA, tên cũ
+  `nova-fptouch`) nạp trustlet `fpctzapp` qua `/dev/qseecom`, kích hoạt phát
+  hiện ngón tay → **chạm cảm biến → rung** (2027-01-01) và phục vụ
+  enroll/verify/list/remove qua socket + DB `/opt/state/fingerprint/db.bin`;
+  đã nối Cài đặt → Face ID & Mật mã, màn hình khoá, khoá ứng dụng và Kho bảo
+  mật (`nova-vault`, mã hoá tệp/ảnh/video). Chờ chạm ngón tay thật để nghiệm
+  thu enroll/verify (chưa flash). Xem `docs/fingerprint.md`.
 - **Sensors**: chỉ 2 IIO VADC; SSC driver có nhưng không có cảm biến bind.
 - **GNSS**: `# CONFIG_GNSS is not set`.
 - **Pin/suspend**: gauge kẹt 2% khi sạc. Suspend thực tế **thất bại 10 lần**
@@ -180,8 +194,8 @@ Báo cáo đầy đủ: `HARDWARE_AUDIT.md`.
 | Sensors | MISSING | MISSING | Chỉ VADC; chưa có driver cảm biến bind |
 | Modem / SIM | PARTIAL | PARTIAL | UIM GET_CARD_STATUS result=0; chưa có telephony userspace |
 | GNSS | MISSING | MISSING | `CONFIG_GNSS` không bật; modem có QMI LOC tiềm năng |
-| Fingerprint | PARTIAL | PARTIAL | Trustlet `fpctzapp` nạp qua `/dev/qseecom`; chạm → rung chạy (`nova-fptouch`); chưa capture/matching |
-| GPU userspace | BLOCKED | PARTIAL | kgsl chạy, Vulkan Turnip PASS; GLES/EGL freedreno fallback CPU → UI CPU |
+| Fingerprint | PARTIAL | PARTIAL | Trustlet `fpctzapp` nạp qua `/dev/qseecom`; `nova-fingerprint` (daemon socket) enroll/verify/list/remove + DB, rung khi chạm; đã nối Face ID & Mật mã + Kho bảo mật; chờ nghiệm thu ngón tay thật |
+| GPU userspace | PARTIAL | PARTIAL | kgsl chạy, Vulkan Turnip PASS; GLES/EGL qua Zink trên Turnip-KGSL (EGL 1.5, GLES 3.2, `VQG_BACKEND=gles` probe PASS) nhưng chậm hơn CPU → UI vẫn CPU |
 | eMMC / USB gadget | VERIFIED | VERIFIED | Không đổi |
 
 ## 3. Quy tắc cập nhật driver

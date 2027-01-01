@@ -277,7 +277,7 @@ static void test_sel_row(int i)
 
 static void test_sel_action(int slot)
 {
-	tap(slot * (W() / 4) + W() / 8, nav_y() + dp(32));
+	tap(slot * (W() / SEL_SLOTS) + W() / (2 * SEL_SLOTS), nav_y() + dp(32));
 }
 
 static int test_select_flow(void)
@@ -384,11 +384,11 @@ static int test_select_flow(void)
 	      "archive holds both selected files");
 	CHECK(sel_mode == 0, "selection exited after archive");
 
-	/* Batch delete with confirmation */
+	/* Batch delete with confirmation (slot 4: slot 3 is "Mã hoá") */
 	sel_enter();
 	test_sel_row(test_row_of("folder"));
 	test_sel_row(test_row_of("selected.zip"));
-	test_sel_action(3);
+	test_sel_action(4);
 	CHECK(mode == M_CONFIRM, "delete asks for confirmation");
 	int dw = W() - 2 * dp(30), dh = dp(190);
 	int dx = dp(30), dy = (H() - dh) / 2;
@@ -410,6 +410,162 @@ static int test_select_flow(void)
 
 	printf("SELECT_TEST: %d/%d passed\n", test_checks - test_fails, test_checks);
 	return test_fails ? 1 : 0;
+}
+
+/* End-to-end vault flow with the real host nova-vault binary (out/vault/
+ * nova-vault): create → lock → tab card → passcode → encrypt → extract →
+ * batch encrypt → remove. Everything lives under an isolated /tmp dir. */
+static int test_vault_flow(void)
+{
+	const char *base = "/tmp/nova-files-vault-test";
+	char cmd[700], p[700], vbin[600];
+	int fails0 = test_fails;
+
+	const char *envb = getenv("NOVA_VAULT_HOST_BIN");
+	if (!envb || !*envb)
+		envb = "out/vault/nova-vault";
+	snprintf(vbin, sizeof(vbin), "%s", envb);
+	if (access(vbin, X_OK) != 0) {
+		fprintf(stderr, "vault test skipped: %s not built\n", vbin);
+		return 0;
+	}
+	snprintf(cmd, sizeof(cmd),
+		 "rm -rf %s && mkdir -p %s/files %s/vault %s/run", base, base, base, base);
+	if (system(cmd) != 0)
+		return 1;
+	snprintf(p, sizeof(p), "%s/files/secret.txt", base); test_touch(p);
+	snprintf(p, sizeof(p), "%s/files/keep.txt", base); test_touch(p);
+	snprintf(p, sizeof(p), "%s/files/note2.txt", base); test_touch(p);
+	setenv("NOVA_VAULT_BIN", vbin, 1);
+	snprintf(p, sizeof(p), "%s/vault", base); setenv("NOVA_VAULT_DIR", p, 1);
+	snprintf(p, sizeof(p), "%s/run", base); setenv("NOVA_VAULT_RUN", p, 1);
+	/* no provider binary in the host test: the fingerprint gate is skipped */
+	setenv("NOVA_FINGERPRINT_BIN", "/nonexistent/nova-fingerprint", 1);
+
+	nv_theme_set_dark(1);
+	nfav = nrec = 0;
+	sel_exit();
+	vault_pass = 0;
+	vault_list_state = -1;
+	vault_fp = 0;
+	mode = M_LIST;
+	running = 1;
+
+	/* Fresh vault: INIT card */
+	vault_status_at = -1000000;
+	vault_poll(1);
+	CHECK(vault_state == VS_INIT, "fresh vault reports INIT");
+
+	/* `init` through the CLI (the shell Settings does this on device) */
+	char *iargv[] = { (char *)vault_bin(), "init", NULL };
+	CHECK(vault_run(iargv, "1234\n", NULL) == 0, "nova-vault init");
+	vault_status_at = -1000000;
+	vault_poll(1);
+	CHECK(vault_state == VS_UNLOCKED && vault_n == 0, "vault unlocked after init");
+	char *largv[] = { (char *)vault_bin(), "lock", NULL };
+	CHECK(vault_run(largv, NULL, NULL) == 0, "nova-vault lock");
+	vault_status_at = -1000000;
+	vault_poll(1);
+	CHECK(vault_state == VS_LOCKED, "vault locked");
+
+	/* Vault tab, locked: state card + "Mở khoá" button → passcode page */
+	tab = TAB_VAULT;
+	scroll_px = 0;
+	vault_gate(0, NULL);
+	CHECK(vault_state == VS_LOCKED && mode == M_LIST && !vault_list_visible(),
+	      "locked vault tab shows the card, not a prompt");
+	int cx, cy, cw, ch, bw, bh;
+	vault_card_geo(&cx, &cy, &cw, &ch, &bw, &bh);
+	draw_list();
+	tap(cx + dp(24) + bw / 2, cy + ch - bh - dp(20) + bh / 2);
+	CHECK(mode == M_INPUT && inp_action == CTX_VAULT_PIN,
+	      "Mở khoá button asks for the passcode");
+	snprintf(inp_text, sizeof(inp_text), "0000");
+	input_confirm();
+	CHECK(mode == M_INPUT && vault_state == VS_LOCKED, "wrong PIN rejected");
+	snprintf(inp_text, sizeof(inp_text), "1234");
+	input_confirm();
+	CHECK(mode == M_LIST && vault_state == VS_UNLOCKED && vault_list_visible(),
+	      "correct PIN opens the list");
+	CHECK(vault_pass == 1, "gate remembered for this session");
+
+	/* Encrypt one file from the Files folder (context-menu action) */
+	tab = TAB_FILES;
+	snprintf(cwd, sizeof(cwd), "%s/files", base);
+	load_dir();
+	snprintf(p, sizeof(p), "%s/files/secret.txt", base);
+	vault_encrypt_one(p);
+	CHECK(access(p, F_OK) != 0, "source file removed after encrypt");
+	CHECK(vault_n == 1 && nvent == 1 && !strcmp(vents[0].name, "secret.txt"),
+	      "vault holds the encrypted file");
+	CHECK(vault_state == VS_UNLOCKED, "vault stays unlocked");
+
+	/* Extract back through the vault row menu ("Xuất ra đây" → cwd) */
+	tab = TAB_VAULT;
+	vault_list_state = -1;
+	vault_poll(1);
+	CHECK(nvent == 1, "list shows the sealed file");
+	vault_row_action(CTX_VAULT_EXTRACT, 0);
+	CHECK(access(p, F_OK) == 0, "extracted file is back in the folder");
+	CHECK(tab == TAB_FILES, "extract returns to the Files tab");
+	/* extract is a non-destructive copy: the sealed item stays in the vault */
+	CHECK(vault_n == 1 && nvent == 1, "vault keeps the item after export");
+	{
+		FILE *sf = fopen(p, "rb");
+		char body[64] = "";
+		if (sf) {
+			size_t n = fread(body, 1, sizeof(body) - 1, sf);
+			body[n] = 0;
+			fclose(sf);
+		}
+		CHECK(strstr(body, "nova-files select test") != NULL,
+		      "extracted content intact");
+	}
+
+	/* Multi-select "Mã hoá": every selected file goes in */
+	snprintf(cwd, sizeof(cwd), "%s/files", base);
+	load_dir();
+	sel_enter();
+	int r1 = test_row_of("secret.txt"), r2 = test_row_of("keep.txt");
+	CHECK(r1 >= 0 && r2 >= 0, "rows for batch encrypt");
+	if (r1 >= 0) test_sel_row(r1);
+	if (r2 >= 0) test_sel_row(r2);
+	CHECK(sel_count == 2, "two rows selected for encrypt");
+	sel_batch_encrypt();
+	CHECK(vault_n == 3 && !sel_mode, "batch encrypt sealed two files");
+	snprintf(p, sizeof(p), "%s/files/secret.txt", base);
+	CHECK(access(p, F_OK) != 0, "batch source removed");
+
+	/* Remove one item from the vault (menu action) */
+	tab = TAB_VAULT;
+	vault_list_state = -1;
+	vault_poll(1);
+	CHECK(nvent == 3, "three items listed");
+	char gone[33] = "";
+	if (nvent == 3)
+		snprintf(gone, sizeof(gone), "%s", vents[0].id);
+	vault_row_action(CTX_VAULT_REMOVE, 0);
+	CHECK(vault_n == 2 && nvent == 2, "one item removed");
+	int gone_left = 0;
+	for (int i = 0; i < nvent; i++)
+		if (gone[0] && !strcmp(vents[i].id, gone))
+			gone_left = 1;
+	CHECK(gone[0] && !gone_left, "removed item gone, others kept");
+
+	/* Backgrounding forgets the gate; locking empties the list */
+	vault_gate_forget();
+	CHECK(vault_pass == 0, "background forgets the gate");
+	CHECK(vault_run(largv, NULL, NULL) == 0, "lock again");
+	vault_status_at = -1000000;
+	vault_poll(1);
+	CHECK(vault_state == VS_LOCKED && nvent == 0, "locked again");
+	int locks_hit = vault_card_tap(0, 0);
+	(void)locks_hit;
+	CHECK(mode == M_LIST, "taps off the button do nothing");
+
+	printf("VAULT_TEST: %d/%d passed\n", test_checks - fails0,
+	       test_checks - fails0 + (test_fails - fails0));
+	return test_fails != fails0 ? 1 : 0;
 }
 
 int main(void)
@@ -461,6 +617,68 @@ int main(void)
 	show_hidden = 1;
 	draw_list();
 	dump("files_settings.ppm");
+
+	/* Kho bảo mật: state cards, unlocked list, row menu, passcode page.
+	 * The data is injected so the screens can be reviewed without the
+	 * vault binary (test_vault_flow drives the real CLI below). */
+	tab = TAB_VAULT;
+	show_hidden = 0;
+	scroll_px = 0;
+	vault_state = VS_INIT;
+	vault_n = 0;
+	vault_list_state = -1;
+	nvent = 0;
+	draw_list();
+	dump("files_vault_init.ppm");
+
+	vault_state = VS_LOCKED;
+	vault_n = 3;
+	draw_list();
+	dump("files_vault_locked.ppm");
+
+	vault_state = VS_UNLOCKED;
+	vault_list_state = VS_UNLOCKED;
+	memset(vents, 0, sizeof(vents));
+	nvent = 3;
+	snprintf(vents[0].id, 33, "%032x", 0x1a2b3c4du);
+	snprintf(vents[0].name, 256, "Ảnh chụp màn hình 2027-01-01.png");
+	snprintf(vents[0].mime, 40, "image/png");
+	vents[0].size = 1843200;
+	vents[0].mtime = time(NULL) - 3600;
+	snprintf(vents[1].id, 33, "%032x", 0x5e6f7a8bu);
+	snprintf(vents[1].name, 256, "bao-cao.pdf");
+	snprintf(vents[1].mime, 40, "application/pdf");
+	vents[1].size = 482000;
+	vents[1].mtime = time(NULL) - 7200;
+	snprintf(vents[2].id, 33, "%032x", 0x9c0d1e2fu);
+	snprintf(vents[2].name, 256, "video-ky-niem.mp4");
+	snprintf(vents[2].mime, 40, "video/mp4");
+	vents[2].size = 24800000;
+	vents[2].mtime = time(NULL) - 86400;
+	for (int i = 0; i < nvent; i++)
+		vents[i].thumb_state = -1;
+	vault_list_n = vault_n;
+	draw_list();
+	dump("files_vault_list.ppm");
+
+	ctx_vault = 1;
+	ctx_sel = 0;
+	ctx_ax = PW / 2;
+	ctx_ay = list_top() + dp(28) + row_pitch();
+	mode = M_CTX;
+	draw_ctx();
+	dump("files_vault_ctx.ppm");
+	mode = M_LIST;
+	ctx_vault = 0;
+
+	vault_state = VS_LOCKED;
+	vault_start_pin(NULL);
+	draw_input();
+	dump("files_vault_pin.ppm");
+	vault_pin_cancel();
+	mode = M_LIST;
+	nvent = 0;
+	vault_list_state = -1;
 
 	/* QEAF installer screens using the real package manifest icon metadata
 	 * (assets/icon.rgba, 64x64 BGRA) instead of a letter placeholder. */
@@ -561,6 +779,6 @@ int main(void)
 	draw_list();
 	dump("files_light_settings.ppm");
 	if (getenv("NOVA_PREVIEW_TEST"))
-		return test_select_flow();
+		return test_select_flow() + test_vault_flow() ? 1 : 0;
 	return 0;
 }

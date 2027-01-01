@@ -1,66 +1,49 @@
-# GPU / GLES backend development harness
+# GPU / GLES backend trên NovaLinux (violet / Adreno 612)
 
-Mục tiêu: phát triển **backend GLES cho VQE** (vẽ canvas RGB565 bằng GPU thay
-cho blit CPU) mà không cần GPU thật trên điện thoại.
+Trạng thái 2026-12-22: **GPU thật đã hoạt động** qua Turnip KGSL (Vulkan) +
+Vulkan loader 1.4.363 + Mesa Zink/EGL/GLES2 (aarch64 musl), không cần Alpine
+và không cần `drm/msm` GPU. Xem `docs/GPU_ACCELERATION_AUDIT.md`,
+`docs/GPU_ACCELERATION_AARCH64.md`, `docs/performance/GPU_ACCELERATION_REPORT.md`.
 
-## 1. Hiện trạng
+## Thư mục
 
-- `gles_blit.c`: probe EGL/GLES2 hoàn chỉnh - upload canvas RGB565
-  (`GL_UNSIGNED_SHORT_5_6_5`) làm texture, vẽ một quad fullscreen bằng shader
-  tối giản, đọc lại bằng `glReadPixels` ra PPM. Đây đúng là hình dạng backend
-  tương lai: VQE vẫn tạo canvas RGB565, backend chỉ thay bước blit.
-- `build_probe.sh`: build + chạy trên host, gồm cả backend `vqg_gles.c`
-  (`-DVQG_ENABLE_GLES`) và kiểm tra hợp đồng fallback CPU.
+- `../../tools/vqgraphies/src/vqg_gles.{c,h}` + `../../tools/vqg/src/`:
+  backend GLES2 cho VQE (`VQG_BACKEND=gles`, mặc định CPU/fallback).
+- `../../tools/ui-kit/nova-ui.c`: hook `NOVA_UI_GLES` gọi
+  `vqg_gles_blit_frame()` trong `nv_present()` (static build mặc định CPU).
+- `vqg_gles_test.c`: test/bench VQE 720×1560 (cards, gradient, border, text,
+  bar/slider/switch/checkbox/arc/chart, ảnh mask/ARGB/opaque).
+- `gles_frame_test.c`: test roundtrip `vqg_gles_blit_frame` (hook nova-ui) +
+  hợp đồng fallback CPU.
+- `kgsl_vk_probe.c`: probe Turnip KGSL trực tiếp (không loader), clear+copy
+  64×64 + đo thời gian.
+- `build_vqg_gles.sh`: cross-build các binary test aarch64 musl.
+- `stage_gpu_runtime.sh`: stage runtime vào `/root/build/gpu-stage` cho
+  `NATIVE_GPU=1 build/build_native_initramfs.sh`.
+- `build_probe.sh`, `gles_blit.c`, `gles_backend_test.c`, `bench_qeaf.c`:
+  harness host x86_64 llvmpipe cũ (vẫn dùng để phát triển offline).
 
-Đã chạy trên WSL (Mesa 26.2.4, llvmpipe LLVM 22):
+## Lệnh trên máy
 
-```
-GL_RENDERER llvmpipe (LLVM 22.1.2, 256 bits)
-GL_VERSION  OpenGL ES 3.2 Mesa 26.2.4
-wrote out/gpu/gles-probe.ppm (1122600 non-black pixels)
-sha256 da32e8ef77e1bfbcefb539bfa1daf007f01924a90707e10d9e902b92dcfdb59b
-```
-
-Phụ thuộc host: `libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri`.
-
-## 2. Về "Mesa freedreno trên QEMU"
-
-- **Freedreno/Turnip là driver cho Adreno thật**, giao tiếp qua `drm/msm` GPU.
-  QEMU **không mô phỏng Adreno**: `virtio-gpu` của QEMU dùng **virgl**
-  (Gallium virgl), không phải freedreno. Không có cách chạy freedreno trong
-  QEMU mà không có GPU Adreno.
-- Vì vậy môi trường phát triển backend là:
-  - **Host x86_64 + llvmpipe/swrast** (nhanh, đã chạy) để viết/test logic GLES.
-  - **Cross-build aarch64** để chắc code biên dịch cho điện thoại (cần Mesa
-    dev libs aarch64 - chưa có trong sysroot hiện tại).
-  - **QEMU aarch64 + AAVMF + virtio-gpu (virgl)** chỉ khi cần kiểm tra EGL/GBM
-    trên kiến trúc ARM (tuỳ chọn, cần cài `qemu-system-arm` + `edk2-aarch64`).
-- Trên violet, EGL không thể chạy vì KGSL không có driver Mesa - xem
-  `docs/GPU_ACCELERATION_AUDIT.md`. Harness này để phát triển trước, không
-  tuyên bố GPU đã chạy trên máy.
-
-## 3. Kế hoạch tích hợp VQE
-
-Điểm nối: `tools/vqgraphies/engine/vqe_display.c` (`vqe_display_refresh()` đang
-blit canvas ra DRM dumb buffer). Backend GLES sẽ:
-
-1. Tạo EGL display/context trên GBM (khi có) hoặc pbuffer (dev).
-2. Upload `vqe_canvas_t` (RGB565) thành texture mỗi frame (hoặc dirty rect).
-3. Vẽ quad vào FBO/back buffer, `eglSwapBuffers` hoặc blit vào scanout.
-4. Fallback CPU y nguyên nếu `eglInitialize`/config/shader thất bại.
-
-File dự kiến: `tools/vqgraphies/src/vqg_gles.c` + `vqg_gles.h`, chọn backend
-bằng biến runtime (`VQG_BACKEND=gles|cpu`) để giữ CPU làm mặc định.
-
-## 4. Lệnh
+Runtime GPU được đóng trong initramfs (`NATIVE_GPU=1`) hoặc upload vào
+`/usr/lib` + firmware LineageOS 23.2 vào `/lib/firmware`:
 
 ```sh
-bash tools/gpu/build_probe.sh        # build + chạy probe trên host
-EGL_PLATFORM=surfaceless out/gpu/gles_blit out/gpu/probe.ppm
+VQG_BACKEND=gles /usr/bin/vqg_gles_test --frames 60 --out /tmp/vqe.ppm
+VQG_BACKEND=cpu  /usr/bin/vqg_gles_test --frames 60 --out /tmp/vqe-cpu.ppm
+VQG_BACKEND=gles /usr/bin/gles_frame_test
+/usr/bin/kgsl_vk_probe /usr/lib/libvulkan_freedreno.so 500
 ```
 
-## 5. Giới hạn
+Kỳ vọng: renderer `zink Vulkan 1.3(Turnip Adreno (TM) 612 (MESA_TURNIP))`;
+`gles_frame_test` -> `blit_rc=0 bad_samples=0`; CPU fallback `blit_rc=-1`.
+`gles_backend_test` cũng chạy trên Zink (không cần `EGL_PLATFORM` hay
+`MESA_LOADER_DRIVER_OVERRIDE`, chỉ cần `VQG_BACKEND=gles`).
 
-- Chưa có EGL/GLES headers cho sysroot aarch64 → chưa cross-build.
-- Chưa có GBM/DRM integration; probe đang dùng pbuffer.
-- Không có Adreno giả lập; mọi test GPU thật cần driver kernel phù hợp.
+## Kết quả nhanh
+
+- VQE GPU 16.1 FPS (62.3 ms) vs CPU 24.9 FPS (40.2 ms) trên cảnh test 720×1560;
+  GPU busy avg 28.4% (max 37%), clock 290 MHz, `gpu-usr` 34.4→36.3°C.
+- GPU path chậm hơn do per-draw Zink/Turnip + readback; CPU vẫn default/fallback.
+- Giới hạn: chưa WSI swapchain trực tiếp DRM, `VQE_NODE_PATH` fallback CPU,
+  Rust `native/crates/nova-ui` tối giản vẫn CPU.

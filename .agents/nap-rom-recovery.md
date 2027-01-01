@@ -11,6 +11,19 @@ Quy trình thực tế để ghi `boot` (ROM NovaLinux) và `recovery` trên Red
   ràng của người dùng. Mỗi lần chỉ ghi đúng phân vùng được yêu cầu.
 - **Không ghi `userdata`** (p87, ext4, chứa store `/opt/apps`) trừ khi được
   yêu cầu riêng. `flash-image` không bao giờ tự chọn phân vùng.
+- Trước mỗi lần flash: sao lưu p76 (và p50) vào `D:\backups\violet-before-flash-…`
+  rồi mới ghi. Nếu vào recovery bằng BCB (`boot-recovery` ghi vào `/dev/mmcblk0p50`),
+  **phải zero 2 KB đầu của p50** (`dd if=/dev/zero of=/dev/mmcblk0p50 bs=2048 count=1
+  conv=fsync && sync`, đọc lại sha256 = sha của 2048 byte 0) trước khi reboot, nếu
+  không bootloader sẽ vào lại recovery. Vào recovery bằng phím (Vol+ + Power) thì
+  p50 vẫn zero sẵn — luôn kiểm tra.
+- Sau flash, `/usr/bin` (initramfs) là bản trong ảnh; mọi bản hot-swap/hot-fix trong
+  `/opt/state/*.bin` không còn được dùng — xoá hoặc bỏ qua. Dữ liệu `/opt` (userdata)
+  giữ nguyên.
+- **Giới hạn kích thước boot của violet:** boot 48,96 MB chạy được; boot 55,45 MB
+  rơi vào fastboot (bootloader từ chối). Giữ boot image dưới ~49 MB (ramdisk
+  ≲ 29,1 MB); khi thêm binary lớn (ví dụ `nova-browser` 7,3 MB) phải kiểm tra lại
+  kích thước (`out/boot-novalinux.img` 49.000.448 B của 2027-01-01 là an toàn).
 - Không eject ổ `F:` trên Windows (volume chứa dump OTA).
 - Bằng chứng thành công phải là kết quả đo thật: dòng `VERIFIED`, SHA-256 đọc
   lại khớp, mắt người dùng thấy máy chạy — không phải giả định.
@@ -21,11 +34,21 @@ Quy trình thực tế để ghi `boot` (ROM NovaLinux) và `recovery` trên Red
 
 | Tệp trong `out/` | Ghi vào | Kích thước thực tế |
 |---|---|---|
-| `boot-novalinux.img` | `boot` = `/dev/mmcblk0p76` (64 MiB) | ~32–34 MiB |
-| `recovery-novalinux.img` | `recovery` = `/dev/mmcblk0p77` (64 MiB) | ~24 MiB |
+| `boot-novalinux.img` | `boot` = `/dev/mmcblk0p76` (64 MiB) | ~48,9–49,1 MB (giữ dưới ~49 MB) |
+| `recovery-novalinux.img` | `recovery` = `/dev/mmcblk0p77` (64 MiB) | ~24,6 MB (24.588.288 B, không đổi từ v0.5.1) |
 | `boot-lineage.img` | `boot` (khôi phục LineageOS) | 64 MiB |
 | `recovery-lineage.img` | `recovery` (khôi phục recovery gốc) | 64 MiB |
 | `boot-backup-p76.img` | bản sao lưu boot trước khi cài NovaLinux | 64 MiB |
+
+Ảnh đang chạy trên máy (17:00 UTC+7 01/01/2027, `flash-image boot` `VERIFIED`):
+**Alpine legacy boot `4e06d4cb4983215c…`** — `out/boot-novalinux-gles.img`
+(49.000.448 B, initramfs `04c169c3…` 29.102.035 B, `make_rootfs.sh` +
+`build_boot.sh` từ `main`): vân tay `nova-fingerprint`/`nova-fptouch`, kho bảo
+mật `nova-vault`, Files/Gallery/Shell mới, backend GLES + probe `egl_info`/
+`gles_frame_test`/`vqg_gles_test` trong `/usr/bin`. Backup trước flash:
+`D:\backups\violet-before-flash-gles-20270101\boot-p76-ae271ea9.img` (boot cũ
+`6654902e…`, 48.963.584 B, initramfs `f5e20138…`) + `misc-p50-before.img`.
+Ảnh này **không có `nova-browser`** (7,3 MB, bỏ để giữ boot ~49 MB).
 
 Số phân vùng luôn tra theo **tên** bằng `gptnames`/`list-parts`, không
 hard-code p76/p77. Trên máy hiện tại:
@@ -229,13 +252,27 @@ kiểm đúng hash mới.
 | `VERIFY FAILED: A != B` | Ghi hỏng hoặc ảnh đổi giữa chừng; flash lại từ đầu, không bỏ qua |
 | SSH không vào được sau reboot | Chờ thêm 60–90 s (udhcpd/dropbear khởi động lại mỗi 20 s); kiểm tra adapter RNDIS; xem console COM |
 | `text file busy` khi thay binary | `pkill -x nova-launcher` (hoặc `recovery-ui`) rồi `rm` trước khi ghi đè |
-| `reboot` không có tác dụng | Dùng `reboot -f` |
+| `reboot` không có tác dụng | Dùng `reboot -f`; nếu vẫn không reboot (đã gặp trên Alpine 2027-01-01): `sync; echo b > /proc/sysrq-trigger` (không bao giờ ghi chuỗi khác vào sysrq-trigger — mỗi ký tự là một lệnh sysrq) |
+| Máy rơi vào fastboot sau khi flash | Boot image quá lớn so với giới hạn bootloader (>~49 MB, ví dụ 55,45 MB) hoặc lỗi ảnh; khôi phục từ `fastboot flash boot <backup p76>`/recovery |
+| Shell mới kẹt D trong `open("/dev/dri/card0")` sau khi restart shell | Không kill shell khi app khác (Firefox/Xorg) đang giữ DRM/foreground; `kill` shell lúc đó sẽ để tiến trình respawn kẹt trong `_sde_kms_post_open` (UI đứng, SIGKILL chờ mãi) → khởi động lại máy (`sync; echo b > /proc/sysrq-trigger`) |
+| Máy treo sau khi chạy probe GLES/Zink | Đã gặp 2027-01-01 (mất ping/SSH/COM5 sau `vqg_gles_test`/`gles_frame_test`); kiểm tra `dmesg | grep -i -E "kgsl|fault|Power-off reason"` khi máy lên lại; nếu tái diễn thì không bật `VQG_BACKEND=gles` trên máy thật |
 | Recovery lên nhưng không có UI | `recovery-ui` ưu tiên `/dev/fb0`, fallback DRM/KMS; xem `/tmp/ui.out` qua SSH/console |
 
 ## 10. Ghi chú vận hành
 
 - Ảnh boot NovaLinux hiện tại: xem `sha256sum out/boot-novalinux.img`; không
   hard-code hash trong tài liệu vì mỗi lần build lại thay đổi.
+- **Nhánh `main` build ảnh Alpine legacy** (`make_rootfs.sh` → `build_boot.sh` →
+  `build_boot` output `boot-novalinux.img`); điện thoại đang chạy ảnh legacy này.
+  `build_native_initramfs.sh` trên main **không có** khối GPU/audiod (chỉ ở nhánh
+  backup `08f005c`) và dừng ở khối AI vì thiếu `tools/nova-ai/llama-server.sh`
+  → không dùng nhánh native để flash máy từ main.
+- Quy trình flash tự động đã dùng (2027-01-01): `tmp/zcode_flash_security.py`
+  (đổi `IMG`/`EXPECT` theo ảnh mới): ghi BCB → reboot → chờ `violet-recovery` →
+  backup p76/p50 → upload `/tmp/new-boot.img` → `flash-image boot … -y`
+  (`VERIFIED`) → zero p50 → `reboot -f` → chờ `violet-linux` → so hash các
+  binary chính (`sha256sum /usr/bin/nova-…`) + `nova-fingerprint status` +
+  `nova-vault status`. Log chứng cứ: `CHANGELOG/2027-01-01.md` mục 13:45/15:40.
 - Toàn bộ chuỗi build (WSL): `build/build_kernel.sh` →
   `build/make_rootfs.sh` → `build/build_boot.sh`; recovery:
   `build/make_recovery.sh`. Ảnh ra `/root/build/out/`, copy sang `out/`.

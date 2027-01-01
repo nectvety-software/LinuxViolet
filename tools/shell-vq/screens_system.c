@@ -2388,9 +2388,18 @@ vqe_node_t *vq_build_accessibility(vqe_node_t *root)
                  "Chưa hỗ trợ", 0, 0, 0, 0, 0);
     ry = set_row(sl, x, ry, cw, rh, "settings", 0x5F6368,
                  "Cử chỉ thu phóng", NULL, "Chưa hỗ trợ", 0, 0, 0, 0, 0);
-    set_row(sl, x, ry, cw, rh, "settings", 0x5F6368,
-            "Tự động xoay màn hình", "Cần cảm biến gia tốc",
-            "Chưa hỗ trợ", 0, 0, 0, 0, 1);
+    int autorot = 0;
+    {
+        FILE *af = fopen("/opt/state/auto_rotate", "r");
+        if(af) {
+            if(fscanf(af, "%d", &autorot) != 1)
+                autorot = 0;
+            fclose(af);
+        }
+    }
+    set_row(sl, x, ry, cw, rh, "rotate", 0x2A8FA8,
+            "Tự động xoay màn hình", "Theo cảm biến gia tốc",
+            NULL, 1, autorot, 0, A_ACC_AUTOROT, 1);
     vq_toast(root);
     return root;
 }

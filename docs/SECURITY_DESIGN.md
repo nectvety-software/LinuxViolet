@@ -79,6 +79,54 @@ nào dưới mục "đích" được coi là đã hoạt động.
   mô phỏng khi thiếu provider — mật mã luôn là dự phòng. PIN 4 số băm SHA-256
   không muối, chưa giới hạn số lần thử.
 
+### 1.6 Vân tay FPC1020 và Kho bảo mật (`nova-vault`)
+
+- **Vân tay** (xem `docs/fingerprint.md`): cảm biến FPC1020 chỉ nói SPI từ
+  TrustZone; `nova-fingerprint` (tên cũ `nova-fptouch`) nạp trustlet `fpctzapp`
+  qua `/dev/qseecom`/`/dev/ion` và là tiến trình **duy nhất** sở hữu cảm biến,
+  phục vụ enroll/verify/list/remove qua Unix socket `/tmp/nova-fpd.sock`
+  (mode 0600, chỉ root — toàn hệ chạy root nên socket không phải ranh giới
+  quyền). Template lưu trong DB do TA giữ, xuất/nhập qua lệnh group 4, ghi ra
+  `/opt/state/fingerprint/db.bin` (mode 0600, ghi atomic). **Không có
+  keymaster/gatekeeper** trong image nên không tạo được HAT token: HAL
+  engineering mode tắt kiểm token (`(3,6)=0`). Matching chạy trong TA; kết
+  quả verify chỉ là "khớp/không khớp" cho shell/apps làm cổng UI. Một lần xác
+  thực vân tay **không** giải mã được khoá của Kho bảo mật (khoá đó bọc bằng
+  mật mã, xem dưới). Giới hạn: không có secure-storage thật, không chống
+  enrollment giả (không liveness), template ở userdata không được TEE bảo vệ
+  ngoài việc chỉ trustlet đọc/ghi qua SPI; người có root đọc được `db.bin`.
+- **Kho bảo mật** (`/usr/bin/nova-vault`, nguồn `tools/vault/vault.c`, tự cài
+  mật mã — không dùng OpenSSL):
+  - Mã hoá **ChaCha20-Poly1305 (RFC 8439)** cho từng đối tượng; SHA-256,
+    HMAC-SHA256, HKDF-SHA256, PBKDF2-HMAC-SHA256 (200 000 vòng) tự viết và
+    kiểm bằng vector RFC trong `nova-vault selftest`.
+  - `key.nvk`: master key 32 B ngẫu nhiên (getrandom) được bọc bằng KEK =
+    PBKDF2(mật mã màn hình, salt 16 B, 200 000 vòng); phong bì
+    `NOVAKEY1|iters|salt|nonce|ct|tag` với AAD = 40 B đầu. Đổi mật mã →
+    bọc lại master bằng salt/nonce mới (`changepin`).
+  - `index.nvi`: mục lục id/kích thước/mtime/mime/SHA-256/tên tệp gốc, tất cả
+    nằm trong plaintext đã mã hoá (khoá HKDF(master, "nova-vault-index",
+    "index"), ghi atomic) — tên tệp không lộ trên đĩa; `list` chỉ in sau khi
+    mở khoá.
+  - Mỗi tệp: DEK = HKDF(master, salt=id16, "nova-vault-file"); đối tượng
+    `objects/<id>.nvo` (header `NOVAENC1|ver|flags|ct_len|nonce` làm AAD),
+    ảnh thu nhỏ `thumbs/<id>.nvt` (cùng AEAD, khoá theo id). Tệp nằm trong
+    đối tượng gồm đầu tên/mime/kích thước + nội dung gốc.
+  - Khi mở khoá, master key được ghi vào `/run/nova-vault/key` (tmpfs, 0600)
+    và bản giải mã tạm ở `/run/nova-vault/tmp/`; `nova-vault lock` xoá cả hai.
+    Khoá màn hình (mọi đường vào `S_LOCK`) gọi `nova-vault lock`; `destroy`
+    chỉ khi kho đang mở và rỗng.
+  - `add` mã hoá xong **xoá tệp gốc** (không có tuỳ chọn giữ mặc định);
+    `extract`/`open` giải mã ra bản sao (RAM cho `open`, thư mục đích do
+    người dùng chọn cho `extract`).
+  - **Giới hạn as-is:** mọi thứ chạy root nên tiến trình khác đọc được
+    `/run/nova-vault/key` khi kho đang mở; không có chống brute-force mật mã
+    (PBKDF2 200k chỉ làm chậm; PIN 4 số ⇒ ≤ 10 000 khả năng — khoá thật phụ
+    thuộc độ dài mật mã màn hình), không có hardware-backed key, không có
+    audit log thao tác kho, mật mã 4 số dùng chung với `pin_sha256` (SHA-256
+    không muối) của màn hình khoá; vân tay chỉ là cổng UI phụ, không mở khoá
+    được kho khi kho đang khoá.
+
 ## 2. Thiết kế đích
 
 ### 2.1 Danh tính và quyền
@@ -144,4 +192,7 @@ nào dưới mục "đích" được coi là đã hoạt động.
 - Store HTTP + SHA-256 chỉ chống hỏng file, không chống giả mạo có chủ đích.
 - QEAF chạy root: một app lỗi có thể ghi mọi file, mở mọi thiết bị.
 - Chưa có audit log tập trung; log nằm rời `/tmp`, mất khi reboot.
-- Chưa có mã hoá dữ liệu người dùng (`/opt`); mất máy = lộ dữ liệu.
+- Chưa có mã hoá dữ liệu người dùng (`/opt`); mất máy = lộ dữ liệu. Kho bảo
+  mật (`nova-vault`) chỉ mã hoá những tệp người dùng chủ động đưa vào; phần
+  còn lại của `/opt` và toàn bộ `/run/nova-vault/key` khi kho đang mở vẫn
+  đọc được bởi bất kỳ tiến trình root nào.

@@ -1,77 +1,100 @@
 # GPU Acceleration - audit Adreno 612 trên NovaLinux
 
-Ngày: 2026-12-21. Thiết bị: Redmi Note 7 Pro (`violet`), SM6150, Adreno 612
+Ngày: 2026-12-22. Thiết bị: Redmi Note 7 Pro (`violet`), SM6150, Adreno 612
 (a6xx), kernel Linux 4.14 (vendor Qualcomm).
 
-Kết luận nhanh: **không thể có GPU acceleration userspace (Mesa/Freedreno/
-Turnip) trên kernel hiện tại**, vì kernel dùng **KGSL** của Qualcomm chứ
-không phải `drm/msm` GPU mà Mesa yêu cầu. Không port kernel driver trong dự án
-này. Giữ CPU renderer và chỉ thêm phần đo lường GPU.
+Kết luận: **Adreno 612 đã chạy thật** qua Turnip Vulkan KGSL + Vulkan loader
+1.4.363 + Mesa Zink/EGL/GLES2 (aarch64 musl), đã kiểm tra trên điện thoại.
+CPU renderer vẫn là mặc định và fallback. Bản audit 2026-12-21 kết luận
+"không thể" vì bỏ sót backend **KGSL của Turnip** (Mesa 26.3.2) và sai khác
+firmware giữa vendor MIUI cũ với vendor LineageOS 23.2.
 
-## 1. Hiện trạng (đo từ kernel config và rootfs thật)
+## 1. Hardware / kernel / firmware
 
 | Thành phần | Trạng thái | Bằng chứng |
 |---|---|---|
-| KGSL (Adreno downstream) | Có | `CONFIG_QCOM_KGSL=y`, `CONFIG_QCOM_KGSL_IOMMU=y`, `/dev/kgsl-3d0` trên máy |
-| DRM/MSM | Có (chỉ display) | `CONFIG_DRM_MSM=y`, `CONFIG_DRM_MSM_DSI_STAGING=y`; shell vẽ qua DRM |
-| GPU model | Adreno 612 | `hw` console: `gpu: Adreno612v1` |
-| kgsl devfreq/thermal | Có node | `/sys/class/kgsl/kgsl-3d0/{gpu_busy_percentage,devfreq,temp}` |
-| Mesa / libGLES / libEGL / libvulkan | **Không có** | `find /root/build/rootfs` không thấy thư viện nào |
-| Freedreno / Turnip | **Không có** | không có DRI driver/ICD Vulkan trong rootfs |
-| Renderer của nova-ui / VQGraphies | **CPU** | VQE blit + Canvas RGB565 |
+| KGSL (Adreno downstream) | Có, hỗ trợ A612 | `CONFIG_QCOM_KGSL=y`, `CONFIG_QCOM_KGSL_IOMMU=y`; `/dev/kgsl-3d0`; `gpu_model=Adreno612v1` |
+| GPULIST A612 | Có | `adreno-gpulist.h`: `sqefw_name=a630_sqe.fw`, `zap_name=a612_zap`, `gpmufw_name=a612_rgmu.bin`, `gmem_size=128K+4K`, Adreno 6.1.2, 64-bit |
+| KGSL IOMMU | Có | `qcom,kgsl-smmu-v2`; `gfx3d_user`/`gfx3d_secure`; SMMU fault handler hoạt động |
+| DRM/MSM | Chỉ display | `/dev/dri/card0`, `/dev/dri/renderD128`; kernel 4.14 không có `msm_gpu`/a6xx DRM |
+| GPU tần số | 845/745/700/550/435/290 MHz | `/sys/class/kgsl/kgsl-3d0/freq_table_mhz` |
+| GPU thermal | `gpu-usr`, `gpu-step`, `gpu-lowf` | `/sys/class/thermal/thermal_zone{26,35,54}` |
+| Firmware MIUI cũ | **Không khớp** | `a630_sqe.fw` 31792 B, sha256 `a1562943...`; `a612_zap.elf` `a96583ca...` |
+| Firmware LineageOS 23.2 | **Dùng cho kernel này** | `a630_sqe.fw` 32136 B, sha256 `36298bd5...`; `a612_zap.elf` `ed92b6f1...`; `a612_rgmu.bin`, zap `.b00/.b01/.b02/.mdt` giống nhau |
 
-## 2. Vì sao Mesa không chạy được
+## 2. Các lỗi đã gặp và nguyên nhân
 
-- **Freedreno (Mesa OpenGL)** và **Turnip (Vulkan)** giao tiếp với GPU qua
-  **`drm/msm` + msm_gpu/a6xx**. Kernel 4.14 của violet dùng **KGSL**
-  (`drivers/gpu/msm`), giao diện hoàn toàn khác.
-- Mesa từng có backend KGSL rất cũ, đã bị xoá khỏi upstream từ nhiều năm và
-  không hỗ trợ a6xx.
-- `drm/msm` trong kernel này phục vụ display (DSI/MDP), không expose GPU.
-- Không có `libGLESv2_adreno.so`/`libvulkan` của Qualcomm trong ảnh; và các
-  blob đó là Android Bionic, không chạy trên musl.
+1. **CP page fault khi mở `/dev/kgsl-3d0`** với firmware MIUI cũ:
+   `GPU PAGE FAULT addr=FC687000 (...) write permission fault`, `FAULTING
+   BLOCK: CP`, `rb=0 pos=F/F`, `CP initialization failed to idle`. Ringbuffer
+   dump cho thấy CP chạy `CP_ME_INIT` rồi `CP_WHERE_AM_I` ghi RPTR vào scratch
+   `0xFC687000`; SQE cũ không tương thích kernel/đoạn CP init. Thay firmware
+   từ `vendor.img` LineageOS 23.2 (`a630_sqe.fw` + `a612_zap.*`) sau reboot thì
+   GPU khởi động sạch.
+2. **Mesa Turnip KGSL**: Mesa 26.3.2 `freedreno-kmds=kgsl` dùng
+   `src/freedreno/vulkan/tu_knl_kgsl.cc` (IOCTL KGSL GPUMEM/DRAWCTXT/GPU_COMMAND,
+   timestamp sync). Gallium `freedreno` không hỗ trợ KGSL; đường OpenGL ES
+   đúng là **Zink (Gallium) + Turnip (Vulkan) + Vulkan loader**.
+3. **Mesa tắt libdrm khi thấy KGSL**: `-Dfreedreno-kmds=kgsl` làm Meson đặt
+   `system_has_kms_drm=false`, nên `HAVE_LIBDRM` không được định nghĩa và
+   `dri2_init_screen()` rỗng (`egl: failed to create dri2 screen`). Đã patch
+   cục bộ Mesa `meson.build` giữ `system_has_kms_drm=true`; EGL surfaceless
+   dùng render node `/dev/dri/renderD128` để nạp DRI screen Zink.
+4. **Vulkan loader**: cần `libvulkan.so.1` cho Zink và app Vulkan; dựng
+   Khronos Vulkan-Loader 1.4.363 (khớp Vulkan headers 363) cho aarch64 musl.
+5. **Không có `drm/msm` GPU**: không cần port kernel; KGSL đáp ứng đủ Turnip.
 
-## 3. Các lựa chọn
+## 3. Kết quả build (aarch64 musl, không Alpine)
 
-| Lựa chọn | Khả thi | Đánh giá |
-|---|---|---|
-| A. Giữ CPU renderer (hiện tại) | **Có** | Ổn định, đã chạy; VQE tối ưu phần mềm |
-| B. Port mainline `drm/msm` a6xx vào kernel 4.14 | Rất khó | Là viết/backport kernel driver - ngoài phạm vi quy tắc dự án; nhiều tháng |
-| C. Nâng kernel lên mainline (msm a6xx) | Rất khó | Mất driver Qualcomm (DSI, modem, camera, audio…), rủi ro không boot |
-| D. Dùng blob Qualcomm Adreno | Không | Bionic-only, proprietary, không có nguồn |
-| E. Tận dụng kgsl bằng Mesa fork cũ | Không thực tế | Không hỗ trợ A612 |
+| Artifact | Kích thước | Ghi chú |
+|---|---:|---|
+| `libvulkan_freedreno.so` (Turnip KGSL) | 14.358.704 B (stripped) | chỉ NEEDED `libc.so`, `libdrm.so.2` |
+| `libvulkan.so.1.4.363` | 530.352 B | Khronos loader, SONAME `libvulkan.so.1` |
+| `libEGL.so.1.0.0` | 299.344 B | Mesa Zink EGL surfaceless |
+| `libGLESv2.so.2.0.0` | 61.280 B | Mesa GLES2/3 dispatch |
+| `libgallium-26.3.2.so` | 18.734.552 B (stripped) | Zink + NIR/GLSL/compiler + zlib |
+| `libdrm.so.2.134.0` | 365.504 B | libdrm 2.4.134 |
+| `freedreno_icd.aarch64.json` | 137 B | trỏ `/usr/lib/libvulkan_freedreno.so`, api 1.4.363 |
 
-## 4. Việc đã làm trong phạm vi cho phép
+## 4. Kiểm thử trên máy thật (Redmi Note 7 Pro)
 
-- Thêm lệnh console native **`gpu`** đọc kgsl sysfs: `gpu_model`,
-  `gpu_busy_percentage`, `devfreq/cur_freq`, `max_freq`, `governor`, `temp`,
-  `gpubusy` (dùng cho yêu cầu 7 khi có GPU workload thật).
-- Giữ nguyên CPU renderer làm fallback duy nhất (yêu cầu 6).
-- Không thêm Mesa/Vulkan giả hay blob.
+- Direct Turnip probe (`kgsl_vk_probe`, 64×64 clear+copy): `pixel_check=PASS`
+  pixels `ff 40 80 ff`; 500 iteration `avg_wait_ms=0.096`, `fps=10390.4`
+  (workload nhỏ trong bộ nhớ, không phải FPS hiển thị).
+- EGL/GLES: `gles_backend_test` renderer = `zink Vulkan 1.3(Turnip Adreno (TM)
+  612 (MESA_TURNIP))`, `non_black=1123200`.
+- VQE GPU backend: `vqg_gles_test` CPU vs GPU đều `nonblack=1123188`; ảnh GPU
+  lệch CPU 0.854% pixel (>8/255), mean_abs 0.366, trực quan khớp (khử răng cưa
+  + gradient làm tròn). CPU 24.9 FPS (avg 40.213 ms); GPU 16.1 FPS (avg 62.297
+  ms) — GPU chậm hơn trên 2D primitive nhỏ do chi phí per-draw Zink/Turnip +
+  readback FBO, nên CPU vẫn là mặc định/fallback.
+- Tài nguyên GPU khi chạy `vqg_gles_test` 120 frame: `gpu_busy_percentage`
+  trung bình 28.4% (max 37%), `cur_freq`/`gpuclk` 290 MHz (bảng có tới 845 MHz),
+  `gpu-usr` 34.4 → 36.3°C. CPU baseline: busy ~0%, nhiệt 33.8–34.7°C.
+- `gles_frame_test` (hook GPU present của nova-ui): GPU `bad_samples=0`; CPU
+  fallback `blit_rc=-1` giữ nguyên pixel.
 
-## 5. Lộ trình có cổng (nếu quyết định theo đuổi)
+## 5. Tích hợp
 
-1. Đo baseline CPU: FPS của shell/nova-ui khi cuộn, mở app (đã có màn hình native).
-2. Nếu muốn thử nghiệm GPU: dựng **Mesa freedreno trên QEMU/llvmpipe hoặc thiết bị mainline khác** để phát triển backend GLES cho VQE trước - không cần GPU thật.
-3. Chỉ khi có quyết định nâng kernel/port `drm/msm` mới tích hợp lên violet.
-4. Mỗi bước phải giữ khả năng boot bằng CPU renderer và backup rollback.
+- Firmware LineageOS 23.2 (`a612_*`, `a630_sqe.fw`) trong
+  `rootfs-overlay/lib/firmware/`.
+- Runtime GPU trong initramfs khi `NATIVE_GPU=1`:
+  `/usr/lib/{libEGL,libGLESv2,libgallium,libvulkan,libvulkan_freedreno,libdrm}`,
+  symlink SONAME, `/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json`, và
+  binary test `/usr/bin/{vqg_gles_test,gles_frame_test,kgsl_vk_probe}`.
+- VQE (`tools/vqgraphies` + `tools/vqg`) có backend `vqg_gles` chọn bằng
+  `VQG_BACKEND=gles`; mặc định `cpu`, tự fallback CPU nếu EGL init/present lỗi.
+- Nova UI C kit (`tools/ui-kit/nova-ui.c`) có `NOVA_UI_GLES` gọi
+  `vqg_gles_blit_frame()` trong `nv_present()`; bản static mặc định vẫn CPU.
+- Ảnh boot dựng sẵn: `out/boot-nova-native-gpu.img` sha256
+  `30096bb0f20d04013767d0f10e43fe9f03c4526e2b387e6b18b8e60dfc5dce1c`
+  (46.518.272 B, initramfs sha `2b6b9430...`, `boot_verify=OK`). Chưa flash
+  trong phiên này; test trên máy thật thực hiện qua upload `/usr/lib` + firmware.
 
-## 6. Đo lường trên máy
+## 6. Giới hạn còn lại
 
-Console native:
-
-```
-gpu
-```
-
-in các giá trị kgsl ở trên. Khi `gpu_busy_percentage` > 0 nghĩa là có tải GPU
-(từ các app Android-style? hiện không có) - hữu ích để xác nhận GPU thật sự
-nhàn khi UI render CPU.
-
-## 7. Rủi ro
-
-- Thay kernel để có GPU sẽ phá toàn bộ driver đang chạy (display, modem,
-  camera, audio, touch).
-- Blob Android không dùng được với musl và không có nguồn.
-- Tài liệu này không tuyên bố GPU acceleration đã hoàn thành; chỉ audit và
-  công cụ đo.
+- Chưa có Vulkan WSI/swapchain trực tiếp ra DRM; backend đọc lại FBO vào canvas
+  (`glReadPixels`). Tối ưu tiếp: batch VBO, glyph atlas, tránh readback.
+- `VQE_NODE_PATH` chưa có shader GPU: frame có path node tự fallback CPU.
+- Rust `native/crates/nova-ui` (fallback tối giản, static musl) vẫn CPU.
+- Không có blob Qualcomm/Bionic; không dùng Alpine; kernel giữ nguyên.

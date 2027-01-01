@@ -2158,3 +2158,46 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
 - **Preview host:** `SHELL_SCREEN=settings|home`, `NOVA_TRUE_TONE=1`,
   `NOVA_AMBIENT_LUX=<lux>`; ảnh so sánh cho thấy kênh xanh dương giảm từ
   trung bình 52,4 (tắt) xuống 39,8 ở 5 lux trong khi đỏ không đổi.
+
+### 15.35 Vân tay trong Face ID & Mật mã, Kho bảo mật (nova-vault) (2027-01-01)
+
+- **Cài đặt → Face ID & Mật mã** (`tools/shell-vq/screens_faceid.c`): thêm thẻ
+  **Vân tay** (icon Material `fingerprint` E90D, `shell_icons.c`) với trạng thái
+  `Đã thêm N ngón tay` / `Chưa thiết lập`, dòng nhà cung cấp
+  `Cảm biến FPC1020 · TrustZone`, hai hàng `Thêm vân tay`/`Thêm ngón tay`
+  (mở màn hình đăng ký `FE_FINGER`, vòng tiến trình 10 bước, xong toast
+  `Đã thêm vân tay (N ngón)`) và `Gỡ vân tay`. Mục
+  `SỬ DỤNG FACE ID / VÂN TAY CHO` có thêm công tắc `Mở khóa bằng vân tay`
+  (`/opt/state/fingerprint_unlock`). Cổng sinh trắc dùng chung: màn hình khoá
+  (thẻ `Face ID · Vân tay` / `Vân tay`), gate ứng dụng, lá chắn bảo mật. Mục
+  mới **`KHO BẢO MẬT`** với các hàng `Tạo kho bảo mật`, `Khoá kho bảo mật`,
+  `Dỡ kho bảo mật` (xác minh PIN trước; chặn dỡ/gỡ PIN khi kho còn mục). Khi
+  máy khoá màn hình (`A_LOCK`, ngủ, lá chắn, hết giờ), shell gọi
+  `nova-vault lock`. Mọi lần PIN đúng → `nova-vault unlock` nền; đổi PIN →
+  `changepin` nền. Chi tiết: `docs/face-id.md` §6–§7, `docs/fingerprint.md`.
+- **Files** (`tools/files/main.c`): thanh điều hướng 6 tab
+  `Thư mục · Tải xuống · Yêu thích · Gần đây · Kho · Cài đặt` (icon khoá; 6 ô
+  nên nhãn tự xuống cỡ 2 nếu chật). Tab **Kho**: thẻ trạng thái căn giữa (ổ
+  khoá, tiêu đề, phụ đề, nút `Mở khoá` khi khoá) hoặc danh sách mục đã mã hoá
+  (tile ảnh thu nhỏ/loại tệp + badge khoá, tên, kích thước · ngày). Menu giữ
+  tay tệp thường có thêm `Mã hoá vào Kho bảo mật` (icon tủ an toàn); menu giữ
+  tay mục trong kho có `Xuất về thư mục Tệp` và `Xoá khỏi kho`. Thanh chọn
+  nhiều 5 ô: `Sao chép · Di chuyển · Nén ZIP · Mã hoá · Xoá` (Xoá luôn ở ô
+  cuối, màu danger). Nhập mật mã kho dùng bàn phím số chung (`CTX_VAULT_PIN`,
+  không gợi ý giọng nói/không dán từ clipboard). Ảnh trong kho xem bằng M_IMAGE
+  (`img_vault`: giữ tay không copy đường dẫn RAM); văn bản mở bằng trình đọc,
+  video/audio phát qua app ngoài với bản giải mã trong `/run/nova-vault/tmp`.
+- **Gallery** (`tools/gallery/main.c`): nút đầu tiên trong thanh trình xem đổi
+  thành `Khoá` (khoá ảnh đang xem vào kho, ảnh thu nhỏ BMP 256 px đi kèm);
+  khi xem mục trong kho thành `Mở khoá` (giải mã về `/opt/state/DCIM`, tên
+  trùng tự thêm `(n)`). Tab `Thư viện` có album `Đã khoá · N ảnh` (icon khoá
+  accent); mở ra lưới 4 cột ảnh đã khoá (giải mã ảnh thu nhỏ một lần vào
+  `/run/nova-vault/thumb-*.bmp`), tiêu đề `Đã khoá / N ảnh · Kho bảo mật`,
+  giữ tay hiện thẻ tên/kích thước/ngày, nhấn mở trình xem kho, Back quay lại
+  album. Cổng vân tay hiện lớp phủ `Chạm ngón tay lên cảm biến… / Chạm để huỷ`
+  khi mở album. Khi kho bị khoá từ nơi khác, album/trình xem kho tự đóng về
+  tab Thư viện.
+- **Preview host:** `out/vqg-demo/shell-faceid.png`,
+  `out/vqg-demo/shell-fingerprint-enroll.png`,
+  `out/files-preview/files_vault_{init,locked,list,ctx,pin}.png`,
+  `out/gallery-preview/gallery_{grid,library,locked_album,vault_viewer,fp_overlay}.png`.

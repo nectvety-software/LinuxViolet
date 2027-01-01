@@ -30,8 +30,8 @@ dẫn).
 | Script | Đầu vào | Đầu ra | Ghi chú |
 |---|---|---|---|
 | `build/build_kernel.sh` | vendor defconfig + `kernel/novalinux.config` | `/root/build/violet-kernel/arch/arm64/boot/Image.gz` | Không chạy trong audit; artifact sẵn có |
-| `build/make_rootfs.sh` | Alpine 3.25 minirootfs, apk, `rootfs-overlay`, `out/*` | `/root/build/initramfs.cpio.lzma` | Build luôn VQE shell (`nova-shell`), launcher, browser, camera, qeaf-run; cài font `Roboto.ttf` (nov-shell cần); nén LZMA để vừa giới hạn ramdisk |
-| `build/build_boot.sh` | Image.gz + initramfs + dtb + template | `/root/build/out/boot-novalinux.img` | Android boot header v2 |
+| `build/make_rootfs.sh` | Alpine 3.25 minirootfs, apk, `rootfs-overlay`, `out/*` | `/root/build/initramfs.cpio.lzma` | Build luôn VQE shell (`nova-shell`), launcher, browser, camera, qeaf-run; `nova-fingerprint` (+ symlink `nova-fptouch`, `tools/fingerprint/fptouch.c` + `fp_ta.c`), `nova-vault` (`tools/vault/vault.c`), và khối GPU (Turnip + Zink/EGL/GLES2 + firmware `a630_sqe.fw`/`a612_*`, probe `kgsl_vk_probe`/`gpu-vk-probe`/`vqg_gles_test`/`gles_frame_test`/`egl_info` khi có `/root/build/mesa/gl-include` + `/root/zig/zig`); cài font `Roboto.ttf` (nov-shell cần); nén LZMA để vừa giới hạn ramdisk |
+| `build/build_boot.sh` | Image.gz + initramfs + dtb + template | `/root/build/out/boot-novalinux.img` | Android boot header v2; **giới hạn bootloader violet:** boot ~48,9–49,1 MB chạy được, 55,45 MB rơi fastboot — giữ boot ≤ ~49 MB (ramdisk ≲ 29,1 MB) |
 | `build/make_recovery.sh` | Alpine + `rootfs-overlay-recovery` | `/root/build/out/recovery-novalinux.img` | Nhúng SHA boot vào `/etc/recovery.conf` |
 | `tools/build-ui.sh` | mã UI | `out/ui/nova-*` | Build nhanh để test/ deploy qua SSH |
 

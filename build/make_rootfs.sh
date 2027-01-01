@@ -185,8 +185,10 @@ else
 fi
 
 # Turnip (Vulkan over KGSL) runtime for Adreno 612, stripped staging build.
-# GLES/EGL freedreno cannot work on this kernel (needs drm/msm GPU); Turnip
-# speaks KGSL directly, so Vulkan is the hardware-accelerated path.
+# GLES/EGL: the freedreno gallium driver cannot work on this kernel (needs
+# drm/msm GPU); Turnip speaks KGSL directly, so Vulkan is the hardware path
+# and OpenGL ES goes through Mesa Zink on top of Turnip (GLES 3.2, see
+# docs/GPU_CPU_AUDIT_2026-12-31.md §6).
 GPU_STAGE=/root/build/gpu-stage
 if [ -d "$GPU_STAGE/usr/lib" ]; then
     mkdir -p "$RF/usr/lib" "$RF/usr/share/vulkan/icd.d" "$RF/usr/bin"
@@ -216,6 +218,17 @@ ICDEOF
 cd /usr/lib && LD_LIBRARY_PATH=/usr/lib exec /usr/bin/kgsl_vk_probe "$@"
 WRAPEOF
     chmod 0755 "$RF/usr/bin/gpu-vk-probe"
+    # GLES/EGL probes (Mesa Zink over Turnip-KGSL), built by
+    # tools/gpu/build_vqg_gles.sh when the Mesa headers + zig are present.
+    if [ -f /root/build/mesa/gl-include/EGL/egl.h ] && [ -x /root/zig/zig ]; then
+        ( cd /mnt/d/os-system/LinuxViolet && bash tools/gpu/build_vqg_gles.sh ) >/dev/null 2>&1 || true
+        for b in vqg_gles_test gles_frame_test egl_info; do
+            if [ -x "/mnt/d/os-system/LinuxViolet/out/gpu/$b" ]; then
+                install -m 0755 "/mnt/d/os-system/LinuxViolet/out/gpu/$b" "$RF/usr/bin/$b"
+                aarch64-linux-gnu-strip --strip-unneeded "$RF/usr/bin/$b" 2>/dev/null || true
+            fi
+        done
+    fi
 else
     echo "warning: GPU staging dir $GPU_STAGE not found, Turnip not packaged"
 fi
@@ -334,11 +347,11 @@ VQGDIR=/mnt/d/os-system/LinuxViolet/tools/vqgraphies
 # leaves them scalar and poorly scheduled, so build this file at -O3.
 for vqo in vqe_draw vqe_font vqe_path; do
     aarch64-linux-gnu-gcc-12 -static -O3 -c \
-        -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
+        -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" -I"$VQGDIR/src" \
         -o "/tmp/${vqo}_O3.o" "$VQGDIR/engine/${vqo}.c" || exit 1
 done
 aarch64-linux-gnu-gcc-12 -static -Os -s \
-    -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
+    -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" -I"$VQGDIR/src" \
     -I/mnt/d/os-system/LinuxViolet/tools/shell \
     -I/mnt/d/os-system/LinuxViolet/tools/shell-vq \
     -I"$VQE_UI_INC" -I/mnt/d/os-system/LinuxViolet/tools/launcher/icons \
@@ -396,12 +409,22 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/nova-btagent" \
     /mnt/d/os-system/LinuxViolet/tools/bt/nova-btagent.c
 
-# Fingerprint touch feedback: loads the FPC1020 trustlet through /dev/qseecom,
-# arms finger detection and vibrates on touch. Static musl (zig) like the
-# keyboard-voice helper so the QSEECOM/ION ioctls do not drag in glibc.
+# Fingerprint provider: the only process that owns the FPC1020 trustlet
+# (loaded through /dev/qseecom). Serves enroll/verify/list/remove over a Unix
+# socket for the shell, system apps and the CLI, and still vibrates on touch.
+# nova-fptouch stays as the legacy name used by init. Static musl (zig) like
+# the keyboard-voice helper so the QSEECOM/ION ioctls do not drag in glibc.
 /root/zig/zig cc -target aarch64-linux-musl -Os -s -static \
-    -o "$RF/usr/bin/nova-fptouch" \
-    /mnt/d/os-system/LinuxViolet/tools/fingerprint/fptouch.c
+    -o "$RF/usr/bin/nova-fingerprint" \
+    /mnt/d/os-system/LinuxViolet/tools/fingerprint/fptouch.c \
+    /mnt/d/os-system/LinuxViolet/tools/fingerprint/fp_ta.c
+ln -sf nova-fingerprint "$RF/usr/bin/nova-fptouch"
+
+# Encrypted vault (ChaCha20-Poly1305, key wrapped by the Settings PIN): keeps
+# files/photos/videos the user locks in Files/Gallery under /opt/vault.
+/root/zig/zig cc -target aarch64-linux-musl -O2 -s -static \
+    -o "$RF/usr/bin/nova-vault" \
+    /mnt/d/os-system/LinuxViolet/tools/vault/vault.c
 
 # Bluetooth HAL diagnostics (raw HCI socket, no BlueZ/D-Bus)
 aarch64-linux-gnu-gcc-12 -static -Os -s \
@@ -425,6 +448,16 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libregexp.c \
     /mnt/d/os-system/LinuxViolet/tools/browser/vendor/libunicode.c \
     $VQE_UI_LIBS -lm
+
+# Nova Browser Core (Rust, non-Chromium). Built ahead of time with
+# tools/browser-rs/build.sh (static, aarch64-unknown-linux-gnu); nova-browser-c
+# stays in the image until the Rust core passes on-device acceptance.
+NOVA_RS_BIN=/mnt/d/os-system/LinuxViolet/tools/browser-rs/target/aarch64-unknown-linux-gnu/release/nova-browser
+if [ -x "$NOVA_RS_BIN" ]; then
+    install -m 0755 "$NOVA_RS_BIN" "$RF/usr/bin/nova-browser"
+else
+    echo "WARN: $NOVA_RS_BIN missing; run tools/browser-rs/build.sh" >&2
+fi
 
 # USB camera app (UVC): preview, JPEG photos, MJPEG/YUY2 AVI recording
 aarch64-linux-gnu-gcc-12 -static -Os -s \
@@ -510,6 +543,21 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/nova-kb-voice" \
     /mnt/d/os-system/LinuxViolet/tools/keyboard-voice/main.c -lm
 
+# Native SSC/QMI sensor daemon (accel, gyro, ambient light, proximity, auto-rotate)
+/root/zig/zig cc -target aarch64-linux-musl -Os -s -static \
+    -o "$RF/usr/bin/nova-sensord" \
+    /mnt/d/os-system/LinuxViolet/tools/sensors/nova-sensord.c -lm
+install -m 0755 /mnt/d/os-system/LinuxViolet/rootfs-overlay/usr/bin/sensor-start.sh \
+    "$RF/usr/bin/sensor-start.sh"
+
+# Fastboot Shell UI (touch terminal) + fastboot-compatible on-device shim
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I /mnt/d/os-system/LinuxViolet/tools/fastboot-shell \
+    -o "$RF/usr/bin/fastboot-shell" \
+    /mnt/d/os-system/LinuxViolet/tools/fastboot-shell/fastboot-shell.c
+install -m 0755 /mnt/d/os-system/LinuxViolet/tools/fastboot-shell/fastboot \
+    "$RF/usr/bin/fastboot"
+
 # Wi-Fi userland: QRTR stack, WLFW BDF/cal client, wpa_supplicant + iw
 for b in qrtr-ns rmtfs tqftpserv pd-mapper wlfwprobe; do
     install -m 0755 "/mnt/d/os-system/LinuxViolet/out/$b" "$RF/usr/bin/$b"
@@ -533,13 +581,15 @@ printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$RF/etc/nova-ui.conf"
 for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/nova-media usr/bin/mediactl usr/bin/nova-music-player usr/bin/nova-video usr/bin/nova-video-bin usr/bin/nova-livewall usr/bin/nova-livewall-bin usr/bin/zip \
          usr/bin/qeaf-run usr/bin/qeaf-verify usr/bin/qeaf-install \
-         usr/bin/mtp-responder usr/bin/nova-browser-c usr/bin/nova-camera usr/bin/camctl \
+         usr/bin/mtp-responder usr/bin/nova-browser-c usr/bin/nova-browser usr/bin/nova-camera usr/bin/camctl \
          usr/bin/nova-files usr/bin/nova-gallery usr/bin/nova-music usr/bin/nova-wallpaper \
          usr/bin/nova-calendar usr/bin/nova-weather usr/bin/nova-iot \
          usr/bin/nova-ai usr/bin/nova-mcp usr/bin/nova-audio-route \
-         usr/bin/nova-kb-voice \
+         usr/bin/nova-kb-voice usr/bin/nova-sensord usr/bin/sensor-start.sh \
+         usr/bin/fastboot-shell usr/bin/fastboot \
          usr/bin/whisper-cli usr/bin/espeak-ng \
          usr/bin/nova-hw usr/bin/nova-drives usr/bin/nova-faceid \
+         usr/bin/nova-fingerprint usr/bin/nova-fptouch usr/bin/nova-vault \
          usr/bin/btattach usr/bin/bt_diag \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
          usr/bin/dbus-daemon usr/bin/dbus-uuidgen \

@@ -427,6 +427,7 @@ int vq_lock_pin_tap(int x, int y)
         lock_len = 0;
         if(!strcmp(hex, pin_cached)) {
             lock_bad_until = 0;
+            vq_pin_ok_hook(buf); /* mở khoá kho bảo mật trong nền nếu đang khoá */
             shell_dirty = 1;
             return 2;
         }

@@ -30,6 +30,14 @@ NovaLinux/LinuxViolet.
   `qeaf_host_view_rect()` trong `qeaf_host.c` quyết định (dùng chung với map
   chạm ở `qeaf-run.c`), không letterbox; cách chụp framebuffer bằng
   `tools/debug/drmshot.c` để kiểm chứng.
+- [`prompts/bao-mat-va-gles.md`](prompts/bao-mat-va-gles.md) —
+  **quy tắc mới (2027-01-01):** vân tay `nova-fingerprint` (một daemon duy
+  nhất giữ trustlet, DB `/opt/state/fingerprint/db.bin`, test
+  `SHELL_FACEID_TEST`), Kho bảo mật `nova-vault` (crypto tự viết, PIN bọc
+  master key, hook `vq_pin_ok_hook`/`vq_vault_lock_on_lock`, test
+  `selftest`/`VAULT_TEST`/`GALLERY_VAULT_TEST`) và OpenGL ES/EGL qua Mesa
+  **Zink + Turnip-KGSL** (`VQG_BACKEND=gles`, không dùng freedreno; UI mặc định
+  CPU vì GPU+readback chậm hơn; engine build cần `-I tools/vqgraphies/src`).
 
 ## Luật CHANGELOG (bắt buộc với sửa đổi lớn)
 

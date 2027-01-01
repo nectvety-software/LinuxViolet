@@ -160,6 +160,109 @@ với OOBE và màn hình khóa (`screens_oobe.c`). Pipeline ảnh/template th�
 - PIN hiện là 4 chữ số băm SHA-256 không muối (cùng chuẩn OOBE cũ); nên nâng
   cấp sang PBKDF2/salt + giới hạn thử khi làm bảo mật thực tế.
 
+## 6. Vân tay (FPC1020) trong Face ID & Mật mã
+
+Nguồn: `tools/shell-vq/screens_faceid.c` (cầu nối `nova-fingerprint`), provider
+`tools/fingerprint/` (xem `docs/fingerprint.md`).
+
+- **Thẻ Vân tay** trong màn hình chính (dưới thẻ Face ID): icon `fingerprint`,
+  tiêu đề `Vân tay`, trạng thái `Đã thêm N ngón tay` / `Chưa thiết lập`, gợi ý
+  (`Cần đặt mật mã trước khi dùng vân tay` / `Dùng ngón tay để mở khóa và bảo
+  vệ ứng dụng` / `Chạm cảm biến dưới màn hình để đăng ký ngón tay`), dòng nhà
+  cung cấp `Nhà cung cấp: Cảm biến FPC1020 · TrustZone` hoặc `Cảm biến vân tay
+  không sẵn sàng` (khi `nova-fingerprint status` không trả `READY`), các dòng:
+  - `Thêm vân tay` (hoặc `Thêm ngón tay` khi đã có) — chưa có PIN thì mở luồng
+    đặt mật mã trước; sau đó vào màn hình đăng ký.
+  - `Gỡ vân tay` (`Xoá toàn bộ ngón tay đã đăng ký`) — yêu cầu mật mã hiện tại;
+    gỡ hết template (`remove all`).
+- **Màn hình đăng ký vân tay** (`FE_FINGER`, tiêu đề `Thêm vân tay`): vòng tiến
+  trình theo `STEP <remaining> <status>` do provider phát (10 bước), hướng dẫn
+  `Đặt ngón tay lên cảm biến` / `Nhấc tay rồi đặt lại`, rung phản hồi mỗi lần
+  chạm (provider lo), đếm ngược thời gian; xong → toast `Đã thêm vân tay (N
+  ngón)` và quay lại trang Face ID. Huỷ/rời màn hình → job con bị kết thúc,
+  provider nhận `ERR 3 cancelled`. Provider không sẵn sàng → toast `Cảm biến vân
+  tay không sẵn sàng`.
+- **Sử dụng Face ID / Vân tay cho** (mục riêng, thêm công tắc
+  `Mở khóa bằng vân tay`, `/opt/state/fingerprint_unlock`, mặc định 1):
+  - Cổng sinh trắc chung: `vq_faceid_enrolled()` = đã có Face ID **hoặc** vân
+    tay; `vq_faceid_face_enrolled()` chỉ Face ID (các hành động chỉ Face ID
+    như diện mạo thay thế / đặt lại Face ID vẫn đòi Face ID).
+  - **Mở khóa màn hình**: khi ô vân tay bật, thẻ sinh trắc trên màn hình khoá
+    quét song song Face ID và vân tay (tiêu đề `Face ID · Vân tay` / `Vân tay` /
+    `Face ID`; job riêng `nova-fingerprint verify --timeout 30000`); khớp → về
+    Home; không khớp → `Không khớp - chạm để thử lại`; timeout/cancel (mã 3) →
+    tự chạy lại lượt quét; provider mất → `Sinh trắc học không sẵn sàng - nhập
+    mật mã`. Keypad PIN luôn dùng được.
+  - **Khóa ứng dụng** (gate): cùng job verify; chỉ app có trong danh sách
+    `faceid_apps` bị hỏi; thất bại `Không khớp - chạm để thử lại` / `Chạm cảm
+    biến hoặc chạm màn hình để thử lại`, provider mất `Sinh trắc học không sẵn
+    sàng - dùng mật mã`; `Dùng mật mã`/`Huỷ` như Face ID.
+  - **Lá chắn bảo mật** (shield): cùng bộ trạng thái với gate; `Vân tay` thay
+    camera khi chỉ có vân tay; icon thẻ theo provider đang bật.
+  - Công tắc `Mở khóa bằng vân tay` tắt → vân tay không dùng cho màn hình
+    khóa/gate/shield, nhưng template vẫn giữ và vẫn dùng làm cổng phụ của kho
+    bảo mật (Files/Gallery).
+- Provider fingerprint chạy song song slot job với Face ID (hai slot riêng:
+  `fid_job` camera, `fp_job` vân tay) nên không cần gỡ cài đặt Face ID.
+- Kiểm tra nhanh: `nova-fingerprint status` → `READY enrolled=N`,
+  `nova-fingerprint list`, `nova-fingerprint enroll`, `nova-fingerprint
+  remove all` (xem `docs/fingerprint.md` §5).
+
+## 7. Kho bảo mật (nova-vault)
+
+Mã hoá tệp/ảnh/video của người dùng bằng `nova-vault` (xem
+`docs/SECURITY_DESIGN.md` §1.6 cho mật mã và giới hạn). Shell chỉ là nơi tạo /
+khoá / dỡ kho và mở khoá kho khi nhập đúng PIN.
+
+- **Mục `KHO BẢO MẬT`** trong màn hình Face ID & Mật mã:
+  - `Tạo kho bảo mật` (`Mã hoá tệp, ảnh, video bằng mật mã máy`) — cần mật mã
+    màn hình (xác minh PIN rồi `nova-vault init`, mật mã được truyền qua stdin,
+    không qua argv); kho mới ở trạng thái đã mở.
+  - `Khoá kho bảo mật` (`Khoá ngay; mở lại bằng mật mã`) — `nova-vault lock`
+    (xoá khoá RAM `/run/nova-vault/key` + bản giải mã tạm); khi đang khoá hàng
+    ghi `Đang khoá · mở lại bằng mật mã`.
+  - `Dỡ kho bảo mật` — chỉ khi kho rỗng và đang mở; xác minh PIN rồi
+    `nova-vault destroy` (xoá phong bì, mục lục, đối tượng); còn mục thì hàng
+    ghi `Xuất hết mục trong kho ra Files trước khi dỡ`.
+  - Dòng trạng thái dưới tiêu đề nhóm: `Mã hoá tệp, ảnh, video bằng mật mã máy`
+    (chưa tạo) / `Đang khoá · nhập mật mã để mở` / `Đã mở · mở Files › Kho để
+    xem` / `nova-vault không có trên máy`.
+- **Mở khoá kho bằng PIN**: mọi lần nhập PIN đúng trong shell (màn hình khoá,
+  app-gate, lá chắn, xác minh trong Cài đặt) gọi `vq_pin_ok_hook(pin)`: nếu kho
+  đang khoá thì chạy nền `nova-vault unlock` với mật mã vừa nhập. Mở khoá màn
+  hình bằng Face ID/vân tay **không** mở khoá kho (không có PIN trong tay).
+- **Đổi mật mã**: khi đổi PIN thành công, `changepin <cũ> <mới>` chạy nền để
+  bọc lại master key bằng mật mã mới (nếu kho đã tạo).
+- **Tự khoá khi khoá máy**: mọi đường vào màn hình khoá (nút Khoá nhanh, power
+  menu Ngủ, vỏ bọc lá chắn → Khoá máy, hết giờ khoá khi tắt màn hình, khởi
+  động shell vào màn hình khoá) gọi `vq_vault_lock_on_lock()`: nếu kho đang mở
+  thì `nova-vault lock`. Như vậy khoá giải mã RAM không sống qua một lần khoá
+  màn hình.
+- **Gỡ mật mã / gỡ vân tay**: còn mục trong kho thì chặn gỡ PIN (`Kho bảo mật
+  còn N mục - xuất hết trước khi gỡ mật mã`).
+- **Files / Gallery** (`tools/files/main.c`, `tools/gallery/main.c`):
+  - Files: tab `Kho` (biểu tượng ổ khoá) hiện thẻ trạng thái (`Chưa tạo kho
+    bảo mật` / `Kho bảo mật đang khoá` + nút `Mở khoá` / `Đang mở kho…`), khi
+    mở hiện danh sách mục đã mã hoá (tên gốc, kích thước, ngày, biểu tượng
+    khoá); nhấn mục → giải mã bản tạm trong `/run/nova-vault/tmp` để xem; giữ
+    tay mục → `Xuất về thư mục Tệp` / `Xoá khỏi kho`. Giữ tay tệp thường →
+    `Mã hoá vào Kho bảo mật`; chọn nhiều → nút `Mã hoá` ở thanh hành động.
+  - Gallery: nút `Khoá` trong trình xem ảnh đưa ảnh vào kho (kèm ảnh thu nhỏ
+    BMP 256 px); tab `Thư viện` có album `Đã khoá` (N ảnh) → lưới ảnh đã khoá
+    (giải mã ảnh thu nhỏ một lần, giữ tạm trong `/run/nova-vault/thumb-*.bmp`);
+    nhấn ảnh → trình xem với nút `Mở khoá` (giải mã về `/opt/state/DCIM`, xoá
+    khỏi kho); giữ tay ảnh → thẻ thông tin nhanh.
+  - **Cổng vào kho**: Files (khi vào tab Kho) và Gallery (khi mở `Đã khoá`)
+    hỏi vân tay nếu đã đăng ký (`nova-fingerprint verify --timeout 15000`):
+    Files fallback về màn hình nhập mật mã (`nova-vault unlock`), Gallery báo
+    `Vân tay không khớp` / `Không dùng được cảm biến vân tay` và cho thử lại.
+    Kho đang khoá (VS_LOCKED) thì chỉ mật mã mới mở được (Files hiện nút `Mở
+    khoá` → page nhập mật mã; Gallery báo `Kho bảo mật đang khoá — nhập mật mã
+    màn hình hoặc mở trong Tệp`). Khi app xuống nền rồi quay lại (handoff qua
+    shell), cổng bị quên và lần vào sau hỏi lại vân tay.
+  - Khi kho bị khoá từ nơi khác (khoá máy), Files/Gallery tự đóng danh sách và
+    xoá ảnh thu nhỏ giải mã khỏi RAM/run dir.
+
 ## 5. Kiểm thử
 
 - `bash tools/faceid/test-host.sh` → `FACEID_SELFTEST_PASS same=979
@@ -193,3 +296,50 @@ với OOBE và màn hình khóa (`screens_oobe.c`). Pipeline ảnh/template th�
   ID sau khi xác minh PIN → xoá template/alt/apps, gỡ mật mã sau khi xác minh
   PIN); preview `out/vqg-demo/shell-faceid-remove.png`; `build/make_rootfs.sh`
   rc=0 (`nova-shell` 2.119.320 B, initramfs LZMA 29.512.216 B; chưa flash).
+
+- **Vân tay + Kho bảo mật (2027-01-01):** `SHELL_FACEID_TEST=1
+  /tmp/shell-host/nova-shell` → **`FACEID_HOST_TEST_PASS fails=0`** (thêm pha
+  vân tay với mock `nova-fingerprint`: status/enroll/verify/timeout/lỗi provider,
+  màn hình đăng ký FE_FINGER, công tắc `Mở khóa bằng vân tay`, cổng màn hình
+  khoá/gate/shield bằng vân tay; pha kho bảo mật với mock `nova-vault`: INIT →
+  tạo → khoá → PIN mở lại → chặn dỡ/gỡ PIN khi còn mục → đổi PIN gọi
+  `changepin <cũ> <mới>` → `vq_vault_lock_on_lock()` khi khoá máy → PIN mới mở
+  lại → dỡ kho). Preview mới: `out/vqg-demo/shell-fingerprint-enroll.png`,
+  `shell-faceid.png` có thẻ Vân tay + mục KHO BẢO MẬT.
+- **Files** (`bash tools/files/preview.sh`; `NOVA_PREVIEW_TEST=1
+  ./out/files-preview-bin`): `SELECT_TEST: 27/27 passed` (thêm slot `Mã hoá` ở
+  vị trí 4, Xoá ở slot 5), `VAULT_TEST: 56/56 passed` (kho INIT → tạo bằng
+  nova-vault thật → khoá → thẻ khoá + nút `Mở khoá` → sai/đúng PIN → mã hoá 1
+  tệp từ menu → xuất về thư mục Tệp (giữ mục trong kho) → mã hoá nhiều mục →
+  xoá khỏi kho → forgot gate → khoá lại). Preview mới:
+  `out/files-preview/files_vault_{init,locked,list,ctx,pin}.png`.
+- **Gallery** (`bash tools/gallery/preview.sh`; `NOVA_PREVIEW_TEST=1
+  ./out/gallery-preview-bin`): `GALLERY_VAULT_TEST: 24/24 passed` (khoá ảnh từ
+  viewer → nguồn bị xoá, ảnh thu nhỏ BMP giải mã được trong album `Đã khoá` →
+  mở trình xem kho → `Mở khoá` trả ảnh về DCIM và gỡ khỏi kho → khoá kho thì
+  album đóng). Preview mới: `out/gallery-preview/gallery_{grid,library,locked_album,vault_viewer,fp_overlay}.png`.
+- **nova-vault**: `out/vault/nova-vault selftest` → `VAULT_SELFTEST_PASS
+  fails=0` (vector RFC 8439 §2.3.2/2.4.2/2.5.2/2.8.2, SHA-256/HMAC/HKDF/PBKDF2,
+  roundtrip init→add(--thumb)→lock→sai PIN→unlock→extract→sửa ciphertext→
+  changepin→remove→destroy, thêm kiểm ảnh thu nhỏ `.nvt` giải mã khớp byte).
+- **Build**: `bash build/make_rootfs.sh` rc=0 (rootfs có
+  `/usr/bin/nova-fingerprint` 89.192 B, `/usr/bin/nova-fptouch ->
+  nova-fingerprint`, `/usr/bin/nova-vault` 104.480 B, `nova-shell` 2.316.296 B,
+  `nova-files` 991.592 B, `nova-gallery` 860.392 B; `initramfs.cpio.lzma`
+  23.576.576 B). `tmp/build-shell-arm64.sh` + `tmp/build-apps-arm64.sh` dựng
+  cùng binary cho hot-swap (`nova-shell 57fc4b1b…`, `nova-files 0eeeb76e…`,
+  `nova-gallery cc454b9d…`, `nova-vault 8c78f38a…`, `nova-fingerprint
+  5bca126d…`). Máy native đã thử `NATIVE_GUI=1 build/build_native_initramfs.sh`:
+  stage có `[service.fingerprint]` + các binary mới; script dừng ở khối AI có
+  sẵn (`tools/nova-ai/llama-server.sh` không có trong repo) — lỗi có trước,
+  chưa sửa ở đây; chưa build/không flash boot native mới.
+- **Máy thật (hot-swap, chưa flash)**: đã cài 5 binary + symlink
+  `/usr/bin/nova-fptouch -> nova-fingerprint` từ `/opt/state/*.bin`;
+  `nova-fingerprint status` → `READY enrolled=0`; `nova-vault status` → `INIT
+  n=0`; chưa đăng ký vân tay (cần người dùng chạm cảm biến) nên enroll/verify
+  thật và luồng UI bằng ngón tay chờ kiểm trên máy. Lưu ý vận hành: sau khi
+  reboot, `/usr/bin` trở về ảnh đã flash (không có nova-fingerprint/vault/bản
+  shell mới) → chạy lại `tmp/hotswap_fp.sh` (đọc `/opt/state/*.bin`). Đừng
+  restart shell khi Firefox/Xorg đang giữ màn hình (shell mới có thể kẹt D trong
+  `open(/dev/dri/card0)`); khởi động lại máy bằng `echo b > /proc/sysrq-trigger`
+  (busybox `reboot` không có tác dụng trên máy này).

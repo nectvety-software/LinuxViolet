@@ -13,7 +13,7 @@ Alpine cũ (không dùng cho native).
 |---|---|---|---|---|
 | Màn hình | DRM/KMS MSM SDE + DSI nt36672a | `nova-ui` DRM backend (dumb buffer, SETCRTC) + shell VQGraphies | - | OK |
 | Cảm ứng | nvt touch (`xiaomi-touch`) evdev | `nova-ui` đọc evdev trực tiếp | gesture đa chạm đầy đủ | OK |
-| Đồ họa GPU | kgsl 3D | Không có userspace GPU (Mesa/Vulkan không có) → render CPU | Mesa/Vulkan hoặc tận dụng kgsl | PARTIAL |
+| Đồ họa GPU | kgsl 3D | Legacy rootfs: Vulkan Turnip KGSL + Vulkan loader 1.4.363 + Mesa Zink/EGL/GLES2 (`libEGL.so.1`, `libGLESv2.so.2`, `libgallium`) — OpenGL ES 3.2 chạy qua Zink (`VQG_BACKEND=gles`), UI mặc định CPU | dma-buf→KMS để UI dùng GPU (hiện chậm hơn CPU do readback) | OK (GLES/EGL + Vulkan) / PARTIAL (UI CPU) |
 | Sạc, pin, USB | charger QG/SMB, dwc3 | USB gadget Rust (charge/tether/debug/MTP/PTP), Rust `nova-mtp` responder, `usb-mode` wrapper `sh` + `.bin`, DHCP; gauge đọc sai ~2% | test Windows MTP/PTP thật, hiệu chỉnh gauge | PARTIAL |
 | Bộ nhớ | eMMC sdhci, ext4/vfat | GPT Rust → mount userdata `/opt`; `nova-storage` statvfs/mount | fsck, quota | OK |
 | Cảm biến | IIO chỉ VADC; SSC trên ADSP | `nova-drives` HAL census (Rust) | sensor daemon SSC | MISSING |
@@ -31,7 +31,7 @@ Alpine cũ (không dùng cho native).
 | Giắc tai nghe | WCD codec detect | - | routing userspace | MISSING |
 | Cuộc gọi, SMS, data | modem QMI/PIL | Firmware modem mount trong `hardware.rs` | QMI telephony daemon (drv-telephony có model) | MISSING |
 | Tần số CPU | cpufreq | `nova-init` đặt `schedutil` | chính sách nhiệt | OK |
-| Vân tay | FPC/Goodix (partial) | - | HAL/userspace | MISSING |
+| Vân tay | FPC1020 TEE (`fpctzapp` qua `/dev/qseecom`) | `nova-fingerprint` (daemon socket `/tmp/nova-fpd.sock`): enroll/verify/list/remove, DB `/opt/state/fingerprint/db.bin`; nối Cài đặt → Face ID & Mật mã, khoá màn hình, khoá ứng dụng, cổng Kho bảo mật (legacy rootfs) | nghiệm thu bằng ngón tay thật; DB chưa có TEE bảo vệ thêm | PARTIAL |
 | Đài FM | drv radio | `nova-hwd fm` (V4L2) - đo trên máy: không có `/dev/radio0` | kernel cần bật driver V4L2 radio (hiện chỉ có `btfm_slim_wcn3990` đường audio) | MISSING |
 
 ## Ứng dụng hệ thống / QEAF
@@ -90,3 +90,10 @@ từ APK vào ảnh native. Kernel driver và firmware Qualcomm được giữ n
 - **Camera**: IMX586 stream + ISP started; CSID báo lỗi RX nên chưa có frame;
   `nova-camraw` (Rust) giải RAW10 và hiển thị.
 - **Wi-Fi OK** (WPA2, DHCP, NTP, SSH), **pin** gauge kẹt 2% (hiển thị OCV 100%).
+- **Cập nhật 2027-01-01 (nhánh main, ảnh legacy Alpine):** OpenGL ES/EGL chạy
+  qua **Mesa Zink trên Turnip-KGSL** — EGL 1.5, `GL_RENDERER=zink Vulkan
+  1.3(Turnip Adreno (TM) 612 (MESA_TURNIP))`, `OpenGL ES 3.2 Mesa 26.3.2`;
+  `egl_info`/`gles_frame_test`/`vqg_gles_test` PASS khi đặt `VQG_BACKEND=gles`
+  (21–24 FPS GPU vs 69 FPS CPU ở 720×1560 ⇒ UI vẫn CPU); vân tay enroll/verify
+  qua `nova-fingerprint` + Kho bảo mật `nova-vault` (chi tiết:
+  `GPU_CPU_AUDIT_2026-12-31.md` §6, `fingerprint.md`, `face-id.md`).

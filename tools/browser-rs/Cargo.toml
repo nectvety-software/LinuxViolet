@@ -1,0 +1,36 @@
+[package]
+name = "nova-browser"
+version = "0.1.0"
+edition = "2021"
+description = "Nova Browser Core - Rust browser engine for LinuxViolet (no Chromium)"
+license = "MIT"
+
+[lib]
+name = "nova_browser"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "nova-browser"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls", "gzip", "brotli", "deflate", "cookies", "charset", "http2",
+] }
+url = "2"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+taffy = "0.16"
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+panic = "abort"
+strip = true

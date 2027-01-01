@@ -138,28 +138,47 @@ static void forget_remote(uint32_t node)
 static void relay(uint32_t type, uint32_t service, uint32_t instance,
 		  uint32_t node, uint32_t port)
 {
-	int i;
+	int i, sent_bcast = 0;
 
 	for (i = 0; i < n_remotes; i++) {
 		fprintf(stderr, "  relay %s svc=%u node=%u port=%u -> node %u\n",
 			type_name(type), service, node, port, remotes[i]);
 		send_ctrl(type, remotes[i], QRTR_PORT_CTRL,
 			  service, instance, node, port);
+		if (remotes[i] == QRTR_NODE_BCAST)
+			sent_bcast = 1;
+	}
+	/* Remote processors that have not sent HELLO yet still need to see
+	 * wildcard lookups (e.g. QMI CCI discovering ADSP's svc=400). */
+	if (!sent_bcast) {
+		fprintf(stderr, "  relay %s svc=%u node=%u port=%u -> bcast\n",
+			type_name(type), service, node, port);
+		send_ctrl(type, QRTR_NODE_BCAST, QRTR_PORT_CTRL,
+			  service, instance, node, port);
 	}
 }
 
-/* QRTR instance field is version in low byte, instance in high byte */
+/* QRTR instance field is version in low byte, instance in high byte.
+ * QMI CCI sends wildcard NEW_LOOKUP (service=0 and/or instance=0) to
+ * enumerate services; those must match every registered server, otherwise
+ * notifier_init() never learns about ADSP's svc=400 (SNS_CLIENT_SVC).
+ */
 static int svc_matches(uint32_t s_service, uint32_t s_instance,
 		       uint32_t l_service, uint32_t l_instance)
 {
-	uint32_t l_ver = l_instance & 0xff;
-	uint32_t l_ins = (l_instance >> 8) & 0xff;
+	uint32_t l_ver, l_ins, s_ver, s_ins;
 
-	if (s_service != l_service)
+	if (l_service && s_service != l_service)
 		return 0;
-	if ((s_instance & 0xff) != l_ver)
+	if (l_instance == 0 || l_instance == 0xffffffffu)
+		return 1;
+	l_ver = l_instance & 0xff;
+	l_ins = (l_instance >> 8) & 0xff;
+	s_ver = s_instance & 0xff;
+	s_ins = (s_instance >> 8) & 0xff;
+	if (l_ver != 0 && l_ver != 0xff && l_ver != s_ver)
 		return 0;
-	if (l_ins != 0xff && ((s_instance >> 8) & 0xff) != l_ins)
+	if (l_ins != 0 && l_ins != 0xff && l_ins != s_ins)
 		return 0;
 	return 1;
 }
@@ -222,6 +241,13 @@ static void handle_new_lookup(struct qrtr_ctrl_pkt *pkt,
 			  servers[i].node, servers[i].port);
 	}
 
+	/*
+	 * Linux QRTR name service terminates a NEW_LOOKUP reply burst with an
+	 * all-zero NEW_SERVER packet (service=instance=node=port=0).  QMI CCI's
+	 * synchronous lookup loop blocks in recvfrom() until it sees it.
+	 */
+	send_ctrl(QRTR_TYPE_NEW_SERVER, src->sq_node, src->sq_port, 0, 0, 0, 0);
+
 	/* Remote processors may answer lookups for their own services */
 	if (src->sq_node == local_nid)
 		relay(QRTR_TYPE_NEW_LOOKUP, service, instance, 0, 0);
@@ -253,6 +279,10 @@ static void handle_new_server(struct qrtr_ctrl_pkt *pkt,
 	uint32_t node = pkt->server.node;
 	uint32_t port = pkt->server.port;
 	int i, local = (src->sq_node == local_nid);
+
+	/* Ignore lookup-terminator packets relayed back from remote NS replies. */
+	if (!local && service == 0 && instance == 0)
+		return;
 
 	/*
 	 * Local clients (libqrtr) leave node/port zeroed; the sender's
@@ -375,6 +405,17 @@ int main(void)
 	}
 	fprintf(stderr, "qrtr-ns up on node %u port 0x%x\n",
 		local_nid, QRTR_PORT_CTRL);
+	/* Query remote processors for their services at startup. */
+	{
+		struct qrtr_ctrl_pkt hello;
+		struct sockaddr_qrtr bcast = {
+			AF_QIPCRTR, QRTR_NODE_BCAST, QRTR_PORT_CTRL
+		};
+		memset(&hello, 0, sizeof(hello));
+		hello.cmd = QRTR_TYPE_HELLO;
+		sendto(ns_sock, &hello, sizeof(hello), 0,
+		       (struct sockaddr *)&bcast, sizeof(bcast));
+	}
 	fflush(stderr);
 
 	for (;;) {

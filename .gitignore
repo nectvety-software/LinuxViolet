@@ -58,3 +58,6 @@ tools/firefox-rs/target/
 
 # design-tool canvas scratch files (Miora)
 *.miora
+
+# browser-rs build output
+tools/browser-rs/target/

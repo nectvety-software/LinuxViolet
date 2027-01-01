@@ -2258,6 +2258,7 @@ void vq_action(vqe_node_t *n, void *u)
         break;
     case A_LOCK:
         shell_screen = S_LOCK;
+        vq_vault_lock_on_lock();
         shell_dirty = 1;
         break;
     case A_HOME:
@@ -2397,7 +2398,7 @@ void vq_action(vqe_node_t *n, void *u)
         break;
     case A_FACEID_SHIELD:
         if(!vq_faceid_enrolled() || !vq_lock_pin_set()) {
-            shell_toast("Cần Face ID và mật mã trước");
+            shell_toast("Cần Face ID/vân tay và mật mã trước");
             break;
         }
         vq_shield_toggle();
@@ -2406,6 +2407,24 @@ void vq_action(vqe_node_t *n, void *u)
     case A_SHIELD_TIMEOUT:
         vq_shield_timeout_cycle();
         shell_dirty = 1;
+        break;
+    case A_FP_ENROLL:
+        vq_fingerprint_action_enroll();
+        break;
+    case A_FP_REMOVE:
+        vq_fingerprint_action_remove();
+        break;
+    case A_FP_UNLOCK:
+        vq_fingerprint_action_toggle_unlock();
+        break;
+    case A_VAULT_CREATE:
+        vq_vault_action_create();
+        break;
+    case A_VAULT_LOCK:
+        vq_vault_action_lock();
+        break;
+    case A_VAULT_DESTROY:
+        vq_vault_action_destroy();
         break;
     case A_HOME_SETTINGS:
         vq_settings_sub = 10;
@@ -2489,6 +2508,28 @@ void vq_action(vqe_node_t *n, void *u)
     case A_ACC_FONT:
         vq_font_cycle();
         break;
+    case A_ACC_AUTOROT: {
+        int v = 1;
+        FILE *f = fopen("/opt/state/auto_rotate", "r");
+        if(f) {
+            int x = 0;
+            if(fscanf(f, "%d", &x) == 1)
+                v = x;
+            fclose(f);
+        }
+        v = !v;
+        f = fopen("/opt/state/auto_rotate", "w");
+        if(f) {
+            fprintf(f, "%d\n", v);
+            fclose(f);
+        }
+        if(!v)
+            shell_toast("Tự động xoay: tắt");
+        else
+            shell_toast("Tự động xoay: bật");
+        shell_dirty = 1;
+        break;
+    }
     case A_DISPLAY_CUSTOM:
         vq_settings_sub = 17;
         shell_screen = S_SETTINGS;
@@ -3554,6 +3595,7 @@ static void power_sleep_tap(vqe_node_t *n, void *u)
             shell_run_bg("sh /usr/bin/usb-mode boot >/dev/null 2>&1");
     }
     shell_screen = S_LOCK;
+    vq_vault_lock_on_lock();
     shell_dirty = 1;
 }
 

@@ -3,6 +3,13 @@
  * Scans /opt/state/DCIM (camera photos, Screenshots) plus /opt/Pictures,
  * shows a thumbnail grid and a full-screen viewer with left/right swipes.
  * JPEG/PNG decode via stb_image, drawing through the UI kit.
+ *
+ * Kho bảo mật: the viewer's "Khoá" moves a photo into the nova-vault
+ * (encrypted, original deleted) with a BMP thumbnail; the Library tab's
+ * "Đã khoá" album lists the vault's images and "Mở khoá" restores one.
+ * All vault access goes through the /usr/bin/nova-vault CLI (fork+exec, no
+ * shell); with the binary absent (host preview) every feature degrades to
+ * "0 ảnh" and a toast.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,13 +17,18 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <signal.h>
+#include <ctype.h>
+#include <errno.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <math.h>
 
 #include "nova-ui.h"
 #include "nova-status.h"
+#include "nova-home-indicator.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "vendor/stb_image.h"
 
@@ -24,6 +36,14 @@
 #define THUMB_SLOTS 24
 #define THUMB_PX   400
 #define DBG_DIR "/opt/state/debug"
+
+#define LOCK_THUMB_PX 256      /* longest side of the thumbnail kept in the vault
+				* (24-bit BMP <= 192 KiB, under nova-vault's 256 KiB cap) */
+#define LOCK_THUMB_FILE "/tmp/nova-gallery-thumb.bmp"
+#define RESTORE_DIR "/opt/state/DCIM"
+#define VAULT_LIST_MAX (256 * 1024)
+#define FP_VERIFY_MS 15000
+#define FP_STATUS_CACHE_MS 2000
 
 static int ui_u;
 static int margin, sbh;
@@ -56,10 +76,39 @@ static unsigned char *full_img;
 static int fw, fh;
 static int chrome = 1;
 static int tab;             /* 0 Photos, 1 Search, 2 Library */
-static unsigned char fav[MAX_IMG];
+static int fav[MAX_IMG];
 static int viewer_info;
 static char toast_msg[160];
 static int64_t toast_until;
+
+/* ---- Kho bảo mật (nova-vault) ---- */
+enum { VS_NONE = -1, VS_UNLOCKED = 0, VS_LOCKED = 3, VS_INIT = 4 };
+struct vitem {
+	char id[33];         /* 32 hex chars from `nova-vault list` */
+	struct photo ph;     /* name/size/mtime; ph.path is unused */
+	char mime[40];
+	int has_thumb;
+	int fav;
+};
+static struct vitem vitems[MAX_IMG];
+static int nvault;           /* image/* entries in the vault (sorted newest first) */
+static int vault_state = VS_NONE;
+static int vault_disabled;   /* the CLI could not be executed (host preview) */
+static int vault_dirty;      /* re-list wanted on the next idle tick */
+static int locked_album;     /* showing the "Đã khoá" grid */
+static int lock_scroll;
+static int lock_info = -1;   /* vitem index in the long-press info panel */
+static int64_t lock_info_until;
+static int viewer_vault;     /* viewer shows vitems[cur_v] instead of photos[cur] */
+static int cur_v;
+static char view_path[512];  /* decrypted temp file behind the vault viewer */
+static int fp_overlay;       /* fingerprint prompt is on screen */
+static int fp_disabled;
+static int vault_gate_ok;    /* locked album opened in this foreground session */
+static int64_t vault_at;     /* last `status` poll in the idle loop */
+
+static void close_vault_viewer(void);
+static void draw(void);
 
 struct thumb {
 	int idx;
@@ -71,33 +120,43 @@ struct thumb {
 static struct thumb thumbs[THUMB_SLOTS];
 static int64_t thumb_clock;
 #define THUMB_QMAX 96
-static int thumb_q[THUMB_QMAX];
-static int thumb_qh, thumb_qt, thumb_qn;
 
-static void thumb_q_reset(void) { thumb_qh = thumb_qt = thumb_qn = 0; }
-static int thumb_q_has(int idx)
+/* Ring of pending indices feeding the lazy thumbnail loaders. */
+struct idxq {
+	int q[THUMB_QMAX];
+	int h, t, n;
+};
+static void iq_reset(struct idxq *Q) { Q->h = Q->t = Q->n = 0; }
+static int iq_has(const struct idxq *Q, int idx)
 {
-	for (int i = 0; i < thumb_qn; i++)
-		if (thumb_q[(thumb_qh + i) % THUMB_QMAX] == idx)
+	for (int i = 0; i < Q->n; i++)
+		if (Q->q[(Q->h + i) % THUMB_QMAX] == idx)
 			return 1;
 	return 0;
 }
+static void iq_push(struct idxq *Q, int idx)
+{
+	if (idx < 0 || Q->n >= THUMB_QMAX || iq_has(Q, idx))
+		return;
+	Q->q[Q->t] = idx;
+	Q->t = (Q->t + 1) % THUMB_QMAX;
+	Q->n++;
+}
+static int iq_pop(struct idxq *Q)
+{
+	if (Q->n <= 0)
+		return -1;
+	int idx = Q->q[Q->h];
+	Q->h = (Q->h + 1) % THUMB_QMAX;
+	Q->n--;
+	return idx;
+}
+static struct idxq thumb_q, vthumb_q;
+
 static void thumb_enqueue(int idx)
 {
-	if (idx < 0 || idx >= nphoto || thumb_qn >= THUMB_QMAX || thumb_q_has(idx))
-		return;
-	thumb_q[thumb_qt] = idx;
-	thumb_qt = (thumb_qt + 1) % THUMB_QMAX;
-	thumb_qn++;
-}
-static int thumb_pop(void)
-{
-	if (thumb_qn <= 0)
-		return -1;
-	int idx = thumb_q[thumb_qh];
-	thumb_qh = (thumb_qh + 1) % THUMB_QMAX;
-	thumb_qn--;
-	return idx;
+	if (idx < nphoto)
+		iq_push(&thumb_q, idx);
 }
 
 static void free_thumb(struct thumb *t)
@@ -112,7 +171,26 @@ static void thumbs_reset(void)
 {
 	for (int i = 0; i < THUMB_SLOTS; i++)
 		free_thumb(&thumbs[i]);
-	thumb_q_reset();
+	iq_reset(&thumb_q);
+}
+
+/* Same LRU idea for the locked album, keyed by vault id because the list
+ * is re-read after every change. */
+struct vthumb {
+	char id[33];
+	int64_t used;
+	unsigned char *rgb;
+	int w, h;
+	int failed;
+};
+static struct vthumb vthumbs[THUMB_SLOTS];
+static void vthumbs_reset(void)
+{
+	for (int i = 0; i < THUMB_SLOTS; i++) {
+		free(vthumbs[i].rgb);
+		memset(&vthumbs[i], 0, sizeof(vthumbs[i]));
+	}
+	iq_reset(&vthumb_q);
 }
 
 static int ends_ci(const char *s, const char *suf)
@@ -264,7 +342,7 @@ static unsigned char *thumb_for(int idx, int *out_w, int *out_h)
 
 static int thumb_load_one(void)
 {
-	int idx = thumb_pop();
+	int idx = iq_pop(&thumb_q);
 	if (idx < 0 || idx >= nphoto)
 		return 0;
 	for (int i = 0; i < THUMB_SLOTS; i++)
@@ -291,18 +369,176 @@ static int thumb_load_one(void)
 	return 1;
 }
 
-static void load_full(int i)
+static void load_full_path(const char *path)
 {
 	free(full_img);
 	full_img = NULL;
 	fw = fh = 0;
-	if (i < 0 || i >= nphoto)
-		return;
-	full_img = load_scaled(photos[i].path, &fw, &fh, 0);
+	full_img = load_scaled(path, &fw, &fh, 0);
 	if (!full_img) {
 		/* fall back to fit-scaled decode for very large images */
-		full_img = load_scaled(photos[i].path, &fw, &fh, 1800);
+		full_img = load_scaled(path, &fw, &fh, 1800);
 	}
+}
+
+static void load_full(int i)
+{
+	if (i < 0 || i >= nphoto) {
+		free(full_img);
+		full_img = NULL;
+		fw = fh = 0;
+		return;
+	}
+	load_full_path(photos[i].path);
+}
+
+/* ---------------- vault thumbnail ---------------- */
+
+/* Box-averaged downscale of an RGB buffer so its longest side is maxdim.
+ * load_scaled() only picks single pixels, which turns a 12 MP photo into
+ * an aliased 256 px thumbnail. Returns a new buffer, or NULL when no
+ * scaling is needed / possible (caller keeps the source). */
+static unsigned char *shrink_box(const unsigned char *px, int w, int h,
+				 int maxdim, int *ow, int *oh)
+{
+	if (!px || maxdim <= 0 || (w <= maxdim && h <= maxdim))
+		return NULL;
+	int nw, nh;
+	if (w >= h) {
+		nw = maxdim;
+		nh = (int)((long)h * maxdim / w);
+	} else {
+		nh = maxdim;
+		nw = (int)((long)w * maxdim / h);
+	}
+	if (nw < 1)
+		nw = 1;
+	if (nh < 1)
+		nh = 1;
+	unsigned char *out = malloc((size_t)nw * nh * 3);
+	if (!out)
+		return NULL;
+	for (int y = 0; y < nh; y++) {
+		int y0 = (int)((long)y * h / nh);
+		int y1 = (int)((long)(y + 1) * h / nh);
+		if (y1 <= y0)
+			y1 = y0 + 1;
+		for (int x = 0; x < nw; x++) {
+			int x0 = (int)((long)x * w / nw);
+			int x1 = (int)((long)(x + 1) * w / nw);
+			if (x1 <= x0)
+				x1 = x0 + 1;
+			unsigned r = 0, g = 0, b = 0;
+			for (int sy = y0; sy < y1; sy++) {
+				const unsigned char *s = px + ((size_t)sy * w + x0) * 3;
+				for (int sx = x0; sx < x1; sx++, s += 3) {
+					r += s[0];
+					g += s[1];
+					b += s[2];
+				}
+			}
+			unsigned n = (unsigned)(y1 - y0) * (unsigned)(x1 - x0);
+			unsigned char *d = out + ((size_t)y * nw + x) * 3;
+			d[0] = (unsigned char)(r / n);
+			d[1] = (unsigned char)(g / n);
+			d[2] = (unsigned char)(b / n);
+		}
+	}
+	*ow = nw;
+	*oh = nh;
+	return out;
+}
+
+static void put32le(unsigned char *p, uint32_t v)
+{
+	p[0] = (unsigned char)v;
+	p[1] = (unsigned char)(v >> 8);
+	p[2] = (unsigned char)(v >> 16);
+	p[3] = (unsigned char)(v >> 24);
+}
+
+/* 24-bit uncompressed BMP: 14-byte BITMAPFILEHEADER + 40-byte
+ * BITMAPINFOHEADER, rows stored bottom-up and padded to 4 bytes, BGR
+ * order. 0600 so the plaintext thumbnail is not world-readable. */
+static int write_bmp24(const char *path, const unsigned char *rgb, int w, int h)
+{
+	if (!rgb || w <= 0 || h <= 0)
+		return -1;
+	int stride = (w * 3 + 3) & ~3;
+	uint32_t data = (uint32_t)stride * (uint32_t)h;
+	unsigned char hdr[54];
+	memset(hdr, 0, sizeof(hdr));
+	hdr[0] = 'B';
+	hdr[1] = 'M';
+	put32le(hdr + 2, 54 + data);          /* bfSize */
+	put32le(hdr + 10, 54);                /* bfOffBits */
+	put32le(hdr + 14, 40);                /* biSize */
+	put32le(hdr + 18, (uint32_t)w);       /* biWidth */
+	put32le(hdr + 22, (uint32_t)h);       /* biHeight (>0: bottom-up) */
+	hdr[26] = 1;                          /* biPlanes */
+	hdr[28] = 24;                         /* biBitCount */
+	put32le(hdr + 30, 0);                 /* BI_RGB */
+	put32le(hdr + 34, data);              /* biSizeImage */
+	put32le(hdr + 38, 2835);              /* 72 dpi */
+	put32le(hdr + 42, 2835);
+	unsigned char *row = malloc((size_t)stride);
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+	int ok = f && row;
+	if (ok) {
+		ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
+		memset(row, 0, (size_t)stride);
+		for (int y = h - 1; ok && y >= 0; y--) {
+			const unsigned char *s = rgb + (size_t)y * w * 3;
+			for (int x = 0; x < w; x++) {
+				row[x * 3] = s[2];
+				row[x * 3 + 1] = s[1];
+				row[x * 3 + 2] = s[0];
+				s += 3;
+			}
+			ok = fwrite(row, 1, (size_t)stride, f) == (size_t)stride;
+		}
+	}
+	free(row);
+	if (f)
+		fclose(f);
+	else if (fd >= 0)
+		close(fd);
+	if (!ok)
+		unlink(path);
+	return ok ? 0 : -1;
+}
+
+/* Thumbnail handed to `nova-vault add --thumb`: an averaged LOCK_THUMB_PX
+ * downscale of the photo already decoded for the viewer (a fresh fit-scaled
+ * decode when the viewer has no pixels), written as a 24-bit BMP. */
+static int make_thumb_bmp(const char *src, const char *path)
+{
+	int w = 0, h = 0, tw = 0, th = 0;
+	unsigned char *small = NULL;
+	unsigned char *tmp = NULL;
+	const unsigned char *px = full_img;
+	if (!px || fw <= 0 || fh <= 0) {
+		px = tmp = load_scaled(src, &w, &h, LOCK_THUMB_PX * 4);
+	} else {
+		w = fw;
+		h = fh;
+	}
+	if (!px)
+		return -1;
+	small = shrink_box(px, w, h, LOCK_THUMB_PX, &tw, &th);
+	if (!small) {
+		/* shrink_box() returns NULL when the image already fits: store
+		 * the pixels as they are so small photos get a thumbnail too. */
+		int rc = (w <= LOCK_THUMB_PX && h <= LOCK_THUMB_PX)
+				 ? write_bmp24(path, px, w, h) : -1;
+		free(tmp);
+		return rc;
+	}
+	free(tmp);
+	int rc = write_bmp24(path, small, tw, th);
+	free(small);
+	return rc;
 }
 
 /* ---------------- drawing ---------------- */
@@ -318,7 +554,9 @@ static void load_full(int i)
 #define IC_ACCOUNT 0xE853
 #define IC_FAVORITE 0xE87D
 #define IC_FAVORITE_BORDER 0xE87E
-#define IC_SHARE 0xE80D
+#define IC_LOCK 0xE897
+#define IC_LOCK_OPEN 0xE898
+#define IC_FINGERPRINT 0xE90D
 #define IC_EDIT 0xE3C9
 #define IC_INFO 0xE88E
 #define IC_MORE 0xE5D4
@@ -356,7 +594,424 @@ static int64_t now_ms(void)
 static void toast(const char *msg)
 {
 	snprintf(toast_msg, sizeof(toast_msg), "%s", msg);
-	toast_until = now_ms() + 2200;
+	/* notices long enough to wrap onto a second line stay a bit longer */
+	toast_until = now_ms() + 2200 + (strlen(msg) > 48 ? 1200 : 0);
+}
+
+/* ---------------- child processes (nova-vault, nova-fingerprint) ---------------- */
+
+/* Fork + exec argv[] without a shell (pattern of tools/files run_unzip_p()).
+ * stdin/stderr always go to /dev/null, stdout to `outfd` (a pipe write end)
+ * or /dev/null. Returns the child pid, or -1. */
+static pid_t spawn(char *const argv[], int outfd)
+{
+	pid_t pid = fork();
+	if (pid != 0)
+		return pid;
+	int nul = open("/dev/null", O_RDWR);
+	if (nul >= 0) {
+		dup2(nul, 0);
+		dup2(nul, 2);
+		dup2(outfd >= 0 ? outfd : nul, 1);
+		if (nul > 2)
+			close(nul);
+	}
+	if (outfd >= 0)
+		close(outfd);
+	execvp(argv[0], argv);
+	_exit(127);
+}
+
+/* Run argv[] and wait for it. Returns the exit code, 127 when the binary
+ * could not be executed, -1 when fork/pipe failed or the child died from a
+ * signal. `out` (outn > 0) receives the child's stdout, truncated at outn-1
+ * bytes; anything past it is drained so the child never hits a closed pipe. */
+static int run_argv(char *const argv[], char *out, size_t outn)
+{
+	int fds[2];
+	int cap = out && outn;
+	if (cap && pipe(fds) != 0)
+		return -1;
+	pid_t pid = spawn(argv, cap ? fds[1] : -1);
+	if (pid < 0) {
+		if (cap) {
+			close(fds[0]);
+			close(fds[1]);
+		}
+		return -1;
+	}
+	if (cap) {
+		close(fds[1]);
+		size_t len = 0;
+		char scratch[512];
+		for (;;) {
+			char *dst = len + 1 < outn ? out + len : scratch;
+			size_t room = len + 1 < outn ? outn - 1 - len : sizeof(scratch);
+			ssize_t r = read(fds[0], dst, room);
+			if (r <= 0)
+				break;
+			if (dst != scratch)
+				len += (size_t)r;
+		}
+		close(fds[0]);
+		out[len] = 0;
+	}
+	int st;
+	pid_t r;
+	do {
+		r = waitpid(pid, &st, 0);
+	} while (r < 0 && errno == EINTR);
+	if (r < 0 || !WIFEXITED(st))
+		return -1;
+	return WEXITSTATUS(st);
+}
+
+static const char *vault_bin(void)
+{
+	const char *b = getenv("NOVA_VAULT_BIN");
+	return (b && *b) ? b : "/usr/bin/nova-vault";
+}
+
+/* Run `nova-vault tail...`. Exit code: 0 ok, 3 locked, 4 not initialised,
+ * 1 error, -1 when the CLI is missing or could not run. `out` captures
+ * stdout when given. NOVA_VAULT_DIR / NOVA_VAULT_RUN reach the child with
+ * the inherited environment. */
+static int vault(char *const tail[], char *out, size_t outn)
+{
+	if (!vault_disabled && strchr(vault_bin(), '/') &&
+	    access(vault_bin(), X_OK) != 0)
+		vault_disabled = 1;      /* host preview: nothing to call */
+	if (vault_disabled)
+		return -1;
+	char *argv[12];
+	int n = 1;
+	argv[0] = (char *)vault_bin();
+	for (int i = 0; tail && tail[i] && n < 11; i++)
+		argv[n++] = tail[i];
+	argv[n] = NULL;
+	int rc = run_argv(argv, out, outn);
+	if (rc == 127)
+		vault_disabled = 1;
+	return rc;
+}
+
+/* `nova-vault status` → VS_UNLOCKED / VS_LOCKED / VS_INIT, VS_NONE when the
+ * CLI is unavailable. Always asks the CLI (input/idle paths only). */
+static int vault_status(void)
+{
+	char out[64];
+	char *args[2] = { "status", NULL };
+	int rc = vault(args, out, sizeof(out));
+	if (rc == 0 && strncmp(out, "UNLOCKED", 8) != 0)
+		rc = -1;
+	if (rc != 0 && rc != 3 && rc != 4)
+		rc = -1;
+	return rc;
+}
+
+/* Decrypted thumbnails are cached on tmpfs beside the vault's own run files
+ * (NOVA_VAULT_RUN, /run/nova-vault by default). `nova-vault lock` wipes its
+ * tmp/ dir but not these, so vitems_clear() removes them when not unlocked. */
+static void vault_run_dir(char *out, size_t n)
+{
+	const char *e = getenv("NOVA_VAULT_RUN");
+	snprintf(out, n, "%s", (e && *e) ? e : "/run/nova-vault");
+}
+
+static void vthumb_path(const char *id, char *out, size_t n)
+{
+	char rd[512];
+	vault_run_dir(rd, sizeof(rd));
+	snprintf(out, n, "%s/thumb-%s.bmp", rd, id);
+}
+
+/* Delete every thumb-*.bmp the gallery left in the vault run dir. */
+static void vthumb_files_wipe(void)
+{
+	char rd[512];
+	vault_run_dir(rd, sizeof(rd));
+	DIR *d = opendir(rd);
+	if (!d)
+		return;
+	struct dirent *de;
+	while ((de = readdir(d))) {
+		if (strncmp(de->d_name, "thumb-", 6) || !ends_ci(de->d_name, ".bmp"))
+			continue;
+		char p[600];
+		snprintf(p, sizeof(p), "%s/%s", rd, de->d_name);
+		unlink(p);
+	}
+	closedir(d);
+}
+
+static void vthumb_free(struct vthumb *t)
+{
+	free(t->rgb);
+	memset(t, 0, sizeof(*t));
+}
+
+static int is_hex32(const char *s)
+{
+	if (strlen(s) != 32)
+		return 0;
+	for (; *s; s++)
+		if (!isxdigit((unsigned char)*s))
+			return 0;
+	return 1;
+}
+
+static int vitem_cmp(const void *pa, const void *pb)
+{
+	const struct vitem *a = pa, *b = pb;
+	if (a->ph.mtime != b->ph.mtime)
+		return a->ph.mtime < b->ph.mtime ? 1 : -1;
+	return strcmp(a->ph.name, b->ph.name);
+}
+
+/* Parse `nova-vault list` (id\tsize\tmtime\tmime\thasthumb\tname) into
+ * vitems[], keeping only image/* entries, newest first; favourites are
+ * carried over by id because indices move between reads. */
+static void vitems_parse(const char *txt)
+{
+	char (*keep)[33] = NULL;
+	int nkeep = 0;
+	if (nvault > 0) {
+		keep = malloc((size_t)nvault * 33);
+		if (keep)
+			for (int i = 0; i < nvault; i++)
+				if (vitems[i].fav)
+					memcpy(keep[nkeep++], vitems[i].id, 33);
+	}
+	int n = 0;
+	const char *p = txt;
+	while (*p && n < MAX_IMG) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		char line[512];
+		if (len >= sizeof(line))
+			len = sizeof(line) - 1;
+		memcpy(line, p, len);
+		line[len] = 0;
+		p = nl ? nl + 1 : p + strlen(p);
+		char id[64], mime[64], name[320];
+		unsigned long long size = 0;
+		long long mt = 0;
+		int ht = 0;
+		if (sscanf(line, "%63[^\t]\t%llu\t%lld\t%63[^\t]\t%d\t%319[^\n]",
+			   id, &size, &mt, mime, &ht, name) != 6)
+			continue;
+		if (!is_hex32(id) || strncmp(mime, "image/", 6) != 0)
+			continue;
+		struct vitem *v = &vitems[n];
+		memset(v, 0, sizeof(*v));
+		snprintf(v->id, sizeof(v->id), "%s", id);
+		snprintf(v->ph.name, sizeof(v->ph.name), "%s", name);
+		v->ph.size = (long long)size;
+		v->ph.mtime = (time_t)mt;
+		snprintf(v->mime, sizeof(v->mime), "%s", mime);
+		v->has_thumb = ht != 0;
+		for (int k = 0; k < nkeep; k++)
+			if (!strcmp(keep[k], id))
+				v->fav = 1;
+		n++;
+	}
+	free(keep);
+	qsort(vitems, n, sizeof(vitems[0]), vitem_cmp);
+	nvault = n;
+	/* forget cached thumbnails of entries that are gone */
+	for (int i = 0; i < THUMB_SLOTS; i++) {
+		if (!vthumbs[i].id[0])
+			continue;
+		int alive = 0;
+		for (int k = 0; k < n && !alive; k++)
+			alive = !strcmp(vthumbs[i].id, vitems[k].id);
+		if (!alive)
+			vthumb_free(&vthumbs[i]);
+	}
+	iq_reset(&vthumb_q);
+}
+
+static void vitems_clear(void)
+{
+	if (nvault)
+		vthumb_files_wipe();
+	nvault = 0;
+	vthumbs_reset();
+}
+
+/* Re-read the vault (status, then list when unlocked). Returns 1 when
+ * something on screen may have changed. Spawns processes: call from input
+ * and idle paths only, never from draw(). The list is only read when the
+ * state changed or `vault_dirty` asked for it, so a plain 2 s status poll
+ * never resets the thumbnail queue. */
+static int vault_refresh(void)
+{
+	int st = vault_status();
+	int changed = 0;
+	if (st == VS_UNLOCKED) {
+		if (st != vault_state || vault_dirty) {
+			static char buf[VAULT_LIST_MAX];
+			char *args[2] = { "list", NULL };
+			vault_dirty = 0;
+			if (vault(args, buf, sizeof(buf)) == 0) {
+				vitems_parse(buf);
+				changed = 1;
+			} else {
+				st = VS_NONE;
+			}
+		}
+	}
+	if (st != VS_UNLOCKED) {
+		changed |= nvault != 0;
+		vitems_clear();
+	}
+	changed |= st != vault_state;
+	vault_state = st;
+	if (st != VS_UNLOCKED && (locked_album || (viewer && viewer_vault))) {
+		/* locked elsewhere (Files, or while we were suspended) with its
+		 * content on screen: back out to the Library tab */
+		locked_album = 0;
+		if (viewer_vault)
+			close_vault_viewer();
+		viewer_info = 0;
+		tab = 2;
+		toast(st == VS_LOCKED ? "Kho bảo mật đang khoá" :
+		      st == VS_INIT ? "Kho bảo mật chưa được tạo" :
+				      "Kho bảo mật không khả dụng");
+		changed = 1;
+	}
+	return changed;
+}
+
+static struct vthumb *vthumb_find(const char *id)
+{
+	for (int i = 0; i < THUMB_SLOTS; i++)
+		if (vthumbs[i].id[0] && !strcmp(vthumbs[i].id, id)) {
+			vthumbs[i].used = ++thumb_clock;
+			return &vthumbs[i];
+		}
+	return NULL;
+}
+
+/* Draw path: cache only; misses are queued for vthumb_load_one(). */
+static unsigned char *vthumb_for(int idx, int *out_w, int *out_h)
+{
+	if (idx < 0 || idx >= nvault)
+		return NULL;
+	struct vthumb *t = vthumb_find(vitems[idx].id);
+	if (t) {
+		if (t->failed || !t->rgb)
+			return NULL;
+		*out_w = t->w;
+		*out_h = t->h;
+		return t->rgb;
+	}
+	iq_push(&vthumb_q, idx);
+	return NULL;
+}
+
+static void vthumb_store(const char *id, unsigned char *rgb, int w, int h)
+{
+	int slot = 0;
+	for (int i = 1; i < THUMB_SLOTS; i++)
+		if (vthumbs[i].used < vthumbs[slot].used)
+			slot = i;
+	vthumb_free(&vthumbs[slot]);
+	if (!rgb || w <= 0 || h <= 0) {
+		free(rgb);
+		rgb = NULL;
+		w = h = 0;
+	}
+	snprintf(vthumbs[slot].id, sizeof(vthumbs[slot].id), "%s", id);
+	vthumbs[slot].rgb = rgb;
+	vthumbs[slot].w = w;
+	vthumbs[slot].h = h;
+	vthumbs[slot].used = ++thumb_clock;
+	vthumbs[slot].failed = rgb ? 0 : 1;
+}
+
+/* Idle path: decrypt one queued thumbnail with `nova-vault thumb` — once
+ * per item, later cache misses reuse the <run>/thumb-<id>.bmp copy — and
+ * decode it. Returns 1 when the frame should be redrawn. */
+static int vthumb_load_one(void)
+{
+	int idx = iq_pop(&vthumb_q);
+	if (idx < 0 || idx >= nvault)
+		return 0;
+	struct vitem *v = &vitems[idx];
+	if (vthumb_find(v->id))
+		return 0;
+	unsigned char *rgb = NULL;
+	int w = 0, h = 0;
+	if (v->has_thumb) {
+		char dest[600];
+		struct stat st;
+		vthumb_path(v->id, dest, sizeof(dest));
+		int have = stat(dest, &st) == 0 && st.st_size > 0;
+		if (!have) {
+			char *args[4] = { "thumb", v->id, dest, NULL };
+			have = vault(args, NULL, 0) == 0;
+		}
+		if (have)
+			rgb = load_scaled(dest, &w, &h, THUMB_PX);
+	}
+	vthumb_store(v->id, rgb, w, h);
+	return 1;
+}
+
+/* /opt/state/DCIM/<name>, or "<stem> (n)<ext>" while that name is taken. */
+static void restore_dest(const char *name, char *out, size_t n)
+{
+	size_t bl = strlen(name);
+	const char *dot = strrchr(name, '.');
+	if (dot && dot != name)
+		bl = (size_t)(dot - name);
+	const char *ext = dot && dot != name ? dot : "";
+	struct stat st;
+	for (int k = 0; k < 10000; k++) {
+		if (!k)
+			snprintf(out, n, "%s/%s", RESTORE_DIR, name);
+		else
+			snprintf(out, n, "%s/%.*s (%d)%s", RESTORE_DIR, (int)bl, name,
+				 k, ext);
+		if (stat(out, &st) != 0)
+			return;
+	}
+	out[0] = 0;
+}
+
+static const char *fp_bin(void)
+{
+	const char *b = getenv("NOVA_FINGERPRINT_BIN");
+	return (b && *b) ? b : "/usr/bin/nova-fingerprint";
+}
+
+/* `nova-fingerprint status` → "READY enrolled=N" (exit 0) with N > 0.
+ * Cached for FP_STATUS_CACHE_MS so repeated taps never respawn it; only
+ * called from the album's tap path, never from draw(). */
+static int fp_ready_enrolled(void)
+{
+	static int valid, ready;
+	static int64_t at;
+	int64_t now = now_ms();
+	if (valid && now >= at && now - at < FP_STATUS_CACHE_MS)
+		return ready;
+	valid = 1;
+	at = now;
+	ready = 0;
+	if (fp_disabled)
+		return ready;
+	char out[160];
+	char *argv[3] = { (char *)fp_bin(), "status", NULL };
+	int rc = run_argv(argv, out, sizeof(out));
+	if (rc == 127)
+		fp_disabled = 1;
+	if (rc == 0 && !strncmp(out, "READY", 5)) {
+		int n = 0;
+		if (sscanf(out, "READY enrolled=%d", &n) == 1)
+			ready = n > 0;
+	}
+	return ready;
 }
 
 static void draw_rgb_rect(int x, int y, int w, int h,
@@ -582,21 +1237,104 @@ static void draw_bottom(void)
 	}
 }
 
+/* Remove the last (whole) UTF-8 character of s. */
+static void utf8_pop(char *s)
+{
+	size_t l = strlen(s);
+	while (l > 0 && ((unsigned char)s[l - 1] & 0xc0) == 0x80)
+		l--;
+	if (l > 0)
+		s[l - 1] = 0;
+}
+
+/* Greedy word wrap of s to maxw px at scale; fills lines[] (160 bytes each,
+ * at most maxl) and returns how many were used. A word wider than a line is
+ * cut. The vault notices run to ~60 characters, too long for one line. */
+static int wrap_text(const char *s, int maxw, int scale, char lines[][160],
+		     int maxl)
+{
+	int n = 0;
+	const char *p = s;
+	while (*p && n < maxl) {
+		while (*p == ' ')
+			p++;
+		if (!*p)
+			break;
+		char *dst = lines[n];
+		dst[0] = 0;
+		size_t dl = 0;
+		const char *q = p;
+		while (*q && dl + 2 < 160) {
+			const char *w = q;
+			while (*q && *q != ' ')
+				q++;
+			size_t wl = (size_t)(q - w);
+			char probe[160];
+			size_t pl = dl ? dl + 1 + wl : wl;
+			if (pl >= sizeof(probe)) {
+				q = w;
+				break;
+			}
+			if (dl) {
+				memcpy(probe, dst, dl);
+				probe[dl] = ' ';
+				memcpy(probe + dl + 1, w, wl);
+			} else {
+				memcpy(probe, w, wl);
+			}
+			probe[pl] = 0;
+			if (nv_textw(scale, probe) > maxw) {
+				q = w;      /* next line starts at this word */
+				break;
+			}
+			memcpy(dst, probe, pl + 1);
+			dl = pl;
+			while (*q == ' ')
+				q++;
+		}
+		if (!dl) {
+			/* a single word wider than the line: take what fits */
+			size_t wl = (size_t)(q - p);
+			if (wl > 158)
+				wl = 158;
+			memcpy(dst, p, wl);
+			dst[wl] = 0;
+			while (dst[0] && nv_textw(scale, dst) > maxw)
+				utf8_pop(dst);
+			q = p + strlen(dst);
+		}
+		n++;
+		p = q;
+	}
+	return n;
+}
+
 static void draw_toast(void)
 {
 	if (!toast_msg[0] || now_ms() > toast_until)
 		return;
-	int tw = nv_textw(2, toast_msg);
+	char lines[3][160];
+	int nl = wrap_text(toast_msg, W() - dp(24) - dp(28), 2, lines, 3);
+	if (!nl)
+		return;
+	int tw = 0;
+	for (int i = 0; i < nl; i++) {
+		int w = nv_textw(2, lines[i]);
+		if (w > tw)
+			tw = w;
+	}
 	int bw = tw + dp(28);
-	if (bw > W() - dp(24))
-		bw = W() - dp(24);
-	int bh = dp(38);
+	int lh = 16 * 2 + dp(4);          /* extra lines sit below the first */
+	int bh = dp(38) + (nl - 1) * lh;
 	int x = (W() - bw) / 2;
-	int y = viewer ? H() - dp(100) : H() - bottom_h() - dp(52);
+	/* same anchor as the single-line pill; more lines grow upwards */
+	int y = (viewer ? H() - dp(100) : H() - bottom_h() - dp(52)) +
+		dp(38) - bh;
 	uint32_t bgc = nv_mix(NV_TEXT, NV_BG, 72);
 	nv_rrect(x, y, bw, bh, bh / 2, bgc);
-	nv_text(x + dp(14), y + (bh - 16 * 2) / 2, 2, NV_BG,
-		trunc_text(toast_msg, bw - dp(28), 2));
+	for (int i = 0; i < nl; i++)
+		nv_text(x + dp(14), y + (dp(38) - 16 * 2) / 2 + i * lh, 2, NV_BG,
+			lines[i]);
 }
 
 static void draw_grid(void)
@@ -722,6 +1460,15 @@ static void draw_search_tab(void)
 	draw_bottom();
 }
 
+/* Top of album row i (0 screenshots, 1 camera, 2 locked) on the Library tab;
+ * tap() hit-tests the locked row against this very layout. */
+#define LIB_ROW_H dp(74)
+static int lib_album_row_y(int i)
+{
+	return top_h() + dp(4) + dp(86) + dp(20) + dp(44) +
+	       i * (LIB_ROW_H + dp(10));
+}
+
 static void draw_library_tab(void)
 {
 	nv_fill(0, 0, W(), H(), NV_BG);
@@ -739,20 +1486,21 @@ static void draw_library_tab(void)
 	snprintf(sub, sizeof(sub), "%d mục", nphoto);
 	nv_text(margin + dp(84), y + dp(48), 2, NV_DIM, sub);
 	mic(W() - margin - dp(28), y + h / 2, dp(26), IC_CHEVRON, NV_DIM);
-	y += h + dp(20);
 
-	nv_text(margin, y, 3, NV_TEXT, "Album");
-	y += dp(44);
+	nv_text(margin, lib_album_row_y(0) - dp(44), 3, NV_TEXT, "Album");
+	y = lib_album_row_y(0);
 	int shots = count_screenshots();
 	int cams = count_camera();
-	const char *names[2] = { "Ảnh chụp màn hình", "Máy ảnh" };
-	int counts[2] = { shots, cams > shots ? cams - shots : cams };
-	static const unsigned aicp[2] = { IC_PHOTO, IC_CAMERA };
-	for (int i = 0; i < 2; i++) {
-		int rh = dp(74);
+	/* nvault counts the vault's image entries; 0 whenever it is not unlocked */
+	const char *names[3] = { "Ảnh chụp màn hình", "Máy ảnh", "Đã khoá" };
+	int counts[3] = { shots, cams > shots ? cams - shots : cams, nvault };
+	static const unsigned aicp[3] = { IC_PHOTO, IC_CAMERA, IC_LOCK };
+	for (int i = 0; i < 3; i++) {
+		int rh = LIB_ROW_H;
 		nv_rrect(margin, y, w, rh, dp(16), NV_PANEL);
 		circle(margin + dp(36), y + rh / 2, dp(22), NV_PANEL2);
-		mic(margin + dp(36), y + rh / 2, dp(26), aicp[i], NV_DIM);
+		mic(margin + dp(36), y + rh / 2, dp(26), aicp[i],
+		    i == 2 ? NV_ACCENT : NV_DIM);
 		nv_text(margin + dp(72), y + dp(10), 3, NV_TEXT, names[i]);
 		char cbuf[48];
 		snprintf(cbuf, sizeof(cbuf), "%d ảnh", counts[i]);
@@ -763,9 +1511,27 @@ static void draw_library_tab(void)
 	draw_bottom();
 }
 
+/* What the viewer shows: a library photo (photos[cur]) or, after
+ * open_vault_viewer(), the decrypted copy of vitems[cur_v]. Every viewer
+ * read goes through these so nothing indexes photos[] for a vault item. */
+static const struct photo *view_item(void)
+{
+	if (viewer_vault)
+		return (cur_v >= 0 && cur_v < nvault) ? &vitems[cur_v].ph : NULL;
+	return (cur >= 0 && cur < nphoto) ? &photos[cur] : NULL;
+}
+
+static int *view_fav(void)
+{
+	if (viewer_vault)
+		return (cur_v >= 0 && cur_v < nvault) ? &vitems[cur_v].fav : NULL;
+	return (cur >= 0 && cur < nphoto) ? &fav[cur] : NULL;
+}
+
 static void draw_info_panel(void)
 {
-	if (!viewer_info || cur < 0 || cur >= nphoto)
+	const struct photo *it = view_item();
+	if (!viewer_info || !it)
 		return;
 	int w = W() - 2 * margin;
 	int h = dp(180);
@@ -773,23 +1539,29 @@ static void draw_info_panel(void)
 	int y = H() - dp(78) - dp(18) - h;
 	nv_rrect(x, y, w, h, dp(18), NV_PANEL);
 	nv_text(x + dp(20), y + dp(16), 3, NV_TEXT,
-		trunc_text(photos[cur].name, w - dp(40), 3));
+		trunc_text(it->name, w - dp(40), 3));
 	char line[128];
 	snprintf(line, sizeof(line), "%dx%d  ·  %.2f MB", fw, fh,
-		 (double)photos[cur].size / 1e6);
+		 (double)it->size / 1e6);
 	nv_text(x + dp(20), y + dp(56), 2, NV_DIM, line);
 	char df[96];
-	date_full(photos[cur].mtime, df, sizeof(df));
+	date_full(it->mtime, df, sizeof(df));
 	nv_text(x + dp(20), y + dp(86), 2, NV_DIM, df);
+	/* location: the scanned path, or the vault for a locked photo (its
+	 * decrypted copy lives in a temp dir that is not worth showing) */
 	nv_text(x + dp(20), y + dp(116), 2, NV_DIM,
-		trunc_text(photos[cur].path, w - dp(40), 2));
+		viewer_vault ? "Kho bảo mật"
+			     : trunc_text(it->path, w - dp(40), 2));
 	nv_text(x + dp(20), y + dp(146), 2, NV_ACCENT, "Thông tin ảnh");
 }
 
 static void draw_viewer(void)
 {
 	nv_fill(0, 0, W(), H(), 0x000000);
-	if (full_img && cur >= 0 && cur < nphoto) {
+	const struct photo *it = view_item();
+	int *vf = view_fav();
+	int isfav = vf && *vf;
+	if (full_img && it) {
 		int dw = W(), dh = W() * fh / (fw ? fw : 1);
 		if (dh > H()) {
 			dh = H();
@@ -810,46 +1582,165 @@ static void draw_viewer(void)
 	nv_status_collect(&si);
 	nv_status_bar(&si, 0xFFFFFF, 0xB8B8BC);
 	mic(margin + dp(8), sbh + dp(30), dp(34), IC_BACK, 0xFFFFFF);
-	if (cur >= 0 && cur < nphoto) {
+	if (it) {
 		char d[64];
-		date_full(photos[cur].mtime, d, sizeof(d));
+		date_full(it->mtime, d, sizeof(d));
 		int dw = nv_textw(2, d);
 		nv_text((W() - dw) / 2, sbh + dp(8), 2, 0xFFFFFF, d);
 		int namew = W() - 2 * margin - dp(150);
 		mic(W() - margin - dp(76), sbh + dp(30), dp(32),
-		    fav[cur] ? IC_FAVORITE : IC_FAVORITE_BORDER,
-		    fav[cur] ? 0xFF6B6B : 0xFFFFFF);
+		    isfav ? IC_FAVORITE : IC_FAVORITE_BORDER,
+		    isfav ? 0xFF6B6B : 0xFFFFFF);
 		mic(W() - margin - dp(24), sbh + dp(30), dp(32),
 		    IC_MORE, 0xFFFFFF);
-		int nw = nv_textw(2, photos[cur].name);
+		int nw = nv_textw(2, it->name);
 		int nx = (W() - nw) / 2;
 		if (nx < margin + dp(48))
 			nx = margin + dp(48);
 		nv_text(nx, sbh + dp(34), 2, 0xC8C8CE,
-			trunc_text(photos[cur].name, namew, 2));
+			trunc_text(it->name, namew, 2));
 	}
 
 	int by = H() - dp(78);
 	nv_fill(0, by, W(), dp(78), 0x080808);
-	static const unsigned cp[4] = {
-		IC_SHARE, IC_EDIT, IC_FAVORITE, IC_INFO
-	};
-	static const char *labels[4] = {
-		"Chia sẻ", "Sửa", "Yêu thích", "Thông tin"
-	};
+	/* slot 0: "Khoá" moves the photo into the vault, or "Mở khoá" restores
+	 * it when the viewer is showing a vault item; the rest is unchanged */
+	unsigned cp[4] = { IC_LOCK, IC_EDIT, IC_FAVORITE, IC_INFO };
+	const char *labels[4] = { "Khoá", "Sửa", "Yêu thích", "Thông tin" };
+	if (viewer_vault) {
+		cp[0] = IC_LOCK_OPEN;
+		labels[0] = "Mở khoá";
+	}
 	for (int i = 0; i < 4; i++) {
 		int cx = W() / 8 + i * (W() / 4);
-		int isfav = i == 2 && cur >= 0 && cur < nphoto && fav[cur];
 		int isinfo = i == 3 && viewer_info;
-		uint32_t col = isfav ? 0xFF6B6B : (isinfo ? NV_ACCENT : 0xFFFFFF);
-		unsigned c = i == 2 && cur >= 0 && cur < nphoto && fav[cur]
-				     ? IC_FAVORITE
-				     : cp[i];
+		uint32_t col = i == 2 && isfav ? 0xFF6B6B
+						   : (isinfo ? NV_ACCENT : 0xFFFFFF);
+		unsigned c = i == 2 && isfav ? IC_FAVORITE : cp[i];
 		mic(cx, by + dp(26), dp(30), c, col);
 		int lw = nv_textw(2, labels[i]);
 		nv_text(cx - lw / 2, by + dp(50), 2, col, labels[i]);
 	}
 	draw_info_panel();
+}
+
+/* ---------------- "Đã khoá" album ---------------- */
+
+static int lock_top_h(void) { return sbh + dp(64); }
+
+static int lock_total_h(void)
+{
+	int rows = (nvault + COLS - 1) / COLS;
+	return rows * (grid_cell() + grid_gap()) + dp(8);
+}
+
+static int lock_max_scroll(void)
+{
+	int gh = H() - lock_top_h() - bottom_h();
+	int maxs = lock_total_h() - gh;
+	return maxs > 0 ? maxs : 0;
+}
+
+static void lock_clamp_scroll(void)
+{
+	int maxs = lock_max_scroll();
+	if (lock_scroll > maxs)
+		lock_scroll = maxs;
+	if (lock_scroll < 0)
+		lock_scroll = 0;
+}
+
+/* Grid cell under (x, y), or -1. Shares the main grid's geometry (4 columns,
+ * gap px margins) but has no date headers. */
+static int lock_cell_index(int x, int y)
+{
+	int cell = grid_cell(), gap = grid_gap();
+	if (x < gap || y < lock_top_h() || y >= H() - bottom_h())
+		return -1;
+	int sy = y - lock_top_h() + lock_scroll;
+	int row = sy / (cell + gap);
+	int col = (x - gap) / (cell + gap);
+	if (col < 0 || col >= COLS || sy - row * (cell + gap) > cell)
+		return -1;
+	int idx = row * COLS + col;
+	return idx < nvault ? idx : -1;
+}
+
+/* Long-press info: name, size and date of one locked item above the tab bar. */
+static void draw_lock_info(void)
+{
+	if (lock_info < 0 || lock_info >= nvault || now_ms() > lock_info_until)
+		return;
+	const struct photo *p = &vitems[lock_info].ph;
+	int w = W() - 2 * margin, h = dp(84);
+	int x = margin, y = H() - bottom_h() - h - dp(12);
+	nv_rrect(x, y, w, h, dp(16), NV_PANEL);
+	nv_text(x + dp(16), y + dp(12), 3, NV_TEXT,
+		trunc_text(p->name, w - dp(32), 3));
+	char line[128], df[96];
+	date_full(p->mtime, df, sizeof(df));
+	snprintf(line, sizeof(line), "%.2f MB  ·  %s  ·  Kho bảo mật",
+		 (double)p->size / 1e6, df);
+	nv_text(x + dp(16), y + dp(50), 2, NV_DIM,
+		trunc_text(line, w - dp(32), 2));
+}
+
+static void draw_locked_album(void)
+{
+	nv_fill(0, 0, W(), H(), NV_BG);
+	int th = lock_top_h();
+	struct nv_status_info si;
+	nv_status_collect(&si);
+	nv_status_bar(&si, NV_TEXT, NV_DIM);
+	mic(margin + dp(8), sbh + dp(32), dp(34), IC_BACK, NV_TEXT);
+	mic(margin + dp(56), sbh + dp(32), dp(28), IC_LOCK, NV_ACCENT);
+	nv_text(margin + dp(80), sbh + dp(12), 4, NV_TEXT, "Đã khoá");
+	char sub[64];
+	snprintf(sub, sizeof(sub), "%d ảnh  ·  Kho bảo mật", nvault);
+	nv_text(margin + dp(80), sbh + dp(46), 2, NV_DIM, sub);
+
+	int gy = th, gh = H() - th - bottom_h();
+	int cell = grid_cell(), gap = grid_gap();
+	lock_clamp_scroll();
+	for (int i = 0; i < nvault; i++) {
+		int x = gap + (i % COLS) * (cell + gap);
+		int y = gy + (i / COLS) * (cell + gap) - lock_scroll;
+		if (y + cell <= gy || y >= gy + gh)
+			continue;
+		int tw = 0, thh = 0;
+		unsigned char *t = vthumb_for(i, &tw, &thh);
+		if (t && tw > 0 && thh > 0) {
+			draw_rgb_cover(x, y, cell, cell, t, tw, thh, dp(8), gy, gy + gh);
+		} else {
+			nv_rrect(x, y, cell, cell, dp(8), NV_PANEL2);
+			mic(x + cell / 2, y + cell / 2, dp(30), IC_IMAGE, NV_DIM);
+		}
+		if (i == lock_info)
+			nv_rrect_outline(x, y, cell, cell, dp(8), dp(2), NV_ACCENT);
+	}
+	if (!nvault) {
+		mic(W() / 2, gy + dp(130), dp(70), IC_LOCK, NV_FAINT);
+		nv_text_center(gy + dp(190), 3, NV_TEXT, "Chưa có ảnh khoá");
+		nv_text_center(gy + dp(228), 2, NV_DIM,
+			       "Nhấn Khoá khi đang xem ảnh để chuyển vào đây");
+	}
+	draw_lock_info();
+	draw_bottom();
+}
+
+/* Fingerprint prompt painted while `nova-fingerprint verify` waits. */
+static void draw_fp_overlay(void)
+{
+	int w = W() - 2 * dp(36), h = dp(260);
+	int x = dp(36), y = (H() - h) / 2;
+	nv_fill(0, 0, W(), H(), nv_mix(NV_BG, 0x000000, 55));
+	nv_rrect(x, y, w, h, dp(28), NV_PANEL);
+	int cx = W() / 2, cy = y + dp(78);
+	int pulse = (int)(now_ms() / 500) % 2;
+	circle(cx, cy, dp(44), pulse ? NV_ACCENT_SOFT : NV_ACCENT);
+	mic(cx, cy, dp(48), IC_FINGERPRINT, pulse ? NV_ACCENT : NV_ON_ACCENT);
+	nv_text_center(y + dp(150), 3, NV_TEXT, "Chạm ngón tay lên cảm biến…");
+	nv_text_center(y + dp(196), 2, NV_DIM, "Chạm để huỷ");
 }
 
 static void debug_frame(void)
@@ -894,12 +1785,16 @@ static void draw(void)
 {
 	if (viewer)
 		draw_viewer();
+	else if (locked_album)
+		draw_locked_album();
 	else if (tab == 1)
 		draw_search_tab();
 	else if (tab == 2)
 		draw_library_tab();
 	else
 		draw_grid();
+	if (fp_overlay)
+		draw_fp_overlay();
 	draw_toast();
 	nv_present();
 	debug_frame();
@@ -919,12 +1814,220 @@ static void open_viewer(int i)
 	cur = i;
 	chrome = 1;
 	viewer_info = 0;
+	viewer_vault = 0;
 	load_full(cur);
 	viewer = 1;
 }
 
+/* ---- vault viewer and actions ("Khoá" / "Mở khoá") ---- */
+
+static void close_vault_viewer(void)
+{
+	viewer = 0;
+	viewer_vault = 0;
+	viewer_info = 0;
+	/* The decrypted copy sits in the vault's RAM run dir; drop it as soon
+	 * as the viewer lets go of it. */
+	if (view_path[0]) {
+		unlink(view_path);
+		view_path[0] = 0;
+	}
+	free(full_img);
+	full_img = NULL;
+	fw = fh = 0;
+}
+
+/* `nova-vault open ID` decrypts vitems[i] into the RAM run dir and prints
+ * the path; decode it full-size for the viewer. Returns 0 on success. */
+static int vault_viewer_load(int i)
+{
+	if (i < 0 || i >= nvault)
+		return -1;
+	if (view_path[0]) {
+		unlink(view_path);
+		view_path[0] = 0;
+	}
+	char out[800];
+	char *args[] = { "open", vitems[i].id, NULL };
+	int rc = vault(args, out, sizeof(out));
+	if (rc != 0) {
+		free(full_img);
+		full_img = NULL;
+		fw = fh = 0;
+		vault_dirty = 1;
+		if (rc == 3)
+			toast("Kho bảo mật đang khoá");
+		return -1;
+	}
+	size_t l = strlen(out);
+	while (l && (out[l - 1] == '\n' || out[l - 1] == '\r'))
+		out[--l] = 0;
+	if (out[0] != '/' || l >= sizeof(view_path)) {
+		free(full_img);
+		full_img = NULL;
+		fw = fh = 0;
+		return -1;
+	}
+	snprintf(view_path, sizeof(view_path), "%s", out);
+	load_full_path(view_path);
+	return full_img ? 0 : -1;
+}
+
+static void open_vault_viewer(int i)
+{
+	if (i < 0 || i >= nvault)
+		return;
+	cur_v = i;
+	chrome = 1;
+	viewer_info = 0;
+	viewer_vault = 1;
+	if (vault_viewer_load(i) != 0) {
+		viewer_vault = 0;
+		toast("Không mở được ảnh");
+		return;
+	}
+	viewer = 1;
+}
+
+/* "Khoá" in the viewer: seal the photo into the vault. nova-vault deletes
+ * the source once it is sealed; a small BMP thumbnail rides along so the
+ * "Đã khoá" album has something to show without another decrypt. */
+static void vault_lock_current(void)
+{
+	if (cur < 0 || cur >= nphoto)
+		return;
+	int st = vault_status();
+	vault_state = st;
+	if (st == VS_LOCKED) {
+		toast("Kho bảo mật đang khoá — nhập mật mã màn hình để mở khoá");
+		return;
+	}
+	if (st == VS_INIT) {
+		toast("Chưa có kho bảo mật — tạo trong Cài đặt › Face ID & Mật mã");
+		return;
+	}
+	if (st != VS_UNLOCKED) {
+		toast("nova-vault không có trên máy");
+		return;
+	}
+	char path[512];
+	snprintf(path, sizeof(path), "%s", photos[cur].path);
+	int have_thumb = make_thumb_bmp(path, LOCK_THUMB_FILE) == 0;
+	char *args[6];
+	int n = 0;
+	args[n++] = "add";
+	if (have_thumb) {
+		args[n++] = "--thumb";
+		args[n++] = LOCK_THUMB_FILE;
+	}
+	args[n++] = path;
+	args[n] = NULL;
+	int rc = vault(args, NULL, 0);
+	if (have_thumb)
+		unlink(LOCK_THUMB_FILE);
+	if (rc != 0) {
+		toast(rc == 3 ? "Kho bảo mật đang khoá" : "Không khoá được ảnh");
+		if (rc == 3) {
+			vault_dirty = 1;
+			vault_refresh();
+		}
+		return;
+	}
+	viewer = 0;
+	viewer_info = 0;
+	vault_dirty = 1;
+	scan_all();
+	vault_refresh();
+	toast("Đã khoá ảnh vào kho bảo mật");
+}
+
+/* "Mở khoá" in a vault item's viewer: decrypt back into DCIM under a free
+ * name, then drop it from the vault. */
+static void vault_restore_current(void)
+{
+	if (cur_v < 0 || cur_v >= nvault)
+		return;
+	char dest[700];
+	restore_dest(vitems[cur_v].ph.name, dest, sizeof(dest));
+	if (!dest[0]) {
+		toast("Không tạo được tên tệp");
+		return;
+	}
+	char id[33];
+	snprintf(id, sizeof(id), "%s", vitems[cur_v].id);
+	char *args[] = { "extract", id, dest, NULL };
+	int rc = vault(args, NULL, 0);
+	if (rc != 0) {
+		toast(rc == 3 ? "Kho bảo mật đang khoá" : "Không khôi phục được ảnh");
+		vault_dirty = 1;
+		return;
+	}
+	char *rargs[] = { "remove", id, NULL };
+	int rr = vault(rargs, NULL, 0);
+	close_vault_viewer();
+	vault_dirty = 1;
+	scan_all();
+	vault_refresh();
+	if (rr == 0)
+		toast("Đã mở khoá ảnh — trả về DCIM");
+	else
+		toast("Đã khôi phục ảnh nhưng chưa gỡ khỏi kho");
+}
+
+/* Library tab → "Đã khoá": needs the vault unlocked (it was opened by the
+ * lock-screen passcode) and, when fingerprints are enrolled, a finger tap
+ * in this foreground session. */
+static void open_locked_album(void)
+{
+	vault_dirty = 1;
+	vault_refresh();
+	if (vault_state == VS_LOCKED) {
+		toast("Kho bảo mật đang khoá — nhập mật mã màn hình hoặc mở trong Tệp");
+		return;
+	}
+	if (vault_state == VS_INIT) {
+		toast("Chưa có kho bảo mật — tạo trong Cài đặt › Face ID & Mật mã");
+		return;
+	}
+	if (vault_state != VS_UNLOCKED) {
+		toast("nova-vault không có trên máy");
+		return;
+	}
+	if (!vault_gate_ok && fp_ready_enrolled()) {
+		fp_overlay = 1;
+		draw();
+		char *argv[] = { (char *)fp_bin(), "verify", "--timeout", "15000", NULL };
+		int rc = run_argv(argv, NULL, 0);
+		fp_overlay = 0;
+		if (rc != 0) {
+			toast(rc == 2 ? "Không dùng được cảm biến vân tay"
+				      : "Vân tay không khớp");
+			return;
+		}
+		vault_gate_ok = 1;
+	}
+	locked_album = 1;
+	lock_scroll = 0;
+	lock_info = -1;
+}
+
 static void viewer_step(int delta)
 {
+	if (viewer_vault) {
+		int i = cur_v + delta;
+		if (i < 0)
+			i = 0;
+		if (i >= nvault)
+			i = nvault - 1;
+		if (i == cur_v)
+			return;
+		cur_v = i;
+		chrome = 1;
+		viewer_info = 0;
+		if (vault_viewer_load(cur_v) != 0)
+			toast("Không mở được ảnh");
+		return;
+	}
 	if (!nphoto)
 		return;
 	int i = cur + delta;
@@ -950,15 +2053,20 @@ static void viewer_tap(int x, int y)
 	}
 	if (y < topb) {
 		if (x < margin + dp(52)) {
-			viewer = 0;
-			viewer_info = 0;
+			if (viewer_vault)
+				close_vault_viewer();
+			else {
+				viewer = 0;
+				viewer_info = 0;
+			}
 			return;
 		}
 		if (x > W() - margin - dp(100) && x < W() - margin - dp(50)) {
-			if (cur >= 0 && cur < nphoto) {
-				fav[cur] = !fav[cur];
-				toast(fav[cur] ? "Đã thêm vào yêu thích"
-					       : "Đã bỏ yêu thích");
+			int *vf = view_fav();
+			if (vf) {
+				*vf = !*vf;
+				toast(*vf ? "Đã thêm vào yêu thích"
+					  : "Đã bỏ yêu thích");
 			}
 			return;
 		}
@@ -973,14 +2081,19 @@ static void viewer_tap(int x, int y)
 		if (slot < 0) slot = 0;
 		if (slot > 3) slot = 3;
 		if (slot == 0) {
-			toast("Chưa hỗ trợ chia sẻ");
+			/* "Khoá" a library photo, or "Mở khoá" a vault item */
+			if (viewer_vault)
+				vault_restore_current();
+			else
+				vault_lock_current();
 		} else if (slot == 1) {
 			toast("Chưa hỗ trợ chỉnh sửa");
 		} else if (slot == 2) {
-			if (cur >= 0 && cur < nphoto) {
-				fav[cur] = !fav[cur];
-				toast(fav[cur] ? "Đã thêm vào yêu thích"
-					       : "Đã bỏ yêu thích");
+			int *vf = view_fav();
+			if (vf) {
+				*vf = !*vf;
+				toast(*vf ? "Đã thêm vào yêu thích"
+					  : "Đã bỏ yêu thích");
 			}
 		} else {
 			viewer_info = !viewer_info;
@@ -1000,7 +2113,21 @@ static void tap(int x, int y)
 		viewer_tap(x, y);
 		return;
 	}
+	if (locked_album && y < H() - bottom_h()) {
+		lock_info = -1;
+		if (y < lock_top_h()) {
+			/* header: back arrow leaves the album, the rest is inert */
+			if (x < margin + dp(56))
+				locked_album = 0;
+			return;
+		}
+		int idx = lock_cell_index(x, y);
+		if (idx >= 0)
+			open_vault_viewer(idx);
+		return;
+	}
 	if (y >= H() - bottom_h()) {
+		locked_album = 0;
 		int slot = x / (W() / 4);
 		if (slot < 0) slot = 0;
 		if (slot > 3) slot = 3;
@@ -1029,10 +2156,17 @@ static void tap(int x, int y)
 		return;
 	}
 	if (tab == 2) {
-		if (y < top_h() + dp(100))
+		if (y < top_h() + dp(100)) {
 			tab = 0;
-		else
-			toast("Album đang phát triển");
+			return;
+		}
+		/* album rows: 0 screenshots, 1 camera, 2 "Đã khoá" */
+		int ly = lib_album_row_y(2);
+		if (y >= ly && y < ly + LIB_ROW_H) {
+			open_locked_album();
+			return;
+		}
+		toast("Album đang phát triển");
 		return;
 	}
 
@@ -1093,6 +2227,11 @@ static void suspend_app(const char *dest)
 	if (sbh < dp(20))
 		sbh = dp(24);
 	nv_drain_input();
+	/* Back in the foreground: the vault may have been locked while we
+	 * were away (screen lock), and the album gate starts over. */
+	vault_gate_ok = 0;
+	vault_dirty = 1;
+	vault_refresh();
 	draw();
 }
 
@@ -1101,8 +2240,14 @@ static void gesture(int kind)
 	switch (kind) {
 	case NV_GESTURE_BACK:
 		if (viewer) {
-			viewer = 0;
-			viewer_info = 0;
+			if (viewer_vault)
+				close_vault_viewer();
+			else {
+				viewer = 0;
+				viewer_info = 0;
+			}
+		} else if (locked_album) {
+			locked_album = 0;
 		} else if (tab != 0) {
 			tab = 0;
 		} else {
@@ -1127,7 +2272,10 @@ static void gesture(int kind)
 			viewer_step(-1);
 		break;
 	case NV_GESTURE_SCROLL_UP:
-		if (!viewer && tab == 0) {
+		if (!viewer && locked_album) {
+			lock_scroll += (H() - lock_top_h() - bottom_h()) / 2;
+			lock_clamp_scroll();
+		} else if (!viewer && tab == 0) {
 			int gh = H() - top_h() - bottom_h();
 			grid_scroll += gh / 2;
 			int maxs = grid_max_scroll();
@@ -1138,7 +2286,10 @@ static void gesture(int kind)
 		}
 		break;
 	case NV_GESTURE_SCROLL_DOWN:
-		if (!viewer && tab == 0) {
+		if (!viewer && locked_album) {
+			lock_scroll -= (H() - lock_top_h() - bottom_h()) / 2;
+			lock_clamp_scroll();
+		} else if (!viewer && tab == 0) {
 			int gh = H() - top_h() - bottom_h();
 			grid_scroll -= gh / 2;
 			int maxs = grid_max_scroll();
@@ -1193,6 +2344,8 @@ int main(void)
 
 	nv_splash_draw("Thư viện ảnh", "Đang tìm ảnh...", 0xE413, 15);
 	scan_all();
+	vault_dirty = 1;
+	vault_refresh();
 	draw();
 	while (running) {
 		int x = 0, y = 0;
@@ -1200,6 +2353,16 @@ int main(void)
 		if (ev == NV_EV_TAP) {
 			tap(x, y);
 			draw();
+		} else if (ev == NV_EV_LONG) {
+			/* Long-press in the "Đã khoá" album: brief info card. */
+			if (!viewer && locked_album) {
+				int idx = lock_cell_index(x, y);
+				if (idx >= 0) {
+					lock_info = idx;
+					lock_info_until = now_ms() + 2500;
+					draw();
+				}
+			}
 		} else if (ev == NV_EV_GESTURE) {
 			gesture(nv_gesture_kind());
 			if (running)
@@ -1207,11 +2370,19 @@ int main(void)
 		} else if (ev == NV_EV_KEY && x == 116) {
 			running = 0;
 		} else {
-			nv_wait(thumb_qn ? 16 : 40);
+			int pending = thumb_q.n || (locked_album && vthumb_q.n);
+			nv_wait(pending ? 16 : 40);
 			debug_cmd();
 			debug_frame();
 			if (thumb_load_one())
 				draw();
+			if (locked_album && vthumb_load_one())
+				draw();
+			if (vault_dirty || now_ms() - vault_at >= 2000) {
+				vault_at = now_ms();
+				if (vault_refresh())
+					draw();
+			}
 			if (toast_msg[0] && now_ms() > toast_until) {
 				toast_msg[0] = 0;
 				draw();

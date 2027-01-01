@@ -56,6 +56,7 @@ static const struct {
     { "download",  0xF090 },   /* download */
     { "security",  0xE32A },   /* security */
     { "face",      0xE87C },   /* face */
+    { "fingerprint", 0xE90D }, /* fingerprint */
     { "wallpaper", 0xE1BC },   /* wallpaper */
     { "delete",    0xE872 },   /* delete */
     { "keyboard",  0xE312 },   /* keyboard */

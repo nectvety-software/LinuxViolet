@@ -14,7 +14,7 @@ Bảng dưới chỉ dùng trạng thái có bằng chứng. Các mục ghi "the
 | Touchscreen NVT | VERIFIED (theo tài liệu) | `/dev/input/event1`, launcher phản hồi; I2C runtime-PM bị tắt | Chưa đo multi-touch/gesture biên trong audit |
 | Phím cứng | VERIFIED | `event0` POWER 116, `event2` VOLUMEUP 115/VOLUMEDOWN 114; nova-shell: POWER tắt/mở màn hình, VOLUME chỉnh âm lượng (`/opt/state/volume`) | Tổ hợp phím chưa hỗ trợ |
 | DRM/KMS page flip | VERIFIED | Log `flip: ok`; double buffer mem/mem2 | Không có vsync event cho app; flip chờ vblank |
-| GPU Adreno 612 | PARTIAL | `/sys/class/kgsl/kgsl-3d0`: `Adreno612v1`, devfreq 845…290 MHz, governor `msm-adreno-tz`; Vulkan Turnip PASS (`pixel_check`, ~1393 fps) | GLES/EGL freedreno không khả thi (kernel chỉ có KGSL, không có drm/msm) → `gles_frame_test` fallback CPU; UI CPU |
+| GPU Adreno 612 | PARTIAL | `/sys/class/kgsl/kgsl-3d0`: `Adreno612v1`, devfreq 845…290 MHz, governor `msm-adreno-tz`; Vulkan Turnip PASS (`pixel_check`, ~1393 fps); OpenGL ES 3.2 qua Mesa Zink trên Turnip-KGSL (`GL_RENDERER=zink Vulkan 1.3(Turnip Adreno (TM) 612 (MESA_TURNIP))`), `VQG_BACKEND=gles` probe `gles_frame_test` `blit_rc=0`, `vqg_gles_test` 21–24 FPS (CPU 69 FPS) | UI vẫn render CPU mặc định vì GPU+readback chậm hơn; cần dma-buf→KMS thay `glReadPixels` để UI dùng GPU |
 | RAM | VERIFIED | `MemTotal 5.674.876 kB`, available ~5.4 GB | Chưa có memory pressure/compaction test |
 | CPU | VERIFIED | 2 policy: 0–5 @300–1708 MHz, 6–7 @300–2016 MHz; nova-hw + Settings đổi governor (powersave/schedutil/performance) | Chưa có thermal throttling policy riêng |
 | Wi-Fi WCN3990 | VERIFIED | `wlan0` UP `192.168.0.19`, SSID `TOTOLINK_A720R`, `/tmp/wifi-up.log` done | WEP/hotspot/SSID ẩn chưa có; modem restart có thể reboot máy |
@@ -57,12 +57,12 @@ chứng trong `HARDWARE_AUDIT.md`, `KERNEL_DRIVER_MATRIX.md`):
 | Bluetooth | VERIFIED (pair còn mở) | `btqca.c` bỏ patch/NVM khi chip đã patch, `hci0` lên và quét LE được; BD_ADDR cố định từ `/opt/bluetooth/bdaddr` |
 | MTP | VERIFIED | Windows nhận thiết bị; ~35–40 MB/s; hash khớp hai chiều |
 | Suspend/Resume | PARTIAL | Runtime `fail=10 success=0`, `last_failed_dev=a600000.ssusb` errno −16. Root cause: unbind UDC ghi 0 byte (no-op); đã sửa ghi `"\n"` + kiểm tra UDC rỗng (chưa flash) |
-| Fingerprint | PARTIAL | FPC1020 (cmdline `fpsensor=fpc`); trustlet `fpctzapp` nạp qua `/dev/qseecom`, `nova-fptouch` rung khi chạm (2027-01-01); chưa capture/matching |
+| Fingerprint | PARTIAL | FPC1020 (cmdline `fpsensor=fpc`); trustlet `fpctzapp` nạp qua `/dev/qseecom`; `nova-fingerprint` (daemon socket `/tmp/nova-fpd.sock`) enroll/verify/list/remove, DB `/opt/state/fingerprint/db.bin` (0600), rung khi chạm (2027-01-01); đã nối Face ID & Mật mã + Kho bảo mật `nova-vault`; chờ chạm ngón tay thật để nghiệm thu enroll/verify, chưa flash |
 | Sensors | MISSING | Chỉ VADC PMIC; IC khả dĩ LSM6DS3C + STK3X3X (theo LineageOS device info), chưa có driver Linux bind |
 | GNSS | MISSING | Kernel không bật `CONFIG_GNSS`; modem GNSS có thể mở qua QMI LOC nếu có userspace |
 | NFC | UNSUPPORTED/UNKNOWN | `CONFIG_NFC` không bật, không node; chưa có bằng chứng phần cứng |
 | Camera nội bộ | PARTIAL | Node Spectra + sensor/actuator/flash/eeprom tồn tại; capture chưa chạy, `nova-camera` mới UVC |
-| GPU userspace | PARTIAL | Vulkan Turnip over KGSL chạy (`kgsl_vk_probe` PASS); GLES/EGL freedreno → `backend=cpu fallback=OK` vì kernel 4.14 chỉ có KGSL, không có `drm/msm` GPU |
+| GPU userspace | PARTIAL | Vulkan Turnip over KGSL chạy (`kgsl_vk_probe` PASS); **OpenGL ES/EGL qua Mesa Zink trên Turnip-KGSL** (`EGL 1.5`, `OpenGL ES 3.2 Mesa 26.3.2`, `VQG_BACKEND=gles` `gles_frame_test` `blit_rc=0`, `vqg_gles_test` 21–24 FPS vs CPU 69 FPS) — gallium `freedreno` không dùng (cần `drm/msm`); UI vẫn render CPU mặc định |
 
 ## 1. Quy trình kiểm chứng phần cứng
 
@@ -98,14 +98,14 @@ nằm ở `README.md` § «Trạng thái phần cứng».
 | Wi-Fi | VERIFIED | `wlan0` `192.168.0.7`, `TOTOLINK_A720R` WPA2-PSK/CCMP 2,4 GHz, `wpa_state=COMPLETED`, ping `192.168.0.1` mất 0% |
 | Bluetooth | VERIFIED (controller) | `hci0` (`ttyHS0`), `02:A9:B9:2A:EF:DC`, `LinuxViolet-Phone`, Powered/Discoverable/Pairable, Audio Source; A2DP headset thật chưa thử |
 | GPU KGSL + Vulkan Turnip | VERIFIED | `/dev/kgsl-3d0` `Adreno612v1`, `/dev/dri/card0` + `renderD128`; `gpu-vk-probe` `pixel_check=PASS`, 200 submit avg `0,297 ms` (~3365 fps), devfreq `290–845 MHz` |
-| GLES/EGL freedreno | BLOCKED | Không có `drm/msm` GPU trên kernel 4.14 vendor; UI render CPU |
+| OpenGL ES / EGL (Zink + Turnip) | VERIFIED | EGL 1.5 + `OpenGL ES 3.2 Mesa 26.3.2`, `GL_RENDERER=zink Vulkan 1.3(Turnip Adreno (TM) 612 (MESA_TURNIP))`; `egl_info` `EGL_GL_OK`, `VQG_BACKEND=gles gles_frame_test` `blit_rc=0 bad_samples=0`, `vqg_gles_test` 60 frame 21–24 FPS; gallium `freedreno` không dùng (cần `drm/msm`) | UI vẫn render CPU mặc định (GPU 21–24 FPS vs CPU 69 FPS ở 720×1560 do per-draw Zink + `glReadPixels`); chưa có WSI dma-buf→KMS |
 | Audio nội bộ | PARTIAL | Card 0 `sm6150idpsndcar` **đã đăng ký** (không còn "no soundcards"), `aplay -l` playback, ADSP `ONLINE`, jack `event3/4/5`; loa TAS2563/ACDB cal + route UI còn thiếu |
 | Pin / sạc | VERIFIED | `100% Full`, `4381 mV`, `27,0 °C`, `health=Good`, `usb=USB_CDP 4,78 V`; `nv_batt_capacity()` bù OCV (không còn `capacity=14`) |
 | Thermal | VERIFIED | `nova-hw status` `max_temp=75,0 °C`; CPU zone 42–43 °C lúc đo |
 | eMMC / `/opt` | VERIFIED | `mmcblk0p87` ext4 rw `11166 MB/109024 MB` (10%); `/` initramfs RAM |
 | USB gadget | VERIFIED | `udc.state=configured`, RNDIS + `/dev/ttyGS0`; MTP có mã, chưa đo truyền trong lần này |
 | Camera nội bộ | PARTIAL | `/dev/video0..2,32,33`, `/dev/media0..1`, 27 `v4l-subdev*`; dmesg `123 s` rear `imx586` (`0x586`, `0x34`) `Probe/ACQUIRE/START_DEV Success`; cảm biến trước (`0xd8`) chưa xác định, chưa có capture HAL musl |
-| Vân tay | PARTIAL | QSEECOM `fpctzapp` TA loaded (dmesg `117 s`), `fpsensor=fpc`; `nova-fptouch` chạm → rung; chưa capture/matching hay `/dev/fingerprint` |
+| Vân tay | PARTIAL | QSEECOM `fpctzapp` TA loaded (dmesg `117 s`), `fpsensor=fpc`; `nova-fingerprint` (daemon, tên cũ `nova-fptouch`) enroll/verify/list/remove + DB, rung khi chạm; đã nối Cài đặt → Face ID & Mật mã + kho bảo mật; chờ ngón tay thật để nghiệm thu, chưa `/dev/fingerprint` |
 | Modem / QMI | PARTIAL | `subsys.modem=ONLINE`, `qmi.smdcntl8=present`; chưa voice/SMS/data userspace |
 | Cảm biến / xoay | BLOCKED | IIO chỉ 2 VADC PMIC; ADSP `sensor_pd` ONLINE nhưng không accel/gyro/prox/light |
 | Đèn pin / flash / rung | VERIFIED | `led:torch_0|1` `100/900`, `led:flash_0|1` `900/1500`, `led:switch_0|1`, `vibrator` |

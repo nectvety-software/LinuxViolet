@@ -638,6 +638,7 @@ static void go(int screen)
     }
     shell_screen = screen;
     if(screen == S_SETTINGS) vq_settings_sub = 0;
+    if(screen == S_LOCK) vq_vault_lock_on_lock();
     shell_dirty = 1;
 }
 
@@ -2162,6 +2163,7 @@ int main(void)
         }
         else if(!strcmp(want, "faceid-enroll") ||
                 !strcmp(want, "faceid-alt") ||
+                !strcmp(want, "fingerprint-enroll") ||
                 !strcmp(want, "faceid-pin")) {
             shell_screen = S_SETTINGS;
             vq_faceid_host_preview(want);
@@ -2392,6 +2394,7 @@ int main(void)
     } else if(vq_lock_pin_set()) {
         /* PIN/Face ID configured: open the security lock screen. */
         shell_screen = S_LOCK;
+        vq_vault_lock_on_lock();
     } else {
         /* No device security configured: go straight to the home screen. */
         shell_screen = S_HOME;

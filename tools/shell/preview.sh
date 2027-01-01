@@ -27,7 +27,7 @@ if [ "$SDL_BUILD" = "1" ]; then
     EXTRA_CFLAGS="-DNOVA_HOST_SDL $(sdl2-config --cflags)"
     EXTRA_LIBS="$(sdl2-config --libs)"
 fi
-INC="-I$VQG/include -I$VQG/engine -I$VQG -I$ROOT/tools/shell -I$ROOT/tools/shell-vq -I$ROOT/tools -I$ROOT/tools/ui-kit -I$ROOT/tools/qeaf/include"
+INC="-I$VQG/include -I$VQG/engine -I$VQG -I$VQG/src -I$ROOT/tools/shell -I$ROOT/tools/shell-vq -I$ROOT/tools -I$ROOT/tools/ui-kit -I$ROOT/tools/qeaf/include"
 FONT="-DNOVA_FONT_FILE=\"$ROOT/tools/ui-kit/fonts/Roboto-wd75.ttf\""
 IFONT="-DNOVA_ICON_FONT_FILE=\"$ROOT/tools/ui-kit/fonts/MaterialIcons-Regular.ttf\""
 WALL="-DNOVA_WALLPAPER_FILE=\"$ROOT/tools/ui-kit/wallpapers/nova.jpg\""

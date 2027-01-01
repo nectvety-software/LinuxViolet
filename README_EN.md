@@ -56,7 +56,7 @@ Release downloads (boot and recovery images):
 - **Recovery** (`rootfs-overlay-recovery`): flashes boot/recovery with SHA-256
   verification and read-back.
 
-## Hardware status (measured on device 2027-01-01 08:40 UTC+7)
+## Hardware status (measured on device 2027-01-01 08:40 UTC+7; updated 17:15 UTC+7)
 
 Per-item details and evidence:
 [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md),
@@ -67,6 +67,17 @@ Kernel `4.14.357-openela-perf-ge03e5ba22586-dirty #10` (built 12/31 13:43 UTC);
 measured over SSH via RNDIS `192.168.42.1` and Wi-Fi `192.168.0.7`, `uptime`
 2 minutes at measurement time (the device had just rebooted during testing).
 
+Updated 17:15 UTC+7 after flashing **boot `4e06d4cb4983215c…`** (`out/boot-novalinux-gles.img`,
+49,000,448 B, Alpine legacy image built from `main`, `flash-image boot` `VERIFIED`):
+the image carries the fingerprint provider (`nova-fingerprint`/`nova-fptouch`), the
+encrypted vault (`nova-vault`), the new Files/Gallery/Shell, the GLES backend and
+the `egl_info`/`gles_frame_test`/`vqg_gles_test` probes in `/usr/bin`; the GPU /
+OpenGL ES–EGL / Fingerprint rows below were re-checked on the new image
+(`violet-linux`, `nova-shell` + `nova-fptouch` running, `nova-fingerprint status`
+`READY enrolled=0`, `nova-vault status` `INIT n=0`). Build/flash details:
+`CHANGELOG/2027-01-01.md` entries 13:45, 15:40, 17:00; backup
+`D:\backups\violet-before-flash-gles-20270101`.
+
 | Feature group | Measured status |
 |---|---|
 | Display, touchscreen, power/volume keys | **OK** — DSI-1 `nt36672a` 1080×2340, backlight `4095/4095`; `NVTCapacitiveTouchScreen` (`event1`), `qpnp_pon` (`event0`), `gpio-keys` (`event2`) |
@@ -74,7 +85,7 @@ measured over SSH via RNDIS `192.168.42.1` and Wi-Fi `192.168.0.7`, `uptime`
 | Wi-Fi | **OK** — `wlan0` WPA2-PSK `TOTOLINK_A720R` 2.4 GHz (CCMP), DHCP `192.168.0.7`, 0% packet loss pinging gateway `192.168.0.1` |
 | Bluetooth | **OK (controller)** — `hci0` on `ttyHS0` (WCN3990), `02:A9:B9:2A:EF:DC`, name `LinuxViolet-Phone`, Powered/Discoverable/Pairable, Audio Source UUID; A2DP with a real headset not yet verified |
 | GPU KGSL / Vulkan (Adreno 612) | **OK** — `/dev/kgsl-3d0` `Adreno612v1`, `/dev/dri/card0` + `renderD128`; `gpu-vk-probe` Turnip `pixel_check=PASS`, 200 submits avg `0.297 ms` (~3365 fps), devfreq `290–845 MHz`, governor `msm-adreno-tz` |
-| OpenGL ES / EGL (Mesa freedreno) | **BLOCKED** — vendor kernel 4.14 has KGSL only, no `drm/msm` GPU; UI still renders on CPU (`gles_frame_test` fallback) |
+| OpenGL ES / EGL (Mesa Zink + Turnip KGSL) | **OK** — the `freedreno` Gallium driver needs a `drm/msm` GPU (absent), but **Zink** (GLES on Vulkan) runs over Turnip-KGSL: EGL 1.5 + `OpenGL ES 3.2 Mesa 26.3.2`, `GL_RENDERER=zink Vulkan 1.3(Turnip Adreno (TM) 612)`; on flashed boot `4e06d4cb…`: `/usr/bin/egl_info` → `EGL_GL_OK` (FBO readback `64,128,191,255`), `VQG_BACKEND=gles /usr/bin/gles_frame_test` → `blit_rc=0 bad_samples=0`, `vqg_gles_test` (60 frames, 720×1560) `21–24 FPS` GPU vs `69 FPS` CPU. **UI still defaults to CPU** because the GPU path is currently slower (per-draw Zink + `glReadPixels`); enable with `VQG_BACKEND=gles` (VQE backend) or build with `-DVQG_ENABLE_GLES -DNOVA_UI_GLES` |
 | Flashlight, camera flash, vibration | **OK** — `led:torch_0|1` (`100/900`), `led:flash_0|1` (`900/1500`), `led:switch_0|1`, `vibrator`; `nova-hw torch/vibrate`, Control Center, lock screen |
 | Audio | **PARTIAL** — card 0 `sm6150idpsndcar`, `aplay -l` playback, `/dev/snd/*`, ADSP `ONLINE`, jack `event3/4/5` (`Headset/Button/USB_3_5 Jack`); TAS2563 speaker routing, ACDB calibration and UI still missing |
 | Storage / userdata `/opt` | **OK** — eMMC `mmcblk0p87` ext4 rw `11166 MB/109024 MB` (10%); `/` is a RAM initramfs |
@@ -82,7 +93,8 @@ measured over SSH via RNDIS `192.168.42.1` and Wi-Fi `192.168.0.7`, `uptime`
 | Temperature | **OK** — multiple `thermal_zone*` readable; `nova-hw status` `max_temp=75.0 °C` (CPU 42–43 °C at measurement) |
 | USB gadget | **OK** — `udc.state=configured`, RNDIS + `/dev/ttyGS0`; MTP FunctionFS code present, file transfer not measured in this run |
 | Camera | **PARTIAL** — `/dev/video0..2,32,33`, `/dev/media0..1`, 27 `v4l-subdev*`; dmesg rear `imx586` (`0x586`, slave `0x34`) `Probe/ACQUIRE/START_DEV Success`; no musl capture app/CamX HAL yet, front sensor (`0xd8`) not identified |
-| Fingerprint | **PARTIAL** — QSEECOM loads `fpctzapp` TA (`fpsensor=fpc`), `nova-fptouch` vibrates on sensor touch; no capture/matching and no `/dev/fingerprint` yet |
+| Fingerprint | **PARTIAL** — QSEECOM loads `fpctzapp` TA (`fpsensor=fpc`); `nova-fingerprint` (daemon socket `/tmp/nova-fpd.sock`, legacy name `nova-fptouch`) does enroll/verify/list/remove with DB `/opt/state/fingerprint/db.bin` and vibrates on touch; wired into Settings → Face ID & Passcode, lock screen, app lock and the encrypted vault (`nova-vault`); **flashed in boot `4e06d4cb…`** (init runs `/usr/bin/nova-fptouch 30`, log `sensor init (10,0): OK`, `daemon ready`, `nova-fingerprint status` `READY enrolled=0`); no `/dev/fingerprint`, real-finger enroll/verify acceptance pending (no finger enrolled yet) |
+| Encrypted vault (`nova-vault`) | **OK (software)** — ChaCha20-Poly1305 encryption (self-written, `selftest` PASS on arm64 and host, 3.4 s/`selftest` on device), `/usr/bin/nova-vault` present in flashed boot `4e06d4cb…`, `nova-vault status` `INIT n=0` (no vault created yet); UI: Settings → `KHO BẢO MẬT`, Files → `Kho` tab, Gallery → `Khoá`/`Đã khoá`; no vault/PIN/fingerprint created on the device yet |
 | Modem / calls, SMS, data | **PARTIAL** — `subsys.modem=ONLINE`, `qmi.smdcntl8=present`; no QMI telephony daemon yet |
 | Sensors, auto-rotation | **BLOCKED** — IIO has only 2 PMIC VADC devices (`pm6150`, `pm6150l`), ADSP `sensor_pd` ONLINE but no accel/gyro/prox/light |
 | Deep sleep | **MISSING** — `kernel_low_power=off`, `power_states=freeze mem`, `ui_deep_sleep=0`, `suspend.success=0` |
@@ -92,6 +104,13 @@ measured over SSH via RNDIS `192.168.42.1` and Wi-Fi `192.168.0.7`, `uptime`
 Note: the device rebooted during measurement; the 12/31 `cpufreq` fix does not
 keep `min < max` across reboot (see `docs/GPU_CPU_AUDIT_2026-12-31.md`) and needs
 to be applied from init/boot to persist.
+
+Note 17:15 UTC+7: the phone is stable on boot `4e06d4cb…` (`/bin/sh /init`,
+`nova-shell` + `nova-fptouch 30` running, `READY enrolled=0`, `nova-vault`
+`INIT n=0`, battery 100%). Earlier it was unreachable ~14:30–16:55 UTC+7 after
+running the GLES/Zink probes (user long-pressed power to restart; PMIC logged
+`Power-off reason: KPDPWR_N (Long Power Key Hold)`); the cause is not
+established — watch for repeats when using `VQG_BACKEND=gles`.
 
 ## Build and flash
 

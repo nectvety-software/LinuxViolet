@@ -8,7 +8,7 @@ CC=${VQG_CC:-aarch64-linux-gnu-gcc-12}
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 
 mkdir -p "$OUT/obj"
-CFLAGS=(-std=c99 -O2 -static -I"$VQG/include" -I"$VQG/engine" -I"$VQG" -w)
+CFLAGS=(-std=c99 -O2 -static -I"$VQG/include" -I"$VQG/engine" -I"$VQG" -I"$VQG/src" -w)
 
 OBJS=()
 for src in "$VQG"/src/*.c "$VQG"/engine/vqe.c "$VQG"/engine/vqe_draw.c \

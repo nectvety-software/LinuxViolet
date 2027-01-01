@@ -1,0 +1,257 @@
+#!/bin/sh
+# fastboot - fastboot-compatible command shim for NovaLinux (violet / sm6150).
+#
+# The phone is running Linux, not the Android bootloader, so this shim maps
+# fastboot commands onto the internal eMMC partitions:
+#   fastboot devices
+#   fastboot getvar <all|var>
+#   fastboot flash <partition> <file|url> [sha256]
+#   fastboot reboot
+# It works in both the recovery image and the main rootfs.
+export PATH=/usr/local/bin:/sbin:/usr/sbin:/bin:/usr/bin
+
+VERSION="1.0"
+HOSTNAME_S=$(hostname 2>/dev/null || echo violet)
+SERIAL=$(cat /sys/class/android_usb/android0/iSerial 2>/dev/null)
+[ -n "$SERIAL" ] || SERIAL=$(cat /proc/device-tree/serial-number 2>/dev/null | tr -d '\0')
+[ -n "$SERIAL" ] || SERIAL="violet"
+
+flash_image_bin() {
+    for b in /usr/bin/flash-image /bin/flash-image; do
+        [ -x "$b" ] && { echo "$b"; return 0; }
+    done
+    return 1
+}
+
+partno_of() {
+    /usr/bin/gptnames 2>/dev/null | while read -r n p s; do
+        [ "$n" = "$1" ] && { echo "$p"; break; }
+    done
+}
+
+part_sectors() {
+    cat "/sys/class/block/mmcblk0p$1/size" 2>/dev/null
+}
+
+getvar_one() {
+    pn="$1"
+    case "$2" in
+        product) echo "violet" ;;
+        variant) echo "sm6150" ;;
+        serialno) echo "$SERIAL" ;;
+        version) echo "novalinux-$VERSION" ;;
+        bootloader) echo "novalinux-fastboot-shim" ;;
+        slot-count) echo "0" ;;
+        current-slot) echo "" ;;
+        secure) echo "no" ;;
+        unlocked) echo "yes" ;;
+        max-download-size) echo "0x10000000" ;;
+        partition-type:*)
+            p=${2#partition-type:}
+            pn=$(partno_of "$p")
+            if [ -n "$pn" ]; then echo "raw"; else echo "unknown"; fi ;;
+        partition-size:*)
+            p=${2#partition-size:}
+            pn=$(partno_of "$p")
+            if [ -n "$pn" ]; then
+                sec=$(part_sectors "$pn")
+                [ -n "$sec" ] && printf '0x%x\n' $((sec * 512)) || echo "0x0"
+            else
+                echo "0x0"
+            fi ;;
+        is-logical:*) echo "no" ;;
+        battery-voltage)
+            mv=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)
+            [ -n "$mv" ] && echo "$mv" || echo "0" ;;
+        *) return 1 ;;
+    esac
+}
+
+cmd_devices() {
+    [ -b /dev/mmcblk0 ] || { echo "no devices (internal eMMC not found)" >&2; return 1; }
+    printf '%s\tfastboot\n' "$SERIAL"
+    echo "Finished. Total time: 0.001s"
+}
+
+cmd_getvar() {
+    v="$1"
+    if [ -z "$v" ]; then
+        echo "usage: fastboot getvar <var|all>" >&2
+        return 1
+    fi
+    if [ "$v" = "all" ]; then
+        for k in product variant serialno version bootloader slot-count \
+                 current-slot secure unlocked max-download-size battery-voltage; do
+            printf '(bootloader) %s: %s\n' "$k" "$(getvar_one x "$k")"
+        done
+        if [ -x /usr/bin/gptnames ]; then
+            /usr/bin/gptnames 2>/dev/null | while read -r n p s; do
+                printf '(bootloader) partition-type:%s: raw\n' "$n"
+                n2=$(getvar_one x "partition-size:$n")
+                printf '(bootloader) partition-size:%s: %s\n' "$n" "$n2"
+                printf '(bootloader) is-logical:%s: no\n' "$n"
+            done
+        fi
+        echo "all: Done"
+        echo "Finished. Total time: 0.002s"
+        return 0
+    fi
+    out=$(getvar_one x "$v") || {
+        echo "getvar: $v FAILED (remote: 'Variable not found')" >&2
+        return 1
+    }
+    printf '(bootloader) %s: %s\n' "$v" "$out"
+    echo "$v: Done"
+    echo "Finished. Total time: 0.001s"
+}
+
+confirm_yes() {
+    [ "$YES" = 1 ] && return 0
+    printf '%s [yes/no] ' "$1"
+    read -r ans
+    [ "$ans" = "yes" ]
+}
+
+cmd_flash() {
+    PART="$1"; SRC="$2"; WANT="$3"
+    if [ -z "$PART" ] || [ -z "$SRC" ]; then
+        echo "usage: fastboot flash <partition> <file|url> [sha256]" >&2
+        return 1
+    fi
+    pn=$(partno_of "$PART")
+    if [ -z "$pn" ]; then
+        echo "flash: partition '$PART' not found (try fastboot getvar all)" >&2
+        return 1
+    fi
+    FI=$(flash_image_bin)
+    if [ -n "$FI" ]; then
+        set -- "$PART" "$SRC"
+        [ -n "$WANT" ] && set -- "$@" "$WANT"
+        [ "$YES" = 1 ] && set -- "$@" -y
+        "$FI" "$@"
+        rc=$?
+        [ $rc -eq 0 ] || return $rc
+        echo "OKAY [0.000s]"
+        return 0
+    fi
+
+    # Main rootfs fallback: no recovery flash-image helper, do it inline.
+    DEV="/dev/mmcblk0p$pn"
+    SECT=$(part_sectors "$pn")
+    [ -n "$SECT" ] || { echo "flash: cannot read size of $DEV" >&2; return 1; }
+    LIMIT=$((SECT * 512))
+    TMP=/tmp/fb-img
+    case "$SRC" in
+        http://*|https://*)
+            echo "Downloading $SRC ..."
+            wget -q -O "$TMP" "$SRC" || { echo "flash: download failed" >&2; return 1; } ;;
+        *)
+            [ -f "$SRC" ] || { echo "flash: file not found: $SRC" >&2; return 1; }
+            cp "$SRC" "$TMP" || { echo "flash: copy failed" >&2; return 1; } ;;
+    esac
+    BYTES=$(wc -c < "$TMP")
+    if [ "$BYTES" -gt "$LIMIT" ]; then
+        echo "flash: image is $BYTES bytes, partition '$PART' holds $LIMIT" >&2
+        rm -f "$TMP"
+        return 1
+    fi
+    [ -z "$WANT" ] || echo "$WANT  $TMP" | sha256sum -c - || {
+        echo "flash: sha256 mismatch" >&2; rm -f "$TMP"; return 1; }
+    confirm_yes "Write $BYTES bytes to $PART ($DEV)?" || {
+        echo "flash: aborted"; rm -f "$TMP"; return 1; }
+    echo "Sending '$PART' ($BYTES bytes)..."
+    dd if="$TMP" of="$DEV" bs=1048576 conv=fsync 2>/dev/null || {
+        echo "flash: dd failed" >&2; rm -f "$TMP"; return 1; }
+    sync
+    BLOCKS=$(( (BYTES + 1048575) / 1048576 ))
+    dd if="$DEV" of=/tmp/fb-rb bs=1048576 count="$BLOCKS" 2>/dev/null || {
+        echo "flash: readback failed" >&2; rm -f "$TMP"; return 1; }
+    head -c "$BYTES" /tmp/fb-rb > /tmp/fb-rb2
+    A=$(sha256sum "$TMP" | cut -d' ' -f1)
+    B=$(sha256sum /tmp/fb-rb2 | cut -d' ' -f1)
+    rm -f "$TMP" /tmp/fb-rb /tmp/fb-rb2
+    if [ "$A" = "$B" ]; then
+        echo "VERIFIED: $PART ($DEV) written and read back byte for byte"
+        echo "sha256 $A"
+        echo "OKAY [0.001s]"
+        echo "Finished. Total time: 0.001s"
+        return 0
+    fi
+    echo "VERIFY FAILED: $A != $B" >&2
+    return 1
+}
+
+cmd_reboot() {
+    MODE="$1"
+    case "$MODE" in
+        ""|system)
+            echo "Rebooting..."
+            sync
+            reboot 2>/dev/null || /sbin/reboot 2>/dev/null || reboot -f
+            return 0 ;;
+        bootloader|recovery)
+            echo "fastboot: reboot $MODE is handled by the bootloader/menu on violet;" >&2
+            echo "          use 'fastboot reboot' or pick the entry in NovaLinux Recovery." >&2
+            return 1 ;;
+        *)
+            echo "fastboot: unknown reboot target '$MODE'" >&2
+            return 1 ;;
+    esac
+}
+
+usage() {
+    cat <<EOF
+fastboot $VERSION (NovaLinux on-device shim, violet/sm6150)
+
+usage: fastboot [-s <serial>] <command> [args]
+       fastboot [-y] flash <partition> <file|url> [sha256]
+
+commands:
+  devices                         list the device
+  getvar <var>                    read a variable
+  getvar all                      list all variables and partitions
+  flash <part> <file|url> [sha]   write + read-back verify a partition
+  reboot                          restart the device
+  oem device-info                 show device info
+  --version, --help               version / this help
+
+Partitions are the GPT names from 'fastboot getvar all' (boot, recovery, ...).
+-y / --yes skips the interactive confirmation for flash.
+EOF
+}
+
+# --- argument parsing -------------------------------------------------
+YES=0
+while :; do
+    case "$1" in
+        -y|--yes) YES=1; shift ;;
+        -s) shift 2 ;;
+        --version) echo "fastboot $VERSION"; exit 0 ;;
+        --help|-h|help) usage; exit 0 ;;
+        *) break ;;
+    esac
+done
+CMD="$1"
+[ $# -gt 0 ] && shift
+
+case "$CMD" in
+    devices) cmd_devices ;;
+    getvar) cmd_getvar "$1" ;;
+    flash) cmd_flash "$1" "$2" "$3" ;;
+    reboot) cmd_reboot "$1" ;;
+    reboot-bootloader) cmd_reboot bootloader ;;
+    oem)
+        case "$1" in
+            device-info)
+                echo "(bootloader) Device is UNLOCKED."
+                echo "(bootloader) Slot-count: 0"
+                echo "OKAY [0.001s]"
+                echo "Finished. Total time: 0.001s" ;;
+            *) echo "fastboot: unsupported oem command '$1'" >&2; exit 1 ;;
+        esac ;;
+    "")
+        usage; exit 1 ;;
+    *)
+        echo "fastboot: unknown command '$CMD' (try fastboot --help)" >&2
+        exit 1 ;;
+esac

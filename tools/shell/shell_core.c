@@ -1308,6 +1308,29 @@ void shell_run_bg(const char *cmd)
 void shell_async_tick(void)
 {
     bg_reap();
+#ifndef NOVA_SHELL_HOST
+    /* Auto-rotation from nova-sensord: the sensor daemon only publishes the
+     * desired orientation in /opt/state/rotation_req; this DRM-owning shell
+     * process applies it via nv_set_rotation() so panel re-init stays single
+     * owner.  /opt/state/auto_rotate (default 0: portrait unless the user
+     * turns auto-rotate on) gates both sides. */
+    static int64_t last_ar_ms;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if(now_ms - last_ar_ms >= 200) {
+        last_ar_ms = now_ms;
+        if(nv_read_int("/opt/state/auto_rotate", 0)) {
+            int req = nv_read_int("/opt/state/rotation_req", -1);
+            if(req == 0 || req == 90 || req == 180 || req == 270) {
+                if(req != nv_rotation()) {
+                    nv_set_rotation(req);
+                    shell_dirty = 1;
+                }
+            }
+        }
+    }
+#endif
 }
 
 void shell_volume_sync(int v)

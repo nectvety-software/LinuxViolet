@@ -60,14 +60,29 @@ static int H(void) { return nv_fb()->h; }
 
 /* Declared here because the frame grid below asks which tab is showing:
  * only the Files tab carries the breadcrumb and the filter row, so the list
- * starts higher on the other three. */
-enum { TAB_FILES, TAB_DL, TAB_FAV, TAB_RECENT, TAB_SETTINGS };
+ * starts higher on the other tabs. */
+enum { TAB_FILES, TAB_DL, TAB_FAV, TAB_RECENT, TAB_VAULT, TAB_SETTINGS };
 static int tab = TAB_FILES;
 
 static int list_count(void);
 static void draw_settings(void);
 static void sel_action_bar(void);
 static void sel_batch_move_apply(const char *dest_dir);
+/* Kho bảo mật (nova-vault): the pieces the chrome and the input handlers
+ * call are defined further down. */
+static void draw_list(void);
+static int vault_list_visible(void);
+static int vault_tick(void);
+static void vault_gate_forget(void);
+static void vault_pin_cancel(void);
+static void draw_vault_state(void);
+static void draw_vault_row(int i, int y);
+static int vault_card_tap(int x, int y);
+static void vault_activate(int i);
+static void vault_encrypt_one(const char *path);
+static void sel_batch_encrypt(void);
+static void lock_glyph(int cx, int cy, int sz, uint32_t col);
+static void open_image_path(const char *p, const char *name, int recent, int from_vault);
 
 static int top_h(void) { return sbh + dp(BAR_TOP); }
 static int row_h(void) { return dp(ROW_H); }
@@ -373,6 +388,67 @@ static void pin_load(void)
 	}
 }
 
+/* Drop the per-file PIN of a path that no longer lives in the file tree
+ * (it moved into the vault). */
+static void pin_forget(const char *path)
+{
+	int idx = pin_index(path);
+	if (idx < 0)
+		return;
+	for (int j = idx; j < npins - 1; j++) {
+		memcpy(pin_paths[j], pin_paths[j + 1], 512);
+		pin_hashes[j] = pin_hashes[j + 1];
+	}
+	npins--;
+	pin_save_all();
+}
+
+/* ---------------- vault model (Kho bảo mật) ----------------
+ *
+ * The encrypted vault is nova-vault (tools/vault/vault.c); this app only
+ * drives its CLI. Every call execs the binary named by NOVA_VAULT_BIN
+ * (default /usr/bin/nova-vault) with a plain argv, so file names need no
+ * shell quoting, and the passcode reaches `unlock` through a pipe: never
+ * argv, never a file. The helpers that spawn it live further down.
+ *
+ * Nothing spawns from draw(): `status` is cached for VAULT_STATUS_MS and
+ * refreshed by vault_tick() from the idle loop plus on tab switches;
+ * thumbnails are extracted one per idle pass. nova-fingerprint is an
+ * optional gate: when its binary is missing (host preview) it is skipped. */
+
+#define VAULT_BIN_DEFAULT "/usr/bin/nova-vault"
+#define VAULT_FP_DEFAULT  "/usr/bin/nova-fingerprint"
+#define VAULT_RUN_DEFAULT "/run/nova-vault"
+#define VAULT_MAX         1024	/* entries kept in memory */
+#define VAULT_OUT_MAX     (2u << 20)
+#define VAULT_STATUS_MS   2000
+#define VAULT_FP_MS       10000
+#define VAULT_ARG_BYTES   (128u * 1024)	/* argv budget per `add` */
+#define VAULT_CANCELLED   (-2)	/* busy overlay dismissed by a tap */
+
+enum { VS_UNAVAILABLE, VS_INIT, VS_LOCKED, VS_UNLOCKED };
+
+struct vent {
+	char id[33];
+	char name[256];
+	char mime[40];
+	long long size;
+	time_t mtime;
+	int hasthumb;
+	int thumb_state;	/* 0 = not extracted yet, 1 = extracted, -1 = none */
+};
+
+static struct vent vents[VAULT_MAX];
+static int nvent;
+static int vault_state;		/* VS_* */
+static int vault_n;		/* item count as reported by `status` */
+static int64_t vault_status_at = -1000000;
+static int vault_list_state = -1;	/* VS_* that vents[] reflects, -1 none */
+static int vault_fp;		/* 0 unknown, 1 ready with templates, -1 none */
+static int64_t vault_fp_at = -1000000;
+static int vault_pass;		/* this foreground session cleared the gate */
+static void (*vault_cont)(void);
+
 #define REC_MAX 20
 static void recent_add(const char *path)
 {
@@ -652,11 +728,9 @@ static int up_dir(void)
 	return push_dir("..");
 }
 
-static void open_text(const char *name)
+/* Read-only reader for a text file by full path. */
+static void open_text_path(const char *p, const char *name)
 {
-	char p[768];
-	path_join(p, sizeof(p), cwd, name);
-	recent_add(p);
 	FILE *f = fopen(p, "rb");
 	if (!f) {
 		toast("Không đọc được tệp");
@@ -696,11 +770,17 @@ static void open_text(const char *name)
 	mode = M_TEXT;
 }
 
-static void open_image(const char *name)
+/* img_path is the file behind the viewer, so the long-press copy works for
+ * images opened from outside cwd (vault items) as well. img_vault marks a
+ * decrypted RAM copy from the vault: its path must not be copied around. */
+static char img_path[768];
+static int img_vault;
+
+static void open_image_path(const char *p, const char *name, int recent,
+			    int from_vault)
 {
-	char p[768];
-	path_join(p, sizeof(p), cwd, name);
-	recent_add(p);
+	if (recent)
+		recent_add(p);
 	stbi_uc *px = stbi_load(p, &iw, &ih, NULL, 3);
 	if (!px) {
 		toast("Không giải mã được ảnh");
@@ -709,7 +789,16 @@ static void open_image(const char *name)
 	free(img);
 	img = px;
 	snprintf(img_name, sizeof(img_name), "%s", name);
+	snprintf(img_path, sizeof(img_path), "%s", p);
+	img_vault = from_vault;
 	mode = M_IMAGE;
+}
+
+static void open_image(const char *name)
+{
+	char p[768];
+	path_join(p, sizeof(p), cwd, name);
+	open_image_path(p, name, 1, 0);
 }
 
 /* ---------------- primitives ---------------- */
@@ -1018,7 +1107,8 @@ static void app_bar_list(void)
 	}
 	const char *title = tab == TAB_FILES ? "Tệp của tôi" :
 			    tab == TAB_FAV ? "Yêu thích" :
-			    tab == TAB_RECENT ? "Gần đây" : "Cài đặt";
+			    tab == TAB_RECENT ? "Gần đây" :
+			    tab == TAB_VAULT ? "Kho bảo mật" : "Cài đặt";
 	app_bar(title, 0);
 	int bx = more_btn_x();
 	dots_glyph(bx + bs / 2, by + bs / 2, dp(18),
@@ -1077,6 +1167,8 @@ static void section_header(void)
 		snprintf(buf, sizeof(buf), "%d mục", n);
 	else if (tab == TAB_FAV)
 		snprintf(buf, sizeof(buf), "%d mục yêu thích", n);
+	else if (tab == TAB_VAULT)
+		snprintf(buf, sizeof(buf), "%d mục", vault_list_visible() ? n : vault_n);
 	else
 		snprintf(buf, sizeof(buf), "%d mục gần đây", n);
 	nv_text(margin, vtext(y, h, 3), 3, NV_FAINT, buf);
@@ -1087,11 +1179,13 @@ static void section_header(void)
 static void bottom_nav(void)
 {
 	int y = nav_y(), h = nav_h();
-	static const char *labels[5] = { "Thư mục", "Tải xuống", "Yêu thích", "Gần đây", "Cài đặt" };
+	static const char *labels[6] = {
+		"Thư mục", "Tải xuống", "Yêu thích", "Gần đây", "Kho", "Cài đặt"
+	};
 	nv_fill(0, y, W(), h, NV_PANEL);
 	nv_fill(0, y, W(), dp(1), NV_DIVIDER);
-	int cw = W() / 5;
-	for (int i = 0; i < 5; i++) {
+	int cw = W() / 6;
+	for (int i = 0; i < 6; i++) {
 		int cx = i * cw + cw / 2;
 		int active = i == tab;
 		if (active) {
@@ -1109,10 +1203,15 @@ static void bottom_nav(void)
 			star_glyph(cx, iy + isz / 2, isz, col);
 		else if (i == 3)
 			clock_glyph(cx, iy + isz / 2, isz, col);
+		else if (i == 4)
+			lock_glyph(cx, iy + isz / 2, isz, col);
 		else
 			gear_glyph(cx, iy + isz / 2, isz, col);
-		int tw = nv_textw(3, labels[i]);
-		nv_text(cx - tw / 2, y + dp(36), 3, col, labels[i]);
+		/* Six cells are narrow: fall to the smaller scale only where the
+		 * label would touch its neighbours (large font settings). */
+		int ls = nv_textw(3, labels[i]) > cw - dp(4) ? 2 : 3;
+		int tw = nv_textw(ls, labels[i]);
+		nv_text(cx - tw / 2, vtext(y + dp(36), 16 * 3, ls), ls, col, labels[i]);
 	}
 }
 
@@ -1120,7 +1219,9 @@ static void bottom_nav(void)
 
 static int list_count(void)
 {
-	return tab == TAB_FAV ? nfav : tab == TAB_RECENT ? nrec : nvis;
+	return tab == TAB_FAV ? nfav :
+	       tab == TAB_RECENT ? nrec :
+	       tab == TAB_VAULT ? (vault_list_visible() ? nvent : 0) : nvis;
 }
 
 /* Full path of a visible list row, across all list tabs. */
@@ -1141,7 +1242,8 @@ static int row_full_path(int i, char *buf, size_t n)
 
 static void sel_enter(void)
 {
-	if (tab == TAB_SETTINGS || list_count() == 0) {
+	/* The vault tab has no multi-select: its rows act one at a time. */
+	if (tab == TAB_SETTINGS || tab == TAB_VAULT || list_count() == 0) {
 		toast("Không có mục để chọn");
 		return;
 	}
@@ -1720,6 +1822,11 @@ static void draw_rows(void)
 		draw_settings();
 		return;
 	}
+	/* The vault shows its state cards until it is unlocked and listed. */
+	if (tab == TAB_VAULT && !vault_list_visible()) {
+		draw_vault_state();
+		return;
+	}
 	int top = list_top(), bottom = list_bottom();
 	int view = bottom - top;
 	int n = list_count();
@@ -1738,6 +1845,8 @@ static void draw_rows(void)
 			empty_state("Chưa có mục yêu thích", "Nhấn ngôi sao để ghim thư mục");
 		else if (tab == TAB_RECENT)
 			empty_state("Chưa có mục gần đây", NULL);
+		else if (tab == TAB_VAULT)
+			empty_state("Kho trống", "Dùng menu giữ tay trên một tệp và chọn Mã hoá");
 		else if (filter == FILTER_ALL)
 			empty_state("Thư mục trống", NULL);
 		else
@@ -1768,6 +1877,8 @@ static void draw_rows(void)
 			draw_file_row(i, y);
 		else if (tab == TAB_FAV)
 			draw_path_row(i, y, fav_paths[i]);
+		else if (tab == TAB_VAULT)
+			draw_vault_row(i, y);
 		else
 			draw_path_row(i, y, rec_paths[i]);
 		/* The separator belongs between rows: the last one never has it,
@@ -2643,10 +2754,12 @@ static void draw_install(void)
 
 /* ---------------- context menu and file operations ---------------- */
 
-enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR, CTX_HIDE, CTX_PIN, CTX_TARGZ, CTX_UNZIP, CTX_SETPIN, CTX_UNPIN, CTX_UNLOCK, CTX_TOGGLE_HIDDEN };
+enum { CTX_MOVE, CTX_RENAME, CTX_DELETE, CTX_COPY, CTX_PASTE, CTX_FAV, CTX_ZIP, CTX_INFO, CTX_NEWDIR, CTX_HIDE, CTX_PIN, CTX_TARGZ, CTX_UNZIP, CTX_SETPIN, CTX_UNPIN, CTX_UNLOCK, CTX_TOGGLE_HIDDEN,
+       CTX_VAULT, CTX_VAULT_EXTRACT, CTX_VAULT_REMOVE, CTX_VAULT_PIN };
 
 static int ctx_sel = -1;          /* vis[] index the menu acts on */
 static int ctx_ax, ctx_ay;        /* anchor point of the long press */
+static int ctx_vault;             /* the menu acts on a vault row (ctx_sel = vents[] index) */
 /* Copy/paste goes through the shared OS clipboard (nova-clipboard.c):
  * entries persist across apps and reboots, newest first. */
 static char inp_text[512];
@@ -2655,6 +2768,13 @@ static int inp_action;
 static int kb_page, kb_shift;
 static int kb_clip_open, kb_clip_offset;
 static struct kb_geo kb_g;
+
+/* Inputs that hold a secret: no clipboard panel, no voice dictation. */
+static int inp_is_secret(void)
+{
+	return inp_action == CTX_SETPIN || inp_action == CTX_UNPIN ||
+	       inp_action == CTX_UNLOCK || inp_action == CTX_VAULT_PIN;
+}
 
 static void ent_full(int i, char *buf, size_t n)
 {
@@ -2668,6 +2788,13 @@ static void ent_full(int i, char *buf, size_t n)
 static int ctx_ids(int *ids)
 {
 	int n = 0;
+	if (ctx_vault) {
+		/* A row of the vault tab: extract back to the Files folder, or
+		 * remove it from the vault. */
+		ids[n++] = CTX_VAULT_EXTRACT;
+		ids[n++] = CTX_VAULT_REMOVE;
+		return n;
+	}
 	/* Empty-area long press in a folder: offer paste (when the shared
 	 * clipboard has a file/folder/image entry) plus folder actions. */
 	if (ctx_sel < 0) {
@@ -2688,6 +2815,9 @@ static int ctx_ids(int *ids)
 	ids[n++] = CTX_FAV;
 	ids[n++] = CTX_HIDE;
 	ids[n++] = CTX_PIN;
+	/* Only regular files can be encrypted into the vault. */
+	if (ctx_sel >= 0 && ctx_sel < nvis && !ents[vis[ctx_sel]].isdir)
+		ids[n++] = CTX_VAULT;
 	ids[n++] = CTX_ZIP;
 	ids[n++] = CTX_TARGZ;
 	if (is_archive(nm))
@@ -2729,6 +2859,9 @@ static const char *ctx_label(int id, char *buf, size_t n)
 	case CTX_UNZIP: return "Giải nén";
 	case CTX_NEWDIR: return "Thư mục mới";
 	case CTX_TOGGLE_HIDDEN: return show_hidden ? "Ẩn tệp ẩn" : "Hiện tệp ẩn";
+	case CTX_VAULT: return "Mã hoá vào Kho bảo mật";
+	case CTX_VAULT_EXTRACT: return "Xuất về thư mục Tệp";
+	case CTX_VAULT_REMOVE: return "Xoá khỏi kho";
 	}
 	return "";
 }
@@ -2746,6 +2879,7 @@ static void ctx_glyph(int id, int cx, int cy, int sz, uint32_t col)
 	case CTX_RENAME:
 		line(cx - r, cy + r, cx + r, cy - r, t, col);
 		break;
+	case CTX_VAULT_REMOVE:
 	case CTX_DELETE:
 		line(cx - r, cy - r, cx + r, cy + r, t, col);
 		line(cx + r, cy - r, cx - r, cy + r, t, col);
@@ -2801,6 +2935,19 @@ static void ctx_glyph(int id, int cx, int cy, int sz, uint32_t col)
 		circle(cx, cy, sz / 7 > 0 ? sz / 7 : 1, col);
 		break;
 	}
+	/* A safe (box, dial, handle): reads apart from the per-file padlock
+	 * that sits right above it in the same menu. */
+	case CTX_VAULT:
+		nv_rrect_outline(cx - r, cy - r, 2 * r, 2 * r, r / 3, t, col);
+		nv_rrect_outline(cx - r / 2, cy - r / 2, r, r, r / 2, t, col);
+		line(cx, cy, cx + r / 2, cy - r / 3, t, col);
+		break;
+	case CTX_VAULT_EXTRACT:
+		line(cx, cy + r / 2, cx, cy - r, t, col);
+		line(cx, cy - r, cx - r / 2, cy - r / 2, t, col);
+		line(cx, cy - r, cx + r / 2, cy - r / 2, t, col);
+		nv_fill(cx - r, cy + r, 2 * r, t, col);
+		break;
 	}
 }
 
@@ -2839,30 +2986,34 @@ static void draw_ctx(void)
 	}
 }
 
-/* Bottom quick-actions shown instead of the five tabs while selecting.
- * Kept in the same 64 dp bar so the list does not jump when entering mode. */
+/* Bottom quick-actions shown instead of the tabs while selecting.
+ * Kept in the same 64 dp bar so the list does not jump when entering mode.
+ * Five cells of 72 dp still fit the longest label ("Di chuyển") at 1080 px;
+ * Xoá stays last so the danger slot never moves under the thumb. */
+#define SEL_SLOTS 5
 static void sel_action_bar(void)
 {
 	int y = nav_y(), h = nav_h();
-	static const char *labels[4] = {
-		"Sao chép", "Di chuyển", "Nén ZIP", "Xoá"
+	static const char *labels[SEL_SLOTS] = {
+		"Sao chép", "Di chuyển", "Nén ZIP", "Mã hoá", "Xoá"
 	};
-	static const int glyphs[4] = {
-		CTX_COPY, CTX_MOVE, CTX_ZIP, CTX_DELETE
+	static const int glyphs[SEL_SLOTS] = {
+		CTX_COPY, CTX_MOVE, CTX_ZIP, CTX_VAULT, CTX_DELETE
 	};
 	nv_fill(0, y, W(), h, NV_PANEL);
 	nv_fill(0, y, W(), dp(1), NV_DIVIDER);
-	int cw = W() / 4;
+	int cw = W() / SEL_SLOTS;
 	int active = sel_count > 0;
-	for (int i = 0; i < 4; i++) {
+	for (int i = 0; i < SEL_SLOTS; i++) {
 		int cx = i * cw + cw / 2;
 		uint32_t col = !active ? NV_FAINT :
-			       i == 3 ? NV_DANGER : NV_TEXT;
+			       i == SEL_SLOTS - 1 ? NV_DANGER : NV_TEXT;
 		int isz = dp(20);
 		int cy = y + dp(6) + (dp(28) - isz) / 2 + isz / 2;
 		ctx_glyph(glyphs[i], cx, cy, isz, col);
-		int tw = nv_textw(3, labels[i]);
-		nv_text(cx - tw / 2, y + dp(36), 3, col, labels[i]);
+		int ls = nv_textw(3, labels[i]) > cw - dp(6) ? 2 : 3;
+		int tw = nv_textw(ls, labels[i]);
+		nv_text(cx - tw / 2, vtext(y + dp(36), 16 * 3, ls), ls, col, labels[i]);
 	}
 }
 
@@ -3268,6 +3419,753 @@ static void start_unlock(const char *full)
 	mode = M_INPUT;
 }
 
+/* ---------------- vault core (Kho bảo mật) ---------------- */
+
+static const char *vault_bin(void)
+{
+	const char *b = getenv("NOVA_VAULT_BIN");
+	return b && *b ? b : VAULT_BIN_DEFAULT;
+}
+
+static const char *vault_fp_bin(void)
+{
+	const char *b = getenv("NOVA_FINGERPRINT_BIN");
+	return b && *b ? b : VAULT_FP_DEFAULT;
+}
+
+/* RAM directory of decrypted copies; honours the same override as the CLI. */
+static void vault_run_dir(char *out, size_t n)
+{
+	const char *e = getenv("NOVA_VAULT_RUN");
+	snprintf(out, n, "%s", e && *e ? e : VAULT_RUN_DEFAULT);
+}
+
+static void vault_thumb_path(const char *id, char *out, size_t n)
+{
+	char rd[512];
+	vault_run_dir(rd, sizeof(rd));
+	snprintf(out, n, "%s/thumb-%s.bmp", rd, id);
+}
+
+/* Append child output to a growing heap buffer, capped at VAULT_OUT_MAX;
+ * whatever does not fit is read and dropped so the child never blocks. */
+static void vault_out_append(char **buf, size_t *cap, size_t *len,
+			     const char *src, size_t n)
+{
+	if (*len >= VAULT_OUT_MAX)
+		return;
+	if (*len + n > VAULT_OUT_MAX)
+		n = VAULT_OUT_MAX - *len;
+	if (*len + n + 1 > *cap) {
+		size_t nc = *cap ? *cap : 4096;
+		while (nc < *len + n + 1)
+			nc *= 2;
+		char *nb = realloc(*buf, nc);
+		if (!nb)
+			return;
+		*buf = nb;
+		*cap = nc;
+	}
+	memcpy(*buf + *len, src, n);
+	*len += n;
+}
+
+/* Start nova-vault (argv[0] is the binary; the environment is inherited).
+ * stdin_text, when given, is a short line written to the child's stdin,
+ * which is then closed: the pipe buffer takes it whole, so the parent never
+ * waits on the child before reading. stdout comes back on *fd. */
+static int vault_spawn(char **argv, const char *stdin_text, pid_t *pid, int *fd)
+{
+	int po[2] = { -1, -1 }, pi[2] = { -1, -1 };
+	*fd = -1;
+	*pid = -1;
+	if (access(argv[0], X_OK) != 0 || pipe(po) != 0)
+		return -1;
+	if (stdin_text && pipe(pi) != 0) {
+		close(po[0]);
+		close(po[1]);
+		return -1;
+	}
+	pid_t p = fork();
+	if (p == 0) {
+		dup2(po[1], 1);
+		close(po[0]);
+		close(po[1]);
+		if (pi[0] >= 0) {
+			dup2(pi[0], 0);
+			close(pi[0]);
+			close(pi[1]);
+		}
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	close(po[1]);
+	if (pi[0] >= 0)
+		close(pi[0]);
+	if (p < 0) {
+		close(po[0]);
+		if (pi[1] >= 0)
+			close(pi[1]);
+		return -1;
+	}
+	if (stdin_text) {
+		/* A child that exits before reading must not kill the app. */
+		signal(SIGPIPE, SIG_IGN);
+		size_t l = strlen(stdin_text);
+		while (l) {
+			ssize_t w = write(pi[1], stdin_text, l);
+			if (w < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			stdin_text += w;
+			l -= (size_t)w;
+		}
+	}
+	if (pi[1] >= 0)
+		close(pi[1]);
+	*pid = p;
+	*fd = po[0];
+	return 0;
+}
+
+/* Indeterminate progress card over a dimmed list, for the calls that can
+ * take a while on a phone (PBKDF2 unlock, encrypting or decrypting a
+ * video). Draws and presents one frame. */
+static void vault_busy_draw(const char *title, const char *hint, int64_t elapsed)
+{
+	draw_list();
+	nv_fill(0, 0, W(), H(), nv_theme()->scrim);
+	int cw = W() - 2 * dp(40), ch = dp(176);
+	int cx = dp(40), cy = (H() - ch) / 2;
+	nv_rrect(cx, cy, cw, ch, dp(RAD_CARD), NV_PANEL);
+	nv_rrect_outline(cx, cy, cw, ch, dp(RAD_CARD), 1, NV_PANEL2);
+	lock_glyph(cx + cw / 2, cy + dp(40), dp(36), NV_ACCENT);
+	nv_text_center(cy + dp(74), 4, NV_TEXT, trunc_name(title, cw - dp(32), 4));
+	if (hint)
+		nv_text_center(cy + dp(108), 3, NV_DIM,
+			       trunc_name(hint, cw - dp(32), 3));
+	int bw = cw - 2 * dp(40), bh = dp(4);
+	int bx = cx + dp(40), by = cy + ch - dp(28);
+	nv_rrect(bx, by, bw, bh, bh / 2, NV_PANEL3);
+	int seg = bw / 3, ph = (int)(elapsed % 1600);
+	int pos = ph < 800 ? ph * (bw - seg) / 800 : (1600 - ph) * (bw - seg) / 800;
+	nv_rrect(bx + pos, by, seg, bh, bh / 2, NV_ACCENT);
+	draw_status();
+	nv_present();
+}
+
+/* Drain the child's stdout, then reap it. With `title` the wait shows the
+ * progress card, refreshed every 30 ms; `tap_cancel` lets a tap SIGTERM the
+ * child (only safe for the fingerprint probe: interrupting `add` could
+ * lose the file). *out gets the NUL-terminated output, NULL when nothing
+ * was captured. Returns the exit status, VAULT_CANCELLED when tapped away,
+ * -1 when the child could not run or died from a signal. */
+static int vault_collect(pid_t pid, int fd, char **out, const char *title,
+			 const char *hint, int tap_cancel)
+{
+	char *buf = NULL;
+	size_t cap = 0, len = 0;
+	int st = 0, rc = -1;
+	int64_t t0 = now_ms();
+
+	if (out)
+		*out = NULL;
+	if (fd >= 0)
+		fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+	for (;;) {
+		char tmp[4096];
+		ssize_t r = fd >= 0 ? read(fd, tmp, sizeof(tmp)) : -1;
+		if (r > 0) {
+			vault_out_append(&buf, &cap, &len, tmp, (size_t)r);
+			continue;
+		}
+		pid_t w = waitpid(pid, &st, WNOHANG);
+		if (w == pid) {
+			rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+			break;
+		}
+		if (w < 0 && errno != EINTR)
+			break;
+		int x = 0, y = 0;
+		if (tap_cancel && nv_poll(&x, &y) == NV_EV_TAP) {
+			kill(pid, SIGTERM);
+			while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+				;
+			rc = VAULT_CANCELLED;
+			goto done;
+		}
+		if (title)
+			vault_busy_draw(title, hint, now_ms() - t0);
+		nv_wait(30);
+	}
+	/* The child is gone: whatever it wrote is still in the pipe. */
+	for (;;) {
+		char tmp[4096];
+		ssize_t r = fd >= 0 ? read(fd, tmp, sizeof(tmp)) : -1;
+		if (r <= 0)
+			break;
+		vault_out_append(&buf, &cap, &len, tmp, (size_t)r);
+	}
+done:
+	if (fd >= 0)
+		close(fd);
+	if (buf) {
+		buf[len] = 0;
+		if (out)
+			*out = buf;
+		else
+			free(buf);
+	}
+	return rc;
+}
+
+/* Run nova-vault and wait for it. Returns the exit status (-1 = could not
+ * run); *out (may be NULL) receives stdout. */
+static int vault_run(char **argv, const char *stdin_text, char **out)
+{
+	pid_t pid;
+	int fd;
+
+	if (out)
+		*out = NULL;
+	if (vault_spawn(argv, stdin_text, &pid, &fd) != 0)
+		return -1;
+	return vault_collect(pid, fd, out, NULL, NULL, 0);
+}
+
+/* Same, with the progress card while the child works. */
+static int vault_run_busy(char **argv, const char *stdin_text, char **out,
+			  const char *title, const char *hint, int tap_cancel)
+{
+	pid_t pid;
+	int fd;
+
+	if (out)
+		*out = NULL;
+	if (vault_spawn(argv, stdin_text, &pid, &fd) != 0)
+		return -1;
+	return vault_collect(pid, fd, out, title, hint, tap_cancel);
+}
+
+/* "INIT n=12" | "LOCKED n=12" | "UNLOCKED n=12" on the first line; anything
+ * else means the CLI is not usable. */
+static int vault_parse_status(const char *out, int *n)
+{
+	int v = VS_UNAVAILABLE;
+	if (!out)
+		return v;
+	if (!strncmp(out, "INIT", 4))
+		v = VS_INIT;
+	else if (!strncmp(out, "LOCKED", 6))
+		v = VS_LOCKED;
+	else if (!strncmp(out, "UNLOCKED", 8))
+		v = VS_UNLOCKED;
+	const char *eq = strchr(out, '=');
+	if (eq && v != VS_UNAVAILABLE)
+		*n = atoi(eq + 1);
+	return v;
+}
+
+static int vault_is_hex32(const char *s)
+{
+	if (strlen(s) != 32)
+		return 0;
+	for (; *s; s++) {
+		char c = *s;
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+		      (c >= 'A' && c <= 'F')))
+			return 0;
+	}
+	return 1;
+}
+
+/* One `list` line: id \t size \t mtime \t mime \t hasthumb \t name. Names
+ * that could escape the run directory (`open` builds <run>/tmp/<name>) or
+ * the destination folder (extract) are refused rather than displayed. */
+static int vent_parse(struct vent *e, char *line)
+{
+	char *f[5];
+	for (int i = 0; i < 5; i++) {
+		char *tb = strchr(line, '\t');
+		if (!(f[i] = line) || !tb)
+			return 0;
+		*tb = 0;
+		line = tb + 1;
+	}
+	size_t l = strlen(line);
+	while (l && (line[l - 1] == '\r' || line[l - 1] == '\n'))
+		line[--l] = 0;
+	if (!vault_is_hex32(f[0]) || !*line || l >= sizeof(e->name) ||
+	    strchr(line, '/') || !strcmp(line, ".") || !strcmp(line, ".."))
+		return 0;
+	memset(e, 0, sizeof(*e));
+	snprintf(e->id, sizeof(e->id), "%s", f[0]);
+	e->size = strtoll(f[1], NULL, 10);
+	e->mtime = (time_t)strtoll(f[2], NULL, 10);
+	snprintf(e->mime, sizeof(e->mime), "%s", f[3]);
+	e->hasthumb = atoi(f[4]) == 1;
+	e->thumb_state = e->hasthumb ? 0 : -1;
+	snprintf(e->name, sizeof(e->name), "%s", line);
+	return 1;
+}
+
+/* Newest first, like the Recent list. */
+static int vent_cmp(const void *pa, const void *pb)
+{
+	const struct vent *a = pa, *b = pb;
+	if (a->mtime != b->mtime)
+		return a->mtime > b->mtime ? -1 : 1;
+	return ci_cmp(a->name, b->name);
+}
+
+static int vault_list_n = -1;	/* `status` count when vents[] was loaded */
+
+static void vault_reload(void)
+{
+	char *argv[] = { (char *)vault_bin(), "list", NULL };
+	char *out = NULL;
+
+	nvent = 0;
+	vault_list_state = -1;
+	vault_list_n = -1;
+	/* rc 0 = the index was read; an empty vault prints nothing at all. */
+	if (vault_run(argv, NULL, &out) == 0) {
+		if (out) {
+			char *save = NULL;
+			for (char *line = strtok_r(out, "\n", &save);
+			     line && nvent < VAULT_MAX; line = strtok_r(NULL, "\n", &save))
+				if (vent_parse(&vents[nvent], line))
+					nvent++;
+			qsort(vents, nvent, sizeof(vents[0]), vent_cmp);
+		}
+		vault_list_state = VS_UNLOCKED;
+		vault_list_n = vault_n;
+		if (tab == TAB_VAULT)
+			scroll_px = 0;
+	}
+	free(out);
+}
+
+/* Decrypt one stored thumbnail into the RAM run directory (next to the
+ * copies `open` writes), once per item. nova-vault answers 1 when there is
+ * nothing to show, which leaves the type tile in place. */
+static void vault_thumb_extract(struct vent *e)
+{
+	char path[600];
+	vault_thumb_path(e->id, path, sizeof(path));
+	if (access(path, R_OK) == 0) {
+		e->thumb_state = 1;
+		return;
+	}
+	char *argv[] = { (char *)vault_bin(), "thumb", e->id, path, NULL };
+	int rc = vault_run(argv, NULL, NULL);
+	e->thumb_state = rc == 0 && access(path, R_OK) == 0 ? 1 : -1;
+}
+
+/* Idle loop: one thumbnail per pass, the rows on screen first. Returns 1
+ * when something changed. */
+static int vault_thumb_one(void)
+{
+	if (!vault_list_visible())
+		return 0;
+	int first = scroll_px / row_pitch();
+	int last = first + (list_bottom() - list_top()) / row_pitch() + 1;
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < nvent; i++) {
+			if ((i >= first && i <= last) != (pass == 0))
+				continue;
+			if (vents[i].thumb_state == 0) {
+				vault_thumb_extract(&vents[i]);
+				return 1;
+			}
+		}
+	return 0;
+}
+
+/* Drop the decrypted thumbnails once the vault is locked again. */
+static void vault_thumbs_unlink(void)
+{
+	char path[600];
+
+	for (int i = 0; i < nvent; i++) {
+		if (vents[i].thumb_state != 1)
+			continue;
+		vault_thumb_path(vents[i].id, path, sizeof(path));
+		unlink(path);
+		/* The decoded copy sits in the RAM thumbnail cache: drop it too,
+		 * or the next unlock would briefly show a stale picture. */
+		for (int k = 0; k < THUMB_SLOTS; k++) {
+			struct thumb *t = &thumbs[k];
+			if (strcmp(t->key, path))
+				continue;
+			free(t->rgba == (unsigned char *)-1 ? NULL : t->rgba);
+			t->rgba = NULL;
+			t->w = t->h = 0;
+			t->key[0] = 0;
+			t->size = 0;
+			t->mtime = 0;
+			t->seq = 0;
+		}
+		vents[i].thumb_state = 0;
+	}
+	thumb_q_clear();
+}
+
+/* Refresh the cached `status` (forced, or at most once per
+ * VAULT_STATUS_MS) and keep vents[] in step with it. Returns 1 when the
+ * vault tab must be redrawn. */
+static int vault_poll(int force)
+{
+	if (!force && now_ms() - vault_status_at < VAULT_STATUS_MS)
+		return 0;
+	vault_status_at = now_ms();
+	char *argv[] = { (char *)vault_bin(), "status", NULL };
+	char *out = NULL;
+	int was = vault_state, changed = 0;
+
+	vault_state = VS_UNAVAILABLE;
+	if (vault_run(argv, NULL, &out) >= 0 && out)
+		vault_state = vault_parse_status(out, &vault_n);
+	free(out);
+	if (vault_state == VS_UNLOCKED) {
+		/* Items may have been added from another app (Gallery). */
+		if (vault_list_state != VS_UNLOCKED || vault_list_n != vault_n) {
+			vault_reload();
+			changed = 1;
+		}
+	} else {
+		if (was == VS_UNLOCKED)
+			vault_thumbs_unlink();
+		nvent = 0;
+		vault_list_state = -1;
+		vault_list_n = -1;
+	}
+	return changed || vault_state != was;
+}
+
+static int vault_list_visible(void)
+{
+	return tab == TAB_VAULT && vault_state == VS_UNLOCKED &&
+	       vault_list_state == VS_UNLOCKED;
+}
+
+/* Idle-loop maintenance while the vault tab shows. This is the only place
+ * that spawns from the main loop; draw() never does. */
+static int vault_tick(void)
+{
+	if (tab != TAB_VAULT || mode != M_LIST)
+		return 0;
+	if (vault_thumb_one())
+		return 1;
+	return vault_poll(0);
+}
+
+/* Fingerprint gate, when nova-fingerprint's daemon is up with at least one
+ * template. Probed at most every VAULT_FP_MS and only from actions. A
+ * missing binary (host preview) is simply "not enrolled". */
+static int vault_fp_enrolled(void)
+{
+	if (vault_fp && now_ms() - vault_fp_at < VAULT_FP_MS)
+		return vault_fp == 1;
+	vault_fp_at = now_ms();
+	vault_fp = -1;
+	char *argv[] = { (char *)vault_fp_bin(), "status", NULL };
+	char *out = NULL;
+	if (vault_run(argv, NULL, &out) == 0 && out && !strncmp(out, "READY", 5)) {
+		int n = -1;
+		if (sscanf(out, "READY enrolled=%d", &n) == 1 && n > 0)
+			vault_fp = 1;
+	}
+	free(out);
+	return vault_fp == 1;
+}
+
+/* Wait for a finger; a tap cancels. 0 = match. */
+static int vault_fingerprint_verify(void)
+{
+	char *argv[] = { (char *)vault_fp_bin(), "verify", "--timeout", "15000", NULL };
+	char *out = NULL;
+	int rc = vault_run_busy(argv, NULL, &out,
+				"Chạm ngón tay lên cảm biến…", "Chạm để huỷ", 1);
+	free(out);
+	return rc;
+}
+
+static void vault_cont_done(void)
+{
+	void (*c)(void) = vault_cont;
+	vault_cont = NULL;
+	if (c)
+		c();
+}
+
+/* Passcode entry for a LOCKED vault: the lock-screen PIN on the number
+ * page of the shared keyboard, sent to `unlock` on its stdin. The pending
+ * continuation resumes once the vault is open. */
+static void vault_start_pin(void (*cont)(void))
+{
+	vault_cont = cont;
+	snprintf(inp_title, sizeof(inp_title), "Nhập mật mã màn hình");
+	inp_text[0] = 0;
+	kb_page = 1;
+	kb_shift = 0;
+	kb_clip_open = 0;
+	inp_action = CTX_VAULT_PIN;
+	mode = M_INPUT;
+}
+
+/* Leaving the passcode screen without opening the vault. */
+static void vault_pin_cancel(void)
+{
+	vault_cont = NULL;
+	kb_page = 0;
+}
+
+static void vault_pin_submit(void)
+{
+	char pin[16];
+	char *argv[] = { (char *)vault_bin(), "unlock", NULL };
+	char *out = NULL;
+
+	snprintf(pin, sizeof(pin), "%s\n", inp_text);
+	inp_text[0] = 0;
+	int rc = vault_run_busy(argv, pin, &out, "Đang mở khoá…", NULL, 0);
+	memset(pin, 0, sizeof(pin));
+	free(out);
+	if (rc == 0) {
+		vault_pass = 1;
+		kb_page = 0;
+		mode = M_LIST;
+		vault_list_state = -1;
+		vault_poll(1);
+		vault_cont_done();
+		return;
+	}
+	if (rc == 4) {
+		toast("Chưa có kho bảo mật");
+		goto give_up;
+	}
+	if (rc == -1) {
+		toast("Không chạy được nova-vault");
+		goto give_up;
+	}
+	toast("Sai mật mã");
+	return;
+give_up:
+	vault_pin_cancel();
+	mode = M_LIST;
+}
+
+/* Gate every use of the vault. Two situations:
+ *  - LOCKED: the master key is wrapped by the lock-screen PIN, so only the
+ *    passcode can open it (`unlock` does the verification).
+ *  - UNLOCKED: the decrypted key already lives in /run, so the vault is
+ *    readable; a fingerprint, when enrolled, still asks for a finger before
+ *    the app's list is shown (a miss falls back to the passcode, which is
+ *    checked by `unlock` as well).
+ * An UNLOCKED vault without fingerprints opens at once: it was opened behind
+ * the lock screen and the gate is remembered until the app goes to the
+ * background (vault_gate_forget). `cont` runs once the user is through.
+ * need_unlock = 0 (entering the tab) leaves a LOCKED vault on its card. */
+static void vault_gate(int need_unlock, void (*cont)(void))
+{
+	vault_cont = cont;
+	vault_poll(1);
+	if (vault_state == VS_INIT || vault_state == VS_UNAVAILABLE) {
+		toast(vault_state == VS_INIT ? "Chưa có kho bảo mật" :
+		      "Không chạy được nova-vault");
+		vault_cont = NULL;
+		return;
+	}
+	if (vault_state == VS_LOCKED) {
+		if (need_unlock)
+			vault_start_pin(cont);
+		return;
+	}
+	if (!vault_pass && vault_fp_enrolled()) {
+		int rc = vault_fingerprint_verify();
+		if (rc == 0) {
+			vault_pass = 1;
+			vault_cont_done();
+			return;
+		}
+		if (rc == VAULT_CANCELLED)
+			return;	/* tap dismissed the scan: stay put */
+		/* no match / timeout / provider gone: ask for the passcode */
+		vault_start_pin(cont);
+		return;
+	}
+	vault_pass = 1;
+	vault_cont_done();
+}
+
+/* Called when the app hands the screen to the shell: the next vault use
+ * goes through the gate again. */
+static void vault_gate_forget(void)
+{
+	vault_pass = 0;
+}
+
+/* ---------------- vault tab UI ---------------- */
+
+/* File-type tile kind for a vault row, from the mime nova-vault records. */
+static int vault_kind(const struct vent *e)
+{
+	if (!strncmp(e->mime, "image/", 6) || is_image(e->name))
+		return 1;
+	if (!strncmp(e->mime, "video/", 6) || is_video(e->name))
+		return 3;
+	if (!strncmp(e->mime, "audio/", 6) || is_audio(e->name))
+		return 4;
+	if (!strncmp(e->mime, "text/", 5) || is_text(e->name))
+		return 2;
+	return 5;
+}
+
+/* State card + its button; shared by the painter and the hit test. */
+static void vault_card_geo(int *cx, int *cy, int *cw, int *ch, int *bw, int *bh)
+{
+	int top = list_top(), bot = list_bottom();
+
+	*cw = W() - 2 * margin;
+	*ch = dp(248);
+	*cx = margin;
+	*cy = top + (bot - top - *ch) / 2;
+	if (*cy < top)
+		*cy = top;
+	*bw = *cw - 2 * dp(24);
+	*bh = dp(48);
+}
+
+static void draw_vault_state(void)
+{
+	int cx, cy, cw, ch, bw, bh;
+	const char *title = "Kho bảo mật";
+	const char *sub = NULL;
+	const char *btn = NULL;
+	char cnt[64] = "";
+
+	vault_card_geo(&cx, &cy, &cw, &ch, &bw, &bh);
+	if (vault_state == VS_INIT) {
+		title = "Chưa tạo kho bảo mật";
+		sub = "Vào Cài đặt › Face ID & Mật mã để tạo kho";
+	} else if (vault_state == VS_LOCKED) {
+		title = "Kho bảo mật đang khoá";
+		snprintf(cnt, sizeof(cnt), "%d mục được mã hoá", vault_n);
+		sub = cnt;
+		btn = "Mở khoá";
+	} else if (vault_state == VS_UNLOCKED) {
+		title = "Đang mở kho…";
+	} else {
+		title = "Không chạy được kho";
+		sub = "nova-vault không có trên máy";
+	}
+	panel_fill(cx, cw, cy, cy + ch, dp(RAD_CARD), dp(RAD_CARD), NV_PANEL);
+	lock_glyph(W() / 2, cy + dp(56), dp(44), NV_ACCENT);
+	nv_text_center(cy + dp(94), 4, NV_TEXT, title);
+	if (sub)
+		nv_text_center(cy + dp(130), 3, NV_DIM,
+			       trunc_name(sub, cw - dp(40), 3));
+	if (btn) {
+		int by = cy + ch - bh - dp(20);
+		int bx = cx + dp(24);
+		nv_rrect(bx, by, bw, bh, bh / 2, NV_ACCENT);
+		int lw = nv_textw(4, btn);
+		nv_text(bx + (bw - lw) / 2, vtext(by, bh, 4), 4, NV_ON_ACCENT, btn);
+	}
+}
+
+/* Taps on the state card: only the LOCKED card has a button ("Mở khoá"). */
+static int vault_card_tap(int x, int y)
+{
+	int cx, cy, cw, ch, bw, bh;
+
+	if (vault_state != VS_LOCKED)
+		return 0;
+	vault_card_geo(&cx, &cy, &cw, &ch, &bw, &bh);
+	int bx = cx + dp(24), by = cy + ch - bh - dp(20);
+	if (x < bx || x >= bx + bw || y < by || y >= by + bh)
+		return 0;
+	vault_gate(1, NULL);
+	return 1;
+}
+
+static void draw_vault_row(int i, int y)
+{
+	if (i < 0 || i >= nvent)
+		return;
+	struct vent *e = &vents[i];
+	int x = margin, w = W() - 2 * margin, h = row_h();
+	int ts = dp(TILE);
+	int tx = x + dp(PAD_ROW);
+	int ty = y + (h - ts) / 2;
+	int kind = vault_kind(e);
+	struct thumb *th = NULL;
+
+	if (e->thumb_state == 1) {
+		char tp[600];
+		vault_thumb_path(e->id, tp, sizeof(tp));
+		th = thumb_for(tp, 1);
+	}
+	if (th)
+		draw_thumb_cover(th, tx, ty, ts);
+	else
+		type_tile(kind, tx, ty, ts);
+	/* Every row is sealed: a padlock badge, like a PIN-protected file. */
+	lock_glyph(tx + ts - dp(9), ty + ts - dp(9), dp(18), NV_ACCENT);
+	int lx = tx + ts + dp(PAD_ROW);
+	int rw = x + w - dp(PAD_ROW) - lx;
+	int ny = y + (h - (16 * 4 + dp(4) + 16 * 3)) / 2;
+	nv_text(lx, ny, 4, NV_TEXT, trunc_name(e->name, rw, 4));
+	char meta[128], hz[32], ts2[48];
+	human_size(e->size, hz, sizeof(hz));
+	fmt_when(e->mtime, ts2, sizeof(ts2));
+	snprintf(meta, sizeof(meta), "%s · %s", hz, ts2);
+	nv_text(lx, ny + 16 * 4 + dp(4), 3, NV_DIM, trunc_name(meta, rw, 3));
+}
+
+/* Context-menu action on a vault row: bring the item back to the Files
+ * folder, or delete it from the vault. cwd keeps the last folder browsed in
+ * the Files tab while the vault tab is open, so "Xuất ra đây" lands there. */
+static void vault_row_action(int id, int i)
+{
+	if (i < 0 || i >= nvent)
+		return;
+	struct vent *e = &vents[i];
+	int rc;
+
+	if (id == CTX_VAULT_EXTRACT) {
+		char dest[900];
+
+		unique_dest_path(cwd, e->name, 0, dest, sizeof(dest));
+		char *argv[] = { (char *)vault_bin(), "extract", e->id, dest, NULL };
+		rc = vault_run_busy(argv, NULL, NULL, "Đang giải mã…", e->name, 0);
+		if (rc != 0) {
+			toast(rc == 3 ? "Kho đang khoá" : "Không xuất được tệp");
+			vault_poll(1);
+			return;
+		}
+		vault_list_state = -1;
+		vault_poll(1);
+		/* Show the restored file where the user can find it. */
+		tab = TAB_FILES;
+		scroll_px = 0;
+		load_dir();
+		toast("Đã xuất %s ra %s", e->name, trunc_name(cwd, dp(150), 3));
+	} else if (id == CTX_VAULT_REMOVE) {
+		char *argv[] = { (char *)vault_bin(), "remove", e->id, NULL };
+		rc = vault_run_busy(argv, NULL, NULL, "Đang xoá…", e->name, 0);
+		vault_list_state = -1;
+		vault_poll(1);
+		if (rc == 0)
+			toast("Đã xoá %s khỏi kho", e->name);
+		else
+			toast(rc == 3 ? "Kho đang khoá" : "Không xoá được");
+	}
+}
+
 static void ctx_action(int id)
 {
 	/* Long-press menu acts on the pressed row only, so drop any active
@@ -3360,6 +4258,16 @@ static void ctx_action(int id)
 			mode = M_INFO;
 		}
 		break;
+	case CTX_VAULT:
+		/* Encrypt one file into the vault (gate first, then `add`). */
+		if (!ctx_vault && ctx_sel >= 0)
+			vault_encrypt_one(path);
+		break;
+	case CTX_VAULT_EXTRACT:
+	case CTX_VAULT_REMOVE:
+		if (ctx_vault && ctx_sel >= 0 && ctx_sel < nvent)
+			vault_row_action(id, ctx_sel);
+		break;
 	}
 }
 
@@ -3367,6 +4275,12 @@ static void input_confirm(void)
 {
 	char path[640], dst[700];
 	ent_full(ctx_sel, path, sizeof(path));
+	if (inp_action == CTX_VAULT_PIN) {
+		/* Passcode for a locked vault: `unlock` verifies it itself and the
+		 * pending continuation resumes once the vault is open. */
+		vault_pin_submit();
+		return;
+	}
 	if (inp_action == CTX_RENAME) {
 		char newp[700];
 		path_join(newp, sizeof(newp), cwd, inp_text);
@@ -4044,8 +4958,8 @@ static int nav_hit(int x, int y)
 {
 	if (y < nav_y() || y >= nav_y() + nav_h())
 		return -1;
-	int i = x / (W() / 5);
-	return i < 0 || i > 4 ? -1 : i;
+	int i = x / (W() / 6);
+	return i < 0 || i > 5 ? -1 : i;
 }
 
 static int seg_hit(int x, int y)
@@ -4142,6 +5056,7 @@ static void suspend_app(const char *dest)
 	if (sbh < dp(20))
 		sbh = dp(24);
 	nv_drain_input();
+	vault_gate_forget();
 	draw();
 }
 
@@ -4151,7 +5066,14 @@ static void play_external(const char *bin, const char *path)
 		toast("Chưa hỗ trợ phát tệp này");
 		return;
 	}
-	recent_add(path);
+	/* Vault copies live in the RAM run directory: they are not a path the
+	 * Recents list could reopen later. */
+	{
+		char rd[512];
+		vault_run_dir(rd, sizeof(rd));
+		if (strncmp(path, rd, strlen(rd)))
+			recent_add(path);
+	}
 	nv_ui_release();
 	pid_t p = fork();
 	if (p == 0) {
@@ -4227,6 +5149,7 @@ static void play_external(const char *bin, const char *path)
 	if (sbh < dp(20))
 		sbh = dp(24);
 	nv_drain_input();
+	vault_gate_forget();
 	load_dir();
 }
 
@@ -4309,6 +5232,161 @@ static void open_path(const char *p)
 		}
 	}
 	toast("Không tìm thấy tệp");
+}
+
+/* ---------------- vault actions (gate → encrypt / open) ---------------- */
+
+#define VAULT_BATCH_MAX 64
+static char vault_queue[VAULT_BATCH_MAX][768];
+static int vault_queue_n;
+
+/* Run after the gate passed: `nova-vault add <file>` for every path in the
+ * queue. The vault deletes each source once sealed; the matching Files PIN,
+ * favorite and recent entries go with it. */
+static void vault_do_encrypt(void)
+{
+	int n = vault_queue_n;
+	int ok = 0, fail = 0, stop = 0;
+	char single[256] = "";
+
+	vault_queue_n = 0;
+	if (n <= 0)
+		return;
+	mode = M_LIST;
+	for (int i = 0; i < n && !stop; i++) {
+		const char *p = vault_queue[i];
+		char *argv[] = { (char *)vault_bin(), "add", (char *)p, NULL };
+		char *out = NULL;
+		int rc = vault_run_busy(argv, NULL, &out, "Đang mã hoá…",
+					base_name(p), 0);
+
+		if (rc == 0) {
+			ok++;
+			pin_forget(p);
+			state_path_removed(p);
+			if (n == 1)
+				snprintf(single, sizeof(single), "%s", base_name(p));
+		} else {
+			fail++;
+			/* no binary / vault locked meanwhile: the rest fails too */
+			if (rc == -1 || rc == 3)
+				stop = 1;
+		}
+		free(out);
+	}
+	sel_exit();
+	vault_list_state = -1;
+	vault_status_at = -1000000;
+	vault_poll(1);
+	load_dir();
+	if (ok && fail)
+		toast("Đã mã hoá %d tệp, %d lỗi", ok, fail);
+	else if (ok && n == 1 && single[0])
+		toast("Đã mã hoá %s vào kho", single);
+	else if (ok)
+		toast("Đã mã hoá %d tệp vào kho", ok);
+	else
+		toast("Mã hoá thất bại");
+}
+
+/* Single file from the context menu. */
+static void vault_encrypt_one(const char *path)
+{
+	struct stat st;
+
+	if (!path || !*path)
+		return;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+		toast("Chỉ mã hoá được tệp");
+		return;
+	}
+	vault_queue_n = 0;
+	snprintf(vault_queue[0], sizeof(vault_queue[0]), "%s", path);
+	vault_queue_n = 1;
+	vault_list_state = -1;
+	vault_gate(1, vault_do_encrypt);
+}
+
+/* Multi-select action: every selected regular file goes into the vault. */
+static void sel_batch_encrypt(void)
+{
+	int rows[MAX_ENT];
+	int n = sel_selected_rows(rows, MAX_ENT);
+	int dirs = 0;
+
+	vault_queue_n = 0;
+	for (int k = 0; k < n && vault_queue_n < VAULT_BATCH_MAX; k++) {
+		char p[768];
+		struct stat st;
+
+		if (!row_full_path(rows[k], p, sizeof(p)))
+			continue;
+		if (stat(p, &st) != 0)
+			continue;
+		if (!S_ISREG(st.st_mode)) {
+			dirs++;
+			continue;
+		}
+		snprintf(vault_queue[vault_queue_n++], sizeof(vault_queue[0]), "%s", p);
+	}
+	if (!vault_queue_n) {
+		if (dirs)
+			toast("Chỉ mã hoá được tệp, không phải thư mục");
+		return;
+	}
+	vault_gate(1, vault_do_encrypt);
+}
+
+/* Tap on a vault row: decrypt a RAM copy (`nova-vault open`) and show it in
+ * the matching viewer. The copy lives in /run until the vault is locked. */
+static void vault_activate(int i)
+{
+	if (i < 0 || i >= nvent)
+		return;
+	struct vent *e = &vents[i];
+	char *argv[] = { (char *)vault_bin(), "open", e->id, NULL };
+	char *out = NULL;
+	int rc = vault_run_busy(argv, NULL, &out, "Đang giải mã…", e->name, 0);
+
+	if (rc != 0 || !out) {
+		toast(rc == 3 ? "Kho đang khoá" : "Không mở được mục này");
+		free(out);
+		vault_list_state = -1;
+		vault_poll(1);
+		return;
+	}
+	char path[900];
+	snprintf(path, sizeof(path), "%s", out);
+	free(out);
+	size_t l = strlen(path);
+	while (l && (path[l - 1] == '\n' || path[l - 1] == '\r'))
+		path[--l] = 0;
+	if (l == 0 || path[0] != '/') {
+		toast("Không mở được mục này");
+		return;
+	}
+	int kind = vault_kind(e);
+	if (kind == 1) {
+		open_image_path(path, e->name, 0, 1);
+		return;
+	}
+	if (kind == 2 && e->size <= 1024 * 1024) {
+		open_text_path(path, e->name);
+		return;
+	}
+	if (kind == 3) {
+		play_external("/usr/bin/nova-video", path);
+		return;
+	}
+	if (kind == 4) {
+		play_external("/usr/bin/nova-music-player", path);
+		return;
+	}
+	snprintf(info_name, sizeof(info_name), "%s", e->name);
+	info_size = e->size;
+	info_mtime = e->mtime;
+	info_isdir = 0;
+	mode = M_INFO;
 }
 
 static void settings_tap(int x, int y)
@@ -4795,6 +5873,8 @@ static void sel_action(int slot)
 	} else if (slot == 2)
 		sel_batch_archive();
 	else if (slot == 3)
+		sel_batch_encrypt();
+	else if (slot == 4)
 		sel_batch_delete();
 }
 
@@ -4988,9 +6068,7 @@ static void tap(int x, int y)
 					kb_clip_open = 1;
 					kb_clip_offset = 0;
 				} else if (tool == 6) {
-					if (mode == M_INPUT && (inp_action == CTX_SETPIN ||
-							 inp_action == CTX_UNPIN ||
-							 inp_action == CTX_UNLOCK)) {
+					if (inp_is_secret()) {
 						toast("Không dùng giọng nói cho mật mã");
 					} else {
 						int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
@@ -5191,9 +6269,7 @@ static void tap(int x, int y)
 					kb_clip_open = 1;
 					kb_clip_offset = 0;
 				} else if (tool == 6) {
-					if (mode == M_INPUT && (inp_action == CTX_SETPIN ||
-							 inp_action == CTX_UNPIN ||
-							 inp_action == CTX_UNLOCK)) {
+					if (inp_is_secret()) {
 						toast("Không dùng giọng nói cho mật mã");
 					} else {
 						int vr = kb_voice_toggle(KB_VOICE_SECS_DEFAULT);
@@ -5216,9 +6292,11 @@ static void tap(int x, int y)
 				int bx = margin + i * (bw + dp(8));
 				if (x < bx || x >= bx + bw)
 					continue;
-				if (i == 0)
+				if (i == 0) {
+					if (inp_action == CTX_VAULT_PIN)
+						vault_pin_cancel();
 					mode = M_LIST;
-				else if (i == 1)
+				} else if (i == 1)
 					input_paste();
 				else
 					input_confirm();
@@ -5301,8 +6379,8 @@ static void tap(int x, int y)
 			return;
 		}
 		if (y >= nav_y() && y < nav_y() + nav_h()) {
-			int slot = x / (W() / 4);
-			if (slot >= 0 && slot < 4)
+			int slot = x / (W() / SEL_SLOTS);
+			if (slot >= 0 && slot < SEL_SLOTS)
 				sel_action(slot);
 			return;
 		}
@@ -5329,6 +6407,12 @@ static void tap(int x, int y)
 				snprintf(cwd, sizeof(cwd), "/opt/state/Downloads");
 				load_dir();
 			}
+		}
+		if (tab == TAB_VAULT) {
+			/* Entering the vault tab: refresh the state and pass the
+			 * gate (fingerprint / passcode for a locked vault). */
+			vault_status_at = -1000000;
+			vault_gate(0, NULL);
 		}
 		return;
 	}
@@ -5368,6 +6452,10 @@ static void tap(int x, int y)
 					sort_mode == SORT_DATE ? "ngày" : "kích thước");
 		return;
 	}
+	if (tab == TAB_VAULT && !vault_list_visible()) {
+		vault_card_tap(x, y);
+		return;
+	}
 	int i = row_hit(x, y);
 	if (i < 0)
 		return;
@@ -5375,6 +6463,8 @@ static void tap(int x, int y)
 		activate_ent(i);
 	else if (tab == TAB_FAV)
 		open_path(fav_paths[i]);
+	else if (tab == TAB_VAULT)
+		vault_activate(i);
 	else
 		open_path(rec_paths[i]);
 }
@@ -5492,6 +6582,8 @@ static void gesture(int kind)
 		}
 		if (mode == M_CTX || mode == M_INPUT || mode == M_CONFIRM ||
 		    mode == M_MENU || mode == M_PICK) {
+			if (mode == M_INPUT && inp_action == CTX_VAULT_PIN)
+				vault_pin_cancel();
 			mode = M_LIST;
 			draw();
 			break;
@@ -5527,6 +6619,7 @@ static void open_ctx_at(int x, int y)
 		ctx_sel = i;
 		ctx_ax = x;
 		ctx_ay = y;
+		ctx_vault = tab == TAB_VAULT && i >= 0;
 		mode = M_CTX;
 		draw();
 	}
@@ -5604,9 +6697,7 @@ int main(void)
 			if (mode == M_EDIT) {
 				edit_insert_text(vtext, strlen(vtext));
 				voice_changed = 1;
-			} else if (mode == M_INPUT &&
-				   inp_action != CTX_SETPIN && inp_action != CTX_UNPIN &&
-				   inp_action != CTX_UNLOCK) {
+			} else if (mode == M_INPUT && !inp_is_secret()) {
 				for (const char *q = vtext; q && *q; q++) {
 					char c = *q;
 					if (c == '\n' || c == '\r' || c == '\t')
@@ -5662,9 +6753,11 @@ int main(void)
 				}
 				draw();
 			} else if (mode == M_IMAGE) {
-				char p[768];
-				path_join(p, sizeof(p), cwd, img_name);
-				if (nv_clip_add_file(p) == 0)
+				if (img_vault) {
+					/* Decrypted copy in RAM: nothing to hand
+					 * to the clipboard. */
+					toast("Ảnh đang ở trong kho bảo mật");
+				} else if (nv_clip_add_file(img_path) == 0)
 					toast("Đã sao chép ảnh %s", img_name);
 				else
 					toast("Sao chép thất bại");
@@ -5711,7 +6804,7 @@ int main(void)
 			nv_wait(thumb_q_n ? 16 : 30);
 			debug_cmd();
 			debug_frame();
-			if (thumb_load_one())
+			if (thumb_load_one() || vault_tick())
 				draw();
 			now = time(NULL);
 			localtime_r(&now, &clock_tm);

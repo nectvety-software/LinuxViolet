@@ -61,6 +61,15 @@ install -m 0755 /root/build/gptnames-aarch64 "$RF/usr/bin/gptnames"
 aarch64-linux-gnu-gcc-12 -static -Os -s -o "$RF/usr/bin/recovery-ui" \
     /mnt/d/os-system/LinuxViolet/tools/recovery-ui/recovery-ui.c
 
+# on-device fastboot shell (touch terminal + fastboot-compatible shim)
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -I /mnt/d/os-system/LinuxViolet/tools/fastboot-shell \
+    -o "$RF/usr/bin/fastboot-shell" \
+    /mnt/d/os-system/LinuxViolet/tools/fastboot-shell/fastboot-shell.c
+install -m 0755 /mnt/d/os-system/LinuxViolet/tools/fastboot-shell/fastboot \
+    "$RF/usr/bin/fastboot"
+sed -i 's/\r$//' "$RF/usr/bin/fastboot"
+
 # /etc/recovery.conf: image URLs and pinned hashes for the UI
 sha_of() { [ -f "$1" ] && sha256sum "$1" | cut -d' ' -f1 || true; }
 NOVA_BOOT_SHA=$(sha_of "$OUTDIR/boot-novalinux.img")
@@ -79,7 +88,8 @@ LIN_REC_SHA=$(sha_of /mnt/d/os-system/LinuxViolet/out/recovery-lineage.img)
 cat "$RF/etc/recovery.conf"
 
 # sanity: tools must be present and executable
-for t in init usr/bin/gptnames usr/bin/recovery-ui usr/bin/flash-image usr/bin/list-parts; do
+for t in init usr/bin/gptnames usr/bin/recovery-ui usr/bin/fastboot-shell \
+         usr/bin/fastboot usr/bin/flash-image usr/bin/list-parts; do
     [ -x "$RF/$t" ] || { echo "missing: $t"; exit 1; }
 done
 

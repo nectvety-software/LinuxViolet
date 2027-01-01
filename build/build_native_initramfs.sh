@@ -225,6 +225,24 @@ if [ "$GUI" = "1" ]; then
         fi
         install -m 0755 "$f" "$STAGE/usr/bin/$b"
     done
+    # Fingerprint provider (sole owner of the FPC1020 trustlet, serves
+    # enroll/verify over /tmp/nova-fpd.sock) and the encrypted vault CLI.
+    # nova-fptouch stays as the legacy name used by the older init.
+    if [ -x "$LEGACY_RF/usr/bin/nova-fingerprint" ]; then
+        install -m 0755 "$LEGACY_RF/usr/bin/nova-fingerprint" "$STAGE/usr/bin/nova-fingerprint"
+        ln -sf nova-fingerprint "$STAGE/usr/bin/nova-fptouch"
+        cat >> "$STAGE/etc/nova/init.toml" <<'EOF'
+
+[service.fingerprint]
+exec = "/usr/bin/nova-fingerprint"
+args = "daemon"
+after = "serviced"
+restart = "always"
+max_restarts = 100
+EOF
+    fi
+    [ -x "$LEGACY_RF/usr/bin/nova-vault" ] && \
+        install -m 0755 "$LEGACY_RF/usr/bin/nova-vault" "$STAGE/usr/bin/nova-vault"
     # Local AI runtime: llama-server binary (static) + wrapper that locates
     # the GGUF model in /opt/model when the service starts it without -m.
     if [ -x "$LEGACY_RF/usr/bin/llama-server" ]; then

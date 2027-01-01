@@ -405,9 +405,11 @@ if [ -x /usr/lib/bluetooth/bluetoothd ]; then
     con_msg "bluetoothd started"
 fi
 
-# Fingerprint: buzz when the FPC1020 IRQ fires (finger placed on the sensor).
-# The sensor only talks SPI from TrustZone, so the daemon loads the "fpctzapp"
-# trustlet through /dev/qseecom to arm finger detection (docs/fingerprint.md).
+# Fingerprint provider: the one process that owns the FPC1020 trustlet. The
+# sensor only talks SPI from TrustZone, so the daemon loads the "fpctzapp"
+# trustlet through /dev/qseecom, arms finger detection (vibrate on touch) and
+# serves enroll/verify/list/remove on /tmp/nova-fpd.sock for the shell and
+# system apps (docs/fingerprint.md). "30" is the touch vibration in ms.
 if [ -x /usr/bin/nova-fptouch ] && [ -c /dev/qseecom ]; then
     /usr/bin/nova-fptouch 30 >/tmp/fptouch.log 2>&1 &
 fi
@@ -564,6 +566,19 @@ if [ -x /usr/bin/nova-media ]; then
 fi
 trace "services launched"
 trace_save
+
+# Physical sensors (SSC on ADSP sensor_pd) + accelerometer-based auto-rotate.
+# Opt out by creating /opt/state/sensors_disabled.
+if [ -x /usr/bin/sensor-start.sh ] && [ ! -f /opt/state/sensors_disabled ]; then
+    ( sleep 2; /usr/bin/sensor-start.sh ) </dev/null >>/tmp/sensor-start.log 2>&1 &
+fi
+
+# Screen orientation: portrait by default. Auto-rotate stays off until the user
+# turns it on, and any rotation request left from a previous session is dropped
+# so the shell always comes up upright.
+[ -f /opt/state/auto_rotate ] || echo 0 > /opt/state/auto_rotate
+echo 0 > /opt/state/rotation
+echo 0 > /opt/state/rotation_req
 
 # Touch UI (direct DRM/KMS). The VQE shell is the only launcher; it is
 # restarted if it ever dies.

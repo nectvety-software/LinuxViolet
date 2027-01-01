@@ -13,7 +13,7 @@ enum {
     A_REC_MEM, A_DT_SETTINGS, A_DEV_SETTINGS, A_DT_AUTO, A_DT_TZ, A_DT_24H,
     A_DT_DUAL, A_DT_DAY, A_DT_HOUR, A_DT_MIN, A_CLEAR_ALL, A_BT_SCREEN,
     A_BT_SCAN, A_BT_NAME, A_BT_DISC, A_BT_NAME_OK, A_BT_NAME_CANCEL,
-    A_APPS_OPEN, A_ACC_HAPTIC, A_ACC_LONG, A_ACC_SCREEN, A_ACC_FONT,
+    A_APPS_OPEN, A_ACC_HAPTIC, A_ACC_LONG, A_ACC_SCREEN, A_ACC_FONT, A_ACC_AUTOROT,
     A_VOL_MEDIA, A_VOL_RING, A_VOL_ALARM, A_VOL_CALL,
     /* Home widget taps. These must stay below A_DEV_BASE: the range checks
      * for dev/Bluetooth/timezone/widget-picker actions in vq_action() would
@@ -24,6 +24,10 @@ enum {
     A_FACEID_ALT, A_FACEID_CHANGE_PIN, A_FACEID_APPS, A_FACEID_ACCESS,
     A_FACEID_APP_GATE, A_FACEID_RELOCK, A_FACEID_REMOVE, A_FACEID_REMOVE_PIN,
     A_FACEID_SHIELD, A_SHIELD_TIMEOUT,
+    /* Fingerprint provider (same settings screen, same app gate). */
+    A_FP_ENROLL, A_FP_REMOVE, A_FP_UNLOCK,
+    /* Kho bảo mật (nova-vault) trong cùng màn hình. */
+    A_VAULT_CREATE, A_VAULT_LOCK, A_VAULT_DESTROY,
     /* Display customization (Settings > Hiển thị > Tùy chỉnh). */
     A_DISPLAY_CUSTOM, A_DISPLAY_ZOOM, A_TRUE_TONE, A_FONT_FAMILY,
     A_FONT_WEIGHT, A_FONT_ITALIC, A_FONT_RESET,
@@ -165,6 +169,21 @@ vqe_node_t *vq_sub_screen(vqe_node_t *root, const char *title);
 int  vq_faceid_enrolled(void);
 int  vq_faceid_alt_set(void);
 int  vq_faceid_real_enrolled(void);
+int  vq_faceid_face_enrolled(void);
+/* Fingerprint (FPC1020 via nova-fingerprint): enrolled = template count > 0. */
+int  vq_fingerprint_enrolled(void);
+int  vq_fingerprint_count(void);
+void vq_fingerprint_action_enroll(void);
+void vq_fingerprint_action_remove(void);
+void vq_fingerprint_action_toggle_unlock(void);
+/* Kho bảo mật: 4 = chưa tạo, 3 = đang khoá, 0 = đã mở, -1 = không có nova-vault.
+ * vq_pin_ok_hook() gọi sau MỌI lần PIN đúng để mở khoá kho trong nền. */
+int  vq_vault_status(int force, int *count);
+void vq_pin_ok_hook(const char *pin);
+void vq_vault_lock_on_lock(void);
+void vq_vault_action_create(void);
+void vq_vault_action_lock(void);
+void vq_vault_action_destroy(void);
 int  vq_faceid_lock_tap(int x, int y);
 int  vq_faceid_lock_active(void);
 int  vq_faceid_gate_active(void);
