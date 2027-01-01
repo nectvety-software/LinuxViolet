@@ -42,26 +42,41 @@ chạy trên runtime QEAF (ABI v2–v9; hiện hành v9, thêm socket TCP/UDP `n
 - **Recovery** (`rootfs-overlay-recovery`): flash boot/recovery với xác minh
   SHA-256 và đọc lại.
 
-## Trạng thái phần cứng (đo trên máy 2026-12-21)
+## Trạng thái phần cứng (đo trên máy 2027-01-01 08:40 UTC+7)
 
-Chi tiết từng mục và bằng chứng: [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md).
+Chi tiết từng mục và bằng chứng:
+[docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md),
+[docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md) (mục cập nhật
+2027-01-01) và [docs/GPU_CPU_AUDIT_2026-12-31.md](docs/GPU_CPU_AUDIT_2026-12-31.md).
+Kernel `4.14.357-openela-perf-ge03e5ba22586-dirty #10` (build 31/12 13:43 UTC);
+đo qua SSH RNDIS `192.168.42.1` và Wi-Fi `192.168.0.7`, `uptime` 2 phút lúc đo
+(máy vừa reboot trong lúc kiểm tra).
 
 | Nhóm tính năng | Trạng thái thực đo |
 |---|---|
-| Màn hình, cảm ứng, phím nguồn/âm lượng, tần số CPU | **OK** |
-| Wi-Fi | **OK** - `wlan0` WPA2, DHCP `192.168.0.7`, NTP; SSH qua Wi-Fi hoạt động |
-| Đèn pin, rung | **OK** (console `torch`/`vibrate`) |
-| Bộ nhớ / userdata `/opt` | **OK** - đọc GPT bằng Rust, mount ext4 |
-| Âm thanh | **PARTIAL** - PCM + mixer ALSA Rust chạy; route/UI còn thiếu |
-| Bluetooth | **PARTIAL** - `hci0` có nhưng MGMT không có controller (WCN3990) |
-| GPU (Adreno 612) | **BLOCKED** - kernel chỉ có KGSL, Mesa cần `drm/msm`; CPU renderer là fallback |
-| Cảm biến, xoay tự động | **BLOCKED** - SSC chưa deploy (IIO chỉ VADC) |
-| Camera, GPS, tai nghe, cuộc gọi/SMS/data, vân tay, ngủ sâu | **MISSING** - cần daemon userspace |
-| Đài FM | **MISSING** - kernel không có node V4L2 radio |
-| Sạc / mức pin | **PARTIAL** - sạc chạy, gauge báo sai ~2% |
+| Màn hình, cảm ứng, phím nguồn/âm lượng | **OK** — DSI-1 `nt36672a` 1080×2340, backlight `4095/4095`; `NVTCapacitiveTouchScreen` (`event1`), `qpnp_pon` (`event0`), `gpio-keys` (`event2`) |
+| Tần số CPU / cpufreq | **PARTIAL** — 8 CPU, governor `schedutil`; `policy0` (CPU0–5) `1708800 kHz`, `policy6` (CPU6–7) `2016000 kHz`; `min` bị ghim lại bằng `max` sau reboot (bản sửa 31/12 chưa bền qua reboot) |
+| Wi-Fi | **OK** — `wlan0` WPA2-PSK `TOTOLINK_A720R` 2,4 GHz (CCMP), DHCP `192.168.0.7`, ping gateway `192.168.0.1` mất 0% |
+| Bluetooth | **OK (controller)** — `hci0` trên `ttyHS0` (WCN3990), `02:A9:B9:2A:EF:DC`, tên `LinuxViolet-Phone`, Powered/Discoverable/Pairable, UUID Audio Source; A2DP với headset thật chưa kiểm chứng |
+| GPU KGSL / Vulkan (Adreno 612) | **OK** — `/dev/kgsl-3d0` `Adreno612v1`, `/dev/dri/card0` + `renderD128`; `gpu-vk-probe` Turnip `pixel_check=PASS`, 200 submit trung bình `0,297 ms` (~3365 fps), devfreq `290–845 MHz`, governor `msm-adreno-tz` |
+| OpenGL ES / EGL (Mesa freedreno) | **BLOCKED** — kernel 4.14 vendor chỉ có KGSL, không có `drm/msm` GPU; UI vẫn render CPU (`gles_frame_test` fallback) |
+| Đèn pin, flash, rung | **OK** — `led:torch_0|1` (`100/900`), `led:flash_0|1` (`900/1500`), `led:switch_0|1`, `vibrator`; `nova-hw torch/vibrate`, Control Center, màn hình khóa |
+| Âm thanh | **PARTIAL** — card 0 `sm6150idpsndcar`, `aplay -l` có playback, `/dev/snd/*`, ADSP `ONLINE`, jack `event3/4/5` (`Headset/Button/USB_3_5 Jack`); route loa TAS2563 + ACDB cal và UI còn thiếu |
+| Bộ nhớ / userdata `/opt` | **OK** — eMMC `mmcblk0p87` ext4 rw `11166 MB/109024 MB` (10%); `/` là initramfs RAM |
+| Sạc / mức pin | **OK** — `100% Full`, `4381 mV`, `27,0 °C`, `health=Good`; charger `online USB_CDP` `4,78 V`; `nv_batt_capacity()` bù OCV |
+| Nhiệt độ | **OK** — nhiều `thermal_zone*` đọc được; `nova-hw status` `max_temp=75,0 °C` (CPU 42–43 °C lúc đo) |
+| USB gadget | **OK** — `udc.state=configured`, RNDIS + `/dev/ttyGS0`; MTP FunctionFS có mã, chưa đo truyền file trong lần này |
+| Camera | **PARTIAL** — `/dev/video0..2,32,33`, `/dev/media0..1`, 27 `v4l-subdev*`; dmesg rear `imx586` (`0x586`, slave `0x34`) `Probe/ACQUIRE/START_DEV Success`; chưa có app chụp/CamX HAL trên musl, cảm biến trước (`0xd8`) chưa xác định |
+| Vân tay | **PARTIAL** — QSEECOM nạp `fpctzapp` TA (`fpsensor=fpc`), `nova-fptouch` chạm cảm biến → rung; chưa capture/matching, chưa `/dev/fingerprint` |
+| Modem / cuộc gọi, SMS, data | **PARTIAL** — `subsys.modem=ONLINE`, `qmi.smdcntl8=present`; chưa có daemon QMI telephony |
+| Cảm biến, xoay tự động | **BLOCKED** — IIO chỉ 2 VADC PMIC (`pm6150`, `pm6150l`), ADSP `sensor_pd` ONLINE nhưng không accel/gyro/prox/light |
+| Ngủ sâu | **MISSING** — `kernel_low_power=off`, `power_states=freeze mem`, `ui_deep_sleep=0`, `suspend.success=0` |
+| Đài FM | **MISSING** — không có `/dev/radio*` (kernel không bật V4L2 radio) |
+| GPS | **MISSING** — không có `/dev/gnss*` / daemon GNSS |
 
-Ghi chú: lỗi tự khởi động lại sau ~1 phút chưa tái diễn khi kiểm tra
-(`uptime` 522 s), nghi liên quan bất ổn USB/sạc hơn là lỗi init.
+Ghi chú: máy tự reboot trong lúc đo; bản sửa `cpufreq` ngày 31/12 chưa giữ
+`min < max` qua reboot (xem `docs/GPU_CPU_AUDIT_2026-12-31.md`), cần đưa vào
+init/boot để bền vững.
 
 ## Build và nạp
 

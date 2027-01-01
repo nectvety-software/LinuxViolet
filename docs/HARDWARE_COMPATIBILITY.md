@@ -57,7 +57,7 @@ chứng trong `HARDWARE_AUDIT.md`, `KERNEL_DRIVER_MATRIX.md`):
 | Bluetooth | VERIFIED (pair còn mở) | `btqca.c` bỏ patch/NVM khi chip đã patch, `hci0` lên và quét LE được; BD_ADDR cố định từ `/opt/bluetooth/bdaddr` |
 | MTP | VERIFIED | Windows nhận thiết bị; ~35–40 MB/s; hash khớp hai chiều |
 | Suspend/Resume | PARTIAL | Runtime `fail=10 success=0`, `last_failed_dev=a600000.ssusb` errno −16. Root cause: unbind UDC ghi 0 byte (no-op); đã sửa ghi `"\n"` + kiểm tra UDC rỗng (chưa flash) |
-| Fingerprint | PARTIAL | Phần cứng FPC1020 (cmdline `fpsensor=fpc`), driver kernel có, thiếu HAL/userspace |
+| Fingerprint | PARTIAL | FPC1020 (cmdline `fpsensor=fpc`); trustlet `fpctzapp` nạp qua `/dev/qseecom`, `nova-fptouch` rung khi chạm (2027-01-01); chưa capture/matching |
 | Sensors | MISSING | Chỉ VADC PMIC; IC khả dĩ LSM6DS3C + STK3X3X (theo LineageOS device info), chưa có driver Linux bind |
 | GNSS | MISSING | Kernel không bật `CONFIG_GNSS`; modem GNSS có thể mở qua QMI LOC nếu có userspace |
 | NFC | UNSUPPORTED/UNKNOWN | `CONFIG_NFC` không bật, không node; chưa có bằng chứng phần cứng |
@@ -79,3 +79,35 @@ Mỗi mục khi muốn nâng lên VERIFIED phải có:
 - Không có reset GPIO cho BT → tốc độ UART giữ trạng thái qua reboot.
 - ADSP ở trạng thái "service in use" nhưng không tạo card; dễ nhầm là đã chạy.
 - Camera nội bộ không thể hoạt động nếu không có HAL Android; không hứa hẹn.
+
+## 3. Đo lại trên máy 2027-01-01 (08:40 UTC+7)
+
+Các bảng trên giữ nguyên làm lịch sử (audit 2026-12-10 / 16). Bảng dưới là
+kết quả **đo trực tiếp** qua SSH (`root@192.168.42.1` RNDIS + `192.168.0.7`
+Wi-Fi) trên kernel `4.14.357-openela-perf-ge03e5ba22586-dirty #10` (build
+31/12 13:43 UTC), `uptime` 2 phút lúc đo; nguồn: `nova-hw status`,
+`gpu-vk-probe`, `wpa_cli -i wlan0 status`, `bluetoothctl show`, `aplay -l`,
+`ifconfig wlan0`, `/sys`, `/proc` và `dmesg`. Bảng tóm tắt cùng mốc thời gian
+nằm ở `README.md` § «Trạng thái phần cứng».
+
+| Phần cứng | Trạng thái đo 2027-01-01 | Bằng chứng / thay đổi so với bảng cũ |
+|---|---|---|
+| Display / touch / phím cứng | VERIFIED | `card0-DSI-1` (`nt36672a`), backlight `4095`, `event1` `NVTCapacitiveTouchScreen`, `event0` `qpnp_pon`, `event2` `gpio-keys` |
+| CPU / cpufreq | PARTIAL | 8 CPU, `schedutil`; policy0 `1708800 kHz`, policy6 `2016000 kHz`; `min=max` sau reboot (fix 31/12 chưa bền) |
+| RAM | VERIFIED | `MemTotal 5540 MB`, available `4066 MB`, swap 0 |
+| Wi-Fi | VERIFIED | `wlan0` `192.168.0.7`, `TOTOLINK_A720R` WPA2-PSK/CCMP 2,4 GHz, `wpa_state=COMPLETED`, ping `192.168.0.1` mất 0% |
+| Bluetooth | VERIFIED (controller) | `hci0` (`ttyHS0`), `02:A9:B9:2A:EF:DC`, `LinuxViolet-Phone`, Powered/Discoverable/Pairable, Audio Source; A2DP headset thật chưa thử |
+| GPU KGSL + Vulkan Turnip | VERIFIED | `/dev/kgsl-3d0` `Adreno612v1`, `/dev/dri/card0` + `renderD128`; `gpu-vk-probe` `pixel_check=PASS`, 200 submit avg `0,297 ms` (~3365 fps), devfreq `290–845 MHz` |
+| GLES/EGL freedreno | BLOCKED | Không có `drm/msm` GPU trên kernel 4.14 vendor; UI render CPU |
+| Audio nội bộ | PARTIAL | Card 0 `sm6150idpsndcar` **đã đăng ký** (không còn "no soundcards"), `aplay -l` playback, ADSP `ONLINE`, jack `event3/4/5`; loa TAS2563/ACDB cal + route UI còn thiếu |
+| Pin / sạc | VERIFIED | `100% Full`, `4381 mV`, `27,0 °C`, `health=Good`, `usb=USB_CDP 4,78 V`; `nv_batt_capacity()` bù OCV (không còn `capacity=14`) |
+| Thermal | VERIFIED | `nova-hw status` `max_temp=75,0 °C`; CPU zone 42–43 °C lúc đo |
+| eMMC / `/opt` | VERIFIED | `mmcblk0p87` ext4 rw `11166 MB/109024 MB` (10%); `/` initramfs RAM |
+| USB gadget | VERIFIED | `udc.state=configured`, RNDIS + `/dev/ttyGS0`; MTP có mã, chưa đo truyền trong lần này |
+| Camera nội bộ | PARTIAL | `/dev/video0..2,32,33`, `/dev/media0..1`, 27 `v4l-subdev*`; dmesg `123 s` rear `imx586` (`0x586`, `0x34`) `Probe/ACQUIRE/START_DEV Success`; cảm biến trước (`0xd8`) chưa xác định, chưa có capture HAL musl |
+| Vân tay | PARTIAL | QSEECOM `fpctzapp` TA loaded (dmesg `117 s`), `fpsensor=fpc`; `nova-fptouch` chạm → rung; chưa capture/matching hay `/dev/fingerprint` |
+| Modem / QMI | PARTIAL | `subsys.modem=ONLINE`, `qmi.smdcntl8=present`; chưa voice/SMS/data userspace |
+| Cảm biến / xoay | BLOCKED | IIO chỉ 2 VADC PMIC; ADSP `sensor_pd` ONLINE nhưng không accel/gyro/prox/light |
+| Đèn pin / flash / rung | VERIFIED | `led:torch_0|1` `100/900`, `led:flash_0|1` `900/1500`, `led:switch_0|1`, `vibrator` |
+| Ngủ sâu | MISSING / chưa chạy | `kernel_low_power=off`, `power_states=freeze mem`, `ui_deep_sleep=0`, `suspend.success=0` |
+| FM / GNSS | MISSING | Không có `/dev/radio*` hay `/dev/gnss*` |

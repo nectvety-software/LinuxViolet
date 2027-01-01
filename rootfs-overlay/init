@@ -405,6 +405,13 @@ if [ -x /usr/lib/bluetooth/bluetoothd ]; then
     con_msg "bluetoothd started"
 fi
 
+# Fingerprint: buzz when the FPC1020 IRQ fires (finger placed on the sensor).
+# The sensor only talks SPI from TrustZone, so the daemon loads the "fpctzapp"
+# trustlet through /dev/qseecom to arm finger detection (docs/fingerprint.md).
+if [ -x /usr/bin/nova-fptouch ] && [ -c /dev/qseecom ]; then
+    /usr/bin/nova-fptouch 30 >/tmp/fptouch.log 2>&1 &
+fi
+
 # Pairing agent: forwards confirmation/pairing requests to the shell modal.
 if [ -x /usr/bin/nova-btagent ]; then
     /usr/bin/nova-btagent >/tmp/btagent.log 2>&1 &

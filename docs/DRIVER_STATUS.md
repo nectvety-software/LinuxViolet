@@ -135,9 +135,11 @@ POWER tắt/mở màn hình, phím VOLUME chỉnh âm lượng.
 - **Camera nội bộ**: node `cam-req-mgr`, `cam-isp`, sensor/actuator/flash/
   eeprom đủ; capture chưa chạy (xem `docs/camera.md`).
 - **GPU**: kgsl hoạt động; Vulkan Turnip chạy được, GLES/EGL freedreno không khả thi (kernel chỉ có KGSL) → fallback CPU; UI CPU.
-- **Fingerprint**: DT khai báo FPC + Goodix, cmdline `fpsensor=fpc`;
-  `/sys/bus/platform/drivers/fpc1020` tồn tại nhưng **không có**
-  `/dev/fpc1020` hay `/dev/goodix_fp`; không HAL/userspace.
+- **Fingerprint**: DT khai báo FPC + Goodix, cmdline `fpsensor=fpc`; driver
+  `fpc1020` chỉ lái nguồn/reset/IRQ (SPI nằm trong TrustZone, không có node
+  `/dev/fpc1020`). Daemon `nova-fptouch` nạp trustlet `fpctzapp` qua
+  `/dev/qseecom`, kích hoạt phát hiện ngón tay → **chạm cảm biến → rung** chạy
+  trên máy thật (2027-01-01); chưa capture/matching. Xem `docs/fingerprint.md`.
 - **Sensors**: chỉ 2 IIO VADC; SSC driver có nhưng không có cảm biến bind.
 - **GNSS**: `# CONFIG_GNSS is not set`.
 - **Pin/suspend**: gauge kẹt 2% khi sạc. Suspend thực tế **thất bại 10 lần**
@@ -178,7 +180,7 @@ Báo cáo đầy đủ: `HARDWARE_AUDIT.md`.
 | Sensors | MISSING | MISSING | Chỉ VADC; chưa có driver cảm biến bind |
 | Modem / SIM | PARTIAL | PARTIAL | UIM GET_CARD_STATUS result=0; chưa có telephony userspace |
 | GNSS | MISSING | MISSING | `CONFIG_GNSS` không bật; modem có QMI LOC tiềm năng |
-| Fingerprint | MISSING | PARTIAL | Driver FPC trong kernel, không node/HAL |
+| Fingerprint | PARTIAL | PARTIAL | Trustlet `fpctzapp` nạp qua `/dev/qseecom`; chạm → rung chạy (`nova-fptouch`); chưa capture/matching |
 | GPU userspace | BLOCKED | PARTIAL | kgsl chạy, Vulkan Turnip PASS; GLES/EGL freedreno fallback CPU → UI CPU |
 | eMMC / USB gadget | VERIFIED | VERIFIED | Không đổi |
 

@@ -396,6 +396,13 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/nova-btagent" \
     /mnt/d/os-system/LinuxViolet/tools/bt/nova-btagent.c
 
+# Fingerprint touch feedback: loads the FPC1020 trustlet through /dev/qseecom,
+# arms finger detection and vibrates on touch. Static musl (zig) like the
+# keyboard-voice helper so the QSEECOM/ION ioctls do not drag in glibc.
+/root/zig/zig cc -target aarch64-linux-musl -Os -s -static \
+    -o "$RF/usr/bin/nova-fptouch" \
+    /mnt/d/os-system/LinuxViolet/tools/fingerprint/fptouch.c
+
 # Bluetooth HAL diagnostics (raw HCI socket, no BlueZ/D-Bus)
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/bt_diag" \
