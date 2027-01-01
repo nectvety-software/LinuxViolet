@@ -2201,3 +2201,34 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
   `out/vqg-demo/shell-fingerprint-enroll.png`,
   `out/files-preview/files_vault_{init,locked,list,ctx,pin}.png`,
   `out/gallery-preview/gallery_{grid,library,locked_album,vault_viewer,fp_overlay}.png`.
+
+## 16. Fastboot Shell (`fastboot-shell`)
+
+Terminal cảm ứng toàn màn hình chạy ngay trên điện thoại, dành cho thao tác
+fastboot/flash không cần PC. Nguồn `tools/fastboot-shell/`:
+
+| Tệp | Vai trò |
+|---|---|
+| `fastboot-shell.c` | UI DRM/fbdev + evdev (giống `recovery-ui`, không thư viện ngoài): terminal nền PTY thật (`/bin/sh -i`), bàn phím ảo QWERTY + lớp `?123`, toolbar `Hide/Ctrl/Tab/Esc/UP/DN/Clear/Exit`, cuộn log bằng cách vuông. Build host `gcc -DFB_HOST` có self-test kịch bản (`FB_HOST_SCRIPT`: `type/tap/tapkey/shot/dumptext/quit`) |
+| `font8x16.h` | font ASCII 8x16 dùng chung với `recovery-ui` |
+| `fastboot` | shim POSIX sh giả lập fastboot trên thiết bị (cài `/usr/bin/fastboot`) |
+
+- **Chạy**: mục **Fastboot Shell** trong menu NovaLinux Recovery
+  (`recovery-ui` nhả DRM master, exec `fastboot-shell`, chờ nhấn **Exit**
+  rồi nhận lại màn hình); hoặc từ SSH/tty: `pkill nova-shell` (supervisor
+  init tái sinh sau 3 s — khởi động `fastboot-shell` trong cửa sổ đó để giành
+  DRM master) rồi `fastboot-shell`. Gửi `SIGUSR1` cho process để chụp khung
+  hình đang hiển thị ra `/tmp/fastboot-shell-frame.ppm`. Binary static
+  `aarch64-linux-gnu-gcc-12 -static -Os -s -I tools/fastboot-shell`.
+- **fastboot shim** (`fastboot devices | getvar <var|all> | flash <part>
+  <file|url> [sha256] | reboot | oem device-info | --help`): ở recovery gọi
+  thẳng `/usr/bin/flash-image` (ghi + đọc lại từng byte); ở hệ chính tự làm
+  dd + verify với `gptnames`. `-y/--yes` bỏ xác nhận; `reboot
+  bootloader/recovery` không hỗ trợ (máy chạy Linux, không phải bootloader).
+- **Build**: `build/make_rootfs.sh` (hệ chính) và `build/make_recovery.sh`
+  (recovery) đều cài `/usr/bin/fastboot-shell` + `/usr/bin/fastboot` và thêm
+  vào danh sách kiểm tra binary.
+- **Kiểm thử host**: script `type/tap/tapkey/shot/dumptext/quit` qua biến
+  `FB_HOST_SCRIPT`; ảnh xem trước (PPM→PNG) lưu ở
+  `D:\root\build\fastboot-shell-test\shot*.png` (kịch bản gõ
+  `fastboot devices/getvar all/--help` và nhấn Exit).

@@ -1054,25 +1054,52 @@ static void poll_input(void)
 /* ------------------------------------------------------------------ */
 /* Host self-test (no DRM): scripted taps/typing, PPM + text dumps     */
 /* ------------------------------------------------------------------ */
-#ifdef FB_HOST
-static void dump_ppm(const char *path)
+/* ------------------------------------------------------------------ */
+/* Frame dump (host self-test + live capture via SIGUSR1)              */
+/* ------------------------------------------------------------------ */
+static void fb_dump_ppm(const char *path)
 {
     FILE *f = fopen(path, "wb");
     if (!f) return;
     fprintf(f, "P6\n%d %d\n255\n", fb.w, fb.h);
     for (int y = 0; y < fb.h; y++) {
-        uint32_t *row = (uint32_t *)(fb.mem + (size_t)y * fb.stride);
-        for (int x = 0; x < fb.w; x++) {
-            uint32_t p = row[x];
-            unsigned char rgb[3] = {
-                (unsigned char)((p >> 16) & 0xff),
-                (unsigned char)((p >> 8) & 0xff),
-                (unsigned char)(p & 0xff)
-            };
-            fwrite(rgb, 1, 3, f);
+        if (fb.rgb565) {
+            uint8_t *row = fb.mem + (size_t)y * fb.stride;
+            for (int x = 0; x < fb.w; x++) {
+                uint16_t v = ((uint16_t *)row)[x];
+                unsigned char rgb[3] = {
+                    (unsigned char)(((v >> 11) & 0x1f) << 3),
+                    (unsigned char)(((v >> 5) & 0x3f) << 2),
+                    (unsigned char)((v & 0x1f) << 3)
+                };
+                fwrite(rgb, 1, 3, f);
+            }
+        } else {
+            uint32_t *row = (uint32_t *)(fb.mem + (size_t)y * fb.stride);
+            for (int x = 0; x < fb.w; x++) {
+                uint32_t p = row[x];
+                unsigned char rgb[3] = {
+                    (unsigned char)((p >> 16) & 0xff),
+                    (unsigned char)((p >> 8) & 0xff),
+                    (unsigned char)(p & 0xff)
+                };
+                fwrite(rgb, 1, 3, f);
+            }
         }
     }
     fclose(f);
+}
+
+static void sigusr1_dump(int sig)
+{
+    (void)sig;
+    fb_dump_ppm("/tmp/fastboot-shell-frame.ppm");
+}
+
+#ifdef FB_HOST
+static void dump_ppm(const char *path)
+{
+    fb_dump_ppm(path);
 }
 
 static void dump_text(const char *path)
@@ -1153,6 +1180,7 @@ static void host_run_script(const char *path)
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    signal(SIGUSR1, sigusr1_dump);
     if (fb_init() < 0) {
 #ifndef FB_HOST
         fprintf(stderr, "fastboot-shell: framebuffer unavailable\n");

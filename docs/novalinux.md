@@ -330,6 +330,7 @@ LinuxViolet/
 │   ├── ui-kit/            # nova-ui.c/h (DRM/KMS, evdev, gestures, text)
 │   ├── qeaf/              # qeaf-run, qen_loader, packaging tools
 │   ├── recovery-ui/       # recovery UI
+│   ├── fastboot-shell/    # terminal cảm ứng + fastboot shim trên máy
 │   ├── mkbootimg.py       # boot header v2 assembler
 │   ├── ssh-exec.py        # paramiko runner (run/put/get)
 │   └── make-repo.sh       # dựng out/apps
