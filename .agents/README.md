@@ -38,6 +38,12 @@ NovaLinux/LinuxViolet.
   `selftest`/`VAULT_TEST`/`GALLERY_VAULT_TEST`) và OpenGL ES/EGL qua Mesa
   **Zink + Turnip-KGSL** (`VQG_BACKEND=gles`, không dùng freedreno; UI mặc định
   CPU vì GPU+readback chậm hơn; engine build cần `-I tools/vqgraphies/src`).
+- [`prompts/fm-radio.md`](prompts/fm-radio.md) —
+  **quy tắc mới (2027-01-02):** Đài FM WCN3990 dùng **FM-HCI trên UART BT**
+  (`0x11` lệnh / `0x14` event, wake `0xFD` khi idle), mux trong `hci_qca`,
+  driver V4L2 `qca-fm` (`/dev/radio0`, `CONFIG_RADIO_QCA_FM=y`, nguồn
+  `kernel/fm/`), tiền nạp `qca-fwload` (patch 0x0002 + NVM sửa tag 17) chạy
+  trong `init` trước `btattach`; ảnh `out/boot-novalinux-fm.img` chưa flash.
 
 ## Luật CHANGELOG (bắt buộc với sửa đổi lớn)
 

@@ -111,3 +111,11 @@ nằm ở `README.md` § «Trạng thái phần cứng».
 | Đèn pin / flash / rung | VERIFIED | `led:torch_0|1` `100/900`, `led:flash_0|1` `900/1500`, `led:switch_0|1`, `vibrator` |
 | Ngủ sâu | MISSING / chưa chạy | `kernel_low_power=off`, `power_states=freeze mem`, `ui_deep_sleep=0`, `suspend.success=0` |
 | FM / GNSS | MISSING | Không có `/dev/radio*` hay `/dev/gnss*` |
+
+**Cập nhật 2027-01-02 (chưa flash):** Đài FM đã có driver `qca-fm` (V4L2
+`/dev/radio0`, FM-HCI trên UART BT mux trong `hci_qca`) + tiền nạp
+`qca-fwload` + `fmctl`, build trong `out/boot-novalinux-fm.img` (sha256
+`377b29bc…`), chờ xác nhận flash; bảng trên vẫn là số đo trên boot
+`4e06d4cb…` đang chạy (chưa có `/dev/radio0`). GNSS vẫn MISSING. Chi tiết:
+[fm-radio.md](fm-radio.md).
+

@@ -404,6 +404,18 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/btattach" \
     /mnt/d/os-system/LinuxViolet/tools/bt/btattach.c
 
+# WCN3990 boot pre-loader: downloads the RAM patch (when the chip lost it
+# after a cold boot) and the NVM (incl. FM NVM) with tag 17 fixed to
+# 115200 baud / SIBS off, before btattach attaches the HCI line discipline.
+/root/zig/zig cc -target aarch64-linux-musl -O2 -s -static \
+    -o "$RF/usr/bin/qca-fwload" \
+    /mnt/d/os-system/LinuxViolet/tools/bt/qca-fwload.c
+
+# FM radio control CLI for /dev/radio0 (qca-fm V4L2 driver)
+/root/zig/zig cc -target aarch64-linux-musl -O2 -s -static \
+    -o "$RF/usr/bin/fmctl" \
+    /mnt/d/os-system/LinuxViolet/tools/fm/fmctl.c
+
 # BlueZ pairing agent: every org.bluez.Agent1 request becomes a shell modal
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/nova-btagent" \
@@ -590,7 +602,7 @@ for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
          usr/bin/whisper-cli usr/bin/espeak-ng \
          usr/bin/nova-hw usr/bin/nova-drives usr/bin/nova-faceid \
          usr/bin/nova-fingerprint usr/bin/nova-fptouch usr/bin/nova-vault \
-         usr/bin/btattach usr/bin/bt_diag \
+         usr/bin/btattach usr/bin/bt_diag usr/bin/qca-fwload usr/bin/fmctl \
          usr/lib/bluetooth/bluetoothd usr/bin/bluetoothctl usr/bin/btmgmt \
          usr/bin/dbus-daemon usr/bin/dbus-uuidgen \
          usr/bin/bluealsad usr/bin/mpg123 usr/bin/aplay usr/bin/tinymix \

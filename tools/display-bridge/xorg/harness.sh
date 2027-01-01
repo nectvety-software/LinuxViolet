@@ -112,17 +112,18 @@ cleanup() {
             while [ $i -lt 60 ] && kill -0 $XPID 2>/dev/null; do sleep 0.05; i=$((i+1)); done
         fi
     fi
+    [ -n "$CPID" ] && kill $CPID 2>/dev/null
     [ -n "$HPID" ] && kill $HPID 2>/dev/null
     [ -n "$VPID" ] && kill $VPID 2>/dev/null
     rm -f /tmp/vtouch
-    for p in $(ps | grep -E 'Xorg :0|Xorg :1|Xvfb :1|weston|nb_helper daemon|nova-phone|firefox-ui|nova-touch' | grep -v grep | awk '{print $1}'); do
+    for p in $(ps | grep -E 'Xorg :0|Xorg :1|Xvfb :1|weston|nb_helper daemon|nova-phone|firefox-ui|nova-touch|nova-clipboardd' | grep -v grep | awk '{print $1}'); do
         kill -9 "$p" 2>/dev/null
     done
     rm -f "$BASE/osk.fifo" "$BASE/osk.fifo.nodes" "$BASE/run.lock"
     echo "=== done $(date +%s.%N)"
 }
 
-for p in $(ps | grep -E 'Xorg :0|Xvfb :1|weston|firefox-esr|nb_helper daemon|nova-phone|firefox-ui|nova-touch' | grep -v grep | awk '{print $1}'); do
+for p in $(ps | grep -E 'Xorg :0|Xvfb :1|weston|firefox-esr|nb_helper daemon|nova-phone|firefox-ui|nova-touch|nova-clipboardd' | grep -v grep | awk '{print $1}'); do
     kill -9 "$p" 2>/dev/null
 done
 rm -f $ROOT/tmp/.X0-lock $ROOT/tmp/.X1-lock $ROOT/tmp/.X11-unix/X0 $ROOT/tmp/.X11-unix/X1
@@ -351,6 +352,23 @@ EOF
     *)
         echo "unknown variant $VARIANT"; cleanup; exit 1 ;;
 esac
+
+# Firefox ESR on this device currently runs through GTK/X11. Start one
+# session-scoped OS clipboard bridge after Xorg is ready and before Gecko;
+# it shares /opt/state with every NovaLinux app and is stopped in cleanup.
+CPID=""
+if [ "$VARIANT" != weston ] && [ -x "$BASE/nova-clipboardd" ]; then
+    chroot $ROOT /usr/bin/env DISPLAY=$DISP \\
+        /opt/state/novabrowser-gecko/nova-clipboardd \\
+        > "$BASE/clipboardd.log" 2>&1 &
+    CPID=$!
+    i=0
+    while [ $i -lt 30 ] && ! grep -q 'READY' "$BASE/clipboardd.log" 2>/dev/null; do
+        kill -0 "$CPID" 2>/dev/null || break
+        sleep 0.05; i=$((i+1))
+    done
+    echo "CLIPBOARDD pid=$CPID ready=$(grep -c READY "$BASE/clipboardd.log" 2>/dev/null || echo 0)"
+fi
 
 if [ "$VARIANT" = weston ]; then
     ENVEXTRA="MOZ_ENABLE_WAYLAND=1 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/tmp/xdg"

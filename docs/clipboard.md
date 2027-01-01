@@ -72,6 +72,36 @@ Các app Rust (music/video player) dùng cùng kho qua FFI mỏng trong
 - **Trình duyệt Rust (`nova-browser`, mặc định)**: `clipboard_set()` ghi
   vào kho dùng chung qua FFI; menu ảnh có *Sao chép ảnh* tương tự bản C.
 
+## Cầu nối clipboard Gecko/Firefox (X11)
+
+Firefox ESR chạy trong `geckoroot` dùng GTK `nsClipboard`: thao tác Copy/Paste
+thông thường đi qua selection X11 `CLIPBOARD`; GTK xử lý các target/MIME như
+`TARGETS`, `UTF8_STRING`, `TEXT` và `text/plain`. `PRIMARY` là vùng chọn chuột
+riêng của X11, không đồng nghĩa clipboard Ctrl+C/Ctrl+V.
+
+`tools/display-bridge/phone/nova-clipboardd.c` là cầu nối ở cấp phiên X11:
+
+- Theo dõi thay đổi owner của selection `CLIPBOARD` bằng XFixes; khi Firefox
+  hoặc ứng dụng X11 khác Copy, yêu cầu `UTF8_STRING` (fallback `STRING`) và
+  nhập nội dung vào `nova-clipboard.c` → lịch sử `/opt/state/clipboard.d`.
+- Theo dõi sequence mới trong `clipboard.d/index`; khi app NovaLinux ghi text
+  qua C hoặc Rust `OsClipboard`, daemon nhận làm owner `CLIPBOARD` và phục vụ
+  `TARGETS`, `UTF8_STRING`, `TEXT`, `text/plain;charset=utf-8`, `STRING` cho
+  Firefox/GTK và các client X11 khác.
+- Chỉ xử lý `CLIPBOARD`, không chiếm `PRIMARY`; được khởi chạy sau Xorg trong
+  `tools/display-bridge/xorg/harness.sh` và dừng cùng phiên Firefox. Có
+  `tools/display-bridge/phone/deploy-clipboardd.sh` để chỉ triển khai daemon
+  (không build/ghi đè `nova-phone`, `nova-touch` hoặc `firefox-ui`). Không
+  sửa GTK/Gecko, không thay `nova-clipboard.c`, bàn phím hoặc UI hiện có.
+
+Giới hạn hiện tại của cầu nối: text thuần UTF-8 tối đa 256 KiB; chưa hỗ trợ
+X11 `INCR` cho payload lớn, HTML/RTF, ảnh, file URI hoặc Wayland selection.
+Chế độ Weston/Wayland không bật daemon này. Quyền truy cập clipboard từ
+JavaScript trang web vẫn phải do chính sách bảo mật của Gecko kiểm soát;
+không cấp quyền đọc clipboard chỉ vì daemon đang chạy. Cần nghiệm thu trên
+máy bằng Copy/Paste giữa Firefox ↔ Files/Editor và kiểm tra tiếng Việt trước
+khi đưa binary mới vào ảnh hệ điều hành.
+
 ## Cỡ chữ hệ thống
 
 > Tóm tắt quy tắc font/cỡ chữ theo cài đặt OS ở [fonts.md](fonts.md); mục này

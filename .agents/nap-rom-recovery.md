@@ -262,6 +262,12 @@ kiểm đúng hash mới.
 
 - Ảnh boot NovaLinux hiện tại: xem `sha256sum out/boot-novalinux.img`; không
   hard-code hash trong tài liệu vì mỗi lần build lại thay đổi.
+- **Ảnh FM chưa flash:** `out/boot-novalinux-fm.img` (49.045.504 B, sha256
+  `377b29bc…`, chứa `qca-fm` `/dev/radio0` + `qca-fwload` + `fmctl`) đã build
+  ngày 2027-01-02 nhưng **chưa flash** (chờ người dùng xác nhận); máy vẫn chạy
+  boot `4e06d4cb…`. Ảnh được repack khi tạm ẩn `nova-browser` (8,4 MB) để giữ
+  boot ≤ ~49 MB — nếu build lại mà vượt giới hạn thì ẩn tương tự. Xem
+  `docs/fm-radio.md` §6, `kernel/fm/README.md`.
 - **Nhánh `main` build ảnh Alpine legacy** (`make_rootfs.sh` → `build_boot.sh` →
   `build_boot` output `boot-novalinux.img`); điện thoại đang chạy ảnh legacy này.
   `build_native_initramfs.sh` trên main **không có** khối GPU/audiod (chỉ ở nhánh

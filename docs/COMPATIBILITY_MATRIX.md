@@ -32,7 +32,7 @@ Alpine cũ (không dùng cho native).
 | Cuộc gọi, SMS, data | modem QMI/PIL | Firmware modem mount trong `hardware.rs` | QMI telephony daemon (drv-telephony có model) | MISSING |
 | Tần số CPU | cpufreq | `nova-init` đặt `schedutil` | chính sách nhiệt | OK |
 | Vân tay | FPC1020 TEE (`fpctzapp` qua `/dev/qseecom`) | `nova-fingerprint` (daemon socket `/tmp/nova-fpd.sock`): enroll/verify/list/remove, DB `/opt/state/fingerprint/db.bin`; nối Cài đặt → Face ID & Mật mã, khoá màn hình, khoá ứng dụng, cổng Kho bảo mật (legacy rootfs) | nghiệm thu bằng ngón tay thật; DB chưa có TEE bảo vệ thêm | PARTIAL |
-| Đài FM | drv radio | `nova-hwd fm` (V4L2) - đo trên máy: không có `/dev/radio0` | kernel cần bật driver V4L2 radio (hiện chỉ có `btfm_slim_wcn3990` đường audio) | MISSING |
+| Đài FM | WCN3990 FM-HCI (UART BT `0x11`/`0x14`, wake `0xFD`) | `qca-fm` V4L2 `/dev/radio0` + mux `hci_qca` + tiền nạp `qca-fwload` + `fmctl`; `out/boot-novalinux-fm.img` (chưa flash) | flash ảnh mới để nghiệm thu `/dev/radio0`; nối audio SLIMbus (`INTERNAL_FM_RX` + `btfm_fm_slim_tx`); cần tai nghe làm anten | DRIVER BUILT (chưa flash) |
 
 ## Ứng dụng hệ thống / QEAF
 

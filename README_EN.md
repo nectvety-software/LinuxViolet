@@ -98,7 +98,7 @@ OpenGL ES–EGL / Fingerprint rows below were re-checked on the new image
 | Modem / calls, SMS, data | **PARTIAL** — `subsys.modem=ONLINE`, `qmi.smdcntl8=present`; no QMI telephony daemon yet |
 | Sensors, auto-rotation | **BLOCKED** — IIO has only 2 PMIC VADC devices (`pm6150`, `pm6150l`), ADSP `sensor_pd` ONLINE but no accel/gyro/prox/light |
 | Deep sleep | **MISSING** — `kernel_low_power=off`, `power_states=freeze mem`, `ui_deep_sleep=0`, `suspend.success=0` |
-| FM radio | **MISSING** — no `/dev/radio*` (V4L2 radio disabled in kernel) |
+| FM radio | **DRIVER BUILT (not flashed)** — the WCN3990 (Cherokee) FM core is controlled with FM-HCI over the Bluetooth UART (`0x11` command / `0x14` event, `0xFD` wake) multiplexed in `hci_qca` + V4L2 `/dev/radio0` (`qca-fm`, `CONFIG_RADIO_QCA_FM=y`), boot pre-loader `qca-fwload` (RAM patch + NVM incl. FM NVM), CLI `/usr/bin/fmctl`; image `out/boot-novalinux-fm.img` (49,045,504 B, sha256 `377b29bc…`) awaits flash confirmation; the boot `4e06d4cb…` still running on the device has no `/dev/radio0`. FM-HCI sequence verified with a userspace probe (ENABLE_SLIMBUS→ENABLE_RECV→SET_RECV_CONF→TUNE 87.5 MHz, `TUNE_STATUS freq=87500 rssi=-115 serv=0`) and `qca-fwload` verified on device (patch 0x1→0x2 + NVM 20 segments, `btattach` OK); SLIMbus audio route not wired yet, no station without a headset antenna |
 | GPS | **MISSING** — no `/dev/gnss*` / GNSS daemon |
 
 Note: the device rebooted during measurement; the 12/31 `cpufreq` fix does not
@@ -111,6 +111,13 @@ Note 17:15 UTC+7: the phone is stable on boot `4e06d4cb…` (`/bin/sh /init`,
 running the GLES/Zink probes (user long-pressed power to restart; PMIC logged
 `Power-off reason: KPDPWR_N (Long Power Key Hold)`); the cause is not
 established — watch for repeats when using `VQG_BACKEND=gles`.
+
+Note 2027-01-02: the FM radio driver was developed (see `docs/fm-radio.md`):
+FM-HCI over the Bluetooth UART and the WCN3990 bring-up sequence were
+identified and verified with a userspace probe; `qca-fm` (`/dev/radio0`) +
+`hci_qca` mux + `qca-fwload` were written and built into
+`out/boot-novalinux-fm.img` (sha256 `377b29bc…`); **not flashed yet** (awaiting
+confirmation), the device still runs boot `4e06d4cb…`.
 
 ## Build and flash
 

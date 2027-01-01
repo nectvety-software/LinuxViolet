@@ -394,6 +394,7 @@ fi
 # clocks and drained ~1A at idle). Re-enable the loop when the btqca
 # mainline port lands.
 if [ -x /usr/bin/btattach ] && [ -c /dev/ttyHS0 ]; then
+    [ -x /usr/bin/qca-fwload ] && /usr/bin/qca-fwload >/tmp/qca-fwload.log 2>&1
     /usr/bin/btattach /dev/ttyHS0 >/tmp/btattach.log 2>&1 &
     sleep 2
 fi

@@ -15,4 +15,8 @@ $CC $CFLAGS -o "$OUT/nova-touch" \
     "$OS/nova_touch.c" "$OS/nova-gesture.c" "$OS/nova-home-indicator.c" \
     "$OS/nova-scroll.c" "$OS/nova-volume.c" \
     -lX11 /usr/lib/libXtst.so.6 -lXfixes -lm
+# Bridge Gecko/GTK's X11 CLIPBOARD selection to the persistent OS store.
+$CC $CFLAGS -o "$OUT/nova-clipboardd" \
+    "$OS/nova-clipboardd.c" "$OS/nova-clipboard.c" -lX11 -lXfixes
+chmod 0755 "$OUT/nova-clipboardd"
 echo BUILD_OK

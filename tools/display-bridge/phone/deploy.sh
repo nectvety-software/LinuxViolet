@@ -24,7 +24,7 @@ for f in nova-ui.h nova-volume.h nova-volume-hud.h nova-volume.c nova-kb.h nova-
 done
 put "tools/vqg/engine/vendor/stb_truetype.h" "$BASE/os/vendor/stb_truetype.h"
 
-for f in nova_ui_x11.h nova_ui_x11.c nova_phone.c nova_touch.c build.sh; do
+for f in nova_ui_x11.h nova_ui_x11.c nova_phone.c nova_touch.c nova-clipboardd.c build.sh; do
     put "$PH/$f" "$BASE/os/$f"
 done
 put "out/native/release/volume-set" "$BASE/volume-set"

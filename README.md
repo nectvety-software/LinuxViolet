@@ -88,7 +88,7 @@ chạy, `nova-fingerprint status` `READY enrolled=0`, `nova-vault status`
 | Modem / cuộc gọi, SMS, data | **PARTIAL** — `subsys.modem=ONLINE`, `qmi.smdcntl8=present`; chưa có daemon QMI telephony |
 | Cảm biến, xoay tự động | **BLOCKED** — IIO chỉ 2 VADC PMIC (`pm6150`, `pm6150l`), ADSP `sensor_pd` ONLINE nhưng không accel/gyro/prox/light |
 | Ngủ sâu | **MISSING** — `kernel_low_power=off`, `power_states=freeze mem`, `ui_deep_sleep=0`, `suspend.success=0` |
-| Đài FM | **MISSING** — không có `/dev/radio*` (kernel không bật V4L2 radio) |
+| Đài FM | **DRIVER BUILT (chưa flash)** — WCN3990 (Cherokee) điều khiển bằng FM-HCI trên UART BT (`0x11` lệnh / `0x14` event, wake `0xFD`) mux trong `hci_qca` + V4L2 `/dev/radio0` (`qca-fm`, `CONFIG_RADIO_QCA_FM=y`), tiền nạp patch/NVM `qca-fwload` trong `init`, CLI `/usr/bin/fmctl`; build `out/boot-novalinux-fm.img` (49.045.504 B, sha256 `377b29bc…`) chờ xác nhận flash; trên boot `4e06d4cb…` đang chạy chưa có `/dev/radio0`. Đã kiểm chứng chuỗi FM-HCI bằng probe userspace (ENABLE_SLIMBUS→ENABLE_RECV→SET_RECV_CONF→TUNE 87.5 MHz, `TUNE_STATUS freq=87500 rssi=-115 serv=0`) và `qca-fwload` trên máy (patch 0x1→0x2 + NVM 20 đoạn, `btattach` OK); audio SLIMbus chưa nối, chưa có đài do thiếu tai nghe/anten |
 | GPS | **MISSING** — không có `/dev/gnss*` / daemon GNSS |
 
 Ghi chú: máy tự reboot trong lúc đo; bản sửa `cpufreq` ngày 31/12 chưa giữ
@@ -101,6 +101,12 @@ Ghi chú 17:15 UTC+7: điện thoại chạy ổn định trên boot `4e06d4cb�
 UTC+7 sau khi chạy các probe GLES/Zink (người dùng giữ nguồn để khởi động lại;
 PMIC ghi `Power-off reason: KPDPWR_N (Long Power Key Hold)`); nguyên nhân chưa
 xác định — theo dõi nếu tái diễn khi dùng `VQG_BACKEND=gles`.
+
+Ghi chú 2027-01-02: đã phát triển driver Đài FM (xem `docs/fm-radio.md`):
+phát hiện FM-HCI trên UART BT + chuỗi lệnh chuẩn của WCN3990, viết `qca-fm`
+(`/dev/radio0`) + mux trong `hci_qca` + `qca-fwload`, build thành công
+`out/boot-novalinux-fm.img` (sha256 `377b29bc…`); **chưa flash** (chờ xác
+nhận), máy vẫn chạy boot `4e06d4cb…`.
 
 ## Build và nạp
 

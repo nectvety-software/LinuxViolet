@@ -216,3 +216,19 @@ shell hiện modal toàn màn hình → người dùng chọn → agent trả l�
   ở trên màn hình (home, settings, khóa…). Log của agent ở `/tmp/btagent.log`.
 - **Xem trước giao diện**: `SHELL_SCREEN=btpair` sau khi chạy
   `bash tools/shell/preview.sh` (dùng dữ liệu mẫu Nokia225 / 482913).
+
+## FM-HCI trên UART Bluetooth (WCN3990)
+
+Khối FM của WCN3990 không có driver riêng giao tiếp I²C: nó nhận lệnh
+**FM-HCI** (`0x11` host → chip, `0x14` chip → host) trên **cùng `/dev/ttyHS0`**
+với Bluetooth. Chip chỉ xử lý FM-HCI sau khi được nạp RAM patch 0x0002 +
+NVM (có FM NVM); tiền nạp `qca-fwload` (`tools/bt/qca-fwload.c`) chạy trong
+`init` ngay trước `btattach` để làm việc đó (EDL VER → patch TLV nếu cần →
+NVM đã sửa tag 17/27 → wake+HCI_Reset). Khi rảnh > ~100 ms lõi FM ngủ, cần
+byte wake `0xFD` (IBS wake).
+
+Trong kernel, `hci_qca.c` (vá bởi `kernel/fm/kernel-fm.patch`) đăng ký gói
+`0x14` vào `qca_recv_pkts` → `qca_fm_hci_rx()`, và xuất
+`qca_fm_hci_send()` để driver V4L2 `qca-fm` (`kernel/fm/qca-fm.c`,
+`/dev/radio0`, `CONFIG_RADIO_QCA_FM=y`) gửi lệnh FM. Chi tiết chuỗi lệnh,
+firmware và trạng thái build/chưa flash: [`fm-radio.md`](fm-radio.md).
