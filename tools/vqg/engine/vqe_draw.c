@@ -170,17 +170,6 @@ void vqe__canvas_rect(vqe_canvas_t * c, vqe_area_t area, int16_t radius,
     vqe_area_t a = vqe__clip_intersect(area, c->clip);
     if(vqe__clip_empty(a)) return;
 
-    /* A rounded clip forces the per-pixel path; otherwise blend row spans
-     * inline so the core loops do not pay for a call per pixel. */
-    if(c->clip_radius > 0) {
-        for(int32_t y = a.y1; y <= a.y2; y++)
-            for(int32_t x = a.x1; x <= a.x2; x++) {
-                uint8_t cov = round_coverage(x, y, area, radius);
-                if(cov) put_px(c, x, y, colour, (uint8_t)((cov * opa) / 255));
-            }
-        return;
-    }
-
     int32_t alpha = opa;
     if(c->opa < 255) alpha = alpha * c->opa / 255;
     if(alpha == 0) return;
@@ -192,6 +181,58 @@ void vqe__canvas_rect(vqe_canvas_t * c, vqe_area_t area, int16_t radius,
     if(r > max_r) r = max_r;
     if(r < 0) r = 0;
     int direct = alpha == 255;
+
+    /* A rounded clip keeps its own row spans: only the corner rows of the
+     * clip and of the rect need per-pixel coverage, the rest blends span by
+     * span (this path used to run per pixel for the whole area). */
+    if(c->clip_radius > 0) {
+        int32_t clipr = c->clip_radius;
+        int32_t cmax = (vqe_area_w(c->clip) < vqe_area_h(c->clip)
+                        ? vqe_area_w(c->clip) : vqe_area_h(c->clip)) / 2;
+        if(clipr > cmax) clipr = cmax;
+        for(int32_t y = a.y1; y <= a.y2; y++) {
+            int32_t cl = a.x1, cr = a.x2;
+            int clip_edge = clipr > 0 &&
+                (y < c->clip.y1 + clipr || y > c->clip.y2 - clipr);
+            if(clip_edge) {
+                int32_t cy = y < c->clip.y1 + clipr ? c->clip.y1 + clipr
+                                                    : c->clip.y2 - clipr;
+                int32_t dy = y - cy;
+                float d = (float)clipr * (float)clipr -
+                          (float)dy * (float)dy;
+                if(d <= 0) continue;
+                int32_t half = (int32_t)sqrtf(d);
+                int32_t l = c->clip.x1 + clipr - half;
+                int32_t rr = c->clip.x2 - clipr + half;
+                if(l > cl) cl = l;
+                if(rr < cr) cr = rr;
+            }
+            if(cl > cr) continue;
+            uint32_t *row = &c->fb[(size_t)y * (size_t)c->stride];
+            int corners = r > 0 && (y < a.y1 + r || y > a.y2 - r);
+            if(!corners && !clip_edge) {
+                for(int32_t x = cl; x <= cr; x++) {
+                    if(direct) row[x] = px;
+                    else row[x] = blend_rgb(row[x], px, alpha);
+                }
+                continue;
+            }
+            for(int32_t x = cl; x <= cr; x++) {
+                uint8_t cov = corners ? round_coverage(x, y, area, r) : 255;
+                if(!cov) continue;
+                if(clip_edge) {
+                    uint8_t cc = round_coverage(x, y, c->clip, clipr);
+                    if(!cc) continue;
+                    cov = (uint8_t)((cov * cc) / 255);
+                }
+                uint8_t al = (uint8_t)((cov * alpha) / 255);
+                if(!al) continue;
+                if(al == 255) row[x] = px;
+                else row[x] = blend_rgb(row[x], px, al);
+            }
+        }
+        return;
+    }
 
     for(int32_t y = a.y1; y <= a.y2; y++) {
         uint32_t *row = &c->fb[(size_t)y * (size_t)c->stride];

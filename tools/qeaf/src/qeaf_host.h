@@ -1,11 +1,14 @@
-/* QEAF native ABI v7-v9 host implementation for NovaLinux.
+/* QEAF native ABI v7-v14 host implementation for NovaLinux.
  *
  * The app canvas is 720x1560 RGB565 (the QEAF engine profile "violet"); it is
  * scaled 1.5x onto the phone's 1080x2340 XRGB8888 framebuffer at present time.
  * v2-v6 modules receive the frozen v6 table; v7 modules receive the v7 table
  * with storage and now_ms; v8 adds shared clipboard/IME/font scale; v9 adds
  * host-brokered TCP/UDP sockets gated on net.internet; v10 adds the OS-owned
- * system overlay gated on ui.overlay.
+ * system overlay gated on ui.overlay; v11 adds PCM audio slots gated on
+ * audio.playback/audio.capture; v12 adds GPU slots gated on gpu.use; v13 adds
+ * host-brokered HTTP/HTTPS + gRPC gated on net.internet; v14 adds host-brokered
+ * Bluetooth scan/RFCOMM gated on bt.use.
  */
 #ifndef QEAF_HOST_H
 #define QEAF_HOST_H
@@ -40,6 +43,10 @@ const qeaf_app_api_v7 *qeaf_host_api_v7(void);
 const qeaf_app_api_v8 *qeaf_host_api_v8(void);
 const qeaf_app_api_v9 *qeaf_host_api_v9(void);
 const qeaf_app_api_v10 *qeaf_host_api_v10(void);
+const qeaf_app_api_v11 *qeaf_host_api_v11(void);
+const qeaf_app_api_v12 *qeaf_host_api_v12(void);
+const qeaf_app_api_v13 *qeaf_host_api_v13(void);
+const qeaf_app_api_v14 *qeaf_host_api_v14(void);
 
 /* System overlay (ABI v10). The host owns the pill queue and pixels; the
  * runtime routes touches through qeaf_host_overlay_touch() first and calls
@@ -58,6 +65,10 @@ int qeaf_host_has_frame(void);
 
 /* Scales the canvas onto the DRM framebuffer and page-flips it. */
 void qeaf_host_present(void);
+
+/* Canvas placement inside the panel safe area (status bar / home indicator
+ * insets); shared with the touch mapping so taps stay aligned with the app. */
+void qeaf_host_view_rect(int fw, int fh, int *ox, int *oy, int *vw, int *vh);
 
 /* Writes the canvas as a binary PPM (P6 720x1560) for offline verification. */
 int qeaf_host_snapshot(const char *path);

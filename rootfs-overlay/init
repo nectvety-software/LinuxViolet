@@ -10,6 +10,19 @@ mount -t devpts devpts /dev/pts 2>/dev/null
 mount -t tmpfs tmpfs /tmp
 mount -t tmpfs tmpfs /run
 mkdir -p /run/lock
+
+# Kernel console safety: if an older boot image still passes console=ttyGS0
+# (USB CDC-ACM gadget serial), /dev/console is backed by ttyGS0. Without a PC
+# host polling the bulk IN endpoints, ttyGS0 TX never drains and PID 1 (or any
+# child inheriting fd 1/2) blocks forever in tty_write. Move PID 1 stdio onto
+# tmpfs before any command can write to it.
+USB_CONSOLE_TTYGS=0
+case "$(cat /sys/class/tty/console/active 2>/dev/null)" in
+    *ttyGS*)
+        USB_CONSOLE_TTYGS=1
+        exec >/tmp/init-console.log 2>&1
+        ;;
+esac
 /bin/busybox hostname violet-linux 2>/dev/null
 echo "nameserver 1.1.1.1" > /etc/resolv.conf
 
@@ -20,12 +33,36 @@ echo "nameserver 1.1.1.1" > /etc/resolv.conf
 # is configured).
 : > /run/boot-log
 boot_log() { echo "$*" >> /run/boot-log; }
+# Non-blocking status notice: /dev/kmsg never blocks on gadget TX; only write
+# to /dev/console when USB ttyGS is not an active kernel console.
+con_msg() {
+    printf '%s\n' "$*" >> /run/boot-console.log
+    [ -w /dev/kmsg ] && printf '<6>%s\n' "$*" > /dev/kmsg 2>/dev/null
+    if [ "$USB_CONSOLE_TTYGS" != "1" ] && [ -w /dev/console ]; then
+        printf '%s\n' "$*" > /dev/console 2>/dev/null
+    elif [ -c /dev/ttyMSM0 ]; then
+        printf '%s\n' "$*" > /dev/ttyMSM0 2>/dev/null
+    fi
+    return 0
+}
 boot_state() { echo "$2" > "/run/boot-st.$1"; }
 boot_state mobile loading
 boot_state wifi loading
 boot_state fw loading
 boot_log "[INFO] Khởi động NovaLinux cho violet"
 boot_log "[INFO] Gắn hệ thống tệp ảo"
+
+# --- boot trace -----------------------------------------------------------
+# Timestamped checklist of the boot stages, mirrored to /opt/state/boot-trace.log
+# as soon as userdata is mounted. If a boot stalls before the launcher (for
+# example when no USB cable is attached), plugging the cable back in and
+# reading that file shows the last stage that was reached.
+TRACE=/run/boot-trace.log
+: > "$TRACE"
+trace() { printf '%s %s\n' "$(cut -d' ' -f1 /proc/uptime 2>/dev/null)" "$*" >> "$TRACE"; }
+trace_save() { cp "$TRACE" /opt/state/boot-trace.log 2>/dev/null; }
+trace "init start usb_online=$(cat /sys/class/power_supply/usb/online 2>/dev/null || echo none)"
+trace "console active=$(cat /sys/class/tty/console/active 2>/dev/null) usb_con=$USB_CONSOLE_TTYGS"
 
 # Run the read-only driver/firmware HAL census and emit one terminal line per
 # feature (`READY`/`DEGRADED`/`FAILED`/`DEFERRED`) so the boot screen shows
@@ -37,7 +74,7 @@ boot_driver_check() {
         return
     fi
     boot_log "[INFO] Kiểm tra kết nối driver/firmware"
-    if ! /usr/bin/nova-drives hal > "$HAL" 2>/dev/null; then
+    if ! timeout 10 /usr/bin/nova-drives hal > "$HAL" 2>/dev/null; then
         boot_log "[WARN] Không chạy được nova-drives hal"
         return
     fi
@@ -70,7 +107,7 @@ boot_fw_verify() {
         boot_log "[WARN] firmware $name missing"
         return
     fi
-    out=$(/usr/bin/nova-drives --json fw verify "$path" 2>/dev/null)
+    out=$(timeout 8 /usr/bin/nova-drives --json fw verify "$path" 2>/dev/null)
     if echo "$out" | grep -q '"ok":true'; then
         seg=$(echo "$out" | sed -n 's/.*"segments":\([0-9]*\).*/\1/p')
         boot_log "[ OK ] firmware $name split image verified ($seg segments)"
@@ -85,7 +122,7 @@ boot_fw_inspect() {
         boot_log "[WARN] firmware $name missing"
         return
     fi
-    out=$(/usr/bin/nova-drives fw inspect "$path" 2>/dev/null)
+    out=$(timeout 8 /usr/bin/nova-drives fw inspect "$path" 2>/dev/null)
     kind=$(printf '%s\n' "$out" | sed -n 's/^kind: //p')
     cls=$(printf '%s\n' "$out" | sed -n 's/^class: //p')
     mach=$(printf '%s\n' "$out" | sed -n 's/^machine: //p')
@@ -138,6 +175,7 @@ if [ -x /usr/bin/nova-boot ]; then
     /usr/bin/nova-boot >>/tmp/bootui.log 2>&1 &
     BOOTUI_PID=$!
 fi
+trace "bootui launched pid=${BOOTUI_PID:-none}"
 
 # USB gadget: RNDIS (network) + ACM (serial console) is the tether default.
 # The launcher can switch to MTP or charge-only later via usb-mode; the saved
@@ -166,6 +204,7 @@ if [ ! -d "$G" ]; then
     [ -n "$UDC" ] && echo "$UDC" > UDC
     cd /
 fi
+trace "usb gadget done udc=$(cat "$G/UDC" 2>/dev/null)"
 
 # loopback first: local services (llama-server, IME, numeric getaddrinfo)
 # need 127.0.0.1 to exist as an "up" interface
@@ -174,7 +213,7 @@ ip link set lo up 2>/dev/null
 # network over USB: interface may appear as usb0 or rndis0
 sleep 3
 NETIF=$(ls /sys/class/net | grep -E '^(usb|rndis)' | head -1)
-echo "NovaLinux: netif=$NETIF" > /dev/console
+con_msg "NovaLinux: netif=$NETIF"
 if [ -n "$NETIF" ]; then
     ip link set "$NETIF" up 2>/dev/null
     ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
@@ -184,9 +223,11 @@ if [ -n "$NETIF" ]; then
 else
     boot_log "[WARN] Không thấy mạng USB"
 fi
+trace "netif=${NETIF:-none}"
 
-# serial console on ACM (usb CDC-ACM -> COM port on Windows)
-if [ -c /dev/ttyGS0 ]; then
+# serial console on ACM (usb CDC-ACM -> COM port on Windows); skip if the
+# kernel console itself sits on ttyGS (a getty there steals input/fights TX)
+if [ -c /dev/ttyGS0 ] && ! grep -q 'ttyGS' /sys/class/tty/console/active 2>/dev/null; then
     /bin/busybox getty -L 115200 ttyGS0 vt100 >/dev/null 2>&1 &
 fi
 
@@ -198,6 +239,7 @@ start_ssh() {
 }
 start_ssh
 ( while true; do sleep 20; start_ssh; done ) &
+trace "ssh started"
 
 # app store on userdata (ext4 labelled nova-store, prepared once by hand)
 UPN=$(/usr/bin/gptnames 2>/dev/null | sed -n 's/^userdata \([0-9][0-9]*\) .*/\1/p' | head -1)
@@ -206,6 +248,8 @@ if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
     if mount -t ext4 -o rw "/dev/mmcblk0p$UPN" /opt 2>/dev/null; then
         mkdir -p /opt/apps /opt/state
         boot_log "[ OK ] Gắn userdata /opt"
+        trace "opt mounted"
+        trace_save
         # the RTC reads 1970; restore the last known wall clock so TLS works
         # (skipped when the user turned off automatic date & time)
         if [ "$(cat /opt/state/time_auto 2>/dev/null || echo 1)" != "0" ]; then
@@ -220,16 +264,24 @@ if [ -n "$UPN" ] && [ -b "/dev/mmcblk0p$UPN" ]; then
             /usr/bin/qeaf-preload >>/opt/state/preload.log 2>&1
         fi
         boot_log "[ OK ] Nạp ứng dụng hệ thống"
+        trace "preload done"
+        trace_save
     else
         boot_log "[WARN] Không gắn được /opt"
+        trace "opt mount FAILED"
     fi
 fi
 
 # USB data mode chosen in the launcher ("Use USB for") survives reboots.
 # tether is already configured above, so this is a no-op for it.
 if [ -x /usr/bin/usb-mode ]; then
-    /usr/bin/usb-mode boot >/tmp/usb-mode-boot.log 2>&1
+    # timeout guard: usb-mode can unbind/rebind the gadget for saved charge/mtp
+    # modes; never let a gadget transition stall PID 1 before the launcher.
+    timeout 20 /usr/bin/usb-mode boot >/tmp/usb-mode-boot.log 2>&1 || \
+        trace "usb-mode boot failed/timeout rc=$?"
 fi
+trace "usb-mode boot done"
+trace_save
 
 # External microSD: mmcblk1, mounted rw at /mnt/sdcard. Cards can be inserted
 # at any time, so a watcher keeps mounting them after boot; the Files app also
@@ -245,7 +297,7 @@ mount_sd() {
         [ -b "$p" ] || continue
         for t in exfat vfat; do
             if mount -t "$t" -o rw,umask=000 "$p" /mnt/sdcard 2>/dev/null; then
-                echo "sdcard: $p mounted as $t" > /dev/console
+                con_msg "sdcard: $p mounted as $t"
                 return 0
             fi
         done
@@ -289,10 +341,13 @@ else
     boot_state mobile warn
     boot_log "[WARN] Không có phân vùng modem"
 fi
+trace "modem fw MODEM_FW_OK=$MODEM_FW_OK"
+trace_save
 
 # Wi-Fi: QRTR stack + modem PIL boot + WLFW BDF/cal + wpa_supplicant
 boot_log "[INFO] Khởi động Wi-Fi (QRTR + WLFW)"
 ( sleep 2; /usr/bin/wifi-up.sh ) &
+trace "wifi-up launched"
 
 # Bluetooth firmware lives on the dedicated 'bluetooth' partition (FAT16
 # with 8.3 names: CRBTFW21TLV, CRNV21BIN). hci_qca reads /lib/firmware/qca.
@@ -307,6 +362,7 @@ if [ -n "$BPN" ] && [ -b "/dev/mmcblk0p$BPN" ]; then
         done
     fi
 fi
+trace "bt fw links done"
 
 # touch can wedge when the geni i2c controllers runtime-suspend
 for i in 0 1 2 3; do
@@ -346,7 +402,64 @@ for r in /sys/class/rfkill/rfkill*; do
 done
 if [ -x /usr/lib/bluetooth/bluetoothd ]; then
     /usr/lib/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
-    echo "bluetoothd started" > /dev/console
+    con_msg "bluetoothd started"
+fi
+
+# Pairing agent: forwards confirmation/pairing requests to the shell modal.
+if [ -x /usr/bin/nova-btagent ]; then
+    /usr/bin/nova-btagent >/tmp/btagent.log 2>&1 &
+    con_msg "bluetooth pairing agent started"
+fi
+
+# The WCN3990 keeps its patch across reboots but refuses the NVM download
+# once patched, so the controller boots without a factory BD_ADDR. Keep a
+# locally administered address on userdata and apply it to every boot.
+if [ -x /usr/bin/btmgmt ]; then
+    mkdir -p /opt/bluetooth
+    BDADDR=/opt/bluetooth/bdaddr
+    if [ ! -s "$BDADDR" ]; then
+        raw=$(od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -d " \t\n")
+        awk -v r="$raw" 'BEGIN { if (length(r) >= 12)
+            printf "02:%s:%s:%s:%s:%s\n", substr(r,3,2), substr(r,5,2),
+                   substr(r,7,2), substr(r,9,2), substr(r,11,2) }' > "$BDADDR"
+    fi
+    if [ -s "$BDADDR" ]; then
+        i=0
+        while [ ! -e /sys/class/bluetooth/hci0 ] && [ "$i" -lt 15 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if [ -e /sys/class/bluetooth/hci0 ]; then
+            try=1
+            while [ "$try" -le 5 ]; do
+                /usr/bin/btmgmt power off >/dev/null 2>&1
+                sleep 1
+                /usr/bin/btmgmt public-addr "$(cat "$BDADDR")" \
+                    >/tmp/btaddr.log 2>&1
+                grep -q "Set Public Address complete" /tmp/btaddr.log && break
+                try=$((try + 1))
+                sleep 2
+            done
+            /usr/bin/btmgmt power on >/dev/null 2>&1
+        fi
+    fi
+fi
+
+# Visible adapter name: the shell stores it in /opt/bluetooth/name. Re-apply
+# every boot so it does not depend on BlueZ's own settings surviving, and
+# keep pairing reachable while the adapter is up.
+if [ -x /usr/bin/bluetoothctl ] && [ -e /sys/class/bluetooth/hci0 ]; then
+    BTNAME=$(cat /opt/bluetooth/name 2>/dev/null)
+    [ -n "$BTNAME" ] || BTNAME=LinuxViolet-Phone
+    try=1
+    while [ "$try" -le 5 ]; do
+        /usr/bin/bluetoothctl system-alias "$BTNAME" >/tmp/btname.log 2>&1
+        grep -q "succeeded" /tmp/btname.log && break
+        try=$((try + 1))
+        sleep 2
+    done
+    /usr/bin/bluetoothctl discoverable-timeout 0 >/dev/null 2>&1
+    /usr/bin/bluetoothctl pairable on >/dev/null 2>&1
 fi
 
 # BlueALSA: A2DP source for music over BT. Audio goes from ALSA clients
@@ -385,10 +498,17 @@ else
     boot_state fw warn
     boot_log "[WARN] Thiếu firmware modem"
 fi
+trace "adsp+cdsp requested"
 # Mixer route for the WCD937x headphone path once the card appears; without
 # it the AFE port is rejected and every player is silent.
 if [ -x /usr/bin/audio-route ]; then
-    /usr/bin/audio-route >/tmp/audio-route.log 2>&1 &
+    (
+        /usr/bin/audio-route >/tmp/audio-route.log 2>&1
+        # Full voice route: TAS2563 speaker on PRI_MI2S (One slot, config 0)
+        # and WCD937x AMIC1 capture; without this the speaker stays on the
+        # stereo default and arecord fails to install TX params.
+        [ -x /usr/bin/nova-audio-route ] &&             /usr/bin/nova-audio-route voice >>/tmp/audio-route.log 2>&1
+    ) &
 fi
 (
     sleep 3
@@ -435,6 +555,8 @@ if [ -x /usr/bin/nova-media ]; then
         sleep 2
     done ) </dev/null >/tmp/nova-media.log 2>&1 &
 fi
+trace "services launched"
+trace_save
 
 # Touch UI (direct DRM/KMS). The VQE shell is the only launcher; it is
 # restarted if it ever dies.
@@ -444,28 +566,78 @@ for c in /sys/devices/system/cpu/cpu[0-7]; do
     [ -d "$c/cpufreq" ] && \
         echo schedutil > "$c/cpufreq/scaling_governor" 2>/dev/null
 done
+# CPU policy tuning: heal a scaling_min_freq left pinned at max by an app
+# killed mid-boost, then tune schedutil for low-latency UI (instant ramp,
+# slower drop, jump to hispeed_freq at high load on both clusters).
+for p in policy0 policy6; do
+    b=/sys/devices/system/cpu/cpufreq/$p
+    [ -d "$b" ] || continue
+    [ -f "$b/cpuinfo_min_freq" ] && \
+        cat "$b/cpuinfo_min_freq" > "$b/scaling_min_freq" 2>/dev/null
+    echo 0 > "$b/schedutil/up_rate_limit_us" 2>/dev/null
+    echo 2000 > "$b/schedutil/down_rate_limit_us" 2>/dev/null
+done
+echo 1209600 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/hispeed_freq 2>/dev/null
+echo 1800000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/hispeed_freq 2>/dev/null
+# Vulkan/Turnip (Adreno 612 over KGSL) for apps and probes
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
+export VK_ICD_FILENAMES=$VK_DRIVER_FILES
 [ -e /sys/class/backlight/panel0-backlight/brightness ] && \
     echo 3200 > /sys/class/backlight/panel0-backlight/brightness
-boot_driver_check
-boot_firmware_check
+trace "governor+brightness set"
+# Driver/firmware census fills the boot terminal, but it must never delay the
+# launcher (a sysfs/firmware probe can stall when no USB cable is attached).
+rm -f /run/boot-checks-done
+( boot_driver_check; boot_firmware_check; : > /run/boot-checks-done ) &
+i=0
+while [ ! -f /run/boot-checks-done ] && [ "$i" -lt 20 ]; do
+    sleep 0.25
+    i=$((i + 1))
+done
+trace "census wait done i=$i"
 boot_log "[ OK ] Khởi động giao diện NovaLinux"
 cp /run/boot-log /opt/state/boot.log 2>/dev/null
 cp /run/boot-hal.txt /opt/state/boot-hal.txt 2>/dev/null
 touch /run/boot-ready
+trace "boot-ready"
+trace_save
 if [ -n "${BOOTUI_PID:-}" ]; then
     # nova-boot reveals the log at a slow typewriter pace and drains any
     # queued lines before exiting, so allow enough time after boot-ready.
     ( sleep 30; kill -9 "$BOOTUI_PID" 2>/dev/null ) &
+    trace "waiting bootui"
+    trace_save
     wait "$BOOTUI_PID" 2>/dev/null
 fi
+trace "bootui exited"
+trace_save
 (
     while true; do
         /usr/bin/nova-shell >>/tmp/shell.log 2>&1
+        trace "nova-shell exited rc=$?"
+        trace_save
         sleep 3
     done
 ) &
+trace "shell loop launched"
+trace_save
+(
+    sleep 45
+    if ! pidof nova-shell >/dev/null 2>&1; then
+        {
+            echo "WATCHDOG up=$(cut -d' ' -f1 /proc/uptime): nova-shell not running 45s after boot-ready"
+            echo "--- shell.log ---"; tail -n 60 /tmp/shell.log 2>/dev/null
+            echo "--- bootui.log ---"; tail -n 20 /tmp/bootui.log 2>/dev/null
+            echo "--- dmesg ---"; dmesg | tail -n 150 2>/dev/null
+        } >> /opt/state/boot-stall.log 2>&1
+        trace "WATCHDOG nova-shell not running 45s after boot-ready"
+        trace_save
+    fi
+    cp /tmp/shell.log /opt/state/shell-boot.log 2>/dev/null
+    cp /tmp/bootui.log /opt/state/bootui-boot.log 2>/dev/null
+) &
 
-echo "NovaLinux booted: ssh root@192.168.42.1 (password: novalinux)" > /dev/console
+con_msg "NovaLinux booted: ssh root@192.168.42.1 (password: novalinux)"
 
 # keep PID 1 alive
 while true; do

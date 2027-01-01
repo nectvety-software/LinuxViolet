@@ -56,3 +56,4 @@ CHANGELOG/
   sửa pin/icon Material, tối ưu phát video local + tích hợp
   `vqeafengine-plyr-0.1.0.vqe`.
 - [2026-12-19.md](2026-12-19.md) — ngày 2026-12-19: tận dụng ngày 2026-12-18 muộn/đầu ngày 19 (UTC+7), tích hợp `org.novalinux.flashlight` (port `drv-power::flashlight`), sửa bật `led:switch_0|1`, nhiệt derate, shell/Control Center/màn hình khóa/`nova-hw`, build ảnh và hot-swap.
+- [2026-12-30.md](2026-12-30.md) — ngày 2026-12-30: `nova-files` chọn nhiều tệp/thư mục từ menu 3 chấm + thao tác hàng loạt (sao chép, di chuyển, nén ZIP, xoá).

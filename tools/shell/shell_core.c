@@ -1514,6 +1514,7 @@ void shell_launch(int i)
     int no_anim = shell_launch_no_anim;
     shell_launch_no_anim = 0;
     shell_cc_handoff_app = -1;
+    int shell_rotation = nv_read_int("/opt/state/rotation", 0);
 
     struct sapp *a = &apps[i];
     int bi = strcmp(a->exec, "@builtin") ? -1 : builtin_index(a->id);
@@ -1661,6 +1662,12 @@ void shell_launch(int i)
     int switch_target = switch_app
                             ? recent_neighbor(i, want_next ? 1 : -1) : -1;
     int still_stopped = suspended && shell_job_stopped_app(i);
+    /* A landscape QEAF app rotates the panel and writes that to
+     * /opt/state/rotation; when it hands Home/Recents/Control Center back
+     * with SIGSTOP it never undoes it, so the shell would stay sideways.
+     * Put the shell's own orientation back before re-initialising DRM. */
+    if(nv_read_int("/opt/state/rotation", 0) != shell_rotation)
+        nv_set_rotation(shell_rotation);
     nv_ui_init();
     shell_wallpaper_reload();
     /* Top-edge Control Center handoff is an overlay over the app's last

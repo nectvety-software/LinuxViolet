@@ -66,6 +66,8 @@ typedef struct {
     qeaf_render_target target;
     qeaf_render_camera camera;
     qeaf_g3_renderer_t renderer;
+    qeaf_render_viewport_t viewport;
+    qeaf_render_stats_t stats;
     int32_t frame_active;
     uint32_t next_mesh;
     uint32_t next_texture;
@@ -92,6 +94,11 @@ static inline int qeaf_soft_init(void *ctx, int32_t width, int32_t height)
     soft->target.color = soft->color;
     soft->target.depth = soft->depth;
     soft->target.depth_format = soft->depth_format;
+    soft->viewport.x = 0;
+    soft->viewport.y = 0;
+    soft->viewport.w = width;
+    soft->viewport.h = height;
+    for(size_t i = 0; i < sizeof(soft->stats); i++) ((uint8_t *)&soft->stats)[i] = 0;
     soft->frame_active = 0;
     soft->next_mesh = 1;
     soft->next_texture = 1;
@@ -207,6 +214,7 @@ static inline int qeaf_soft_begin_frame(void *ctx,
     qeaf_soft_backend *soft = (qeaf_soft_backend *)ctx;
     if(soft == NULL || camera == NULL) return QEAF_RENDER_BAD_ARG;
     if(soft->width <= 0 || soft->height <= 0) return QEAF_RENDER_BAD_ARG;
+    for(size_t i = 0; i < sizeof(soft->stats); i++) ((uint8_t *)&soft->stats)[i] = 0;
     if(soft->depth_format == QEAF_RENDER_DEPTH_Q16) {
         qeaf_g3_camera_t cam;
         cam.eye = qeaf_g3_vec(camera->eye.x, camera->eye.y, camera->eye.z);
@@ -313,6 +321,151 @@ static inline int qeaf_soft_end_frame(void *ctx, int32_t present_x,
     return QEAF_RENDER_OK;
 }
 
+/* ---- 2D batches, viewport and capabilities ----------------------------- */
+static inline const qeaf_texture_desc *qeaf_soft_texture_find(
+    const qeaf_soft_backend *soft, qeaf_texture texture)
+{
+    if(soft == NULL || texture.id == 0) return NULL;
+    for(int32_t i = 0; i < QEAF_SOFT_MAX_TEXTURES; i++)
+        if(soft->textures[i].id == texture.id) return &soft->textures[i].desc;
+    return NULL;
+}
+
+static inline void qeaf_soft_clip(const qeaf_soft_backend *soft, int32_t *x0,
+                                  int32_t *y0, int32_t *x1, int32_t *y1)
+{
+    if(*x0 < soft->viewport.x) *x0 = soft->viewport.x;
+    if(*y0 < soft->viewport.y) *y0 = soft->viewport.y;
+    if(*x1 > soft->viewport.x + soft->viewport.w)
+        *x1 = soft->viewport.x + soft->viewport.w;
+    if(*y1 > soft->viewport.y + soft->viewport.h)
+        *y1 = soft->viewport.y + soft->viewport.h;
+    if(*x1 > soft->width) *x1 = soft->width;
+    if(*y1 > soft->height) *y1 = soft->height;
+}
+
+static inline int qeaf_soft_blit_sprite(qeaf_soft_backend *soft,
+                                        const qeaf_texture_desc *tex,
+                                        const qeaf_sprite_t *sprite)
+{
+    if(soft == NULL || tex == NULL || tex->rgb565 == NULL ||
+       sprite == NULL || soft->target.color == NULL) return QEAF_RENDER_BAD_ARG;
+    if(sprite->w <= 0 || sprite->h <= 0 || tex->width == 0 || tex->height == 0)
+        return QEAF_RENDER_BAD_ARG;
+    int32_t x0 = sprite->x, y0 = sprite->y;
+    int32_t x1 = sprite->x + sprite->w, y1 = sprite->y + sprite->h;
+    qeaf_soft_clip(soft, &x0, &y0, &x1, &y1);
+    for(int32_t py = y0; py < y1; py++) {
+        int32_t dy = py - sprite->y;
+        int32_t v = sprite->v0 +
+            (int32_t)((int64_t)(sprite->v1 - sprite->v0) * dy / sprite->h);
+        int32_t ty = (int32_t)((int64_t)v * tex->height / 256);
+        if(ty < 0) ty = 0;
+        if(ty >= tex->height) ty = tex->height - 1;
+        for(int32_t px = x0; px < x1; px++) {
+            int32_t dx = px - sprite->x;
+            int32_t u = sprite->u0 +
+                (int32_t)((int64_t)(sprite->u1 - sprite->u0) * dx / sprite->w);
+            int32_t tx = (int32_t)((int64_t)u * tex->width / 256);
+            if(tx < 0) tx = 0;
+            if(tx >= tex->width) tx = tex->width - 1;
+            uint16_t color = tex->rgb565[ty * tex->width + tx];
+            if(color == QEAF_G3_TRANSPARENT) continue;
+            if(sprite->color != 0xFFFFu)
+                color = qeaf_g3_mix(color, sprite->color, 128);
+            soft->target.color[py * soft->width + px] = color;
+        }
+    }
+    return QEAF_RENDER_OK;
+}
+
+static inline int qeaf_soft_draw_sprites(void *ctx, const qeaf_sprite_t *sprites,
+                                          int32_t count)
+{
+    qeaf_soft_backend *soft = (qeaf_soft_backend *)ctx;
+    if(soft == NULL || sprites == NULL || count <= 0) return QEAF_RENDER_BAD_ARG;
+    for(int32_t i = 0; i < count; i++) {
+        const qeaf_texture_desc *tex = qeaf_soft_texture_find(soft,
+                                                             sprites[i].texture);
+        if(tex == NULL) continue;
+        (void)qeaf_soft_blit_sprite(soft, tex, &sprites[i]);
+        soft->stats.sprites++;
+    }
+    soft->stats.draw_calls++;
+    return QEAF_RENDER_OK;
+}
+
+static inline int qeaf_soft_draw_tilemap(void *ctx, const qeaf_tilemap_t *map)
+{
+    qeaf_soft_backend *soft = (qeaf_soft_backend *)ctx;
+    if(soft == NULL || map == NULL || map->tiles == NULL ||
+       map->atlas_columns <= 0 || map->map_columns <= 0 ||
+       map->tile_w <= 0 || map->tile_h <= 0) return QEAF_RENDER_BAD_ARG;
+    const qeaf_texture_desc *tex = qeaf_soft_texture_find(soft, map->texture);
+    if(tex == NULL || tex->width == 0 || tex->height == 0)
+        return QEAF_RENDER_BAD_ARG;
+    for(int32_t i = 0; i < map->count; i++) {
+        uint16_t tile = map->tiles[i];
+        if(tile == 0xFFFFu) continue;
+        int32_t ax = (tile % map->atlas_columns) * map->tile_w;
+        int32_t ay = (tile / map->atlas_columns) * map->tile_h;
+        qeaf_sprite_t sprite;
+        sprite.x = map->x + (i % map->map_columns) * map->tile_w;
+        sprite.y = map->y + (i / map->map_columns) * map->tile_h;
+        sprite.w = map->tile_w;
+        sprite.h = map->tile_h;
+        sprite.u0 = (uint16_t)((int64_t)ax * 256 / tex->width);
+        sprite.v0 = (uint16_t)((int64_t)ay * 256 / tex->height);
+        sprite.u1 = (uint16_t)((int64_t)(ax + map->tile_w) * 256 / tex->width);
+        sprite.v1 = (uint16_t)((int64_t)(ay + map->tile_h) * 256 / tex->height);
+        sprite.color = map->color;
+        sprite.alpha = 255;
+        (void)qeaf_soft_blit_sprite(soft, tex, &sprite);
+        soft->stats.tiles++;
+    }
+    soft->stats.draw_calls++;
+    return QEAF_RENDER_OK;
+}
+
+static inline int qeaf_soft_set_viewport(void *ctx,
+                                          qeaf_render_viewport_t viewport)
+{
+    qeaf_soft_backend *soft = (qeaf_soft_backend *)ctx;
+    if(soft == NULL || viewport.w <= 0 || viewport.h <= 0)
+        return QEAF_RENDER_BAD_ARG;
+    if(viewport.x < 0) {
+        viewport.w += viewport.x;
+        viewport.x = 0;
+    }
+    if(viewport.y < 0) {
+        viewport.h += viewport.y;
+        viewport.y = 0;
+    }
+    if(viewport.x + viewport.w > soft->width)
+        viewport.w = soft->width - viewport.x;
+    if(viewport.y + viewport.h > soft->height)
+        viewport.h = soft->height - viewport.y;
+    if(viewport.w <= 0 || viewport.h <= 0) return QEAF_RENDER_BAD_ARG;
+    soft->viewport = viewport;
+    return QEAF_RENDER_OK;
+}
+
+static inline uint32_t qeaf_soft_capabilities(void *ctx)
+{
+    (void)ctx;
+    return QEAF_RENDER_CAP_CPU | QEAF_RENDER_CAP_TEXTURE |
+           QEAF_RENDER_CAP_TILEMAP | QEAF_RENDER_CAP_DEPTH |
+           QEAF_RENDER_CAP_BATCH;
+}
+
+static inline qeaf_render_stats_t qeaf_soft_stats(void *ctx)
+{
+    qeaf_soft_backend *soft = (qeaf_soft_backend *)ctx;
+    qeaf_render_stats_t empty;
+    for(size_t i = 0; i < sizeof(empty); i++) ((uint8_t *)&empty)[i] = 0;
+    return soft != NULL ? soft->stats : empty;
+}
+
 /* Fills a backend vtable with the software implementation. */
 static inline void qeaf_soft_backend_make(qeaf_render_backend *out)
 {
@@ -326,6 +479,11 @@ static inline void qeaf_soft_backend_make(qeaf_render_backend *out)
     out->destroy_texture = qeaf_soft_destroy_texture;
     out->begin_frame = qeaf_soft_begin_frame;
     out->target = qeaf_soft_target;
+    out->capabilities = qeaf_soft_capabilities;
+    out->set_viewport = qeaf_soft_set_viewport;
+    out->draw_sprites = qeaf_soft_draw_sprites;
+    out->draw_tilemap = qeaf_soft_draw_tilemap;
+    out->stats = qeaf_soft_stats;
     out->draw_mesh = qeaf_soft_draw_mesh;
     out->end_frame = qeaf_soft_end_frame;
 }

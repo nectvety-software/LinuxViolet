@@ -10,6 +10,26 @@ mount -t devpts devpts /dev/pts 2>/dev/null
 mount -t tmpfs tmpfs /tmp
 mount -t tmpfs tmpfs /run
 mkdir -p /run/lock
+
+# Keep PID 1 stdio off ttyGS0 even when an older boot image passes console=ttyGS0.
+USB_CONSOLE_TTYGS=0
+case "$(cat /sys/class/tty/console/active 2>/dev/null)" in
+    *ttyGS*)
+        USB_CONSOLE_TTYGS=1
+        exec >/tmp/init-console.log 2>&1
+        ;;
+esac
+
+con_msg() {
+    printf '%s\n' "$*" >> /run/boot-console.log
+    [ -w /dev/kmsg ] && printf '<6>%s\n' "$*" > /dev/kmsg 2>/dev/null
+    if [ "$USB_CONSOLE_TTYGS" != "1" ] && [ -w /dev/console ]; then
+        printf '%s\n' "$*" > /dev/console 2>/dev/null
+    elif [ -c /dev/ttyMSM0 ]; then
+        printf '%s\n' "$*" > /dev/ttyMSM0 2>/dev/null
+    fi
+    return 0
+}
 /bin/busybox hostname violet-recovery 2>/dev/null
 echo "nameserver 1.1.1.1" > /etc/resolv.conf
 
@@ -41,7 +61,7 @@ fi
 # network over USB: interface may appear as usb0 or rndis0
 sleep 3
 NETIF=$(ls /sys/class/net | grep -E '^(usb|rndis)' | head -1)
-echo "NovaLinux Recovery: netif=$NETIF" > /dev/console
+con_msg "NovaLinux Recovery: netif=$NETIF"
 if [ -n "$NETIF" ]; then
     ip link set "$NETIF" up 2>/dev/null
     ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
@@ -50,7 +70,7 @@ if [ -n "$NETIF" ]; then
 fi
 
 # serial console on ACM (usb CDC-ACM -> COM port on Windows)
-if [ -c /dev/ttyGS0 ]; then
+if [ -c /dev/ttyGS0 ] && ! grep -q 'ttyGS' /sys/class/tty/console/active 2>/dev/null; then
     /bin/busybox getty -L 115200 ttyGS0 vt100 >/dev/null 2>&1 &
 fi
 
@@ -78,7 +98,7 @@ sleep 1
     echo " restore-lineage [-y]               restore LineageOS boot"
     echo " reboot"
     echo "===================================================="
-} > /dev/console
+} | while IFS= read -r l; do con_msg "$l"; done
 
 # keep PID 1 alive
 while true; do

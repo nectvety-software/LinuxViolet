@@ -99,6 +99,53 @@ static inline int32_t *qeaf_render_depth_q16(const qeaf_render_target *t)
     return (int32_t *)t->depth;
 }
 
+/* ---- capabilities, statistics and 2D batches --------------------------- */
+/* What a backend can do on this image. The GPU bits are only meaningful when
+ * the OS/runtime actually exposes a qeaf_gpu_api. */
+#define QEAF_RENDER_CAP_CPU 1u
+#define QEAF_RENDER_CAP_GPU 2u
+#define QEAF_RENDER_CAP_GLES3 4u     /* OpenGL ES 3.x, preferred first */
+#define QEAF_RENDER_CAP_VULKAN 8u    /* only after compatibility is verified */
+#define QEAF_RENDER_CAP_TEXTURE 16u
+#define QEAF_RENDER_CAP_TILEMAP 32u
+#define QEAF_RENDER_CAP_DEPTH 64u
+#define QEAF_RENDER_CAP_BATCH 128u
+
+typedef struct {
+    uint32_t draw_calls;
+    uint32_t sprites;
+    uint32_t tiles;
+    uint32_t triangles;
+    uint32_t culled;
+    uint32_t textures;
+} qeaf_render_stats_t;
+
+/* Destination rect in target pixels; UVs are 0..256 texture coordinates. */
+typedef struct {
+    int32_t x, y, w, h;
+    qeaf_texture texture;
+    uint16_t u0, v0, u1, v1;
+    uint16_t color;   /* RGB565 tint; 0xFFFF keeps the source */
+    uint8_t alpha;    /* 0..255, 255 opaque */
+} qeaf_sprite_t;
+
+/* Tile indices index the texture as an atlas of `atlas_columns`; the map is
+ * laid out with `map_columns`. 0xFFFF skips a cell. */
+typedef struct {
+    qeaf_texture texture;
+    int32_t x, y;
+    int32_t tile_w, tile_h;
+    int32_t atlas_columns;
+    int32_t map_columns;
+    int32_t count;
+    const uint16_t *tiles;
+    uint16_t color;
+} qeaf_tilemap_t;
+
+typedef struct {
+    int32_t x, y, w, h;
+} qeaf_render_viewport_t;
+
 /* One backend instance. Function pointers may be NULL when a backend does not
  * implement that stage; callers must check `supports`. */
 typedef struct qeaf_render_backend {
@@ -116,10 +163,26 @@ typedef struct qeaf_render_backend {
     int (*begin_frame)(void *ctx, const qeaf_render_camera *camera);
     /* The surface the caller draws into, or NULL for an off-screen backend. */
     qeaf_render_target *(*target)(void *ctx);
+    uint32_t (*capabilities)(void *ctx);
+    /* Clips the 2D sprite/tilemap path; the 3D path keeps its own viewport. */
+    int (*set_viewport)(void *ctx, qeaf_render_viewport_t viewport);
+    int (*draw_sprites)(void *ctx, const qeaf_sprite_t *sprites, int32_t count);
+    int (*draw_tilemap)(void *ctx, const qeaf_tilemap_t *map);
+    qeaf_render_stats_t (*stats)(void *ctx);
     int (*draw_mesh)(void *ctx, qeaf_mesh mesh, const qeaf_material *material,
                      const qeaf_mat4 *model);
     int (*end_frame)(void *ctx, int32_t present_x, int32_t present_y);
 } qeaf_render_backend;
+
+/* Capability query with a safe default: a backend without a capabilities
+ * entry is treated as the plain CPU path. */
+static inline int qeaf_render_has_cap(const qeaf_render_backend *b, void *ctx,
+                                      uint32_t cap)
+{
+    if(b == NULL) return 0;
+    if(b->capabilities == NULL) return cap == QEAF_RENDER_CAP_CPU;
+    return (b->capabilities(ctx) & cap) != 0u;
+}
 
 /* True when the vtable has every stage a caller needs. This says nothing
  * about the image: a complete backend still reports QEAF_RENDER_UNSUPPORTED

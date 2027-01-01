@@ -27,7 +27,7 @@ không áp dụng.
 | Modem PIL | `CONFIG_MSM_PIL=y`, `CONFIG_MSM_SUBSYSTEM_RESTART=y` | y | Y | PARTIAL | `/dev/subsys_modem`; chưa có dữ liệu LTE |
 | IPA | `CONFIG_IPA3=y`, `CONFIG_RMNET_IPA3=y`, `CONFIG_IPA_WDI_UNIFIED_API=y` | y | Y | PARTIAL | IPA WDI header alloc lỗi khi Wi-Fi nối lại |
 | RMNET data | `CONFIG_RMNET=y` nhưng `# CONFIG_RMNET_DATA is not set` | y/– | N | MISSING | Không có `rmnet*` netdev |
-| Bluetooth | `CONFIG_BT_HCIUART_QCA=y`, `CONFIG_BT_QCA=y`, `CONFIG_BT_HIDP=y` | y | Y (hci0) | BLOCKED | `hci0` không controller; `qca_setup` chưa xong |
+| Bluetooth | `CONFIG_BT_HCIUART_QCA=y`, `CONFIG_BT_QCA=y`, `CONFIG_BT_HIDP=y` + patch `btqca.c` WCN3990 | y | Y (hci0) | VERIFIED | `QCA setup on UART is completed`; `hci0` powered, quét LE OK; còn thử ghép đôi |
 | Audio machine + codec | techpack audio vendor (`wcd937x`), `CONFIG_SND_SOC_TAS2563=y`, `CONFIG_TAS2563_CODEC=y`, `CONFIG_SND_SOC_COMPRESS=y`, `CONFIG_SLIMBUS_MSM_NGD=y` | y | Y | PARTIAL | Card0 `sm6150idpsndcar`; tai nghe chạy; loa/mic chưa |
 | ADSP | PIL + `CONFIG_MSM_ADSPRPC=y`, fastrpc sensor PDR trong DT | y | Y | PARTIAL | ADSP ONLINE; card đăng ký |
 | Camera | `CONFIG_SPECTRA_CAMERA=y`, `CONFIG_MEDIA_CAMERA_SUPPORT=y`, `CONFIG_MSM_CAMCC_SM6150=y` | y | Y | PARTIAL | video0/1/2 + 27 subdev; capture chưa chạy |

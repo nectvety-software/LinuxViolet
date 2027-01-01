@@ -34,6 +34,12 @@ cỡ chữ, độ đậm, chữ nghiêng của UI phải theo cài đặt hệ �
   home indicator `24 dp`; `nav_y()`, `body_y()`, `body_bottom()`.
 - Status bar của OS hiện **mặc định** trên mọi app; chỉ ẩn khi có chế độ ẩn
   rõ ràng (màn khoá ẩn và dùng chính sách "pull-down hiện trước").
+- **Responsive UI (2026-12-31):** app phủ kín bề ngang 1080 px và bắt đầu
+  ngay **dưới** thanh trạng thái (24 dp) xuống hết mép dưới — không letterbox,
+  không hở lề, không để nội dung đầu bị status bar che. Nội dung tương tác
+  chừa đáy `nv_hi_default_safe_bottom(W(),H())` (hoặc `nv_gesture_strip_height()`).
+  App QEAF: vị trí canvas do `qeaf_host_view_rect()` quyết định (dùng chung với
+  map chạm). Chi tiết: `.agents/prompts/responsive-ui-prompt.md`.
 
 ## Font & cỡ chữ (theo cài đặt OS — bắt buộc)
 

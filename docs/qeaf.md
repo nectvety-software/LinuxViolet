@@ -3,30 +3,37 @@
 `qeaf-run` chạy ứng dụng QEAF native (`.qen`) đã đóng gói bằng SDK
 `D:\desktop-webapps\VQEAFEngine` (**VQEAF SDK 0.1.0**) trên violet: không libc,
 không LVGL, không Android. Module ARM64 freestanding giao tiếp với runtime qua
-bảng `qeaf_app_api_v9` (socket TCP/UDP do host mở, quyền `net.internet`),
-`qeaf_app_api_v8` (dịch vụ OS dùng chung), `qeaf_app_api_v7` (timer +
-storage), hoặc bảng v6/v2–v5 tương thích ngược. Runtime chọn bảng theo
-`abi_version` của module (v2–v6 → v6, v7 → v7, v8 → v8, v9 → v9). Nhật ký theo phiên
-bản: [../CHANGELOG.md](../CHANGELOG.md).
+bảng `qeaf_app_api_v14` (Bluetooth scan/RFCOMM do host mở, quyền `bt.use`),
+`qeaf_app_api_v13` (HTTP/HTTPS + gRPC do host mở, quyền `net.internet`),
+`qeaf_app_api_v12` (GPU, `gpu.use`), `qeaf_app_api_v11` (PCM audio,
+`audio.playback`/`audio.capture`), `qeaf_app_api_v10` (system overlay,
+`ui.overlay`), `qeaf_app_api_v9` (socket TCP/UDP do host mở, quyền
+`net.internet`), `qeaf_app_api_v8` (dịch vụ OS dùng chung),
+`qeaf_app_api_v7` (timer + storage), hoặc bảng v6/v2–v5 tương thích ngược.
+Runtime chọn bảng theo `abi_version` của module (v2–v6 → v6, v7 → v7,
+…, v14 → v14). Nhật ký theo phiên bản: [../CHANGELOG.md](../CHANGELOG.md).
 
 Nguồn: `tools/qeaf/` (README gốc: `tools/qeaf/README.md`).
 Thư viện SDK header-only được mirror từ VQEAFEngine: [qeaf-libraries.md](qeaf-libraries.md).
 
-## 1. Ba định dạng gói
+## 1. Định dạng gói `.vqg`
+
+`QEAF Os` chỉ cài và chạy tệp **`.vqg`**. Định dạng chi tiết ở
+[VQG_FORMAT.md](VQG_FORMAT.md). `.qeapp`, `.vqea`, `.vqea-run` và `.vqe` bị
+`qeaf-install`, `qeaf-verify`, `qeaf-run`, `qeaf-preload`, `nova-app`,
+Nova Files và launcher từ chối với `ERROR FORMAT_UNSUPPORTED ... .vqg`.
 
 | Định dạng | Nội dung | Xử lý trên máy |
 |---|---|---|
-| `.qeapp` | ZIP: `manifest.json`, module `.qen` (vd. `native/arm64/app.qen`), `assets/`, `SIGNATURE` | `qeaf-install` cài vào `/opt/apps/<id>`; launcher chạy qua `run.sh` |
-| `.vqea` | ZIP phân phối: `manifest.vqea.json`, `payload/*.qeapp`, tuỳ chọn `fonts/`, `advanced/`, `SIGNATURE` | `qeaf-install` bung payload `.qeapp` rồi chép thêm `fonts/`, `advanced/` |
-| `.vqea-run` | File thực thi duy nhất: ELF `qeaf-run` + tar.gz của thư mục app + footer | Tự giải nén vào `/tmp` rồi chạy (kiểu AppImage) |
+| `.vqg` | ZIP có ký: `manifest.json` (`format="qeapp"`, `format_version=2`, `runtime="native"`), module `.qen` (vd. `native/arm64/app.qen`), `assets/icon.rgba`, `SIGNATURE` HMAC-SHA256, tuỳ chọn `PUBLISHER.SIG` Ed25519 | `qeaf-install` cài vào `/opt/apps/<id>`; launcher chạy qua `run.sh` |
 
 Giới hạn kích thước và kiểm tra khi cài/đóng gói:
 
 - **Không có trần kích thước gói hay số entry ở OS.** `qeaf-install` không
-  kiểm tra kích thước `.qeapp`/`.vqea`, số entry ZIP hay độ dài dung lượng;
-  gói chỉ bị giới hạn bởi dung lượng còn trống của `/opt` (ext4). Staging
-  giải nén nằm trên `/opt/state` (cùng filesystem với `/opt/apps`), không
-  dùng `/tmp` tmpfs ~2.7 GiB, rồi `mv`/rename sang `/opt/apps/<id>`.
+  kiểm tra kích thước `.vqg`, số entry ZIP hay độ dài dung lượng; gói chỉ bị
+  giới hạn bởi dung lượng còn trống của `/opt` (ext4). Staging giải nén nằm
+  trên `/opt/state` (cùng filesystem với `/opt/apps`), không dùng `/tmp`
+  tmpfs ~2.7 GiB, rồi `mv`/rename sang `/opt/apps/<id>`.
 - SDK tạo gói có trần cứng chống zip-bomb **4 GiB** (`QEAPP_HARD_CEILING`),
   thực tế là không giới hạn với ứng dụng thông thường; có thể tự đặt ngân
   sách nhỏ hơn bằng `VQEAF_QEAPP_MAX_BYTES` / `VQEAF_QEAPP_MAX_ENTRIES`
@@ -44,7 +51,7 @@ Giới hạn kích thước và kiểm tra khi cài/đóng gói:
 - `SIGNATURE` được SDK sinh (`package_signature`) và kiểm tra bằng
   `validate_package`.
 
-### Manifest `.qeapp` (format_version 2)
+### Manifest `.vqg` (format_version 2)
 
 ```json
 {
@@ -65,29 +72,6 @@ Giới hạn kích thước và kiểm tra khi cài/đóng gói:
 Các trường khác của SDK (`description`, `publisher`, `author`, `font`,
 `min_os`, `dependencies`, `signature`) được phép có nhưng runtime không bắt
 buộc.
-
-### Manifest `.vqea`
-
-```json
-{
-  "format": "vqea",
-  "format_version": 1,
-  "id": "org.novalinux.hello",
-  "name": "Hello QEAF",
-  "version": "1.0.0",
-  "entry": "payload/hello.qeapp",
-  "package": { "path": "payload/hello.qeapp" },
-  "fonts": [],
-  "advanced": { "features": [] }
-}
-```
-
-### Bundle tự chạy `.vqea-run`
-
-`tools/qeaf/qeaf-bundle.py` nối: bản copy của `qeaf-run` + tar.gz thư mục app
-+ footer nhị phân gồm magic **`QEAFBNDL`** và offset/độ dài (struct
-`<8sQQII>`, little-endian). Khi chạy, `qeaf-run` nhận diện footer, giải nén
-payload vào thư mục tạm và chạy như app bình thường.
 
 ## 2. Module `.qen`
 
@@ -290,14 +274,22 @@ trỏ:
 
 Canvas và font:
 
-- Canvas logic **720×1560**, RGB565; runtime phóng 1.5× ra 1080×2340
-  XRGB8888 khi present. Manifest có thể đặt `"orientation": "landscape"`:
-  `qeaf-run` xoay display và cấp canvas logic **1560×720**; API v6 không đổi.
-  Khi màn hình xoay ngang, canvas mặc định (không opt-in) vẫn 720×1560 và được
-  **letterbox** giữa màn 2340×1080; `qeaf-run` đổi toạ độ chạm qua
-  `nv_touch_map()` rồi trừ offset thư viện trước khi gửi `QEAF_INPUT_TOUCH`.
-- `qeaf_host_present()` xoá nền đen và blit canvas vào đúng khung
-  letterbox (tỉ lệ 720:1560 luôn giữ nguyên).
+- Canvas logic **720×1560**, RGB565; runtime phóng canvas lên XRGB8888 khi
+  present. Vị trí/kích thước canvas trên panel do `qeaf_host_view_rect()` trong
+  `qeaf_host.c` quyết định và được `qeaf-run.c` dùng chung cho mapping chạm:
+  `ox = 0`, `oy = nv_status_height()` (24 dp), `vw = fb.w`, `vh = fb.h - oy`.
+  Tức app phủ kín bề ngang và trải từ **ngay dưới thanh trạng thái xuống hết
+  mép dưới** (không letterbox, không lề hai bên, không dải đen); hàng đầu của
+  app không bị thanh trạng thái che. Tỉ lệ hơi nén dọc ~3 % so với 720×1560.
+  Manifest có thể đặt `"orientation": "landscape"`: `qeaf-run` xoay display và
+  cấp canvas logic **1560×720**; API v6 không đổi. `qeaf-run` đổi toạ độ chạm
+  qua `nv_touch_map()` rồi map theo `qeaf_host_view_rect()` trước khi gửi
+  `QEAF_INPUT_TOUCH`.
+- `qeaf_host_present()` blit canvas vào đúng `qeaf_host_view_rect()` rồi vẽ
+  status bar + home indicator (pill) lên trên như overlay của OS. Home pill
+  nổi trên đáy app (app vẽ tới mép dưới), status bar không còn đè lên nội dung
+  app. Trước đây canvas phủ kín cả vùng status bar nên tiêu đề/hàng đầu của
+  app bị che (xem `CHANGELOG/2026-12-30.md`, mục 08:00 UTC+7).
 - Glyph 8×8 raster chỉ là fallback kỹ thuật: `size_px` được làm tròn xuống bội
   số 8 (`scale = size_px / 8`), ký tự không phải ASCII vẽ thành `?`. App UI
   phải tự render font outline (`qeaf_fonts.h`/VQGraphies) và theo cỡ chữ OS;
@@ -315,9 +307,30 @@ Canvas và font:
 Lưu ý header: `draw_text` nhận UTF-8 nhưng glyph chỉ ASCII — chuỗi tiếng
 Việt có dấu sẽ thành `?`.
 
+### ABI v10–v14 (bảng runtime mới)
+
+- **v10 system overlay** (`ui.overlay`): đã có trong `qeaf_host.c` (pill do OS vẽ).
+- **v11 PCM audio**, **v12 GPU**: bảng có đủ slot và kiểm tra quyền từng call
+  (`audio.playback`/`audio.capture`, `gpu.use`), nhưng `qeaf-run` chưa nối
+  audio daemon hay đường job Turnip/KGSL nên call hợp lệ trả
+  `QEAF_AUDIO_ERR_GENERIC` / `QEAF_GPU_ERR_GENERIC`.
+- **v13 HTTP/HTTPS + gRPC** (`net.internet`): client thật trong
+  `tools/qeaf/src/qeaf_httpgrpc.inc` — HTTP/1.1 qua socket + OpenSSL (TLS,
+  redirect, chunked, header, giới hạn 1 MiB); gRPC unary qua TLS + HTTP/2
+  (ALPN `h2`, HPACK, trailer `grpc-status`/`grpc-message`, map HTTP khác 200).
+  Mỗi call chạy trên thread riêng, app poll trong `on_tick`.
+- **v14 Bluetooth** (`bt.use`): `tools/qeaf/src/qeaf_bt.inc` — scan qua HCI thô
+  (inquiry + LE scan, cửa sổ 6 s, không cần BlueZ/D-Bus), kết nối RFCOMM qua
+  socket `AF_BLUETOOTH` với state machine không chặn. Không có adapter →
+  `Bluetooth adapter unavailable` / `QEAF_BT_ERR_UNAVAILABLE`.
+- `src/qeaf_services.inc` định nghĩa bảng v11–v14; `qen_loader.c` nhận ABI
+  2–14; `qeaf-run.c` chọn bảng theo `abi_version`.
+- Build aarch64 cần OpenSSL tĩnh aarch64 (`/root/build/qeaf-aarch64-openssl`,
+  đổi bằng `QEAF_OPENSSL_DIR`); xem `tools/qeaf/README.md`.
+
 ### Thư viện SDK header-only (đồng bộ VQEAFEngine 0.1.0)
 
-`tools/qeaf/include/` mirror **38 header** của VQEAFEngine (`framework/application_api`, `framework/render`, `libs/qeafjson`), gồm các thư viện mới `qeaf_audiofy.h`, `qeaf_cellular.h`, `qeaf_visual_feedback.h`, `qeaf_haptic.h`, `qeaf_permissions.h`, `qeaf_volume.h`, `qeaf_fonts.h`, `qeaf_render.h`/`backend_soft.h`/`backend_gpu.h`, `qeaf_json.h`, `qeaf_download_pill.h`, `qeaf_moments.h`, `qeaf_motion.h`, `qeaf_responsive.h` và các thư viện UI/media/game SDK. Đây là header-only C11 freestanding biên dịch thẳng vào `.qen`, **không thêm bảng ABI, entry runtime hay dịch vụ OS**; ABI OS nay là v2–v10 (v10 thêm system overlay do OS sở hữu, quyền `ui.overlay`). ABI v10 chưa có vibrator/audio sink/modem/telephony/GPU service nên haptic/audiofy/cellular chỉ là model + emitter/hook, visual-feedback vẽ qua bảng v6, backend GPU trả `QEAF_RENDER_UNSUPPORTED`; `qeaf_fonts.h` cho app tự render TTF còn `qeaf-run` vẫn dùng glyph 8×8 ASCII. Chi tiết từng thư viện, giới hạn và cách kiểm tra: [qeaf-libraries.md](qeaf-libraries.md).
+`tools/qeaf/include/` mirror **52 header** của VQEAFEngine (`framework/application_api`, `framework/render`, `libs/qeafjson`), gồm các thư viện mới `qeaf_web.h`/`qeaf_rest.h`/`qeaf_grpc.h`/`qeaf_bluetooth.h` (ABI v13/v14), `qeaf_audio.h`, `qeaf_aa.h`, `qeaf_container.h`, `qeaf_menu.h`, `qeaf_sfx.h`, `qeaf_shore.h`, `qeaf_fps.h`, `qeaf_date_picker.h`, `qeaf_time_picker.h`, `qeaf_design_materials.h`, `qeaf_audiofy.h`, `qeaf_cellular.h`, `qeaf_visual_feedback.h`, `qeaf_haptic.h`, `qeaf_permissions.h`, `qeaf_volume.h`, `qeaf_fonts.h`, `qeaf_render.h`/`backend_soft.h`/`backend_gpu.h`, `qeaf_json.h`, `qeaf_download_pill.h`, `qeaf_moments.h`, `qeaf_motion.h`, `qeaf_responsive.h` và các thư viện UI/media/game SDK. Đây là header-only C11 freestanding biên dịch thẳng vào `.qen`. ABI OS nay là v2–v14. Chưa có vibrator/audio sink/modem/telephony nên haptic/audiofy/cellular chỉ là model + emitter/hook, backend GPU trả `QEAF_RENDER_UNSUPPORTED`; `qeaf_fonts.h` cho app tự render TTF còn `qeaf-run` vẫn dùng glyph 8×8 ASCII. Chi tiết từng thư viện, giới hạn và cách kiểm tra: [qeaf-libraries.md](qeaf-libraries.md).
 
 ## 4. Lifecycle và input
 
@@ -409,10 +422,10 @@ Các bước:
    đã nhả master nên không tranh chấp.
 8. **Tạo app** — `create()` nhận bảng khớp ABI (v6 cho v2–v6, v7, v8 hoặc v9)
    và trả handle; `start(handle)` dựng frame đầu; `qeaf_host_present()` scale
-   1.5× canvas 720×1560 sang XRGB8888 (letterbox nếu màn ngang) rồi
-   `nv_present()` page-flip.
+   canvas 720×1560 sang XRGB8888 trong `qeaf_host_view_rect()` (dưới thanh
+   trạng thái, kín ngang) rồi `nv_present()` page-flip.
 9. **Vòng sự kiện** — `select()` trên evdev; toạ độ thô được map qua rotation
-   và letterbox rồi gửi `on_input`; app đặt `dirty` thì present. Cử chỉ biên
+   và full-bleed rồi gửi `on_input`; app đặt `dirty` thì present. Cử chỉ biên
    do NovaGesture xử lý: cạnh trái/phải phát `KEY_BACK` cho app; vuốt đáy
    nhanh hoặc giữ yên 350 ms `SIGSTOP` app và handoff `home`/`recents` (giữ
    nguyên tiến trình/trạng thái); cạnh trên handoff `control` với backdrop để
@@ -446,15 +459,14 @@ qeaf-run                       # mặc định dùng thư mục hiện tại
 ## 8. Cài đặt trên máy
 
 `/usr/bin/qeaf-install <package>` (Android-style: verify trước, giải nén sau) —
-không giới hạn dung lượng gói/số entry:
+chỉ nhận `.vqg` (đuôi khác trả `ERROR FORMAT_UNSUPPORTED`):
 
 1. `STAGE verify`: gọi `/usr/bin/qeaf-verify <package>`. Verifier C kiểm:
    ZIP an toàn (không traversal/`..`/backslash/thư mục thô/symlink/entry trùng/
    entry mã hóa/ZIP64); `SIGNATURE` HMAC-SHA256 bắt buộc; `PUBLISHER.SIG`
    Ed25519 nếu có (fingerprint/key_id khớp public key); layout `.qen`, magic,
    ABI khớp manifest, arch arm64, hash FNV, import đúng bảng ABI, export đủ
-   `create/start/stop/destroy`. Với `.vqea`: kiểm HMAC outer + `manifest.vqea.json`
-   (`package.size`/`sha256`), sau đó verify inner `.qeapp` đầy đủ.
+   `create/start/stop/destroy`.
 2. `STAGE structure`: gói sai kiến trúc (ví dụ module `x86_64`) bị từ chối ngay
    `ERROR ARCH_UNSUPPORTED ...`; chữ ký thiếu/sai → `SIGNATURE_MISSING`/
    `SIGNATURE_INVALID`/`PUBLISHER_SIGNATURE_INVALID`; manifest/icon/module sai →
@@ -466,8 +478,8 @@ không giới hạn dung lượng gói/số entry:
    (`VERSION_DOWNGRADE`, trừ `--allow-downgrade`). App cài từ ảnh
    (`QEAF_INSTALLER=preload`) có thêm `system=1` (ứng dụng hệ thống).
 4. `STAGE extract`: giải nén vào staging ext4 `/opt/state/.qeaf-inst.<pid>`
-   (fallback `/tmp`); `STAGE register`: thêm `fonts/`/`advanced/` (từ `.vqea`),
-   `run.sh`, `app.conf` và `.qeaf-install`; `STAGE finalize`: swap rename vào
+   (fallback `/tmp`); `STAGE register`: `run.sh`, `app.conf` và `.qeaf-install`;
+   `STAGE finalize`: swap rename vào
    `/opt/apps/<id>`, giữ `data/` cũ, rollback nếu lỗi, in `INSTALL-OK <id>`.
 
 Lỗi trả về dạng `ERROR <CODE> <message>`; Files hiển thị **màn hình lỗi** (mã
@@ -477,12 +489,12 @@ bất đồng bộ từ Downloads và cũng có màn hình lỗi/tiến trình r
 `/opt/state/qeaf/trusted_publishers` (mỗi dòng `<fingerprint> <tên>`).
 
 Lưu ý bảo mật: máy **xác thực chữ ký số** (HMAC-SHA256 + Ed25519) trước khi
-giải nén, không mã hóa payload `.qeapp` — cùng mô hình APK của Android. HMAC
+giải nén, không mã hóa payload `.vqg` — cùng mô hình APK của Android. HMAC
 dùng khoá phát triển công khai nên chỉ chống sửa tay; Ed25519
 (`VQEAF_PUBLISHER_KEY`) xác thực danh tính nhà phát hành. SDK/IDE (`qeaf
 validate --device`) mirror các kiểm tra này để bắt lỗi trước khi cài.
 
-Thumbnail icon của `.qeapp`/`.vqea` trong Files cũng không bị giới hạn 32 MiB
+Thumbnail icon của `.vqg` trong Files cũng không bị giới hạn 32 MiB
 (stream `unzip -p` icon; chỉ thumbnail ảnh trực tiếp giữ guard 32 MiB).
 
 Launcher coi thư mục `/opt/apps/*` là app; store cài `.tgz` bằng `tar`, còn
@@ -490,8 +502,8 @@ lại giao cho `qeaf-install`.
 
 ### Ứng dụng mặc định (preload)
 
-Ảnh rootfs mang sẵn các app mặc định trong `/usr/share/qeaf/preload/*.qeapp`
-(hiện có `vqeaf-store.qeapp` → `org.vqeaf.store`). `init` chạy
+Ảnh rootfs mang sẵn các app mặc định trong `/usr/share/qeaf/preload/*.vqg`
+(hiện có `vqeaf-store.vqg` → `org.vqeaf.store`). `init` chạy
 `/usr/bin/qeaf-preload` mỗi lần boot trước khi shell khởi động: gói chưa có
 hoặc cũ hơn ảnh thì cài/cập nhật bằng `qeaf-install` (cùng đường verify chữ
 ký + policy cập nhật), bản đã cài mới hơn thì giữ nguyên, thư mục thiếu
@@ -516,12 +528,12 @@ trỏ tới IP LAN của PC; không có Python 3 trong ảnh Alpine. Chi tiết:
 
 | Công cụ | Việc |
 |---|---|
-| `tools/qeaf/build.sh` | Build `qeaf-run` static aarch64 (WSL, `aarch64-linux-gnu-gcc-12`), gồm `qeaf-run.c`, `qeaf_host.c`, `qen_loader.c`, `nova-ui.c` |
+| `tools/qeaf/build.sh` | Build `qeaf-run` static aarch64 (WSL, `aarch64-linux-gnu-gcc-12`), gồm `qeaf-run.c`, `qeaf_host.c` (+ `qeaf_services.inc`/`qeaf_httpgrpc.inc`/`qeaf_bt.inc`), `qen_loader.c`, `nova-ui.c`; cần OpenSSL tĩnh aarch64 (`QEAF_OPENSSL_DIR`, mặc định `/root/build/qeaf-aarch64-openssl`) |
 | `tools/qeaf/make-qen.py` | Compile `src/*.c` (arm64 GCC hoặc x86_64 GCC) và link bằng `qenlink.py` + `qen.build_module/validate` |
 | `tools/qeaf/qeaf-bundle.py` | Đóng `.vqea-run` (ELF + tar.gz + footer `QEAFBNDL`) |
 | `tools/qeaf/make_test_packages.py` | Sinh bộ test `hello.qeapp`, `hello.vqea`, `hello.vqea-run` |
 | `tools/qeaf/test-host.sh` | Build runtime x86_64 + module mẫu, snapshot PNG để kiểm tra offline |
-| `tools/qeaf/check-headers.sh` | Đối chiếu 34 header mirror với VQEAFEngine byte-for-byte và compile thử freestanding x86_64 + arm64 |
+| `tools/qeaf/check-headers.sh` | Đối chiếu 52 header mirror với VQEAFEngine byte-for-byte và compile thử freestanding x86_64 + arm64 |
 | `tools/qeaf/ppm2png.py` | Chuyển PPM (snapshot) sang PNG bằng stdlib |
 | `tools/qeaf/gen_font.py` | Sinh `font8x8.h` từ font 5×7 của Homo-OS |
 | SDK `compiler/qecompile.py` | Đóng gói `.qeapp`/`.vqea` release+debug từ project VQEAF |

@@ -21,9 +21,9 @@ user_pref("fission.autostart", false);
 user_pref("browser.tabs.remote.separatePrivilegedContentProcess", false);
 user_pref("browser.tabs.remote.separatePrivilegedAboutContentProcess", false);
 user_pref("extensions.webextensions.remote", false);
-user_pref("media.rdd-process.enabled", false);
+user_pref("media.rdd-process.enabled", true);
 user_pref("network.process.enabled", false);
-user_pref("media.ffmpeg.enabled", false);
+user_pref("media.ffmpeg.enabled", true);
 user_pref("media.hardware-video-decoding.enabled", false);
 // Marionette (UI Rust điều khiển nội dung Gecko: tab, điều hướng, tiêu đề).
 user_pref("marionette.port", 2828);
@@ -93,3 +93,12 @@ user_pref("browser.cache.memory.capacity", 32768);
 user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("browser.sessionstore.max_tabs_undo", 0);
 user_pref("browser.sessionstore.restore_on_background_open", false);
+
+// --- Tải xuống: lưu vào thư mục dùng chung với ứng dụng Tệp ---
+// Files app đọc /opt/state/Downloads (và ghim sẵn trong Yêu thích).
+user_pref("browser.download.folderList", 2);
+user_pref("browser.download.dir", "/opt/state/Downloads");
+user_pref("browser.download.useDownloadDir", true);
+user_pref("browser.download.manager.showWhenStarting", false);
+user_pref("browser.download.always_ask_before_handling_new_types", false);
+user_pref("browser.download.autohideButton", false);

@@ -87,7 +87,8 @@ cd "$RF"
 find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 > "$INITRD"
 ls -la "$INITRD"
 
-CMD="console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000 androidboot.hardware=qcom androidboot.console=ttyMSM0 service_locator.enable=1 lpm_levels.sleep_disabled=1 loop.max_part=7 androidboot.fstab_suffix=emmc console=ttyGS0"
+# Physical UART console only; ttyGS0 console hangs when no PC USB host is attached.
+CMD="console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000 androidboot.hardware=qcom androidboot.console=ttyMSM0 service_locator.enable=1 lpm_levels.sleep_disabled=1 loop.max_part=7 androidboot.fstab_suffix=emmc"
 python3 /mnt/d/os-system/LinuxViolet/tools/mkbootimg.py \
     --template /root/build/violet-ota/boot.img \
     --kernel /root/build/violet-kernel/arch/arm64/boot/Image.gz \
@@ -95,4 +96,13 @@ python3 /mnt/d/os-system/LinuxViolet/tools/mkbootimg.py \
     --dtb /root/build/violet-ota/dtb.img \
     --cmdline "$CMD" \
     --out "$OUTDIR/recovery-novalinux.img"
+python3 - "$OUTDIR/recovery-novalinux.img" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read(0x1000)
+cmd = data[64:64 + 512].split(b"\x00", 1)[0].decode()
+assert "console=ttyMSM0" in cmd, cmd
+assert "console=ttyGS" not in cmd, cmd
+print("cmdline OK:", cmd)
+PY
 ls -la "$OUTDIR"

@@ -1,4 +1,4 @@
-/* QEAPP native ABI v2-v9 - module/simulator contract.
+/* QEAPP native ABI v2-v11 - module/simulator contract.
  *
  * The framework call table lives in qeaf_api.h. This header defines the
  * permission bits, lifecycle event ids, module export/import names, the
@@ -25,6 +25,10 @@ typedef enum {
     QEAF_PERM_MEDIA_READ = 1u << 4,
     QEAF_PERM_NET_INTERNET = 1u << 5,
     QEAF_PERM_UI_OVERLAY = 1u << 6,
+    QEAF_PERM_AUDIO_PLAYBACK = 1u << 7,
+    QEAF_PERM_AUDIO_CAPTURE = 1u << 8,
+    QEAF_PERM_GPU_USE = 1u << 9,
+    QEAF_PERM_BT_USE = 1u << 10,
 } qeaf_permission_t;
 
 typedef enum {
@@ -62,8 +66,14 @@ typedef enum {
  * write/list/remove storage and the optional on_tick callback. ABI v8 adds
  * shared OS clipboard, system IME and font-scale calls. ABI v9 adds
  * host-brokered TCP/UDP sockets gated on net.internet. ABI v10 adds the
- * OS-owned system overlay (download/toast pill) gated on ui.overlay. The
- * runtime passes the matching frozen table to each module revision. */
+ * OS-owned system overlay (download/toast pill) gated on ui.overlay. ABI v11
+ * adds OS-brokered PCM playback/capture, volume and route control gated on
+ * audio.playback / audio.capture. ABI v12 adds the OS-owned GPU service
+ * (info + validated GPU jobs) gated on gpu.use. ABI v13 adds the host-brokered
+ * HTTP/HTTPS and gRPC client service gated on net.internet (qeaf_web.h,
+ * qeaf_rest.h, qeaf_grpc.h). ABI v14 adds the host-brokered Bluetooth scan and
+ * RFCOMM service gated on bt.use (qeaf_bluetooth.h). The runtime passes the
+ * matching frozen table to each module revision. */
 #define QEAPP_IMPORT_API_V2 "qeaf_app_api_v2"
 #define QEAPP_IMPORT_API_V3 "qeaf_app_api_v3"
 #define QEAPP_IMPORT_API_V4 "qeaf_app_api_v4"
@@ -73,6 +83,10 @@ typedef enum {
 #define QEAPP_IMPORT_API_V8 "qeaf_app_api_v8"
 #define QEAPP_IMPORT_API_V9 "qeaf_app_api_v9"
 #define QEAPP_IMPORT_API_V10 "qeaf_app_api_v10"
+#define QEAPP_IMPORT_API_V11 "qeaf_app_api_v11"
+#define QEAPP_IMPORT_API_V12 "qeaf_app_api_v12"
+#define QEAPP_IMPORT_API_V13 "qeaf_app_api_v13"
+#define QEAPP_IMPORT_API_V14 "qeaf_app_api_v14"
 
 /* Maps a manifest permission string to its bit, or 0 when unknown. */
 static inline uint32_t qeaf_permission_bit(const char *name)
@@ -85,6 +99,10 @@ static inline uint32_t qeaf_permission_bit(const char *name)
     if(strcmp(name, "media.read") == 0) return QEAF_PERM_MEDIA_READ;
     if(strcmp(name, "net.internet") == 0) return QEAF_PERM_NET_INTERNET;
     if(strcmp(name, "ui.overlay") == 0) return QEAF_PERM_UI_OVERLAY;
+    if(strcmp(name, "audio.playback") == 0) return QEAF_PERM_AUDIO_PLAYBACK;
+    if(strcmp(name, "audio.capture") == 0) return QEAF_PERM_AUDIO_CAPTURE;
+    if(strcmp(name, "gpu.use") == 0) return QEAF_PERM_GPU_USE;
+    if(strcmp(name, "bt.use") == 0) return QEAF_PERM_BT_USE;
     return 0u;
 }
 

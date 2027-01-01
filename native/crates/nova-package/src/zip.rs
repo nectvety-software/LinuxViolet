@@ -1,4 +1,4 @@
-//! Minimal ZIP reader (stored + deflate) for `.qeapp` / `.vqea` packages,
+//! Minimal ZIP reader (stored + deflate) for `.vqg` / `.vqea` packages,
 //! including the QEAF HMAC-SHA256 `SIGNATURE` check used by the SDK.
 
 use crate::crypto::{hex, hmac_sha256};
@@ -6,7 +6,7 @@ use crate::inflate::inflate;
 
 /// Development HMAC key compiled into the OS verifier (qeaf-verify.c).
 pub const DEV_KEY: &[u8] = b"VQEAF-QEAPP-DEV-KEY-2026";
-/// Header covered by the `.qeapp` SIGNATURE (NUL-terminated in the HMAC).
+/// Header covered by the `.vqg` SIGNATURE (NUL-terminated in the HMAC).
 pub const SIG_HEADER: &[u8] = b"VQEAF-QEAPP-V1";
 
 fn u16le(d: &[u8], o: usize) -> Option<u16> {

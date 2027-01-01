@@ -19,10 +19,10 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 | Wi-Fi qcacld/icnss | vendor defconfig (built-in) | `wlanmdsp.mbn`, `bdwlan.bin`, `WCNSS_qcom_cfg.ini` | VERIFIED | wlan0 DHCP + wpa_supplicant |
 | QRTR / GLINK / smem | vendor defconfig | modem subsystem | VERIFIED | `/dev/subsys_modem`, qrtr-ns log |
 | WLFW client (`wlfwprobe`) | userspace | QRTR svc WLFW | VERIFIED | BDF/cal handshake; log wifi-up |
-| BT HCI UART QCA | `CONFIG_BT_HCIUART=y`, `SERDEV`, `QCA`, `BT_HIDP`, `UHID` | `/dev/ttyHS0`, `crbtfw21.tlv`, `crnv21.bin` | BLOCKED | Chip trả HCI_Reset/QCA version; hci0 không có controller |
-| BT patch baud | — | `kernel/qca-bt-init-speed.patch` | IMPLEMENTED | `init_speed = 0`, btattach tự dò 115200/3M; cần đo lại qca_setup |
-| BlueZ | userspace | dbus + bluetoothd | PARTIAL | Daemon chạy, không có controller |
-| BlueALSA A2DP | userspace | bluealsad | IMPLEMENTED | Chạy nền; chưa kiểm chứng vì BT |
+| BT HCI UART QCA | `CONFIG_BT_HCIUART=y`, `SERDEV`, `QCA`, `BT_HIDP`, `UHID` + patch `btqca.c` WCN3990 | `/dev/ttyHS0`, `crbtfw21.tlv`, `crnv21.bin` | VERIFIED | `QCA setup on UART is completed`, `hci0` powered, quét LE 6–14 thiết bị; xem `docs/bluetooth.md` §7 |
+| BT patch baud | — | `kernel/qca-bt-init-speed.patch`, `tools/bt/btattach.c` | VERIFIED | `init_speed = 0`; `reset_cmd_ok()` thử `HCI_Reset` ở 115200 và 3 Mbaud, attach xong `proto QCA` |
+| BlueZ | userspace | dbus + bluetoothd | VERIFIED | `bluetoothctl show` → `Controller 02:A9:B9:2A:EF:DC`, `Name: BlueZ 5.88` |
+| BlueALSA A2DP | userspace | bluealsad | IMPLEMENTED | Chạy nền; cần một tai nghe đã ghép đôi để kiểm chứng |
 | Techpack audio (ADSP/Bolero/WCD937x/TAS2563) | vendor defconfig (built-in) | `adsp.*`, ACDB | PARTIAL | Card 0 `sm6150idpsndcar` đăng ký sau khi nạp ADSP; route tai nghe WCD937x chạy (PCM `RUNNING`); còn ACDB cal + route loa TAS2563 |
 | Camera CamX/Spectra | vendor defconfig | CamX HAL Android | BLOCKED | Không chạy trên musl; chỉ còn node cam-req-mgr/cam_sync |
 | UVC | `CONFIG_MEDIA_USB_SUPPORT=y`, `CONFIG_USB_VIDEO_CLASS=y` | webcam USB | IMPLEMENTED | App V4L2 có; chưa cắm webcam |
@@ -49,10 +49,17 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 - Probe thô: `HCI_Reset` trả `04 0e 04 01 03 0c 00`; `0xfc00` trả vendor
   event + command complete.
 - `btattach` tự dò speed; kernel patch đặt `init_speed=0`.
-- Hiện trạng audit: `hci0` tồn tại, `bluetoothctl show` không có controller.
-- Việc cần làm: xác minh `qca_setup` hoàn tất với firmware `crbtfw21.tlv` +
-  `crnv21.bin`; nếu không, port logic WCN3990 (TLV download, baud switch,
-  reset) từ mainline; bổ sung regulator/DT nếu cần.
+- **Đã chạy (31/12/2026)**: `qca_setup` hoàn tất (`QCA setup on UART is
+  completed`), `hci0` powered, `btmgmt find` quét thấy thiết bị LE. Chi tiết
+  `docs/bluetooth.md` §7.
+- Chip giữ patch qua các lần boot: `Patch :0x00000001` → `QCA patch 0x1
+  already loaded, skipping download`; nạp lại patch/NVM khi đã patch bị từ chối
+  (`TLV with error stat 0x0 rtype 0x4 (0x5)`, `Failed to download NVM (-5)`).
+- Vì NVM không nạp được, BD_ADDR do `rootfs-overlay/init` sinh cố định ở
+  `/opt/bluetooth/bdaddr` và gán bằng `btmgmt public-addr` mỗi boot
+  (`02:A9:B9:2A:EF:DC`, ổn định qua 3 lần reboot).
+- Còn lại: ghép đôi thật. Nokia225 (`20:A9:9B:8D:CA:F4`) trả HCI status `0x04`
+  (Page Timeout) vì điện thoại không ở chế độ chờ ghép đôi.
 
 ### 2.2 Audio nội bộ
 
@@ -75,12 +82,18 @@ những mục khác phải kiểm tra lại trong `/root/build/violet-kernel/.co
 
 ### 2.4 GPU
 
-- KGSL node và thermal có, nhưng không có Mesa/GLES cho Adreno 612 trên
-  kernel 4.14 trong rootfs.
-- UI hiện render CPU; mọi tuyên bố "tăng tốc GPU" phải kèm phép đo FPS/CPU.
+- **Vulkan chạy được**: Turnip (Mesa) trên nền KGSL — `kgsl_vk_probe`
+  `pixel_check=PASS`, 200 submit trung bình 0,718 ms (~1393 fps), `gpubusy`
+  tăng; cần `a630_sqe.fw`, `a612_zap.*`, `a612_rgmu.bin` trong
+  `/lib/firmware`.
+- **GLES/EGL freedreno: không khả thi** — `gles_frame_test` →
+  `backend=cpu blit_rc=-1 fallback=OK`, `vqg_gles_test` → `backend=cpu
+  renderer=none`. Kernel 4.14 vendor chỉ có KGSL, không có `drm/msm` GPU mà
+  freedreno cần; fallback CPU là đúng thiết kế.
+- UI vẫn render CPU; mọi tuyên bố "tăng tốc GPU" phải kèm phép đo FPS/CPU.
 - Điều khiển được: `devfreq/governor` (`msm-adreno-tz`, `performance`,
   `simple_ondemand`, `powersave`) và `devfreq/max_freq` (845…290 MHz) qua
-  `nova-hw gpu`.
+  `nova-hw gpu`. Audit đầy đủ: `docs/GPU_CPU_AUDIT_2026-12-31.md`.
 
 ### 2.5 nova-hw (điều khiển phần cứng native)
 
@@ -121,7 +134,7 @@ POWER tắt/mở màn hình, phím VOLUME chỉnh âm lượng.
   low-word-first (Windows hiển thị ~98 GB trống/106 GB).
 - **Camera nội bộ**: node `cam-req-mgr`, `cam-isp`, sensor/actuator/flash/
   eeprom đủ; capture chưa chạy (xem `docs/camera.md`).
-- **GPU**: rootfs không có DRI driver/ICD Vulkan; kgsl hoạt động nhưng UI CPU.
+- **GPU**: kgsl hoạt động; Vulkan Turnip chạy được, GLES/EGL freedreno không khả thi (kernel chỉ có KGSL) → fallback CPU; UI CPU.
 - **Fingerprint**: DT khai báo FPC + Goodix, cmdline `fpsensor=fpc`;
   `/sys/bus/platform/drivers/fpc1020` tồn tại nhưng **không có**
   `/dev/fpc1020` hay `/dev/goodix_fp`; không HAL/userspace.
@@ -133,6 +146,18 @@ POWER tắt/mở màn hình, phím VOLUME chỉnh âm lượng.
   có tác dụng; đã sửa trong `nova-shell-vq.c` (ghi `"\n"`, kiểm tra UDC rỗng
   trước khi ghi `mem`, rebind sau resume) — cần flash và test lại. Đọc
   `/sys/power/wakeup_count` có thể block; script diagnostics dùng timeout.
+
+## Cập nhật 2026-12-31 (Bluetooth WCN3990)
+
+- `hci0` lên được: `QCA setup on UART is completed`, `btmgmt info` →
+  `addr 02:A9:B9:2A:EF:DC version 8 manufacturer 29`, `current settings:
+  powered ssp br/edr le secure-conn`; `btmgmt find` quét 6–14 thiết bị LE.
+- `btqca.c` bỏ cả patch lẫn NVM khi `qca_patch_ver != 0`; nạp lại patch/NVM
+  nhận `TLV with error stat 0x0 rtype 0x4 (0x5)` / `Failed to download NVM (-5)`.
+- BD_ADDR cố định ở `/opt/bluetooth/bdaddr`, áp mỗi boot bằng `btmgmt
+  public-addr` (retry 5 lần, `sleep 1` sau `power off`).
+- Pair: Nokia225 `20:A9:9B:8D:CA:F4` trả HCI `0x04` Page Timeout — điện thoại
+  chưa vào chế độ chờ ghép đôi; chưa có thiết bị nào ghép thành công.
 
 Báo cáo đầy đủ: `HARDWARE_AUDIT.md`.
 
@@ -147,14 +172,14 @@ Báo cáo đầy đủ: `HARDWARE_AUDIT.md`.
 | Idle drain | ~1.12–1.19 A | ~0.27–0.38 A | Sửa btattach quay vô hạn + llama-server luôn bật |
 | Suspend / Power | PARTIAL | PARTIAL | `fail=10`, `a600000.ssusb` −16; tìm ra unbind UDC ghi 0 byte, đã sửa (chưa flash) |
 | Power menu | chưa có | VERIFIED (preview) | 5 mục đủ nhãn; sửa lỗi nền nút vẽ đè chữ |
-| Bluetooth | BLOCKED | BLOCKED | Thu hẹp nguyên nhân: cần `btqca` WCN3990 từ mainline + GPIO reset/enable |
+| Bluetooth | BLOCKED | VERIFIED (pair còn mở) | `hci0` powered, quét LE OK, BD_ADDR cố định `02:A9:B9:2A:EF:DC`; còn thử ghép đôi thật |
 | Camera nội bộ | BLOCKED | PARTIAL | Đủ node Spectra/sensor/actuator/flash/eeprom; capture chưa chạy |
 | Camera UVC | IMPLEMENTED | IMPLEMENTED | Chưa có webcam để test |
 | Sensors | MISSING | MISSING | Chỉ VADC; chưa có driver cảm biến bind |
 | Modem / SIM | PARTIAL | PARTIAL | UIM GET_CARD_STATUS result=0; chưa có telephony userspace |
 | GNSS | MISSING | MISSING | `CONFIG_GNSS` không bật; modem có QMI LOC tiềm năng |
 | Fingerprint | MISSING | PARTIAL | Driver FPC trong kernel, không node/HAL |
-| GPU userspace | BLOCKED | PARTIAL | kgsl chạy; rootfs không có DRI/ICD → UI CPU |
+| GPU userspace | BLOCKED | PARTIAL | kgsl chạy, Vulkan Turnip PASS; GLES/EGL freedreno fallback CPU → UI CPU |
 | eMMC / USB gadget | VERIFIED | VERIFIED | Không đổi |
 
 ## 3. Quy tắc cập nhật driver

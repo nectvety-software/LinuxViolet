@@ -87,9 +87,8 @@ cần build lại boot để thử.
 
 Thứ tự ưu tiên (không đổi): BT → audio → sensor → camera → GPU.
 
-1. **BT WCN3990**: chứng minh `qca_setup` hoàn tất, BD_ADDR ổn định; nếu
-   không, port mainline; kiểm tra regulator/DT; sau đó HID (chuột/phím) và
-   A2DP.
+1. **BT WCN3990**: xong `qca_setup` + quét LE + BD_ADDR ổn định
+   (`docs/bluetooth.md` §7); còn ghép đôi thật, rồi HID (chuột/phím) và A2DP.
 2. **Audio nội bộ**: ADSP PIL + APR, soundcard, mixer, loa/mic/headphone.
 3. **Sensors**: accel/gyro/prox/light nếu DT/driver có; nếu không, ghi rõ
    không hỗ trợ.

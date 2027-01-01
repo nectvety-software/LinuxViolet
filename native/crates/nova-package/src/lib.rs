@@ -1,6 +1,6 @@
 //! Nova package manager model and installer for `.nvpkg`.
 //!
-//! Also hosts the Rust `.qeapp` application installer (`app`, `zip`, `json`,
+//! Also hosts the Rust `.vqg` application installer (`app`, `zip`, `json`,
 //! `inflate`) so the OS needs no Alpine `unzip`/`sha256sum` shell tools.
 //!
 //! `.nvpkg` format: a POSIX ustar archive with `manifest.toml`, `payload/`,

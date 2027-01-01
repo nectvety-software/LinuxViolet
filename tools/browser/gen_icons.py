@@ -23,6 +23,9 @@ ICONS = [
     ("image", 0xE3F4),      # image
     ("search", 0xE8B6),     # search
     ("copy", 0xE14D),       # content_copy
+    ("cut", 0xE14E),        # content_cut
+    ("paste", 0xE14F),      # content_paste
+    ("select_all", 0xE30B), # select_all
     ("close", 0xE5CD),      # close
     ("refresh", 0xE5D5),    # refresh
     ("star", 0xE838),       # star

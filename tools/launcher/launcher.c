@@ -2697,6 +2697,24 @@ static void kb_tap(int x, int y)
         need_redraw = 1;
         return;
     }
+    if (kb_panel_tap(&g, x, y)) {
+        char ins[768];
+        while (kb_panel_take_text(ins, sizeof(ins))) {
+            if (kb_mode == 6 || kb_mode == 7) {
+                for (char *p = ins; *p; p++) {
+                    if ((unsigned char)*p >= 32 && (unsigned char)*p < 127) {
+                        char cb[2] = { *p, 0 };
+                        kb_insert(cb);
+                    }
+                }
+            } else {
+                tl_end();
+                kb_insert(ins);
+            }
+        }
+        need_redraw = 1;
+        return;
+    }
     int tool = kb_tool_hit(&g, x, y);
     if (tool >= 0) {
         if (tool == 0) space = 1;
@@ -6045,8 +6063,7 @@ static int str_ends_ci(const char *s, const char *suffix)
 /* QEAF package types the launcher can install or run */
 static int qeaf_file(const char *name)
 {
-	return str_ends_ci(name, ".qeapp") || str_ends_ci(name, ".vqea") ||
-	       str_ends_ci(name, ".vqea-run");
+	return str_ends_ci(name, ".vqg");
 }
 
 static int sheet_rows(void)
@@ -6076,9 +6093,8 @@ static void sheet_open_pkg(const char *path, const char *name)
 {
 	snprintf(sheet_path, sizeof(sheet_path), "%s", path);
 	snprintf(sheet_title, sizeof(sheet_title), "%s", name);
-	snprintf(sheet_sub, sizeof(sheet_sub), "%s",
-		 str_ends_ci(name, ".vqea-run") ? "self-extracting app" : "QEAF package");
-	sheet_kind = str_ends_ci(name, ".vqea-run") ? 2 : 1;
+	snprintf(sheet_sub, sizeof(sheet_sub), "%s", "QEAF package");
+	sheet_kind = 1;
 	screen = SCR_PROMPT;
 	need_redraw = 1;
 }

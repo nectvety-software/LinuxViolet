@@ -260,8 +260,8 @@ EOF
     # QEAF widgets (context menus, dialogs, notifications) ask for Montserrat.
     cp "$ROOT/tools/vqgraphies/engine/fonts/Montserrat-Medium.ttf" \
        "$STAGE/usr/share/fonts/Montserrat-Medium.ttf"
-    cp "$ROOT/rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.qeapp" \
-       "$STAGE/usr/share/qeaf/preload/vqeaf-store.qeapp"
+    cp "$ROOT/rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.vqg" \
+       "$STAGE/usr/share/qeaf/preload/vqeaf-store.vqg"
     printf 'STORE_BASE=http://192.168.42.2:8000/apps\n' > "$STAGE/etc/nova-ui.conf"
     # No userdata mount in this test image: the shell would otherwise run the
     # first-boot wizard. A real image mounts /opt and uses the user's state.

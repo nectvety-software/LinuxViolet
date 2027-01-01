@@ -146,6 +146,37 @@ static int wake(const char *dev)
 	return ok ? 0 : 1;
 }
 
+/* HCI_Reset and wait for its Command Complete (04 0e 04 01 03 0c 00).
+ * Any bytes already pending are discarded first so a stale reply left by a
+ * crashed attach cannot be mistaken for this reset. */
+static int reset_cmd_ok(int fd, int ms)
+{
+	unsigned char junk[128];
+	unsigned char b[64];
+	struct pollfd pfd = { fd, POLLIN, 0 };
+	while (poll(&pfd, 1, 0) > 0)
+		if (read(fd, junk, sizeof(junk)) <= 0)
+			break;
+	unsigned char cmd[4] = { 0x01, 0x03, 0x0c, 0x00 };
+	if (write(fd, cmd, sizeof(cmd)) != sizeof(cmd))
+		return 0;
+	int waited = 0;
+	while (waited < ms) {
+		pfd.revents = 0;
+		int r = poll(&pfd, 1, ms - waited);
+		if (r <= 0)
+			break;
+		int n = (int)read(fd, b, sizeof(b));
+		if (n <= 0)
+			break;
+		if (n >= 6 && b[0] == 0x04 && b[1] == 0x0e && b[3] == 0x01 &&
+		    b[4] == 0x03 && b[5] == 0x0c)
+			return 1;
+		waited += 20;
+	}
+	return 0;
+}
+
 /* Read one HCI event with a timeout; returns the byte count or -1. */
 static int read_event(int fd, unsigned char *buf, int cap, int ms)
 {
@@ -366,16 +397,30 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* the chip UART speed survives reboots: use whichever answers */
+	/* The chip UART speed survives reboots and the controller can still be
+	 * asleep right after power-up: keep probing both speeds until a real
+	 * HCI_Reset Command Complete comes back, otherwise the driver's first
+	 * 0xfc00 version request times out and qca_setup fails. */
 	speed_t spd = B115200;
-	set_term(fd, B115200);
-	if (!reset_reply(fd, 300)) {
+	int awake = 0;
+	for (int attempt = 0; attempt < 6 && !awake; attempt++) {
+		set_term(fd, B115200);
+		if (reset_cmd_ok(fd, 400)) {
+			spd = B115200;
+			awake = 1;
+			break;
+		}
 		set_term(fd, HS_SPEED);
-		if (reset_reply(fd, 300))
+		if (reset_cmd_ok(fd, 400)) {
 			spd = HS_SPEED;
-		else
-			set_term(fd, B115200);
+			awake = 1;
+			break;
+		}
+		usleep(150000);
 	}
+	set_term(fd, spd);
+	if (!awake)
+		fprintf(stderr, "btattach: no reset reply, attaching anyway\n");
 	printf("btattach: %s at %s\n", dev,
 	       spd == B115200 ? "115200" : "3000000");
 	fflush(stdout);

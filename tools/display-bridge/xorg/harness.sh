@@ -1,5 +1,5 @@
 #!/bin/sh
-# Firefox harness (chạy từ /opt/apps/novabrowser/run.sh khi shell đã nhả DRM).
+# Firefox harness (chạy từ /opt/apps/org.mozilla.firefox/run.sh khi shell đã nhả DRM).
 # Chế độ qua $BASE/mode: phone (mặc định — điện thoại responsive) | kiosk | window.
 # Biến thể X qua $BASE/variant: xorg-shadow | xorg-glamor | xorg-plain | xorg-swcursor | xvfb | weston.
 #
@@ -30,9 +30,15 @@ exec >>"$LOG" 2>&1
 VARIANT=$(cat "$BASE/variant" 2>/dev/null || echo xorg-shadow)
 URL=$(cat "$BASE/url" 2>/dev/null || echo https://example.com)
 MODE=$(cat "$BASE/mode" 2>/dev/null || echo phone)
+# Chế độ phone: UI Rust tự điều hướng khi người dùng chạm lối tắt/địa chỉ nên
+# tab đầu của Firefox phải trống (about:blank). Trước đây Firefox nạp sẵn
+# "$URL" (Wikipedia) nên người dùng thấy vào Wikipedia trước rồi mới chuyển
+# hướng sang trang muốn truy cập. Kiosk/window (kiểm thử) vẫn mở "$URL".
+START_URL="$URL"
+if [ "$MODE" = phone ]; then START_URL="about:blank"; fi
 rm -f "$BASE/run.stop" "$BASE/run.lock"
 touch "$BASE/run.lock"
-echo "=== run mode=$MODE variant=$VARIANT url=$URL : $(date +%s.%N)"
+echo "=== run mode=$MODE variant=$VARIANT url=$URL start_url=$START_URL : $(date +%s.%N)"
 T0=$(date +%s.%N)
 
 mountpoint -q $ROOT/proc || mount -t proc proc $ROOT/proc
@@ -410,10 +416,10 @@ else
         MOZ_X11_EGL=0 LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
         DBUS_SESSION_BUS_ADDRESS=disabled: $IMENV \
         /usr/bin/firefox-esr --no-remote $MARIONETTE --profile /opt/state/novabrowser-gecko/profile \
-        --width $FF_W --height $FF_H "$URL" > "$BASE/ff.err" 2>&1 &
+        --width $FF_W --height $FF_H "$START_URL" > "$BASE/ff.err" 2>&1 &
 fi
 FPID=$!
-echo "FIREFOX_START pid=$FPID at $(date +%s.%N) mode=$MODE ${WIN_W}x${WIN_H}"
+echo "FIREFOX_START pid=$FPID at $(date +%s.%N) mode=$MODE ${WIN_W}x${WIN_H} url=$START_URL"
 
 # Watcher nhẹ: ghi mốc cửa sổ Firefox, ép kích thước nếu Firefox không tự đặt
 # (không có WM nên kiosk/fullsize EWMH không tự phủ), theo dõi tiêu đề trang.

@@ -38,8 +38,19 @@ Cmdline (giữ nguyên trong `build/build_boot.sh` và `build/make_recovery.sh`)
 console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x880000
 androidboot.hardware=qcom androidboot.console=ttyMSM0
 service_locator.enable=1 lpm_levels.sleep_disabled=1
-loop.max_part=7 androidboot.fstab_suffix=emmc console=ttyGS0
+loop.max_part=7 androidboot.fstab_suffix=emmc
 ```
+
+Không thêm `console=ttyGS0` vào cmdline: `ttyGS0` là USB CDC-ACM gadget serial,
+chỉ truyền TX được khi PC cắm cáp và mở cổng COM. Nếu `ttyGS0` là console chính
+(`/dev/console`), khởi động lại khi không cắm cáp PC sẽ làm PID 1 (`/init`) kẹt
+trong lệnh ghi console (khiến máy không vào được màn hình launcher/home), và lệnh
+`usb-mode boot` khi đổi sang chế độ `charge`/`mtp` sẽ gỡ `acm.usb0` ngay trên
+kernel console. Console kernel nằm trên UART vật lý `ttyMSM0`; shell qua USB vẫn
+dùng được bình thường bằng `getty` trên `ttyGS0` (chỉ khi `ttyGS0` không phải
+kernel console) hoặc qua SSH `root@192.168.42.1`. `/init` và `/usr/bin/usb-mode`
+cũng tự né `ttyGS0` nếu phát hiện nó trong `/sys/class/tty/console/active` để bảo
+vệ cả những ảnh boot cũ.
 
 Hai ảnh được sinh ra:
 

@@ -172,6 +172,54 @@ else
     echo "warning: stock firmware dump not found, WLAN will not start"
 fi
 
+# Adreno 612 GPU firmware for KGSL: SQE microcode (a630_sqe.fw) + zap shader
+# (a612_zap.*) + rgmu. Without them kgsl-3d0 fails init with
+# request_firmware(a630_sqe.fw) -11 and Vulkan/Turnip cannot enumerate a device.
+ADRENO_FW=/root/build/lineage-vendor/fw
+if [ -d "$ADRENO_FW" ]; then
+    mkdir -p "$RF/lib/firmware"
+    cp -a "$ADRENO_FW"/a630_sqe.fw "$ADRENO_FW"/a612_rgmu.bin \
+        "$ADRENO_FW"/a612_zap.* "$RF/lib/firmware/"
+else
+    echo "warning: Adreno firmware dir $ADRENO_FW not found, GPU will fail to init"
+fi
+
+# Turnip (Vulkan over KGSL) runtime for Adreno 612, stripped staging build.
+# GLES/EGL freedreno cannot work on this kernel (needs drm/msm GPU); Turnip
+# speaks KGSL directly, so Vulkan is the hardware-accelerated path.
+GPU_STAGE=/root/build/gpu-stage
+if [ -d "$GPU_STAGE/usr/lib" ]; then
+    mkdir -p "$RF/usr/lib" "$RF/usr/share/vulkan/icd.d" "$RF/usr/bin"
+    for f in libvulkan_freedreno.so libvulkan.so.1.4.363 libgallium-26.3.2.so \
+             libEGL.so.1.0.0 libGLESv2.so.2.0.0 libdrm.so.2.134.0; do
+        install -m 0644 "$GPU_STAGE/usr/lib/$f" "$RF/usr/lib/$f"
+        aarch64-linux-gnu-strip --strip-unneeded "$RF/usr/lib/$f" 2>/dev/null || true
+    done
+    ln -sfn libvulkan.so.1.4.363 "$RF/usr/lib/libvulkan.so.1"
+    ln -sfn libEGL.so.1.0.0 "$RF/usr/lib/libEGL.so.1"
+    ln -sfn libGLESv2.so.2.0.0 "$RF/usr/lib/libGLESv2.so.2"
+    ln -sfn libdrm.so.2.134.0 "$RF/usr/lib/libdrm.so.2"
+    install -m 0755 "$GPU_STAGE/usr/bin/kgsl_vk_probe" "$RF/usr/bin/kgsl_vk_probe"
+    aarch64-linux-gnu-strip --strip-unneeded "$RF/usr/bin/kgsl_vk_probe" 2>/dev/null || true
+    cat > "$RF/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json" <<'ICDEOF'
+{
+  "file_format_version": "1.0.0",
+  "ICD": {
+    "library_path": "/usr/lib/libvulkan_freedreno.so",
+    "api_version": "1.4.363"
+  }
+}
+ICDEOF
+    # kgsl_vk_probe dlopens ./libvulkan_freedreno.so; wrap it from /usr/lib
+    cat > "$RF/usr/bin/gpu-vk-probe" <<'WRAPEOF'
+#!/bin/sh
+cd /usr/lib && LD_LIBRARY_PATH=/usr/lib exec /usr/bin/kgsl_vk_probe "$@"
+WRAPEOF
+    chmod 0755 "$RF/usr/bin/gpu-vk-probe"
+else
+    echo "warning: GPU staging dir $GPU_STAGE not found, Turnip not packaged"
+fi
+
 # GPT helper for the userdata store
 install -m 0755 /root/build/gptnames-aarch64 "$RF/usr/bin/gptnames"
 
@@ -282,6 +330,13 @@ aarch64-linux-gnu-gcc-12 -static -O2 -s \
     -o "$RF/usr/bin/nova-boot" \
     /mnt/d/os-system/LinuxViolet/tools/bootui/nova-boot.c -lm
 VQGDIR=/mnt/d/os-system/LinuxViolet/tools/vqgraphies
+# The renderer per-pixel blend loops are the hot path of every frame; -Os
+# leaves them scalar and poorly scheduled, so build this file at -O3.
+for vqo in vqe_draw vqe_font vqe_path; do
+    aarch64-linux-gnu-gcc-12 -static -O3 -c \
+        -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
+        -o "/tmp/${vqo}_O3.o" "$VQGDIR/engine/${vqo}.c" || exit 1
+done
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -I"$VQGDIR/include" -I"$VQGDIR/engine" -I"$VQGDIR" \
     -I/mnt/d/os-system/LinuxViolet/tools/shell \
@@ -307,9 +362,9 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_core.c \
     /mnt/d/os-system/LinuxViolet/tools/shell/shell_icons.c \
     "$VQGDIR"/src/*.c \
-    "$VQGDIR/engine/vqe.c" "$VQGDIR/engine/vqe_draw.c" \
-    "$VQGDIR/engine/vqe_font.c" "$VQGDIR/engine/vqe_display.c" \
-    "$VQGDIR/engine/vqe_path.c" \
+    "$VQGDIR/engine/vqe.c" /tmp/vqe_draw_O3.o \
+    /tmp/vqe_font_O3.o "$VQGDIR/engine/vqe_display.c" \
+    /tmp/vqe_path_O3.o \
     $VQE_UI_LIBS -lm
 
 # local AI runtime: aarch64 static llama-server built from
@@ -335,6 +390,11 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
 aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/btattach" \
     /mnt/d/os-system/LinuxViolet/tools/bt/btattach.c
+
+# BlueZ pairing agent: every org.bluez.Agent1 request becomes a shell modal
+aarch64-linux-gnu-gcc-12 -static -Os -s \
+    -o "$RF/usr/bin/nova-btagent" \
+    /mnt/d/os-system/LinuxViolet/tools/bt/nova-btagent.c
 
 # Bluetooth HAL diagnostics (raw HCI socket, no BlueZ/D-Bus)
 aarch64-linux-gnu-gcc-12 -static -Os -s \
@@ -368,6 +428,7 @@ aarch64-linux-gnu-gcc-12 -static -Os -s \
     -o "$RF/usr/bin/nova-camera" \
     /mnt/d/os-system/LinuxViolet/tools/camera/main.c \
     /mnt/d/os-system/LinuxViolet/tools/camera/cam.c \
+    /mnt/d/os-system/LinuxViolet/tools/camera/nova-isp.c \
     /mnt/d/os-system/LinuxViolet/tools/faceid/faceid.c \
     /mnt/d/os-system/LinuxViolet/tools/faceid/faceid_cli.c \
     $VQE_UI_LIBS -lm
@@ -486,7 +547,7 @@ done
 for f in usr/share/fonts/Roboto.ttf usr/share/fonts/DejaVuSansMono.ttf \
          usr/share/fonts/Montserrat-Medium.ttf usr/share/fonts/Ubuntu.ttf \
          usr/share/wallpapers/nova.jpg \
-         usr/share/qeaf/preload/vqeaf-store.qeapp \
+         usr/share/qeaf/preload/vqeaf-store.vqg \
          usr/share/vqe/novalinux-osui-0.1.0.vqe \
          usr/share/vqe/installed.json; do
     [ -s "$RF/$f" ] || { echo "missing: $f"; exit 1; }

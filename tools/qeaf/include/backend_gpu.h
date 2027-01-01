@@ -48,6 +48,27 @@ static inline int qeaf_gpu_backend_available(const qeaf_gpu_backend *gpu)
     return gpu != NULL && gpu->api != NULL;
 }
 
+/* Capability negotiation. OpenGL ES 3.x is the first GPU target; Vulkan is
+ * reported only once the runtime is verified compatible. Without qeaf_gpu.h
+ * there is no GPU service and the mask is 0, so callers fall back to the CPU
+ * backend. */
+#ifndef QEAF_GPU_VULKAN_VERIFIED
+#define QEAF_GPU_VULKAN_VERIFIED 0
+#endif
+
+static inline uint32_t qeaf_gpu_capabilities(void *ctx)
+{
+    (void)ctx;
+#if QEAF_GPU_HEADER_PRESENT
+    return QEAF_RENDER_CAP_GPU | QEAF_RENDER_CAP_GLES3 |
+           (QEAF_GPU_VULKAN_VERIFIED ? QEAF_RENDER_CAP_VULKAN : 0u) |
+           QEAF_RENDER_CAP_TEXTURE | QEAF_RENDER_CAP_DEPTH |
+           QEAF_RENDER_CAP_BATCH;
+#else
+    return 0u;
+#endif
+}
+
 static inline int qeaf_gpu_init(void *ctx, int32_t width, int32_t height)
 {
     qeaf_gpu_backend *gpu = (qeaf_gpu_backend *)ctx;
@@ -145,6 +166,7 @@ static inline void qeaf_gpu_backend_make(qeaf_render_backend *out)
     out->destroy_texture = qeaf_gpu_destroy_texture;
     out->begin_frame = qeaf_gpu_begin_frame;
     out->target = qeaf_gpu_target;
+    out->capabilities = qeaf_gpu_capabilities;
     out->draw_mesh = qeaf_gpu_draw_mesh;
     out->end_frame = qeaf_gpu_end_frame;
 }

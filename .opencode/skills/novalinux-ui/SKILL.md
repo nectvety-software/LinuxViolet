@@ -22,6 +22,15 @@ phone OS for the Redmi Note 7 Pro (violet, 1080x2340) in this repo.
 > the Font contract below and `docs/fonts.md`. Canonical rule:
 > `.agents/prompts/font-no-pixel-prompt.md`. For the same rule in QEAPP SDK
 > projects see `D:\desktop-webapps\VQEAFEngine\ai\prompts\font-no-pixel-prompt.md`.
+>
+> **Responsive UI rule (2026-12-31):** apps must fill the 1080×2340 portrait
+> panel edge to edge from just below the status bar (24 dp) down to the bottom
+> edge, and keep interactive content clear of the home indicator (24 dp).
+> QEAF apps get their placement from `qeaf_host_view_rect()` (shared by
+> `qeaf_host_present()` and the touch mapping in `qeaf-run.c`); never
+> letterbox the canvas. Canonical rule: `.agents/prompts/responsive-ui-prompt.md`.
+> Verify with `tools/debug/drmshot.c` (DRM CRTC capture that works while an
+> app owns the screen).
 
 Read `docs/ui.md` for the full specification and `docs/ui-prompt.md` for the
 short constraint list before editing.

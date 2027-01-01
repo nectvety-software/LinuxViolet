@@ -68,4 +68,34 @@ void nv_clip_clear(void);
 /* 1 when the path ends in a known image extension. */
 int nv_clip_is_image_path(const char *path);
 
+/* ---- UTF-8 text selection & edit actions (shared by all text UI) ----
+ * Ranges are byte offsets [a,b) into a NUL-terminated UTF-8 buffer. These
+ * helpers keep Cut/Copy/Paste/Select All consistent with the one OS clipboard
+ * across Files, browsers and input fields. */
+
+enum {
+	NV_CLIP_SEL_CUT = 1,
+	NV_CLIP_SEL_COPY,
+	NV_CLIP_SEL_PASTE,
+	NV_CLIP_SEL_ALL
+};
+
+/* Next / previous UTF-8 codepoint boundary. */
+int nv_clip_utf8_next(const char *buf, size_t len, int pos);
+int nv_clip_utf8_prev(const char *buf, int pos);
+/* Word (or single codepoint) surrounding pos. 0 ok, -1 invalid args. */
+int nv_clip_word_range(const char *buf, size_t len, int pos, int *a, int *b);
+/* Whole line (or whole single-line buffer) containing pos. */
+int nv_clip_line_range(const char *buf, size_t len, int pos, int *a, int *b);
+/* Copy [a,b) into the shared OS clipboard. 0 ok, -1 empty/invalid. */
+int nv_clip_sel_copy(const char *buf, int a, int b);
+/* Replace [a,b) with `ins` (NULL = delete) in buf (cap bytes, *len used).
+ * On success *a = *b = caret after the replacement. -1 on bad range. */
+int nv_clip_sel_replace(char *buf, int *len, int cap, int a, int b,
+			const char *ins);
+/* Perform one selection action on buf. NV_CLIP_SEL_COPY also works on
+ * read-only buffers (pass *len = strlen(buf)). Returns 0 ok, -1 failure. */
+int nv_clip_sel_action(int action, char *buf, int *len, int cap,
+		       int *a, int *b);
+
 #endif

@@ -112,7 +112,7 @@ net_up() {
 		sleep 0.1
 		i=$((i + 1))
 	done
-	if [ -c /dev/ttyGS0 ]; then
+	if [ -c /dev/ttyGS0 ] && ! grep -q 'ttyGS' /sys/class/tty/console/active 2>/dev/null; then
 		killall getty 2>/dev/null
 		/bin/busybox getty -L 115200 ttyGS0 vt100 >/dev/null 2>&1 &
 	fi

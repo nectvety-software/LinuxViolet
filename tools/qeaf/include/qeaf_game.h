@@ -916,6 +916,76 @@ static inline int qeaf_g_input_feed(qeaf_g_input_t *in,
     return 1;
 }
 
+/* ---------------------------------------------------------------------------
+ * Multi-touch pointer table
+ *
+ * The runtime reports every finger as its own QEAF_INPUT_TOUCH stream tagged
+ * with a stable pointer id (`event->code`). Feed each event here to keep the
+ * fingers that are currently down: two-thumb controls (move + jump) and
+ * multi-button games read the table instead of the single pointer above.
+ * -------------------------------------------------------------------------*/
+#define QEAF_G_MAX_POINTERS 4
+
+typedef struct {
+    int32_t id[QEAF_G_MAX_POINTERS];
+    int32_t x[QEAF_G_MAX_POINTERS];
+    int32_t y[QEAF_G_MAX_POINTERS];
+    int32_t count;   /* fingers currently down */
+} qeaf_g_pointers_t;
+
+static inline void qeaf_g_pointers_reset(qeaf_g_pointers_t *p)
+{
+    if(p == NULL) return;
+    p->count = 0;
+}
+
+/* Index of the finger with `id`, or -1. */
+static inline int qeaf_g_pointers_find(const qeaf_g_pointers_t *p, int32_t id)
+{
+    if(p == NULL) return -1;
+    for(int32_t i = 0; i < p->count && i < QEAF_G_MAX_POINTERS; i++)
+        if(p->id[i] == id) return (int)i;
+    return -1;
+}
+
+/* Folds one runtime event into the table. Returns 1 when the table changed. */
+static inline int qeaf_g_pointers_feed(qeaf_g_pointers_t *p,
+                                       const qeaf_input_event_t *event)
+{
+    if(p == NULL || event == NULL) return 0;
+    if(event->type != QEAF_INPUT_TOUCH) return 0;
+    int32_t id = (int32_t)event->code;
+    int i = qeaf_g_pointers_find(p, id);
+    if(event->pressed) {
+        if(i < 0) {
+            if(p->count >= QEAF_G_MAX_POINTERS) return 0;
+            i = p->count++;
+            p->id[i] = id;
+        }
+        p->x[i] = event->x;
+        p->y[i] = event->y;
+        return 1;
+    }
+    if(i < 0) return 0;
+    int last = --p->count;
+    if(i != last) {
+        p->id[i] = p->id[last];
+        p->x[i] = p->x[last];
+        p->y[i] = p->y[last];
+    }
+    return 1;
+}
+
+/* True while any finger is inside `r`. */
+static inline int qeaf_g_pointers_any_in(const qeaf_g_pointers_t *p,
+                                         qeaf_rect_t r)
+{
+    if(p == NULL) return 0;
+    for(int32_t i = 0; i < p->count && i < QEAF_G_MAX_POINTERS; i++)
+        if(qeaf_g_rect_contains(r, p->x[i], p->y[i])) return 1;
+    return 0;
+}
+
 /* True when the current press began inside `r`. Reads the press origin, not the
  * live position, so dragging off a button does not re-trigger it. */
 static inline int qeaf_g_input_pressed_in(const qeaf_g_input_t *in,
@@ -1705,6 +1775,128 @@ static inline void qeaf_g_draw_clock(const qeaf_app_api_v6 *api,
                             QEAF_TEXT_WEIGHT_BOLD,
                             QEAF_MD_RGB565(255, 255, 255),
                             QEAF_MD_RGB565(0, 0, 0));
+}
+
+/* ===========================================================================
+ * Fixed timestep loop
+ *
+ * The update runs at a fixed step (16 ms = 60 Hz) and the renderer runs once
+ * per frame with an interpolation alpha. Input is queued by the app and
+ * consumed in the fixed update, so rendering never depends on input timing.
+ * =========================================================================*/
+typedef struct {
+    uint32_t step_ms;
+    uint32_t max_frame_ms;
+    uint32_t accumulator;
+    uint32_t ticks;
+    uint32_t frames;
+    uint32_t dropped;
+    uint32_t last_ms;
+    uint32_t frame_ms;
+    uint8_t started;
+} qeaf_g_loop_t;
+
+static inline qeaf_g_loop_t qeaf_g_loop(uint32_t step_ms, uint32_t max_frame_ms)
+{
+    qeaf_g_loop_t loop;
+    for(size_t i = 0; i < sizeof(loop); i++) ((uint8_t *)&loop)[i] = 0;
+    loop.step_ms = step_ms == 0 ? 16 : step_ms;
+    loop.max_frame_ms = max_frame_ms == 0 ? 100 : max_frame_ms;
+    return loop;
+}
+
+/* Returns how many fixed updates to run this frame (0..8). A long stall is
+ * clamped instead of spiralling. */
+static inline int32_t qeaf_g_loop_begin(qeaf_g_loop_t *loop, uint32_t now_ms)
+{
+    if(loop == NULL) return 0;
+    if(!loop->started) {
+        loop->started = 1;
+        loop->last_ms = now_ms;
+        loop->frames = 1;
+        return 1;
+    }
+    uint32_t delta = now_ms - loop->last_ms;
+    loop->last_ms = now_ms;
+    if(delta > loop->max_frame_ms) {
+        loop->dropped += (delta - loop->max_frame_ms) / loop->step_ms;
+        delta = loop->max_frame_ms;
+    }
+    loop->frame_ms = delta;
+    loop->accumulator += delta;
+    int32_t steps = 0;
+    while(loop->accumulator >= loop->step_ms && steps < 8) {
+        loop->accumulator -= loop->step_ms;
+        loop->ticks++;
+        steps++;
+    }
+    loop->frames++;
+    return steps;
+}
+
+/* 0..QEAF_G_FX_ONE interpolation between the last two fixed states. */
+static inline qeaf_g_fix qeaf_g_loop_alpha(const qeaf_g_loop_t *loop)
+{
+    if(loop == NULL || loop->step_ms == 0) return 0;
+    return (qeaf_g_fix)(((int64_t)loop->accumulator << QEAF_G_FX_SHIFT) /
+                        loop->step_ms);
+}
+
+/* Smoothed frames per second, Q16.16. */
+static inline qeaf_g_fix qeaf_g_loop_fps(const qeaf_g_loop_t *loop)
+{
+    if(loop == NULL || loop->frame_ms == 0) return 0;
+    return (qeaf_g_fix)((int64_t)1000 * QEAF_G_FX_ONE / loop->frame_ms);
+}
+
+/* ===========================================================================
+ * Fixed-capacity object pool
+ *
+ * A free list of indices for entities, particles or bullets. No allocation:
+ * the caller stores the objects and uses the index.
+ * =========================================================================*/
+#define QEAF_G_POOL_MAX 64
+
+typedef struct {
+    int32_t next[QEAF_G_POOL_MAX];
+    uint8_t used[QEAF_G_POOL_MAX];
+    int32_t capacity;
+    int32_t free_head;
+    int32_t active;
+} qeaf_g_pool_t;
+
+static inline void qeaf_g_pool_init(qeaf_g_pool_t *pool, int32_t capacity)
+{
+    if(pool == NULL) return;
+    if(capacity < 0) capacity = 0;
+    if(capacity > QEAF_G_POOL_MAX) capacity = QEAF_G_POOL_MAX;
+    pool->capacity = capacity;
+    pool->free_head = capacity > 0 ? 0 : -1;
+    pool->active = 0;
+    for(int32_t i = 0; i < QEAF_G_POOL_MAX; i++) {
+        pool->used[i] = 0;
+        pool->next[i] = i + 1 < capacity ? i + 1 : -1;
+    }
+}
+
+static inline int32_t qeaf_g_pool_acquire(qeaf_g_pool_t *pool)
+{
+    if(pool == NULL || pool->free_head < 0) return -1;
+    int32_t index = pool->free_head;
+    pool->free_head = pool->next[index];
+    pool->used[index] = 1;
+    pool->active++;
+    return index;
+}
+
+static inline void qeaf_g_pool_release(qeaf_g_pool_t *pool, int32_t index)
+{
+    if(pool == NULL || index < 0 || index >= pool->capacity) return;
+    if(!pool->used[index]) return;
+    pool->used[index] = 0;
+    pool->next[index] = pool->free_head;
+    pool->free_head = index;
+    pool->active--;
 }
 
 #endif /* VQEAF_QEAF_GAME_H */

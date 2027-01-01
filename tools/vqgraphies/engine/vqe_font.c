@@ -37,6 +37,9 @@ struct vqe_font {
     uint8_t           italic;
     unsigned char *   data;
     stbtt_fontinfo    info;
+    unsigned char *   fallback_data;
+    stbtt_fontinfo    fallback;
+    int               has_fallback;
     float             scale;
     int32_t           ascent, descent, line_h;
     glyph_slot_t *    glyphs;      /* grown on demand, keyed by code point */
@@ -108,12 +111,18 @@ int32_t vqe__utf8_decode(const char * s, uint32_t * cp)
 
 static void bake_glyph(vqe_font_t * f, uint32_t cp, glyph_t * g)
 {
-    if(stbtt_FindGlyphIndex(&f->info, (int)cp) == 0 && cp != '?')
+    stbtt_fontinfo * face = &f->info;
+    if(stbtt_FindGlyphIndex(face, (int)cp) == 0 && f->has_fallback &&
+       stbtt_FindGlyphIndex(&f->fallback, (int)cp) != 0) {
+        face = &f->fallback;
+    }
+    if(stbtt_FindGlyphIndex(face, (int)cp) == 0 && cp != '?')
         cp = '?';
 
+    float scale = stbtt_ScaleForPixelHeight(face, (float)f->px);
     int advance = 0, lsb = 0;
-    stbtt_GetCodepointHMetrics(&f->info, (int)cp, &advance, &lsb);
-    g->advance = (int32_t)(advance * f->scale + 0.5f);
+    stbtt_GetCodepointHMetrics(face, (int)cp, &advance, &lsb);
+    g->advance = (int32_t)(advance * scale + 0.5f);
     /* Synthetic weight widens the cell like a real bold face; italic adds
      * the shear overhang so the next glyph does not collide. */
     if(f->weight == 1)
@@ -124,8 +133,8 @@ static void bake_glyph(vqe_font_t * f, uint32_t cp, glyph_t * g)
         g->advance += (f->px + 8) / 16;
 
     int w = 0, h = 0, xoff = 0, yoff = 0;
-    unsigned char * bmp = stbtt_GetCodepointBitmap(&f->info, f->scale,
-                                                   f->scale, (int)cp,
+    unsigned char * bmp = stbtt_GetCodepointBitmap(face, scale,
+                                                   scale, (int)cp,
                                                    &w, &h, &xoff, &yoff);
     g->w = (int16_t)w;
     g->h = (int16_t)h;
@@ -194,6 +203,31 @@ vqe_font_t * vqe_font_open_style(const char * ttf_path, int32_t px,
         return NULL;
     }
 
+    /* Fonts such as Ubuntu lack many Vietnamese precomposed glyphs. Keep
+     * Roboto beside the primary face and use it for any missing glyph so
+     * Vietnamese text never degrades to '?'. */
+    const char *slash = strrchr(ttf_path, '/');
+    char fb_path[192];
+    if(slash)
+        snprintf(fb_path, sizeof(fb_path), "%.*s/Roboto.ttf",
+                 (int)(slash - ttf_path), ttf_path);
+    else
+        snprintf(fb_path, sizeof(fb_path), "Roboto.ttf");
+    if(strcmp(fb_path, ttf_path) != 0) {
+        size_t fb_size = 0;
+        f->fallback_data = read_file(fb_path, &fb_size);
+        if(f->fallback_data) {
+            int fb_off = stbtt_GetFontOffsetForIndex(f->fallback_data, 0);
+            if(fb_off >= 0 &&
+               stbtt_InitFont(&f->fallback, f->fallback_data, fb_off)) {
+                f->has_fallback = 1;
+            } else {
+                free(f->fallback_data);
+                f->fallback_data = NULL;
+            }
+        }
+    }
+
     int ascent = 0, descent = 0, line_gap = 0;
     stbtt_GetFontVMetrics(&f->info, &ascent, &descent, &line_gap);
 
@@ -220,6 +254,7 @@ void vqe_font_close_all(void)
             free(f->glyphs[i].g.bitmap);
         free(f->glyphs);
         free(f->data);
+        free(f->fallback_data);
         free(f);
         f = next;
     }

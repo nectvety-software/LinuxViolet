@@ -14,11 +14,11 @@ Bảng dưới chỉ dùng trạng thái có bằng chứng. Các mục ghi "the
 | Touchscreen NVT | VERIFIED (theo tài liệu) | `/dev/input/event1`, launcher phản hồi; I2C runtime-PM bị tắt | Chưa đo multi-touch/gesture biên trong audit |
 | Phím cứng | VERIFIED | `event0` POWER 116, `event2` VOLUMEUP 115/VOLUMEDOWN 114; nova-shell: POWER tắt/mở màn hình, VOLUME chỉnh âm lượng (`/opt/state/volume`) | Tổ hợp phím chưa hỗ trợ |
 | DRM/KMS page flip | VERIFIED | Log `flip: ok`; double buffer mem/mem2 | Không có vsync event cho app; flip chờ vblank |
-| GPU Adreno 612 | PARTIAL | `/sys/class/kgsl/kgsl-3d0`: `Adreno612v1`, devfreq 845…290 MHz, governor `msm-adreno-tz`; nova-hw đổi governor/max | Không có userspace GLES/Vulkan; UI CPU |
+| GPU Adreno 612 | PARTIAL | `/sys/class/kgsl/kgsl-3d0`: `Adreno612v1`, devfreq 845…290 MHz, governor `msm-adreno-tz`; Vulkan Turnip PASS (`pixel_check`, ~1393 fps) | GLES/EGL freedreno không khả thi (kernel chỉ có KGSL, không có drm/msm) → `gles_frame_test` fallback CPU; UI CPU |
 | RAM | VERIFIED | `MemTotal 5.674.876 kB`, available ~5.4 GB | Chưa có memory pressure/compaction test |
 | CPU | VERIFIED | 2 policy: 0–5 @300–1708 MHz, 6–7 @300–2016 MHz; nova-hw + Settings đổi governor (powersave/schedutil/performance) | Chưa có thermal throttling policy riêng |
 | Wi-Fi WCN3990 | VERIFIED | `wlan0` UP `192.168.0.19`, SSID `TOTOLINK_A720R`, `/tmp/wifi-up.log` done | WEP/hotspot/SSID ẩn chưa có; modem restart có thể reboot máy |
-| Bluetooth WCN3990 | BLOCKED | `hci0` có nhưng `bluetoothctl show` = "No default controller" | Cần port reset/baud/TLV; regulator và reset GPIO thiếu trong DT |
+| Bluetooth WCN3990 | VERIFIED (pair còn mở) | `hci0` `02:A9:B9:2A:EF:DC`, `btmgmt find` thấy 6–14 thiết bị LE, BD_ADDR cố định qua reboot | Chưa ghép đôi được thiết bị nào; Nokia225 trả HCI `0x04` Page Timeout |
 | Audio nội bộ (ADSP/WCD937x/TAS2563) | BLOCKED | `/proc/asound/cards` = no soundcards; `tinymix: no card` | ADSP PDR "service in use"; cần ACDB/APR/mixer |
 | Audio A2DP | IMPLEMENTED | `bluealsad -p a2dp-source` đang chạy | Chưa thể kiểm chứng khi BT không có controller |
 | Microphone/loa/headphone | MISSING | Không có soundcard | Phụ thuộc audio nội bộ |
@@ -54,7 +54,7 @@ chứng trong `HARDWARE_AUDIT.md`, `KERNEL_DRIVER_MATRIX.md`):
 | Display | VERIFIED | Panel đang dùng: **NT36672A Shenchao** (cmdline `dsi_nt36672a_shenchao_vid_display`) |
 | Audio nội bộ | PARTIAL | Soundcard `sm6150idpsndcar` **đã đăng ký**; tai nghe phát được (PCM RUNNING); loa TAS2563 và mic chưa |
 | Wi-Fi | VERIFIED (có lỗi runtime) | wlan0 WPA2 + DHCP hoạt động; IPA WDI offload báo `ret=-14` khi nối lại; WCSS bring-up có lúc thất bại |
-| Bluetooth | BLOCKED | DT có 3 regulator; thiếu **GPIO reset/enable**; 4.14 CAF thiếu mã WCN3990 của mainline `btqca` |
+| Bluetooth | VERIFIED (pair còn mở) | `btqca.c` bỏ patch/NVM khi chip đã patch, `hci0` lên và quét LE được; BD_ADDR cố định từ `/opt/bluetooth/bdaddr` |
 | MTP | VERIFIED | Windows nhận thiết bị; ~35–40 MB/s; hash khớp hai chiều |
 | Suspend/Resume | PARTIAL | Runtime `fail=10 success=0`, `last_failed_dev=a600000.ssusb` errno −16. Root cause: unbind UDC ghi 0 byte (no-op); đã sửa ghi `"\n"` + kiểm tra UDC rỗng (chưa flash) |
 | Fingerprint | PARTIAL | Phần cứng FPC1020 (cmdline `fpsensor=fpc`), driver kernel có, thiếu HAL/userspace |
@@ -62,7 +62,7 @@ chứng trong `HARDWARE_AUDIT.md`, `KERNEL_DRIVER_MATRIX.md`):
 | GNSS | MISSING | Kernel không bật `CONFIG_GNSS`; modem GNSS có thể mở qua QMI LOC nếu có userspace |
 | NFC | UNSUPPORTED/UNKNOWN | `CONFIG_NFC` không bật, không node; chưa có bằng chứng phần cứng |
 | Camera nội bộ | PARTIAL | Node Spectra + sensor/actuator/flash/eeprom tồn tại; capture chưa chạy, `nova-camera` mới UVC |
-| GPU userspace | MISSING | Rootfs OS không có DRI/ICD; `libEGL/GLES/vulkan` chỉ có trong chroot trình duyệt |
+| GPU userspace | PARTIAL | Vulkan Turnip over KGSL chạy (`kgsl_vk_probe` PASS); GLES/EGL freedreno → `backend=cpu fallback=OK` vì kernel 4.14 chỉ có KGSL, không có `drm/msm` GPU |
 
 ## 1. Quy trình kiểm chứng phần cứng
 

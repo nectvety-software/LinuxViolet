@@ -238,6 +238,18 @@ int  nv_volume_stream_active(int stream);
 int nv_pinch_dist2(void);
 int nv_pinch_base_dist2(void);
 
+/* Multi-touch: fingers that land and lift without moving are reported as
+ * individual NV_EV_TAP events (so two keys can be typed at once, or two
+ * buttons pressed in a game). For continuous multi-finger tracking (games,
+ * canvases) read the live finger table: fills ids/xs/ys and returns how many
+ * fingers are currently down; ids stay stable for one contact. */
+int nv_touch_snapshot(int *ids, int *xs, int *ys, int max);
+
+/* Short CPU boost for the frames that react to a touch (schedutil otherwise
+ * wakes at the minimum frequency). Called from nv_poll() on every event;
+ * apps that read evdev themselves may call it on their own input. */
+void nv_cpu_boost(void);
+
 /* Navigation gesture areas in display pixels - the single source of truth
  * for layout that must keep interactive controls out of the system strips
  * (same constants gesture_classify() uses). */

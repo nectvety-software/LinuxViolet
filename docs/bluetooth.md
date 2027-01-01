@@ -124,3 +124,95 @@ Tham chiếu mainline: `drivers/bluetooth/hci_qca.c`, `btqca.c`,
 
 Build kiểm chứng: `aarch64-linux-gnu-gcc-12 -Wall -Wextra qeaf_bt_hal.c
 bt_diag.c` sạch; `bt_diag` được cài vào rootfs tại `/usr/bin/bt_diag`.
+
+## 7. Trạng thái đã chạy trên máy (31/12/2026)
+
+- **Controller lên được**: boot kernel `#9` (build `Thu Dec 31 09:28:45 UTC 2026`),
+  dmesg báo `QCA setup on UART is completed`, `hci0` xuất hiện, `btmgmt find`
+  quét thấy thiết bị LE (RSSI -49/-96). Không còn `0xfc00 tx timeout`,
+  `Failed to send TLV segment` hay `Failed to download patch`.
+- **Patch không nạp lại**: WCN3990 giữ patch qua các lần boot; khi
+  `qca_patch_ver != 0` (`Patch :0x00000001`) `btqca.c` in
+  `QCA patch 0x1 already loaded, skipping download` rồi nhảy thẳng tới HCI_Reset.
+  Nạp lại patch/NVM vào chip đã patch bị từ chối (`TLV with error stat 0x0
+  rtype 0x4 (0x5)`, `Failed to download NVM (-5)`) nên nhánh này là bắt buộc.
+- **BD_ADDR**: vì NVM không nạp được, controller khởi động với
+  `No valid BDA, create random one` (`00:00:00:00:5A:AD`). `rootfs-overlay/init`
+  sinh một địa chỉ locally-administered cố định, lưu ở `/opt/bluetooth/bdaddr`
+  (userdata nên giữ qua các lần flash) và gán lại mỗi lần boot bằng
+  `btmgmt power off` → `btmgmt public-addr <MAC>` → `btmgmt power on`.
+- **btattach**: `tools/bt/btattach.c` có `reset_cmd_ok()` dọn reply cũ và thử
+  `HCI_Reset` tối đa 6 lần ở 115200 và 3 Mbaud trước khi mở UART; log ở
+  `/tmp/btattach.log`, log gán địa chỉ ở `/tmp/btaddr.log`, bluetoothd ở
+  `/tmp/bluetoothd.log`.
+- **Thử ghép đôi (31/12/2026)**: quét thấy Nokia225 `20:A9:9B:8D:CA:F4`
+  (BR/EDR, RSSI -28); `bluetoothctl pair` ba lần trả `hci0 ... type BR/EDR
+  connect failed (status 0x04, Connect Failed)`, HCI `0x04` = Page Timeout vì
+  điện thoại không ở chế độ chờ ghép đôi. Hai thiết bị LE thử `connect` không
+  có GATT/profile nên đóng ngay (`Disconnected - org.bluez.Reason.Local`).
+- Còn thiếu để coi là hoàn chỉnh: pair thật với một thiết bị Bluetooth
+  (bàn phím/tai nghe) đã bật chế độ ghép đôi và kiểm tra hồ sơ HID/A2DP sau
+  khi ghép.
+
+## 8. Đổi tên máy và phát hiện (discoverable)
+
+Toàn bộ đi qua `org.bluez.Adapter1` trên `hci0`, không cần sửa driver kernel.
+
+- **Tên hiển thị (Alias)**: `bluetoothctl system-alias "<tên>"` (ghi property
+  `Alias`); `bluetoothd` gửi `Write Local Name` xuống WCN3990. Tên được lưu
+  trong `/var/lib/bluetooth/<MAC>/settings` (`/var/lib/bluetooth` là symlink
+  sang `/opt/bluetooth`, nên nằm trên userdata) **và** shell ghi lại vào
+  `/opt/bluetooth/name`; `rootfs-overlay/init` đọc file đó mỗi lần boot rồi
+  áp lại (thử 5 lần, vì `bluetoothctl` ngay sau khi `hci0` xuất hiện đôi khi
+  trả `No default controller available`).
+- **Mặc định**: `/etc/bluetooth/main.conf` (nằm trong `rootfs-overlay`) đặt
+  `Name = LinuxViolet-Phone`, `Class = 0x5A020C`, `DiscoverableTimeout = 0`,
+  `PairableTimeout = 0`, `AlwaysPairable = true`. Máy báo
+  `Name: LinuxViolet-Phone`, `Class: 0x0008020c`.
+- **Phát hiện**: bật/tắt bằng `bluetoothctl discoverable on|off` (kèm
+  `pairable on|off`). `DiscoverableTimeout = 0` nên không tự tắt sau 180 s;
+  trạng thái nằm trong file `settings` nên giữ qua reboot (đã kiểm chứng:
+  `Discoverable: yes`, `Pairable: yes`, `Alias: LinuxViolet-Phone` sau khi
+  khởi động lại).
+- **Trong shell** (`tools/shell-vq/screens_system.c`, màn Settings → Bluetooth):
+  hai hàng mới "Tên thiết bị" (mở bàn phím OS, `Lưu tên`/`Huỷ`, giữ Backspace
+  xoá nhanh theo từ qua `kb_rep_ctx = 4`) và "Có thể được phát hiện"
+  (công tắc gọi `vq_bt_discoverable_toggle()`). Dòng chân trang hiển thị tên
+  hiện tại thay cho chữ "NovaLinux" cũ.
+- **BLE advertising** (gói beacon/GATT riêng) không dùng `Discoverable` mà qua
+  `org.bluez.LEAdvertisingManager1` — chưa có nhu cầu nên chưa làm.
+- Xem trước giao diện trên host: `SHELL_SCREEN=bt` hoặc `SHELL_SCREEN=bt-name`
+  sau khi chạy `bash tools/shell/preview.sh`.
+
+## 9. Hộp thoại xác nhận ghép đối (Pairing & Trust modal)
+
+Luồng: thiết bị ngoài tạo yêu cầu ghép đối → `bluetoothd` chọn phương thức
+SSP và gọi `org.bluez.Agent1` → agent của NovaLinux ghi yêu cầu ra file →
+shell hiện modal toàn màn hình → người dùng chọn → agent trả lời
+`bluetoothd` → thiết bị được đánh dấu tin cậy.
+
+- **Agent**: `tools/bt/nova-btagent.c`, cài vào `/usr/bin/nova-btagent`, chạy
+  nền bởi `rootfs-overlay/init` ngay sau `bluetoothd`. Chương trình nói trực
+  tiếp giao thức D-Bus (không có libdbus dev trong toolchain cross nên giữ
+  binary tĩnh), thực hiện `AUTH EXTERNAL` uid 0, `Hello`, rồi
+  `org.bluez.AgentManager1.RegisterAgent("/org/bluez/nova", "DisplayYesNo")`.
+- **Giao tiếp với shell**: agent ghi `/opt/state/bt_pair.req`
+  (`<mac> <có_passkey> <passkey>`) và chờ tối đa 30 s; shell trả lời
+  `yes`/`no` trong `/opt/state/bt_pair.ans`. Khi nhận `yes`, agent trả về
+  method return cho `bluetoothd` rồi chạy `bluetoothctl trust <mac>`; khi
+  `no` hoặc hết giờ, agent trả `org.bluez.Error.Rejected`.
+- **Phương thức đã xử lý**: `RequestConfirmation` (SSP numeric comparison),
+  `RequestAuthorization`, `AuthorizeService`, `DisplayPasskey`,
+  `DisplayPinCode`, `Cancel`, `Release`; `RequestPinCode`/`RequestPasskey`
+  bị từ chối (không dùng PIN legacy).
+- **UI**: `vq_build_btpair()` trong `tools/shell-vq/screens_system.c` — card
+  giữa màn hình (nền mờ), tên + MAC thiết bị, mã xác nhận 6 chữ số nếu có,
+  hai nút **Từ chối** và **Tin cậy & Ghép nối**. Modal được dựng thay cho màn
+  hình hiện tại (cùng cơ chế với `vq_build_shield`), nên nó nằm trên mọi
+  màn hình của shell; chạm được chặn ở đầu `handle_event()` trong
+  `nova-shell-vq.c`. Shell dò file mỗi vòng lặp qua `vq_btpair_poll()`.
+- **Giới hạn**: khi một app native chiếm toàn màn hình (Firefox/nova-camera
+  chạy DRM riêng) thì shell không vẽ được, nên modal chỉ hiện khi shell đang
+  ở trên màn hình (home, settings, khóa…). Log của agent ở `/tmp/btagent.log`.
+- **Xem trước giao diện**: `SHELL_SCREEN=btpair` sau khi chạy
+  `bash tools/shell/preview.sh` (dùng dữ liệu mẫu Nokia225 / 482913).

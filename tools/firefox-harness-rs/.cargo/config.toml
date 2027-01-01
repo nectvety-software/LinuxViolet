@@ -1,0 +1,3 @@
+[target.aarch64-unknown-linux-musl]
+# Linker đi kèm toolchain Rust (không cần `cc`/gcc trên máy Windows).
+linker = "rust-lld"

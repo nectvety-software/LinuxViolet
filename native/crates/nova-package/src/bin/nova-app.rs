@@ -1,5 +1,5 @@
-//! `nova-app` - install/list/remove `.qeapp` applications (Rust port of the
-//! old `qeaf-install` shell tool).
+//! `nova-app` - install/list/remove `.vqg` applications (Rust port of the
+//! old `qeaf-install` shell tool; `.vqg` is the only supported format).
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ fn usage() -> &'static str {
     "nova-app 0.1.0\n\
      usage: nova-app [--root R] <command>\n\
      \n\
-       install FILE [--allow-downgrade]  install or update a .qeapp\n\
+       install FILE [--allow-downgrade]  install or update a .vqg\n\
        remove ID                         uninstall an application\n\
        list                              installed applications\n\
        info ID                           metadata of one application\n\
@@ -54,7 +54,7 @@ fn main() {
     let result: Result<(), String> = (|| {
         match rest[0].as_str() {
             "install" => {
-                let path = rest.get(1).ok_or("install needs a .qeapp file")?;
+                let path = rest.get(1).ok_or("install needs a .vqg file")?;
                 let allow = rest.iter().any(|a| a == "--allow-downgrade");
                 let r = installer.install(std::path::Path::new(path), allow)?;
                 println!(
@@ -97,7 +97,7 @@ fn main() {
                 println!("system={}", app.system);
             }
             "verify" => {
-                let path = rest.get(1).ok_or("verify needs a .qeapp file")?;
+                let path = rest.get(1).ok_or("verify needs a .vqg file")?;
                 let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
                 let zip = Zip::read(&data)?;
                 zip.verify_signature(DEV_KEY, SIG_HEADER)?;

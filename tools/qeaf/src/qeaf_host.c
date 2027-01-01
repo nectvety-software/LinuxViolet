@@ -1,5 +1,6 @@
-/* QEAF native ABI v2-v9 host: canvas drawing, frozen v6/v7/v8/v9 function
- * tables, app-private storage, shared OS services and host-brokered sockets. */
+/* QEAF native ABI v2-v14 host: canvas drawing, frozen v6-v10 function
+ * tables, app-private storage, shared OS services, host-brokered sockets,
+ * system overlay and the v11-v14 service tables (qeaf_services.inc). */
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -49,6 +50,7 @@ static int g_kb_voice_last = -1;
 static char g_kb_voice_msg[160];
 
 static void net_reset_all(void);
+static void services_reset_all(void);
 
 /* ---------- raw canvas primitives (RGB565) ---------- */
 
@@ -196,6 +198,7 @@ static void set_data_dir(const char *app_dir)
 void qeaf_host_init(const char *app_dir, uint32_t granted)
 {
     net_reset_all();
+    services_reset_all();
     snprintf(g_dir, sizeof(g_dir), "%s", app_dir ? app_dir : ".");
     set_data_dir(g_dir);
     g_granted = granted;
@@ -753,6 +756,21 @@ int qeaf_host_ime_touch(int x, int y)
                 g_kb_clip_offset += rows;
         } else if (r == KB_CLIP_CLOSE) {
             g_kb_clip_open = 0;
+        }
+        g_dirty = 1;
+        return 1;
+    }
+    if (kb_panel_tap(&g, x, y)) {
+        char ins[768];
+        while (kb_panel_take_text(ins, sizeof(ins))) {
+            kb_telex_end(&g_kb_tl);
+            for (const char *p = ins; *p; p++) {
+                unsigned char c = (unsigned char)*p;
+                if (g_ime_kind != QEAF_IME_TEXT && (c < 32 || c >= 127)) continue;
+                if (g_ime_len < (int)sizeof(g_ime_buf) - 1)
+                    g_ime_buf[g_ime_len++] = (char)c;
+            }
+            g_ime_buf[g_ime_len] = 0;
         }
         g_dirty = 1;
         return 1;
@@ -1423,6 +1441,9 @@ int qeaf_host_overlay_touch(int x, int y, int phase)
     return 1;
 }
 
+/* ABI v11-v14 tables and their services live in qeaf_services.inc. */
+#include "qeaf_services.inc"
+
 static const qeaf_app_api_v6 g_api_v6 = {
     sizeof(qeaf_app_api_v6),
     VQEAF_APP_API_V6_VERSION,
@@ -1602,28 +1623,25 @@ const qeaf_app_api_v10 *qeaf_host_api_v10(void)
 
 /* ---------- presentation ---------- */
 
-/* The 720x1560 canvas keeps its aspect ratio inside the area below the shared
- * system status bar; a landscape display (or any other size) gets it
- * letterboxed and centred in that area. */
-static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
+/* Responsive presentation: the 720x1560 (or 1560x720 landscape) canvas fills
+ * the whole panel below the status bar so the app is edge to edge and its
+ * first row is never hidden under the status band. */
+void qeaf_host_view_rect(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
 {
     int top = nv_status_height();
-    int bottom = nv_hi_default_safe_bottom(fw, fh);
-    int ah = fh - top - bottom;
-    if (ah < 1) {
-        top = 0;
-        ah = fh;
-    }
-    *vh = ah;
-    *vw = (int)((int64_t)g_canvas_w * ah / g_canvas_h);
-    if (*vw > fw) {
-        *vw = fw;
-        *vh = (int)((int64_t)g_canvas_h * fw / g_canvas_w);
-    }
+    int avail_h = fh - top;
+    if (avail_h < 1) avail_h = 1;
+    *vw = fw;
+    *vh = avail_h;
     if (*vw < 1) *vw = 1;
     if (*vh < 1) *vh = 1;
-    *ox = (fw - *vw) / 2;
-    *oy = top + (ah - *vh) / 2;
+    *ox = 0;
+    *oy = top;
+}
+
+static void canvas_view(int fw, int fh, int *ox, int *oy, int *vw, int *vh)
+{
+    qeaf_host_view_rect(fw, fh, ox, oy, vw, vh);
 }
 
 void qeaf_host_present(void)

@@ -33,7 +33,10 @@ static int dp(int v) { return v * ui_u; }
 static int W(void) { return nv_fb()->w; }
 static int H(void) { return nv_fb()->h; }
 static int top_h(void) { return sbh + dp(68); }
-static int bottom_h(void) { return dp(64); }
+static int bottom_h(void)
+{
+	return dp(64) + nv_hi_default_safe_bottom(W(), H());
+}
 
 struct photo {
 	char path[512];

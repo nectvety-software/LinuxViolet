@@ -30,8 +30,10 @@
  *   clang -O2 -I/opt/state/novabrowser-gecko/os \
  *       -o /opt/state/novabrowser-gecko/nova-touch \
  *       nova_touch.c nova-gesture.c nova-home-indicator.c nova-scroll.c \
+ *       nova-volume.c \
  *       -lX11 /usr/lib/libXtst.so.6 -lm
- * Chạy: DISPLAY=:0 nova-touch [dev] [logfile] [stopfile]
+ * Chạy: DISPLAY=:0 nova-touch [dev] [logfile] [stopfile]; phím volume lấy từ
+ * event node riêng và đi qua nova-volume, OSD gửi sang firefox-ui bằng X11.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -50,6 +52,7 @@
 
 #include "nova-gesture.h"
 #include "nova-scroll.h"
+#include "nova-volume.h"
 
 /* geckoroot chỉ có runtime libXtst.so.6 (không header/symlink -dev) nên
  * khai báo trực tiếp các hàm XTest dùng ở đây; link với /usr/lib/libXtst.so.6. */
@@ -64,6 +67,9 @@ extern int XTestFakeKeyEvent(Display *dpy, unsigned int keycode,
 #define TAP_TIME     700     /* ms */
 #define PX_PER_NOTCH 150.0   /* px offset/ngón tay cho 1 nấc bánh xe */
 #define FLING_MAX_MS 1600    /* chặn trên vòng fling */
+#define LONG_PRESS_MS 420    /* giữ yên trên trang để chọn từ */
+#define LONG_PRESS_SLOP 12   /* px di chuyển tối đa trước khi thành cuộn */
+#define MAX_VOL_FD 16
 
 enum { T_NONE = 0, T_APP, T_SYS };
 
@@ -73,6 +79,15 @@ static int sw = 1080, sh = 2340;
 static int mx = -1, my = -1;
 static const char *lg = "";
 static const char *stopfile = "/opt/state/novabrowser-gecko/run.stop";
+static Atom volume_atom;
+static Atom selection_atom;
+static int vol_fd[MAX_VOL_FD];
+static int vol_n;
+static int vol_hold_code;
+static int vol_hold_stream;
+static long long vol_next_ms;
+
+static void exit_app(const char *dest, const char *why);
 
 static nv_scroll_t sc;
 static nv_scroll_config_t sc_cfg;
@@ -97,6 +112,143 @@ static long long now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int bit_is_set(const unsigned long *bits, int bit)
+{
+    const int per = (int)(sizeof(unsigned long) * 8);
+    return (bits[bit / per] & (1UL << (bit % per))) != 0;
+}
+
+/* Firefox's Xorg session does not poll nova-ui's evdev devices. Find the
+ * physical key nodes directly, then route those keys to the shared volume
+ * state and notify firefox-ui with a ClientMessage.
+ * VOLUMEUP and VOLUMEDOWN live on different evdev nodes on violet:
+ * event0 (qpnp_pon: VOLUMEDOWN + POWER) and event2 (gpio-keys: VOLUMEUP),
+ * so accept a node carrying either key. Do not EVIOCGRAB: reading alongside
+ * other readers is fine (Xorg has AutoAddDevices off) and grabbing event0
+ * would also swallow the power key. */
+static void volume_inputs_open(const char *touch_dev)
+{
+    for (int i = 0; i < 32 && vol_n < MAX_VOL_FD; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        if (touch_dev && !strcmp(path, touch_dev))
+            continue;
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        unsigned long keys[(KEY_MAX + (int)(sizeof(unsigned long) * 8)) /
+                           (int)(sizeof(unsigned long) * 8)];
+        memset(keys, 0, sizeof(keys));
+        if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0) {
+            close(fd);
+            continue;
+        }
+        int up = bit_is_set(keys, KEY_VOLUMEUP);
+        int down = bit_is_set(keys, KEY_VOLUMEDOWN);
+        if (!up && !down) {
+            close(fd);
+            continue;
+        }
+        char name[96] = "";
+        ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+        /* ALSA jack devices also advertise volume key bits for headset
+         * buttons; leave those to the audio stack. */
+        if (strstr(name, "Jack") || strstr(name, "snd-card")) {
+            close(fd);
+            continue;
+        }
+        vol_fd[vol_n++] = fd;
+        glog("volume: dev=%s name=%s up=%d down=%d", path, name, up, down);
+    }
+}
+
+static void volume_notify(int code, int value, int stream)
+{
+    if (!d || !volume_atom)
+        return;
+    XEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.xclient.type = ClientMessage;
+    ev.xclient.display = d;
+    ev.xclient.window = root;
+    ev.xclient.message_type = volume_atom;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = code;
+    ev.xclient.data.l[1] = value;
+    ev.xclient.data.l[2] = stream;
+    XSendEvent(d, root, False, StructureNotifyMask, &ev);
+    XFlush(d);
+}
+
+static void selection_notify(int phase, int x, int y)
+{
+    if (!d || !selection_atom)
+        return;
+    XEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.xclient.type = ClientMessage;
+    ev.xclient.display = d;
+    ev.xclient.window = root;
+    ev.xclient.message_type = selection_atom;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = phase;
+    ev.xclient.data.l[1] = x;
+    ev.xclient.data.l[2] = y;
+    XSendEvent(d, root, False, StructureNotifyMask, &ev);
+    XFlush(d);
+}
+
+static void volume_key(int code, int value)
+{
+    if (code != KEY_VOLUMEUP && code != KEY_VOLUMEDOWN)
+        return;
+    long long now = now_ms();
+    if (value == 1) {
+        vol_hold_code = code;
+        vol_hold_stream = nv_vol_route_stream();
+        (void)nv_vol_adjust(vol_hold_stream,
+                            code == KEY_VOLUMEUP ? 10 : -10, 1);
+        vol_next_ms = now + 400;
+        glog("volume: key %s stream=%d level=%d",
+             code == KEY_VOLUMEUP ? "VOL+" : "VOL-", vol_hold_stream,
+             nv_vol_get_level(vol_hold_stream));
+        volume_notify(code, 1, vol_hold_stream);
+    } else if (value == 0 && vol_hold_code == code) {
+        (void)nv_vol_apply(vol_hold_stream,
+                           nv_vol_get_level(vol_hold_stream));
+        volume_notify(code, 0, vol_hold_stream);
+        vol_hold_code = 0;
+    }
+}
+
+static void volume_inputs_tick(void)
+{
+    for (int i = 0; i < vol_n; i++) {
+        struct input_event ev;
+        while (read(vol_fd[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
+            if (ev.type == EV_KEY && ev.value != 2)
+                volume_key(ev.code, ev.value);
+    }
+    long long now = now_ms();
+    if (vol_hold_code && now >= vol_next_ms) {
+        (void)nv_vol_adjust(vol_hold_stream,
+                            vol_hold_code == KEY_VOLUMEUP ? 10 : -10, 0);
+        volume_notify(vol_hold_code, 2, vol_hold_stream);
+        vol_next_ms = now + 80;
+    }
+}
+
+static int gesture_hold_tick(int down, int mode, int zone)
+{
+    if (down && mode == T_SYS && zone == NG_ZONE_BOTTOM &&
+        ng_peek(now_ms()) == NG_RECENTS) {
+        exit_app("recents", "350ms hold");
+        glog("touch: live recents after bottom hold");
+        return 1;
+    }
+    return 0;
 }
 
 static void move_ptr(int x, int y)
@@ -201,7 +353,48 @@ static void exit_app(const char *dest, const char *why)
     glog("touch: gesture %s -> exit app (%s)", dest, why);
 }
 
-/* Cử chỉ Back (vuốt từ cạnh trái/phải): Back của Firefox = Alt+Left. */
+/* Cử chỉ Back (vuốt từ cạnh trái/phải): Back của Firefox = Alt+Left.
+ * X11 không có WM nên focus mặc định là PointerRoot: nếu con trỏ đang ở
+ * thanh UI (firefox-ui) thì Alt+Left không tới được nội dung Gecko. Đặt
+ * input focus + con trỏ vào cửa sổ nội dung Firefox trước khi phát phím. */
+static Window find_firefox_window(int *ox, int *oy, int *ow, int *oh)
+{
+    Window r, parent, *kids = NULL;
+    unsigned int n = 0;
+    Window found = 0;
+    if (!XQueryTree(d, root, &r, &parent, &kids, &n))
+        return 0;
+    for (int i = (int)n - 1; i >= 0; i--) {
+        XWindowAttributes a;
+        if (!XGetWindowAttributes(d, kids[i], &a))
+            continue;
+        if (a.map_state != IsViewable || a.class != InputOutput)
+            continue;
+        if (a.width <= 300 || a.height <= 300)
+            continue;
+        XClassHint ch;
+        ch.res_name = NULL;
+        ch.res_class = NULL;
+        if (XGetClassHint(d, kids[i], &ch)) {
+            int ff = (ch.res_class && strstr(ch.res_class, "firefox")) ||
+                     (ch.res_name && strstr(ch.res_name, "Navigator"));
+            if (ch.res_name) XFree(ch.res_name);
+            if (ch.res_class) XFree(ch.res_class);
+            if (ff) {
+                found = kids[i];
+                if (ox) *ox = a.x;
+                if (oy) *oy = a.y;
+                if (ow) *ow = a.width;
+                if (oh) *oh = a.height;
+                break;
+            }
+        }
+    }
+    if (kids)
+        XFree(kids);
+    return found;
+}
+
 static void send_back(void)
 {
     KeyCode alt = XKeysymToKeycode(d, XK_Alt_L);
@@ -210,12 +403,23 @@ static void send_back(void)
         glog("touch: back skipped (no Alt/Left keycode)");
         return;
     }
+    int fx = 0, fy = 0, fw = 0, fh = 0;
+    Window ff = find_firefox_window(&fx, &fy, &fw, &fh);
+    if (ff) {
+        XSetInputFocus(d, ff, RevertToPointerRoot, CurrentTime);
+        move_ptr(fx + fw / 2, fy + fh / 2);
+    } else {
+        move_ptr(sw / 2, sh / 2);
+    }
+    XSync(d, False);
+    usleep(20000);
     XTestFakeKeyEvent(d, alt, True, 0);
     XTestFakeKeyEvent(d, left, True, 0);
     XTestFakeKeyEvent(d, left, False, 0);
     XTestFakeKeyEvent(d, alt, False, 0);
     XSync(d, False);
-    glog("touch: gesture back -> Alt+Left");
+    glog("touch: gesture back -> Alt+Left (win=0x%lx ptr=%d,%d)",
+         (unsigned long)ff, mx, my);
 }
 
 /* Phát bánh xe theo phần offset nv_scroll mới (px -> nấc).
@@ -308,6 +512,10 @@ int main(int argc, char **argv)
     root = RootWindow(d, scr);
     sw = DisplayWidth(d, scr);
     sh = DisplayHeight(d, scr);
+    volume_atom = XInternAtom(d, "NOVA_VOLUME_KEY", False);
+    selection_atom = XInternAtom(d, "NOVA_SELECTION", False);
+    volume_inputs_open(dev);
+    (void)nv_vol_active_acquire(NV_VOL_STREAM_MEDIA);
     hide_cursor(d, root);
 
     ng_set_screen(sw, sh);
@@ -343,13 +551,26 @@ int main(int argc, char **argv)
     int sx = 0, sy = 0, lx = 0, ly = 0;
     int scrolling = 0, btn_held = 0;
     int emitted = 0, notch_count = 0;
+    int sel_pending = 0, sel_gesture = 0;
+    long long lp_deadline = 0;
     long long t0 = 0, tlast = 0;
 
     struct input_event ev;
     for (;;) {
+        volume_inputs_tick();
         ssize_t n = read(fd, &ev, sizeof(ev));
         if (n < 0) {
             if (errno == EAGAIN || errno == EINTR) {
+                if (gesture_hold_tick(down, mode, zone))
+                    mode = T_NONE;
+                if (down && mode == T_APP && content && sel_pending &&
+                    !scrolling && now_ms() >= lp_deadline) {
+                    sel_pending = 0;
+                    sel_gesture = 1;
+                    nv_scroll_touch_cancel(&sc);
+                    selection_notify(1, lx, ly);
+                    glog("touch: longpress (%d,%d)", lx, ly);
+                }
                 usleep(5000);
                 continue;
             }
@@ -385,6 +606,9 @@ int main(int argc, char **argv)
             }
         } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
             btn_touch = ev.value;
+        } else if (ev.type == EV_KEY &&
+                   (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN)) {
+            volume_key(ev.code, ev.value);
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
             int pressed;
             if (saw_tracking)
@@ -395,6 +619,15 @@ int main(int argc, char **argv)
             int x = (int)(((long long)(rawx - xmin) * (sw - 1)) / (xmax - xmin));
             int y = (int)(((long long)(rawy - ymin) * (sh - 1)) / (ymax - ymin));
 
+            if (down && mode == T_APP && content && sel_pending &&
+                !scrolling && now_ms() >= lp_deadline) {
+                sel_pending = 0;
+                sel_gesture = 1;
+                nv_scroll_touch_cancel(&sc);
+                selection_notify(1, lx, ly);
+                glog("touch: longpress (%d,%d)", lx, ly);
+            }
+
             if (pressed && !down) {
                 down = 1;
                 sx = x; sy = y; lx = x; ly = y;
@@ -403,6 +636,8 @@ int main(int argc, char **argv)
                 btn_held = 0;
                 emitted = 0;
                 notch_count = 0;
+                sel_pending = 0;
+                sel_gesture = 0;
                 /* OS gesture engine owns touches starting in its zones */
                 ng_begin(x, y, t0, 1);
                 zone = ng_zone();
@@ -420,6 +655,8 @@ int main(int argc, char **argv)
                         XSync(d, False);
                         nv_scroll_set_offset(&sc, 0);
                         nv_scroll_touch_down(&sc, x, y, t0);
+                        sel_pending = 1;
+                        lp_deadline = t0 + LONG_PRESS_MS;
                     } else {
                         move_ptr(x, y);
                         XSync(d, False);
@@ -438,12 +675,22 @@ int main(int argc, char **argv)
                             mode = T_NONE;
                         }
                     } else if (content) {
-                        if (nv_scroll_touch_move(&sc, x, y, t)) {
-                            if (!scrolling) {
-                                scrolling = 1;
-                                glog("touch: scroll start (%d,%d)", sx, sy);
+                        if (sel_gesture) {
+                            selection_notify(2, x, y);
+                        } else {
+                            if (sel_pending &&
+                                (abs(x - sx) + abs(y - sy) > LONG_PRESS_SLOP)) {
+                                sel_pending = 0;
+                                glog("touch: longpress cancelled by move");
                             }
-                            emit_notches(&emitted, &notch_count);
+                            if (!sel_pending &&
+                                nv_scroll_touch_move(&sc, x, y, t)) {
+                                if (!scrolling) {
+                                    scrolling = 1;
+                                    glog("touch: scroll start (%d,%d)", sx, sy);
+                                }
+                                emit_notches(&emitted, &notch_count);
+                            }
                         }
                     } else {
                         move_ptr(x, y);
@@ -455,7 +702,14 @@ int main(int argc, char **argv)
                 long long t = now_ms();
                 long long dur = t - t0;
                 int dist = abs(lx - sx) + abs(ly - sy);
-                if (mode == T_SYS) {
+                if (sel_gesture) {
+                    selection_notify(3, x, y);
+                    sel_gesture = 0;
+                    sel_pending = 0;
+                    nv_scroll_touch_cancel(&sc);
+                    glog("touch: selection up (%d,%d) dur=%lldms", x, y, dur);
+                    mode = T_NONE;
+                } else if (mode == T_SYS) {
                     int act = ng_end(x, y, t);
                     int tap = dist <= TAP_DIST && dur <= TAP_TIME;
                     switch (act) {

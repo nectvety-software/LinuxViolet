@@ -1,12 +1,12 @@
 #!/bin/bash
-# Host smoke test for nova-app: verify/install/list/info/remove a real .qeapp
+# Host smoke test for nova-app: verify/install/list/info/remove a real .vqg
 # into a temporary root. Nothing outside the temp dir is touched.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NATIVE=$ROOT/native
 BIN=${1:-$NATIVE/target/x86_64-unknown-linux-gnu/debug}
 APP=$BIN/nova-app
-PKG=$ROOT/rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.qeapp
+PKG=$ROOT/rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.vqg
 [ -x "$APP" ] || { echo "missing $APP"; exit 1; }
 [ -f "$PKG" ] || { echo "missing $PKG"; exit 1; }
 

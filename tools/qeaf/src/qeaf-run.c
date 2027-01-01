@@ -1,8 +1,9 @@
 /* qeaf-run: QEAF native ABI v2-v9 runtime for NovaLinux (aarch64).
  *
  *   qeaf-run <app-dir>            run an extracted app directory
- *   qeaf-run <file.qeapp|.vqea>   unpack (busybox unzip) and run
- *   app.vqea-run                  self-extracting bundle (tar.gz footer)
+ *   qeaf-run <file.vqg>           unpack (busybox unzip) and run
+ *
+ * .qeapp/.vqea/.vqe/.vqea-run are rejected: QEAF Os only runs .vqg packages.
  *
  * The canvas is 720x1560 RGB565, scaled 1.5x onto 1080x2340 XRGB8888 DRM.
  * QEAF_SNAPSHOT=/tmp/x.ppm dumps the first frame; QEAF_HEADLESS=1 skips DRM
@@ -694,10 +695,10 @@ done:
     return rc;
 }
 
-/* Unpacks a .qeapp or .vqea container into /tmp and returns the app dir. */
+/* Unpacks a signed .vqg ZIP package into /tmp and returns the app dir. */
 static int extract_package(const char *path, char *dir, size_t dir_len)
 {
-    char base[256], cmd[1400], inner[700], unpack[300];
+    char base[256], cmd[1400], unpack[300];
     snprintf(base, sizeof(base), "/tmp/qeaf-pkg.%d", (int)getpid());
     snprintf(unpack, sizeof(unpack), "%s/unpack", base);
     snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s'", base, unpack);
@@ -707,32 +708,22 @@ static int extract_package(const char *path, char *dir, size_t dir_len)
 
     char manifest[400];
     snprintf(manifest, sizeof(manifest), "%s/manifest.json", unpack);
-    if (file_exists(manifest)) {
-        snprintf(dir, dir_len, "%s", unpack);
-        return 0;
-    }
-    /* .vqea: manifest.vqea.json points at payload/<arch>.qeapp */
-    char payload_dir[350];
-    snprintf(payload_dir, sizeof(payload_dir), "%s/payload", unpack);
-    int found = find_file(payload_dir, ".qeapp", inner, sizeof(inner));
-    if (found != 0)
-        found = find_file(unpack, ".qeapp", inner, sizeof(inner));
-    if (found != 0) return -1;
-    char verr[160];
-    if (verify_vqea(unpack, inner, verr, sizeof(verr)) != 0) {
-        fprintf(stderr, "qeaf-run: .vqea rejected: %s\n", verr);
-        return -1;
-    }
-
-    char appdir[300];
-    snprintf(appdir, sizeof(appdir), "%s/app", base);
-    snprintf(cmd, sizeof(cmd), "mkdir -p '%s' && unzip -q -o '%s' -d '%s' 2>/dev/null",
-             appdir, inner, appdir);
-    if (run_shell(cmd) != 0) return -1;
-    snprintf(manifest, sizeof(manifest), "%s/manifest.json", appdir);
     if (!file_exists(manifest)) return -1;
-    snprintf(dir, dir_len, "%s", appdir);
+    snprintf(dir, dir_len, "%s", unpack);
     return 0;
+}
+
+static int ends_with_ci(const char *s, const char *suffix)
+{
+    size_t n = strlen(s), m = strlen(suffix);
+    if (n < m) return 0;
+    for (size_t i = 0; i < m; i++) {
+        char a = s[n - m + i], b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
 }
 
 /* ---------- input ---------- */
@@ -754,6 +745,25 @@ static int g_sys_zone;       /* zone captured at touch-down */
 static int g_ime_touch;      /* swallowed because the shared keyboard took it */
 static int g_overlay_touch;  /* swallowed by the OS overlay pill (v10) */
 static int g_nav_fired;      /* live Recent Apps already triggered on hold */
+
+/* Multi-finger pointer table: every finger on the panel becomes its own
+ * QEAF_INPUT_TOUCH stream, identified by `code` = evdev slot (0..9). The
+ * primary finger keeps the existing NovaGesture/IME routing; extra fingers
+ * are delivered straight to the app (or to the keyboard while it is open)
+ * so two buttons can be held, or two keys typed, at the same time. */
+#define QAPP_FINGERS 10
+static int mt_slot;                       /* slot the driver is reporting on */
+static int mt_on[QAPP_FINGERS];           /* slot currently touching */
+static int mt_x[QAPP_FINGERS], mt_y[QAPP_FINGERS];   /* app canvas coords */
+static int mt_sent[QAPP_FINGERS];         /* down already delivered */
+static int mt_ime[QAPP_FINGERS];          /* swallowed by the keyboard */
+static int mt_last_x[QAPP_FINGERS], mt_last_y[QAPP_FINGERS];
+static int g_primary_slot = -1;           /* slot that owns gestures */
+
+static uint32_t primary_code(void)
+{
+    return g_primary_slot >= 0 ? (uint32_t)g_primary_slot : 0u;
+}
 
 typedef void (*input_cb_fn)(void *handle, const qeaf_input_event_t *event);
 
@@ -830,34 +840,24 @@ static void input_reset_gesture_state(void)
     g_ime_touch = 0;
     g_nav_fired = 0;
     g_last_tx = g_last_ty = 0;
+    g_primary_slot = -1;
+    for (int i = 0; i < QAPP_FINGERS; i++) {
+        mt_on[i] = 0;
+        mt_sent[i] = 0;
+        mt_ime[i] = 0;
+        mt_x[i] = mt_y[i] = 0;
+        mt_last_x[i] = mt_last_y[i] = 0;
+    }
     ng_cancel();
 }
 
-/* same letterbox as qeaf_host_present(): below the reserved status band
- * and above the Home Indicator safe-area band */
+/* same full-bleed mapping as qeaf_host_present(): the app canvas covers the
+ * whole panel and the system bars are overlays on top. */
 static void view_rect(int *ox, int *oy, int *vw, int *vh)
 {
     const struct nv_fb *fb = nv_fb();
     int fw = fb->w > 0 ? fb->w : 1080, fh = fb->h > 0 ? fb->h : 2340;
-    int top = nv_status_height();
-    int bottom = nv_hi_default_safe_bottom(fw, fh);
-    int ah = fh - top - bottom;
-    if (ah < 1) {
-        top = 0;
-        ah = fh;
-    }
-    int cw = qeaf_host_canvas_w();
-    int ch = qeaf_host_canvas_h();
-    *vh = ah;
-    *vw = (int)((int64_t)cw * ah / ch);
-    if (*vw > fw) {
-        *vw = fw;
-        *vh = (int)((int64_t)ch * fw / cw);
-    }
-    if (*vw < 1) *vw = 1;
-    if (*vh < 1) *vh = 1;
-    *ox = (fw - *vw) / 2;
-    *oy = top + (ah - *vh) / 2;
+    qeaf_host_view_rect(fw, fh, ox, oy, vw, vh);
 }
 
 static int to_canvas_x(int lx)
@@ -923,12 +923,12 @@ static void replay_touch_to_app(struct input_ctx *ctx)
 {
     if (ctx->on_input == NULL || !g_input_allowed) return;
     if (g_ime_touch || g_sys_zone == NG_ZONE_TOP) return;
-    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx0),
+    emit_event(ctx, QEAF_INPUT_TOUCH, primary_code(), to_canvas_x(g_tx0),
                to_canvas_y(g_ty0), 1u);
     if (g_tx != g_tx0 || g_ty != g_ty0)
-        emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
+        emit_event(ctx, QEAF_INPUT_TOUCH, primary_code(), to_canvas_x(g_tx),
                    to_canvas_y(g_ty), 1u);
-    emit_event(ctx, QEAF_INPUT_TOUCH, 0, to_canvas_x(g_tx),
+    emit_event(ctx, QEAF_INPUT_TOUCH, primary_code(), to_canvas_x(g_tx),
                to_canvas_y(g_ty), 0u);
 }
 
@@ -947,6 +947,45 @@ static void live_gesture_peek(void)
     }
 }
 
+/* Deliver the fingers that are not the primary one: down/move/up as
+ * QEAF_INPUT_TOUCH events tagged with their slot id. When the OS keyboard is
+ * open a finger inside it types a key instead of reaching the app. */
+static void extra_fingers_sync(struct input_ctx *ctx)
+{
+    for (int i = 0; i < QAPP_FINGERS; i++) {
+        if (i == g_primary_slot)
+            continue;
+        if (mt_on[i] && !mt_sent[i]) {
+            mt_sent[i] = 1;
+            mt_ime[i] = 0;
+            if (qeaf_host_ime_active() &&
+                qeaf_host_ime_touch(mt_x[i], mt_y[i])) {
+                mt_ime[i] = 1;
+                ctx->dirty = 1;
+            } else {
+                emit_event(ctx, QEAF_INPUT_TOUCH, (uint32_t)i,
+                           mt_x[i], mt_y[i], 1u);
+            }
+            mt_last_x[i] = mt_x[i];
+            mt_last_y[i] = mt_y[i];
+        } else if (mt_on[i] && mt_sent[i]) {
+            if (mt_x[i] != mt_last_x[i] || mt_y[i] != mt_last_y[i]) {
+                mt_last_x[i] = mt_x[i];
+                mt_last_y[i] = mt_y[i];
+                if (!mt_ime[i])
+                    emit_event(ctx, QEAF_INPUT_TOUCH, (uint32_t)i,
+                               mt_x[i], mt_y[i], 1u);
+            }
+        } else if (!mt_on[i] && mt_sent[i]) {
+            mt_sent[i] = 0;
+            if (!mt_ime[i])
+                emit_event(ctx, QEAF_INPUT_TOUCH, (uint32_t)i,
+                           mt_x[i], mt_y[i], 0u);
+            mt_ime[i] = 0;
+        }
+    }
+}
+
 static void handle_events(struct input_ctx *ctx, int idx, int fd)
 {
     struct input_event ev;
@@ -955,8 +994,22 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
     long long now = (long long)monotonic_ms();
     while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type == EV_ABS) {
-            if (ev.code == ABS_MT_TRACKING_ID) {
-                g_touch_active = ev.value != -1;
+            if (ev.code == ABS_MT_SLOT) {
+                mt_slot = ev.value;
+                if (mt_slot < 0 || mt_slot >= QAPP_FINGERS)
+                    mt_slot = 0;
+            } else if (ev.code == ABS_MT_TRACKING_ID) {
+                if (ev.value == -1) {
+                    mt_on[mt_slot] = 0;
+                    if (mt_slot == g_primary_slot)
+                        g_touch_active = 0;
+                } else {
+                    mt_on[mt_slot] = 1;
+                    if (g_primary_slot < 0) {
+                        g_primary_slot = mt_slot;
+                        g_touch_active = 1;
+                    }
+                }
             } else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
                 /* Scale raw panel range into physical pixels first, then
                  * nv_touch_map() rotates into the live logical canvas. */
@@ -964,15 +1017,27 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                 g_tx = g_rx;
                 g_ty = g_ry;
                 nv_touch_map(&g_tx, &g_ty);
+                mt_x[mt_slot] = to_canvas_x(g_tx);
+                mt_y[mt_slot] = to_canvas_y(g_ty);
             } else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
                 g_ry = axis_scale(ev.value, g_ay_min[idx], g_ay_max[idx], ph);
                 g_tx = g_rx;
                 g_ty = g_ry;
                 nv_touch_map(&g_tx, &g_ty);
+                mt_x[mt_slot] = to_canvas_x(g_tx);
+                mt_y[mt_slot] = to_canvas_y(g_ty);
             }
         } else if (ev.type == EV_KEY) {
             if (ev.code == BTN_TOUCH) {
-                g_touch_active = ev.value != 0;
+                if (ev.value == 0) {
+                    int any = 0;
+                    for (int i = 0; i < QAPP_FINGERS; i++)
+                        any |= mt_on[i];
+                    if (!any)
+                        g_touch_active = 0;
+                } else if (g_primary_slot >= 0) {
+                    g_touch_active = 1;
+                }
             } else if (ev.code == KEY_POWER && ev.value == 1) {
                 fprintf(stderr, "qeaf-run: power key, exiting\n");
                 g_exit = 1;
@@ -987,6 +1052,7 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
             }
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
             now = (long long)monotonic_ms();
+            nv_cpu_boost();
             if (g_touch_active) {
                 if (!g_touch_seen) {
                     g_touch_seen = 1;
@@ -1016,7 +1082,7 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                         if (g_sys_zone != NG_ZONE_NONE) {
                             g_sys_touch = 1;
                         } else {
-                            emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                            emit_event(ctx, QEAF_INPUT_TOUCH, primary_code(),
                                        to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
                             g_sent_down = 1;
                             g_last_tx = g_tx;
@@ -1033,7 +1099,7 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                     /* A finger that moves while held is a pointer move, not
                      * a new press: joysticks and drags need this. */
                     if (g_tx != g_last_tx || g_ty != g_last_ty) {
-                        emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                        emit_event(ctx, QEAF_INPUT_TOUCH, primary_code(),
                                    to_canvas_x(g_tx), to_canvas_y(g_ty), 1u);
                         g_last_tx = g_tx;
                         g_last_ty = g_ty;
@@ -1077,7 +1143,7 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                 } else if (g_sent_down) {
                     /* Report the release: a gesture must never leave the
                      * app holding a finger that is already gone. */
-                    emit_event(ctx, QEAF_INPUT_TOUCH, 0,
+                    emit_event(ctx, QEAF_INPUT_TOUCH, primary_code(),
                                to_canvas_x(g_tx), to_canvas_y(g_ty), 0u);
                 }
                 g_touch_seen = 0;
@@ -1087,7 +1153,10 @@ static void handle_events(struct input_ctx *ctx, int idx, int fd)
                 g_overlay_touch = 0;
                 g_nav_fired = 0;
                 g_sent_down = 0;
+                if (g_primary_slot >= 0 && !mt_on[g_primary_slot])
+                    g_primary_slot = -1;
             }
+            extra_fingers_sync(ctx);
         }
     }
 }
@@ -1186,7 +1255,15 @@ static int run_app(const char *dir)
     /* Headless host preview has no system keyboard: qeaf_ime_request fails. */
     qeaf_host_ime_set_ui(!headless);
 
-    const void *api = mod.abi_version >= 10
+    const void *api = mod.abi_version >= 14
+                          ? (const void *)qeaf_host_api_v14()
+                          : mod.abi_version >= 13
+                          ? (const void *)qeaf_host_api_v13()
+                          : mod.abi_version >= 12
+                          ? (const void *)qeaf_host_api_v12()
+                          : mod.abi_version >= 11
+                          ? (const void *)qeaf_host_api_v11()
+                          : mod.abi_version >= 10
                           ? (const void *)qeaf_host_api_v10()
                           : mod.abi_version >= 9
                           ? (const void *)qeaf_host_api_v9()
@@ -1389,17 +1466,17 @@ int main(int argc, char **argv)
     char dir[640];
     const char *arg = argc > 1 ? argv[1] : NULL;
     if (arg == NULL) {
-        if (has_bundle_footer(argv[0]) && extract_bundle(argv[0], dir, sizeof(dir)) == 0)
-            return run_app(dir);
+        if (has_bundle_footer(argv[0])) {
+            fprintf(stderr, "qeaf-run: only .vqg packages are supported\n");
+            return 2;
+        }
         return run_app(".");
     }
     struct stat st;
     if (stat(arg, &st) == 0 && S_ISDIR(st.st_mode))
         return run_app(arg);
-    if (has_bundle_footer(arg)) {
-        if (extract_bundle(arg, dir, sizeof(dir)) == 0)
-            return run_app(dir);
-        fprintf(stderr, "qeaf-run: bad bundle footer in %s\n", arg);
+    if (!ends_with_ci(arg, ".vqg")) {
+        fprintf(stderr, "qeaf-run: only .vqg packages are supported\n");
         return 2;
     }
     if (extract_package(arg, dir, sizeof(dir)) == 0)

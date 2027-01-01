@@ -6,11 +6,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TEMPLATE=/mnt/d/desktop-webapps/VQEAFEngine/template_qeapp_native
 cd "$HERE"
 
-gcc -O2 -Wall -Wextra -Iinclude -I../ui-kit -I../vqg/engine -o qeaf-run-host \
+gcc -O2 -Wall -Wextra -pthread -Iinclude -I../ui-kit -I../vqg/engine -o qeaf-run-host \
     src/qeaf-run.c src/qeaf_host.c src/qen_loader.c ../ui-kit/nova-ui.c ../ui-kit/nova-volume.c \
     ../ui-kit/nova-gesture.c ../ui-kit/nova-home-indicator.c \
     ../ui-kit/nova-status.c ../ui-kit/nova-clipboard.c \
-    ../ui-kit/nova-kb.c -lm
+    ../ui-kit/nova-kb.c -pthread -lssl -lcrypto -lm
 
 rm -rf test/app-host
 mkdir -p test/app-host/native/x86_64 test/app-host/assets

@@ -631,3 +631,172 @@ void nv_clip_clear(void)
 	unlink(p);
 	clip_sync_legacy();
 }
+
+/* ---- UTF-8 text selection & edit actions ---- */
+
+static int sel_codepoint_len(unsigned char c)
+{
+	if (c >= 0xF0) return 4;
+	if (c >= 0xE0) return 3;
+	if (c >= 0xC0) return 2;
+	return 1;
+}
+
+static int sel_is_word_char(const char *cp, int n)
+{
+	if (n > 1)
+		return 1;   /* any non-ASCII UTF-8 letter (Vietnamese, etc.) */
+	unsigned char c = (unsigned char)cp[0];
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '_' || c == '-' || c >= 0x80;
+}
+
+int nv_clip_utf8_next(const char *buf, size_t len, int pos)
+{
+	if (!buf || pos < 0)
+		return 0;
+	if ((size_t)pos >= len)
+		return (int)len;
+	int e = pos + sel_codepoint_len((unsigned char)buf[pos]);
+	return (size_t)e > len ? (int)len : e;
+}
+
+int nv_clip_utf8_prev(const char *buf, int pos)
+{
+	if (!buf || pos <= 0)
+		return 0;
+	int p = pos - 1;
+	while (p > 0 && (((unsigned char)buf[p] & 0xC0) == 0x80))
+		p--;
+	return p;
+}
+
+int nv_clip_word_range(const char *buf, size_t len, int pos, int *a, int *b)
+{
+	if (!buf || !a || !b || !len)
+		return -1;
+	if (pos < 0) pos = 0;
+	if ((size_t)pos > len) pos = (int)len;
+	while (pos > 0 && (((unsigned char)buf[pos] & 0xC0) == 0x80))
+		pos--;
+	int s = pos, e = pos;
+	while (s > 0) {
+		int p = nv_clip_utf8_prev(buf, s);
+		char cp[5];
+		int cl = s - p;
+		if (cl > 4) break;
+		memcpy(cp, buf + p, (size_t)cl);
+		if (!sel_is_word_char(cp, cl))
+			break;
+		s = p;
+	}
+	while (e < (int)len) {
+		int n = nv_clip_utf8_next(buf, len, e);
+		char cp[5];
+		int cl = n - e;
+		if (cl > 4) break;
+		memcpy(cp, buf + e, (size_t)cl);
+		if (!sel_is_word_char(cp, cl))
+			break;
+		e = n;
+	}
+	if (e <= s) {
+		s = pos;
+		e = nv_clip_utf8_next(buf, len, pos);
+	}
+	*a = s;
+	*b = e;
+	return 0;
+}
+
+int nv_clip_line_range(const char *buf, size_t len, int pos, int *a, int *b)
+{
+	if (!buf || !a || !b)
+		return -1;
+	if (pos < 0) pos = 0;
+	if ((size_t)pos > len) pos = (int)len;
+	int s = pos, e = pos;
+	while (s > 0 && buf[s - 1] != '\n' && buf[s - 1] != '\r')
+		s--;
+	while (e < (int)len && buf[e] != '\n' && buf[e] != '\r')
+		e++;
+	*a = s;
+	*b = e;
+	return 0;
+}
+
+int nv_clip_sel_copy(const char *buf, int a, int b)
+{
+	if (!buf || a < 0 || b <= a)
+		return -1;
+	size_t len = strlen(buf);
+	if ((size_t)b > len)
+		b = (int)len;
+	if (b <= a)
+		return -1;
+	size_t n = (size_t)(b - a);
+	char *tmp = (char *)malloc(n + 1);
+	if (!tmp)
+		return -1;
+	memcpy(tmp, buf + a, n);
+	tmp[n] = 0;
+	int rc = nv_clip_add_text(tmp);
+	free(tmp);
+	return rc;
+}
+
+int nv_clip_sel_replace(char *buf, int *len, int cap, int a, int b,
+			const char *ins)
+{
+	if (!buf || !len || cap < 1 || a < 0 || b < a)
+		return -1;
+	if (*len < 0) *len = 0;
+	if ((size_t)*len >= (size_t)cap) *len = cap - 1;
+	if (a > *len) a = *len;
+	if (b > *len) b = *len;
+	size_t insn = ins ? strlen(ins) : 0;
+	int room = cap - 1 - (*len - (b - a));
+	if ((int)insn > room)
+		insn = (size_t)room;
+	/* Never leave a truncated UTF-8 tail. */
+	while (insn > 0 && (((unsigned char)ins[insn] & 0xC0) == 0x80))
+		insn--;
+	int newlen = *len - (b - a) + (int)insn;
+	memmove(buf + a + insn, buf + b, (size_t)(*len - b) + 1);
+	if (insn)
+		memcpy(buf + a, ins, insn);
+	buf[newlen] = 0;
+	*len = newlen;
+	return 0;
+}
+
+int nv_clip_sel_action(int action, char *buf, int *len, int cap,
+		       int *a, int *b)
+{
+	if (!buf || !len || !a || !b || cap < 1)
+		return -1;
+	if (*len < 0) *len = 0;
+	if ((size_t)*len >= (size_t)cap) *len = cap - 1;
+	if (*a < 0) *a = 0;
+	if (*b < *a) *b = *a;
+	if (*b > *len) *b = *len;
+	if (action == NV_CLIP_SEL_ALL) {
+		*a = 0;
+		*b = *len;
+		return 0;
+	}
+	if (action == NV_CLIP_SEL_COPY)
+		return nv_clip_sel_copy(buf, *a, *b);
+	if (action == NV_CLIP_SEL_CUT) {
+		if (nv_clip_sel_copy(buf, *a, *b) != 0)
+			return -1;
+		return nv_clip_sel_replace(buf, len, cap, *a, *b, NULL);
+	}
+	if (action == NV_CLIP_SEL_PASTE) {
+		static char paste[8192];
+		if (!nv_clip_latest_text(paste, sizeof(paste)) || !paste[0])
+			return -1;
+		return nv_clip_sel_replace(buf, len, cap, *a, *b, paste);
+	}
+	return -1;
+}

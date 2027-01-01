@@ -1,10 +1,10 @@
-/* qeaf-verify: Android-style package verification for QEAF .qeapp/.vqea.
+/* qeaf-verify: Android-style package verification for QEAF .vqg packages.
  *
  * Run before qeaf-install extracts anything. It reads the ZIP central
  * directory safely (no traversal/symlink/duplicate/encrypted entries), verifies
  * the development HMAC-SHA256 SIGNATURE, verifies an optional Ed25519
  * PUBLISHER.SIG, validates the manifest/architecture/icon and the .qen module
- * header, and for .vqea verifies the outer signed bundle and payload SHA-256.
+ * header. QEAF Os only installs and runs .vqg; .qeapp/.vqea/.vqe are rejected.
  *
  * Output is line-oriented so qeaf-install/Files/Browser can show the exact
  * reason:
@@ -1553,36 +1553,37 @@ static int verify_vqea_outer(const char *pkg, verr_t *err)
     return 0;
 }
 
+static int ends_with_ci(const char *s, const char *suffix)
+{
+    size_t n = strlen(s), m = strlen(suffix);
+    if (n < m) return 0;
+    for (size_t i = 0; i < m; i++) {
+        char a = s[n - m + i], b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && (strcmp(argv[1], "--help") == 0 ||
                       strcmp(argv[1], "-h") == 0)) {
-        printf("usage: qeaf-verify <package.qeapp|.vqea>\n");
+        printf("usage: qeaf-verify <package.vqg>\n");
         return 0;
     }
     if (argc != 2) {
         printf("ERROR ARG usage: qeaf-verify <package>\n");
         return 1;
     }
+    if (!ends_with_ci(argv[1], ".vqg")) {
+        printf("ERROR FORMAT_UNSUPPORTED QEAF Os chỉ cài và chạy tệp .vqg\n");
+        return 1;
+    }
     verr_t err;
     memset(&err, 0, sizeof(err));
-    /* Peek the type from the ZIP directory (read-only, validates paths too). */
-    zip_t z;
-    if (zip_open(argv[1], &z, &err) != 0) {
-        printf("ERROR %s %s\n", err.code[0] ? err.code : "PACKAGE_INVALID",
-               err.msg[0] ? err.msg : "Không đọc được gói");
-        zip_close(&z);
-        return 1;
-    }
-    int is_vqea = zip_find(&z, "manifest.vqea.json") != NULL;
-    int is_qeapp = zip_find(&z, "manifest.json") != NULL;
-    zip_close(&z);
-    if (!is_vqea && !is_qeapp) {
-        printf("ERROR MANIFEST_MISSING Gói không có manifest.json\n");
-        return 1;
-    }
-    int rc = is_vqea ? verify_vqea_outer(argv[1], &err)
-                     : verify_qeapp(argv[1], &err);
+    int rc = verify_qeapp(argv[1], &err);
     if (rc != 0) {
         printf("ERROR %s %s\n", err.code[0] ? err.code : "PACKAGE_INVALID",
                err.msg[0] ? err.msg : "Xác minh gói thất bại");

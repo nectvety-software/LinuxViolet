@@ -28,6 +28,14 @@
 
 #include "imx586_regs.h"
 
+/* Bring-up diagnostics: optional environment overrides so lane mapping,
+ * settle count, and Sony MIPI CCS test pattern can be swept without rebuilding. */
+static long env_long(const char *name, long def)
+{
+	const char *s = getenv(name);
+	return s && *s ? strtol(s, NULL, 0) : def;
+}
+
 /* ------------------------------------------------------------------ uapi */
 
 struct cam_control {
@@ -268,6 +276,7 @@ struct cam_csiphy_query_cap {
 #define CAM_ACQUIRE_HW              (0x150 + 0x1)
 #define CAM_REQ_MGR_LINK            (CAM_COMMON_OPCODE_MAX + 4)
 #define CAM_REQ_MGR_UNLINK          (CAM_COMMON_OPCODE_MAX + 5)
+#define CAM_REQ_MGR_SCHED_REQ       (CAM_COMMON_OPCODE_MAX + 6)
 #define CAM_REQ_MGR_CACHE_OPS       (CAM_COMMON_OPCODE_MAX + 12)
 
 #define CAM_MEM_FLAG_HW_READ_WRITE  (1 << 0)
@@ -493,41 +502,38 @@ struct node {
 
 static int scan_nodes(struct node *out, int max)
 {
+	static const char *kinds[2] = { "v4l-subdev", "video" };
 	int n = 0;
 	for (int i = 0; i < 512 && n < max; i++) {
-		char base[128], path[192];
-		const char *kind = NULL;
-		if (access((snprintf(base, sizeof(base),
-				     "/sys/class/video4linux/v4l-subdev%d", i),
-			    base), F_OK) == 0)
-			kind = "v4l-subdev";
-		else if (access((snprintf(base, sizeof(base),
-					  "/sys/class/video4linux/video%d", i),
-				 base), F_OK) == 0)
-			kind = "video";
-		if (!kind)
-			continue;
-		snprintf(path, sizeof(path), "%s/name", base);
-		FILE *f = fopen(path, "r");
-		if (!f)
-			continue;
-		if (!fgets(out[n].driver, sizeof(out[n].driver), f))
-			out[n].driver[0] = 0;
-		fclose(f);
-		out[n].driver[strcspn(out[n].driver, "\r\n")] = 0;
-		snprintf(out[n].name, sizeof(out[n].name), "%s%d", kind, i);
-		out[n].dev_major = out[n].dev_minor = -1;
-		snprintf(path, sizeof(path), "%s/dev", base);
-		f = fopen(path, "r");
-		if (f) {
-			int ma, mi;
-			if (fscanf(f, "%d:%d", &ma, &mi) == 2) {
-				out[n].dev_major = ma;
-				out[n].dev_minor = mi;
-			}
+		for (int k = 0; k < 2 && n < max; k++) {
+			char base[128], path[192];
+			snprintf(base, sizeof(base), "/sys/class/video4linux/%s%d",
+				 kinds[k], i);
+			if (access(base, F_OK) != 0)
+				continue;
+			snprintf(path, sizeof(path), "%s/name", base);
+			FILE *f = fopen(path, "r");
+			if (!f)
+				continue;
+			if (!fgets(out[n].driver, sizeof(out[n].driver), f))
+				out[n].driver[0] = 0;
 			fclose(f);
+			out[n].driver[strcspn(out[n].driver, "\r\n")] = 0;
+			snprintf(out[n].name, sizeof(out[n].name), "%s%d",
+				 kinds[k], i);
+			out[n].dev_major = out[n].dev_minor = -1;
+			snprintf(path, sizeof(path), "%s/dev", base);
+			f = fopen(path, "r");
+			if (f) {
+				int ma, mi;
+				if (fscanf(f, "%d:%d", &ma, &mi) == 2) {
+					out[n].dev_major = ma;
+					out[n].dev_minor = mi;
+				}
+				fclose(f);
+			}
+			n++;
 		}
-		n++;
 	}
 	return n;
 }
@@ -941,14 +947,15 @@ static int csiphy_config(int req_fd, int32_t sess, unsigned csiphy_slot,
 	desc->length = sizeof(struct cam_csiphy_info);
 
 	struct cam_csiphy_info *ci = (void *)(base + CMD_OFF);
-	ci->lane_mask = 0x1F;       /* clock + 4 data lanes */
-	ci->lane_assign = 0x4321;
+	ci->lane_mask = 0x1F;       /* clock + 4 data lanes (physical lane 1 = clock) */
+	ci->lane_assign = 0x4320;   /* sensor lanes 0,1,2,3 -> physical 0,2,3,4 */
 	ci->csiphy_3phase = 0;
 	ci->combo_mode = 0;
 	ci->lane_cnt = 4;
 	ci->secure_mode = 0;
 	/* settle count = settle_time / 200000000 (hardware unit) */
-	ci->settle_time = 20ULL * 200000000ULL;
+	ci->settle_time = (uint64_t)env_long("NOVA_CAM_SETTLE", 20) * 200000000ULL;
+	ci->lane_mask = (uint16_t)env_long("NOVA_CAM_LANEMASK", ci->lane_mask);
 	ci->data_rate = 1140000000ULL;
 
 	struct cam_config_dev_cmd cfg;
@@ -1179,6 +1186,16 @@ out_release:
 /* UMD opcode 0; kernel checks ((op_code + 1) & 0xF) == INIT_DEV */
 #define CAM_ISP_PACKET_INIT_DEV_UMD 0
 #endif
+/* UMD UPDATE_DEV = KMD opcode 2 minus 1 */
+#define CAM_ISP_PACKET_UPDATE_DEV_UMD 1
+
+struct cam_req_mgr_sched_request {
+	int32_t session_hdl;
+	int32_t link_hdl;
+	int32_t bubble_enable;
+	int32_t sync_mode;
+	int64_t req_id;
+};
 
 #define ALIGN_UP(x, a) \
 	(((x) + (uint64_t)(a) - 1) & ~((uint64_t)(a) - 1))
@@ -1219,7 +1236,8 @@ static int isp_query_caps(int fd, struct cam_isp_query_cap_cmd *cap)
  * resources (CSID rx/rdi + VFE RDI WM) come from the input/output port
  * description in the CAM_ACQUIRE_HW blob. */
 static int isp_acquire(int isp_fd, int32_t sess, uint32_t w, uint32_t h,
-		       int32_t *dev_out, int32_t *img_iommu_out)
+		       int32_t *dev_out, int32_t *img_iommu_out,
+		       int32_t *cdm_iommu_out)
 {
 	struct cam_isp_query_cap_cmd cap;
 	int rc;
@@ -1272,7 +1290,10 @@ static int isp_acquire(int isp_fd, int32_t sess, uint32_t w, uint32_t h,
 	ip->res_type = CAM_ISP_IFE_IN_RES_PHY_0;
 	ip->lane_type = CAM_ISP_LANE_TYPE_DPHY;
 	ip->lane_num = 4;
-	ip->lane_cfg = 0x4321;
+	/* CSID 1.7.0 RX_CFG0 uses 2-bit lane IDs at 4-bit stride:
+	 * (lane_cfg << 4) -> DL0..DL3 = 0,1,2,3; 4-bit nibbles would be
+	 * truncated to a rotated map and corrupt every MIPI packet header. */
+	ip->lane_cfg = (uint32_t)env_long("NOVA_CAM_LANECFG", 0x3210);
 	ip->vc = 0;
 	ip->dt = 0x2B;                  /* MIPI RAW10 */
 	ip->format = CAM_FORMAT_MIPI_RAW_10;
@@ -1320,6 +1341,7 @@ static int isp_acquire(int isp_fd, int32_t sess, uint32_t w, uint32_t h,
 
 	*dev_out = dev;
 	*img_iommu_out = cap.device_iommu.non_secure;
+	*cdm_iommu_out = cap.cdm_iommu.non_secure;
 	return 0;
 }
 
@@ -1327,13 +1349,20 @@ static int isp_acquire(int isp_fd, int32_t sess, uint32_t w, uint32_t h,
  * kernel parser skips), the output fence is signalled on RDI buf-done. */
 static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 			 int32_t frame_handle, uint32_t w, uint32_t h,
-			 uint32_t stride, int32_t fence, struct membuf *m)
+			 uint32_t stride, int32_t fence, int32_t cdm_iommu,
+			 struct membuf *m)
 {
-	int rc = cam_alloc_ctl(req_fd, m, 0x8000);
+	int rc = cam_alloc_ctl_map(req_fd, m, 0x8000,
+				   CAM_MEM_FLAG_CMD_BUF_TYPE |
+				   CAM_MEM_FLAG_KMD_ACCESS |
+				   CAM_MEM_FLAG_UMD_ACCESS |
+				   CAM_MEM_FLAG_HW_READ_WRITE, cdm_iommu);
 	if (rc < 0) {
 		printf("isp init cam_alloc failed: %s\n", strerror(-rc));
 		return -1;
 	}
+	printf("init mem handle 0x%x fd %d mmu 0x%x\n", m->handle, m->fd,
+	       cdm_iommu);
 
 	const uint32_t CMD_OFF = 0x800;
 	const uint32_t DESC_OFF = 0x100;
@@ -1350,8 +1379,10 @@ static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 	pkt->header.request_id = 0;
 	pkt->cmd_buf_offset = DESC_OFF - payload_off;
 	pkt->num_cmd_buf = 1;
-	pkt->io_configs_offset = IOC_OFF - payload_off;
-	pkt->num_io_configs = 1;
+	/* INIT_DEV_UMD is config only: no io_configs / output fence here.
+	 * The frame buffer and fence travel on the UPDATE_DEV CRM request. */
+	pkt->io_configs_offset = 0;
+	pkt->num_io_configs = 0;
 	pkt->patch_offset = 0;
 	pkt->num_patches = 0;
 	pkt->kmd_cmd_buf_index = 0;
@@ -1404,6 +1435,93 @@ static int isp_send_init(int isp_fd, int32_t sess, int32_t dev, int req_fd,
 		return -1;
 	}
 	printf("isp INIT packet sent (fence %d)\n", fence);
+	return 0;
+}
+
+/* UPDATE_DEV packet submitted through CAM_CONFIG_DEV with a CRM request id,
+ * then scheduled via CAM_REQ_MGR_SCHED_REQ.  This puts the buffer + output
+ * fence into the ISP wait_req_list so RDI buf-done signals the sync object. */
+static int isp_send_update(int isp_fd, int req_fd, int32_t sess,
+			   int32_t dev, int32_t link, int64_t req_id,
+			   int32_t frame_handle, uint32_t w, uint32_t h,
+			   uint32_t stride, int32_t fence, int32_t cdm_iommu,
+			   struct membuf *m)
+{
+	int rc = cam_alloc_ctl_map(req_fd, m, 0x8000,
+				   CAM_MEM_FLAG_CMD_BUF_TYPE |
+				   CAM_MEM_FLAG_KMD_ACCESS |
+				   CAM_MEM_FLAG_UMD_ACCESS |
+				   CAM_MEM_FLAG_HW_READ_WRITE, cdm_iommu);
+	if (rc < 0) {
+		printf("isp update cam_alloc failed: %s\n", strerror(-rc));
+		return -1;
+	}
+
+	const uint32_t CMD_OFF = 0x800;
+	const uint32_t DESC_OFF = 0x100;
+	const uint32_t IOC_OFF = 0x200;
+
+	uint8_t *base = m->addr;
+	memset(base, 0, m->len);
+	struct cam_packet *pkt = (void *)base;
+	uint32_t payload_off =
+		(uint32_t)((uint8_t *)&pkt->payload - (uint8_t *)pkt);
+
+	pkt->header.op_code = CAM_ISP_PACKET_UPDATE_DEV_UMD;
+	pkt->header.size = 0x400;
+	pkt->header.request_id = req_id;
+	pkt->cmd_buf_offset = DESC_OFF - payload_off;
+	pkt->num_cmd_buf = 1;
+	pkt->io_configs_offset = IOC_OFF - payload_off;
+	pkt->num_io_configs = 1;
+	pkt->kmd_cmd_buf_index = 0;
+	pkt->kmd_cmd_buf_offset = 0;
+
+	struct cam_cmd_buf_desc *desc =
+		(void *)((uint8_t *)&pkt->payload + pkt->cmd_buf_offset);
+	desc->mem_handle = m->handle;
+	desc->offset = CMD_OFF;
+	desc->size = (uint32_t)(m->len - CMD_OFF);
+	desc->length = 0;               /* KMD-only area */
+
+	struct cam_buf_io_cfg *io =
+		(void *)((uint8_t *)&pkt->payload + pkt->io_configs_offset);
+	io->mem_handle[0] = frame_handle;
+	io->planes[0].width = w;
+	io->planes[0].height = h;
+	io->planes[0].plane_stride = stride;
+	io->planes[0].slice_height = h;
+	io->format = CAM_FORMAT_MIPI_RAW_10;
+	io->bpp = 10;
+	io->resource_type = CAM_ISP_IFE_OUT_RES_RDI_0;
+	io->fence = fence;
+	io->early_fence = -1;
+	io->direction = CAM_BUF_OUTPUT;
+
+	/* CRM must place req_id into in_q before the device calls add_req(). */
+	struct cam_req_mgr_sched_request sr;
+	memset(&sr, 0, sizeof(sr));
+	sr.session_hdl = sess;
+	sr.link_hdl = link;
+	sr.req_id = req_id;
+	if (cam_ioctl(req_fd, CAM_REQ_MGR_SCHED_REQ, &sr, sizeof(sr)) < 0) {
+		printf("CRM SCHED_REQ %lld failed: %s\n",
+		       (long long)req_id, strerror(errno));
+		return -1;
+	}
+
+	struct cam_config_dev_cmd cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.session_handle = sess;
+	cfg.dev_handle = dev;
+	cfg.packet_handle = m->handle;
+	if (cam_ioctl(isp_fd, CAM_CONFIG_DEV, &cfg, sizeof(cfg)) < 0) {
+		printf("isp CONFIG_DEV (UPDATE req %lld) failed: %s\n",
+		       (long long)req_id, strerror(errno));
+		return -1;
+	}
+	printf("CRM sched req %lld + isp UPDATE packet (fence %d)\n",
+	       (long long)req_id, fence);
 	return 0;
 }
 
@@ -1570,20 +1688,22 @@ static int cmd_capture(int argc, char **argv)
 	printf("slot %u -> %s, isp -> %s, %ux%u RAW10, csiphy slot %u\n",
 	       slot, sdev, ispdev, w, h, csiphy_slot);
 
-	const uint32_t stride = w * 10 / 8;
+	const uint32_t stride = (w * 10 / 8 + 15) & ~15u;
 	const size_t frame_bytes = (size_t)stride * h;
 
 	int req_fd = -1, sfd = -1, isp_fd = -1, cfd = -1, sync_fd = -1;
 	int32_t sess = -1, sdev_hdl = -1, cdev_hdl = -1, isp_hdl = -1;
-	int32_t link_hdl = -1, fence = -1, frame_iommu = -1;
+	int32_t link_hdl = -1, fence = -1, frame_iommu = -1, cdm_iommu = -1;
 	int sensor_started = 0, csiphy_started = 0, isp_started = 0;
 	int linked = 0, sync_created = 0, ret = 1;
-	struct membuf scfg, icfg, frame;
+	struct membuf scfg, icfg, ucfg, frame;
 	memset(&scfg, 0, sizeof(scfg));
 	memset(&icfg, 0, sizeof(icfg));
+	memset(&ucfg, 0, sizeof(ucfg));
 	memset(&frame, 0, sizeof(frame));
 	scfg.fd = scfg.ctl_fd = -1;
 	icfg.fd = icfg.ctl_fd = -1;
+	ucfg.fd = ucfg.ctl_fd = -1;
 	frame.fd = frame.ctl_fd = -1;
 
 	if (cam_session_open(&req_fd, &sess) < 0)
@@ -1608,9 +1728,49 @@ static int cmd_capture(int argc, char **argv)
 		goto out;
 	}
 	const uint32_t CMD_OFF = 0x2000;
+	long tp = env_long("NOVA_CAM_TP", -1);
+	long exp = env_long("NOVA_CAM_EXP", -1);
+	long gain = env_long("NOVA_CAM_GAIN", -1);
+	struct imx586_reg *regs = NULL;
+	unsigned nregs = imx586_mode_4000x3000_count;
+	unsigned extra = (tp >= 0 && tp <= 4) + (exp >= 0 ? 2 : 0) +
+		(gain >= 0 ? 2 : 0);
+	if (extra) {
+		regs = calloc(nregs + extra, sizeof(*regs));
+		if (!regs) {
+			printf("reg override alloc failed\n");
+			goto out;
+		}
+		memcpy(regs, imx586_mode_4000x3000,
+		       nregs * sizeof(*regs));
+		if (tp >= 0 && tp <= 4) {
+			/* Sony MIPI CCS test pattern via 0x0600. */
+			regs[nregs].reg = 0x0600;
+			regs[nregs].val = (uint8_t)tp;
+			nregs++;
+			printf("test pattern 0x0600 = %ld\n", tp);
+		}
+		if (exp >= 0) {
+			regs[nregs].reg = 0x0202;
+			regs[nregs].val = (uint8_t)((exp >> 8) & 0xff);
+			regs[nregs + 1].reg = 0x0203;
+			regs[nregs + 1].val = (uint8_t)(exp & 0xff);
+			nregs += 2;
+			printf("exposure 0x0202/03 = 0x%04lx\n", exp & 0xffff);
+		}
+		if (gain >= 0) {
+			regs[nregs].reg = 0x0204;
+			regs[nregs].val = (uint8_t)((gain >> 8) & 0xff);
+			regs[nregs + 1].reg = 0x0205;
+			regs[nregs + 1].val = (uint8_t)(gain & 0xff);
+			nregs += 2;
+			printf("gain 0x0204/05 = 0x%04lx\n", gain & 0xffff);
+		}
+	}
 	uint32_t len = build_reg_cmd((uint8_t *)scfg.addr + CMD_OFF, slave,
-				     imx586_mode_4000x3000,
-				     imx586_mode_4000x3000_count);
+				     regs ? regs : imx586_mode_4000x3000,
+				     nregs);
+	free(regs);
 	if (cam_send_cfg(sfd, sess, sdev_hdl, &scfg,
 			 CAM_SENSOR_PKT_INITIAL_CONFIG, CMD_OFF, len) < 0) {
 		printf("sensor INITIAL_CONFIG failed: %s\n", strerror(errno));
@@ -1637,7 +1797,8 @@ static int cmd_capture(int argc, char **argv)
 		printf("open %s failed: %s\n", ispdev, strerror(errno));
 		goto out;
 	}
-	if (isp_acquire(isp_fd, sess, w, h, &isp_hdl, &frame_iommu) < 0)
+	if (isp_acquire(isp_fd, sess, w, h, &isp_hdl, &frame_iommu,
+			&cdm_iommu) < 0)
 		goto out;
 
 	int rc = cam_alloc_ctl_map(req_fd, &frame,
@@ -1664,17 +1825,24 @@ static int cmd_capture(int argc, char **argv)
 	printf("sync fence %d\n", fence);
 
 	if (isp_send_init(isp_fd, sess, isp_hdl, req_fd, frame.handle, w, h,
-			  stride, fence, &icfg) < 0)
+			  stride, fence, cdm_iommu, &icfg) < 0)
 		goto out;
 
-	int32_t devs[3] = { sdev_hdl, cdev_hdl, isp_hdl };
-	rc = crm_link(req_fd, sess, devs, 3, &link_hdl);
+	int32_t devs[2] = { sdev_hdl, isp_hdl };
+	rc = crm_link(req_fd, sess, devs, 2, &link_hdl);
 	if (rc < 0) {
 		printf("CRM LINK failed: %s\n", strerror(-rc));
 		goto out;
 	}
 	linked = 1;
-	printf("link 0x%x (sensor + csiphy + isp)\n", link_hdl);
+	printf("link 0x%x (sensor + isp)\n", link_hdl);
+
+	/* Queue the first RDI request before streaming so the ISP state
+	 * machine does not enter a bubble on the first SOF. */
+	if (isp_send_update(isp_fd, req_fd, sess, isp_hdl, link_hdl, 1,
+			    frame.handle, w, h, stride, fence, cdm_iommu,
+			    &ucfg) < 0)
+		goto out;
 
 	if (cam_startstop(isp_fd, sess, isp_hdl, CAM_START_DEV) < 0) {
 		printf("isp START_DEV failed: %s\n", strerror(errno));
@@ -1736,6 +1904,7 @@ out:
 	 * fence, so destroy it before releasing the frame buffer. */
 	if (sync_created)
 		cam_sync_destroy(sync_fd, fence);
+	cam_free(&ucfg);
 	cam_free(&icfg);
 	cam_free(&frame);
 	cam_free(&scfg);
@@ -1850,6 +2019,53 @@ static const struct pwr_step imx586_down[] = {
 	{ SENSOR_MCLK,                0, 0 },
 };
 
+/* Violet OV13855 front camera (sensor@2): rails vio/vana/vdig are real
+ * regulators (no custom gpio rail switches like the rear slot), so DVDD
+ * must be turned on explicitly — without it the sensor never ACKs on CCI. */
+static const struct pwr_step ov13855_up[] = {
+	{ SENSOR_VIO,           1800000, 1 },
+	{ SENSOR_VANA,          2850000, 1 },
+	{ SENSOR_VDIG,          1200000, 1 },
+	{ SENSOR_MCLK,         24000000, 1 },
+	{ SENSOR_RESET,               0, 1 },
+	{ SENSOR_RESET,               1, 50 },
+};
+
+static const struct pwr_step ov13855_down[] = {
+	{ SENSOR_RESET,               0, 1 },
+	{ SENSOR_MCLK,                0, 0 },
+	{ SENSOR_VDIG,                0, 0 },
+	{ SENSOR_VANA,                0, 0 },
+	{ SENSOR_VIO,                 0, 0 },
+};
+
+static const struct pwr_step *pwr_up_for(const char *name)
+{
+	if (name && !strncmp(name, "ov13855", 7))
+		return ov13855_up;
+	return imx586_up;
+}
+
+static const struct pwr_step *pwr_down_for(const char *name)
+{
+	if (name && !strncmp(name, "ov13855", 7))
+		return ov13855_down;
+	return imx586_down;
+}
+
+static size_t pwr_size(const struct pwr_step *s)
+{
+	if (s == imx586_up)
+		return sizeof(imx586_up) / sizeof(imx586_up[0]);
+	if (s == imx586_down)
+		return sizeof(imx586_down) / sizeof(imx586_down[0]);
+	if (s == ov13855_up)
+		return sizeof(ov13855_up) / sizeof(ov13855_up[0]);
+	if (s == ov13855_down)
+		return sizeof(ov13855_down) / sizeof(ov13855_down[0]);
+	return 0;
+}
+
 /* Send CAM_SENSOR_PROBE_CMD on an already-open sensor fd.  Keeps the fd
  * semantics of the caller: is_probe_succeed is only cleared on fd close. */
 static int sensor_probe_fd(int sfd, int mem_fd, unsigned slot,
@@ -1904,11 +2120,11 @@ static int sensor_probe_fd(int sfd, int mem_fd, unsigned slot,
 
 	uint32_t cmd0_len = sizeof(*ii) + sizeof(*pr);
 
+	const struct pwr_step *up = pwr_up_for(name);
+	const struct pwr_step *dn = pwr_down_for(name);
 	size_t c1 = 0;
-	c1 += build_power_buf(base + CMD1_OFF + c1, imx586_up,
-			      sizeof(imx586_up) / sizeof(imx586_up[0]));
-	c1 += build_down_buf(base + CMD1_OFF + c1, imx586_down,
-			     sizeof(imx586_down) / sizeof(imx586_down[0]));
+	c1 += build_power_buf(base + CMD1_OFF + c1, up, pwr_size(up));
+	c1 += build_down_buf(base + CMD1_OFF + c1, dn, pwr_size(dn));
 
 	desc[0].mem_handle = m.handle;
 	desc[0].offset = CMD0_OFF;
@@ -2014,11 +2230,11 @@ static int cmd_probe(int argc, char **argv)
 	uint32_t cmd0_len = sizeof(*ii) + sizeof(*pr);
 
 	/* cmd 1: power up + power down sequences */
+	const struct pwr_step *up = pwr_up_for(name);
+	const struct pwr_step *dn = pwr_down_for(name);
 	size_t c1 = 0;
-	c1 += build_power_buf(base + CMD1_OFF + c1, imx586_up,
-			      sizeof(imx586_up) / sizeof(imx586_up[0]));
-	c1 += build_down_buf(base + CMD1_OFF + c1, imx586_down,
-			     sizeof(imx586_down) / sizeof(imx586_down[0]));
+	c1 += build_power_buf(base + CMD1_OFF + c1, up, pwr_size(up));
+	c1 += build_down_buf(base + CMD1_OFF + c1, dn, pwr_size(dn));
 
 	desc[0].mem_handle = m.handle;
 	desc[0].offset = CMD0_OFF;

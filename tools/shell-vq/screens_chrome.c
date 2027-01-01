@@ -5,10 +5,15 @@
 #include "feedback_vq.h"
 
 #include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
 #include "nova-status.h"
@@ -279,62 +284,518 @@ static int vq_ctx_fi = -1;    /* folder of the open menu, -1 = none */
 static int vq_dlg;                /* 0 none, 1 info, 2 uninstall confirm */
 static char vq_dlg_title[64];
 static char vq_dlg_msg[384];
+static int vq_dlg_ai = -1;        /* target app of the uninstall modal */
+
+/* Async uninstall worker (fork/exec rm, polled from the main loop so the
+ * UI never blocks on I/O and Back/Home gestures never land mid-rm). */
+static pid_t un_pid = -1;
+static int un_busy;
+static char un_id[32], un_name[64], un_dir[512];
+static int64_t un_started_ms;
+
+static const char *un_state_dir(void)
+{
+    const char *d = getenv("NOVA_STATE_DIR");
+    return (d && *d) ? d : "/opt/state";
+}
+
+static const char *un_apps_dir(void)
+{
+    const char *d = getenv("NOVA_APPS_DIR");
+    return (d && *d) ? d : "/opt/apps";
+}
+
+static int un_host_isolated(void)
+{
+    const char *s = getenv("NOVA_STATE_DIR");
+    const char *a = getenv("NOVA_APPS_DIR");
+    return (s && *s) || (a && *a);
+}
+
+static int64_t un_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Package ids become a single path component and shell/file tokens, so keep
+ * them strictly to safe filename characters. */
+static int uninstall_id_valid(const char *id)
+{
+    size_t n;
+    if(!id || !*id || id[0] == '.') return 0;
+    n = strlen(id);
+    if(n >= sizeof(un_id)) return 0;
+    for(const char *p = id; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if(!(isalnum(c) || c == '_' || c == '-' || c == '.')) return 0;
+    }
+    return 1;
+}
+
+static int uninstall_is_system(const char *id)
+{
+    if(un_host_isolated()) {
+        char p[512];
+        snprintf(p, sizeof(p), "%s/preload/%s", un_state_dir(), id);
+        return access(p, F_OK) == 0;
+    }
+    return shell_app_is_system(id);
+}
+
+static int uninstall_app_blocked(int ai)
+{
+    if(ai < 0 || ai >= napps) return 1;
+    if(!uninstall_id_valid(apps[ai].id)) return 1;
+    if(!strcmp(apps[ai].exec, "@builtin")) return 1;
+    if(uninstall_is_system(apps[ai].id)) return 1;
+    return 0;
+}
+
+/* Drop lines matching an app id (or layout key) from a newline text file,
+ * writing atomically only when something actually changed. */
+static int un_trim_line(char *s)
+{
+    size_t n = strlen(s);
+    while(n && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
+                s[n - 1] == ' ' || s[n - 1] == '\t'))
+        s[--n] = 0;
+    return (int)n;
+}
+
+static int filter_id_file(const char *path, const char *key, int is_layout,
+                          char fkeys[][96], int nf)
+{
+    FILE *f = fopen(path, "r");
+    if(!f) return 0;
+    static char keep[256][192];
+    int nkeep = 0, removed = 0;
+    char line[512];
+    while(fgets(line, sizeof(line), f)) {
+        char copy[512];
+        snprintf(copy, sizeof(copy), "%s", line);
+        un_trim_line(copy);
+        if(!copy[0]) continue;
+        int drop = 0;
+        char keybuf[192];
+        keybuf[0] = 0;
+        if(is_layout) {
+            const char *p = copy;
+            while(*p == ' ' || *p == '\t') p++;
+            for(int f_i = 0; f_i < 3; f_i++) {
+                while(*p >= '0' && *p <= '9') p++;
+                while(*p == ' ' || *p == '\t') p++;
+            }
+            snprintf(keybuf, sizeof(keybuf), "%.190s", *p ? p : "");
+        } else {
+            snprintf(keybuf, sizeof(keybuf), "%.190s", copy);
+        }
+        if(key && !strcmp(keybuf, key)) drop = 1;
+        for(int k = 0; !drop && k < nf; k++)
+            if(!strcmp(keybuf, fkeys[k])) drop = 1;
+        if(drop) { removed++; continue; }
+        if(nkeep < 256) {
+            snprintf(keep[nkeep], sizeof(keep[0]), "%.190s", line);
+            nkeep++;
+        }
+    }
+    fclose(f);
+    if(!removed) return 0;
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *o = fopen(tmp, "w");
+    if(!o) return -1;
+    for(int i = 0; i < nkeep; i++) fputs(keep[i], o);
+    fflush(o);
+    fsync(fileno(o));
+    fclose(o);
+    if(rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    return removed;
+}
+
+/* Remove every reference to `id` from folders (.list/.pin) and the home
+ * layout/order files on disk. The in-memory folder cache reloads from disk
+ * on every access, so no stale app indices survive here. */
+static void uninstall_cleanup_files(const char *id)
+{
+    char sdir[360], fdir[380], fkeys[16][96];
+    int nf = 0;
+    snprintf(sdir, sizeof(sdir), "%.350s", un_state_dir());
+    snprintf(fdir, sizeof(fdir), "%s/folders", sdir);
+
+    DIR *d = opendir(fdir);
+    if(d) {
+        struct dirent *de;
+        while((de = readdir(d))) {
+            const char *dot = strrchr(de->d_name, '.');
+            if(!dot || strcmp(dot, ".list") || de->d_name[0] == '.') continue;
+            size_t bl = (size_t)(dot - de->d_name);
+            if(!bl || bl >= 80) continue;
+            char base[80], fp[660];
+            snprintf(base, sizeof(base), "%.*s", (int)bl, de->d_name);
+            snprintf(fp, sizeof(fp), "%s/%.255s", fdir, de->d_name);
+
+            FILE *ff = fopen(fp, "r");
+            if(!ff) continue;
+            char keep[32][64];
+            int nk = 0, total = 0;
+            char ln[128];
+            while(fgets(ln, sizeof(ln), ff)) {
+                un_trim_line(ln);
+                if(!ln[0]) continue;
+                total++;
+                if(strcmp(ln, id) && nk < 32) {
+                    snprintf(keep[nk], sizeof(keep[0]), "%.60s", ln);
+                    nk++;
+                }
+            }
+            fclose(ff);
+
+            int removed_one = nk != total;
+            if(nk == 0) {
+                unlink(fp);
+                char pinp[480];
+                snprintf(pinp, sizeof(pinp), "%s/%s.pin", fdir, base);
+                unlink(pinp);
+                if(nf < 16) {
+                    snprintf(fkeys[nf], sizeof(fkeys[0]), "@folder:%s", base);
+                    nf++;
+                }
+            } else if(removed_one) {
+                char tmp[680];
+                snprintf(tmp, sizeof(tmp), "%s.tmp", fp);
+                FILE *o = fopen(tmp, "w");
+                if(o) {
+                    for(int i = 0; i < nk; i++) fprintf(o, "%s\n", keep[i]);
+                    fflush(o);
+                    fclose(o);
+                    rename(tmp, fp);
+                } else unlink(tmp);
+            }
+        }
+        closedir(d);
+    }
+
+    char p[560];
+    snprintf(p, sizeof(p), "%s/home_layout", sdir);
+    filter_id_file(p, id, 1, fkeys, nf);
+    snprintf(p, sizeof(p), "%s/home_order", sdir);
+    filter_id_file(p, id, 0, NULL, 0);
+}
 
 static void dlg_close(void *u)
 {
     (void)u;
+    if(un_busy) return;   /* do not close underneath an in-flight rm */
     vq_dlg = 0;
     shell_dirty = 1;
 }
 
-static void dlg_uninstall(void *u)
+static void dlg_scrim_tap(vqe_node_t *n, void *u)
 {
+    (void)n;
     (void)u;
-    if(vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
-        if(shell_app_is_system(apps[vq_ctx_ai].id)) {
-            vq_dlg = 0;
-            shell_toast("Không thể gỡ ứng dụng hệ thống");
-            shell_dirty = 1;
-            return;
-        }
-        char cmd[440];
-        snprintf(cmd, sizeof(cmd), "rm -rf '/opt/apps/%s'", apps[vq_ctx_ai].id);
-        int rc = system(cmd);
-        shell_toast(rc == 0 ? "Đã gỡ cài đặt" : "Gỡ cài đặt thất bại");
-        shell_scan_apps();
-        if(shell_screen == S_APPINFO)
-            shell_screen = S_HOME;
+    dlg_close(NULL);
+}
+
+int vq_dialog_active(void)
+{
+    return vq_dlg != 0;
+}
+
+int vq_dialog_dismiss(void)
+{
+    if(!vq_dlg) return 0;
+    /* Consumes Back even while busy: navigation must not leave the modal. */
+    dlg_close(NULL);
+    return 1;
+}
+
+void vq_dialog_cancel_all(void)
+{
+    int changed = 0;
+    if(vq_dlg && !un_busy) { vq_dlg = 0; changed = 1; }
+    if(vq_ctx_open && !un_busy) {
+        vq_ctx_open = 0;
+        vq_ctx_fi = -1;
+        changed = 1;
     }
-    vq_dlg = 0;
-    shell_dirty = 1;
+    if(changed) shell_dirty = 1;
 }
 
-static void ctx_info(void *u)
+void vq_uninstall_open(int ai)
 {
-    (void)u;
     vq_ctx_open = 0;
-    if(vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
-        vq_appinfo_ai = vq_ctx_ai;
-        shell_screen = S_APPINFO;
+    vq_ctx_fi = -1;
+    if(ai < 0 || ai >= napps) {
+        shell_dirty = 1;
+        return;
     }
+    if(uninstall_app_blocked(ai)) {
+        shell_toast("Không thể gỡ ứng dụng hệ thống");
+        shell_dirty = 1;
+        return;
+    }
+    vq_dlg_ai = ai;
+    vq_ctx_ai = ai;
+    snprintf(vq_dlg_title, sizeof(vq_dlg_title), "Gỡ cài đặt ứng dụng?");
+    snprintf(vq_dlg_msg, sizeof(vq_dlg_msg),
+             "%s và toàn bộ dữ liệu sẽ bị xoá vĩnh viễn, không thể khôi phục.",
+             apps[ai].name);
+    vq_dlg = 2;
     shell_dirty = 1;
 }
 
 static void ctx_uninstall(void *u)
 {
     (void)u;
-    vq_ctx_open = 0;
-    if(vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
-        if(shell_app_is_system(apps[vq_ctx_ai].id)) {
-            shell_toast("Không thể gỡ ứng dụng hệ thống");
-            shell_dirty = 1;
-            return;
-        }
-        snprintf(vq_dlg_title, sizeof(vq_dlg_title), "Gỡ cài đặt?");
-        snprintf(vq_dlg_msg, sizeof(vq_dlg_msg),
-                 "%s sẽ bị xoá khỏi máy.", apps[vq_ctx_ai].name);
-        vq_dlg = 2;
+    int ai = vq_ctx_ai;
+    vq_uninstall_open(ai);
+}
+
+static void dlg_uninstall(void *u)
+{
+    (void)u;
+    if(un_busy) return;
+    int ai = (vq_dlg_ai >= 0 && vq_dlg_ai < napps) ? vq_dlg_ai : vq_ctx_ai;
+    if(uninstall_app_blocked(ai)) {
+        vq_dlg = 0;
+        shell_toast("Không thể gỡ ứng dụng hệ thống");
+        shell_dirty = 1;
+        return;
     }
+
+    snprintf(un_id, sizeof(un_id), "%s", apps[ai].id);
+    snprintf(un_name, sizeof(un_name), "%s", apps[ai].name);
+    snprintf(un_dir, sizeof(un_dir), "%s/%s", un_apps_dir(), un_id);
+
+    /* Close a running instance of the package on the main thread before rm. */
+    shell_job_close(un_id);
+
+    pid_t pid = fork();
+    if(pid == 0) {
+        execl("/bin/rm", "rm", "-rf", "--", un_dir, (char *)NULL);
+        execlp("rm", "rm", "-rf", "--", un_dir, (char *)NULL);
+        _exit(127);
+    }
+    if(pid < 0) {
+        vq_dlg = 0;
+        shell_toast("Gỡ cài đặt thất bại");
+        shell_dirty = 1;
+        return;
+    }
+    un_pid = pid;
+    un_busy = 1;
+    un_started_ms = un_mono_ms();
+    shell_vibrate(10);
+    shell_dirty = 1;
+}
+
+void vq_uninstall_tick(void)
+{
+    if(!un_busy || un_pid <= 0) return;
+    int status = 0;
+    pid_t r = waitpid(un_pid, &status, WNOHANG);
+    int done = 0, ok = 0;
+    if(r == un_pid) {
+        done = 1;
+        ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    } else if(r < 0 && errno != EINTR) {
+        done = 1;
+        ok = 0;
+    } else if(un_mono_ms() - un_started_ms > 30000) {
+        kill(un_pid, SIGKILL);
+        waitpid(un_pid, NULL, 0);
+        done = 1;
+        ok = 0;
+    }
+    if(!done) return;
+
+    un_busy = 0;
+    un_pid = -1;
+    vq_dlg = 0;
+    if(ok) {
+        int leave = (shell_screen == S_APPINFO || shell_screen == S_FOLDER);
+        uninstall_cleanup_files(un_id);
+        recent_remove(un_id);
+        home_drag_ai = -1;
+        if(!un_host_isolated()) {
+            shell_persist_recent();
+            shell_scan_apps();
+            shell_dock_save();
+        }
+        vq_home_layout_invalidate();
+        home_bg_invalidate();
+        if(leave) shell_screen = S_HOME;
+        vq_appinfo_ai = -1;
+        shell_toast("Đã gỡ %s", un_name);
+    } else {
+        shell_toast("Gỡ cài đặt thất bại");
+    }
+    vq_dlg_ai = -1;
+    vq_ctx_ai = -1;
+    shell_dirty = 1;
+}
+
+static long long dlg_path_size(const char *p, int depth)
+{
+    if(depth > 8) return 0;
+    struct stat st;
+    if(lstat(p, &st) != 0) return 0;
+    if(!S_ISDIR(st.st_mode)) return (long long)st.st_size;
+    DIR *d = opendir(p);
+    if(!d) return 0;
+    long long total = 0;
+    struct dirent *de;
+    while((de = readdir(d))) {
+        if(!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char sub[560];
+        if((size_t)snprintf(sub, sizeof(sub), "%s/%s", p, de->d_name) >= sizeof(sub))
+            continue;
+        total += dlg_path_size(sub, depth + 1);
+    }
+    closedir(d);
+    return total;
+}
+
+/* Custom confirm modal: app icon + name + meta, explicit permanent-data
+ * warning banner, equal-width Cancel / Uninstall buttons, tap-outside and
+ * Back dismissal (both disabled only for Back while rm is running). */
+static void uninstall_modal_draw(vqe_node_t *root)
+{
+    const qeaf_theme_t *t = qeaf_theme();
+    const shell_pal_t *P = pal();
+    int ai = (vq_dlg_ai >= 0 && vq_dlg_ai < napps) ? vq_dlg_ai :
+             ((vq_ctx_ai >= 0 && vq_ctx_ai < napps) ? vq_ctx_ai : -1);
+
+    vqe_node_t *scrim = vqe_node_new(root);
+    scrim->style.w_pct = 100;
+    scrim->style.h_pct = 100;
+    scrim->style.bg = VQE_BLACK;
+    scrim->style.bg_opa = 150;
+    scrim->style.radius = 0;
+    scrim->flags |= VQE_FLAG_ABS | VQE_FLAG_CLICKABLE;
+    vqe_node_set_pos(scrim, 0, 0);
+    scrim->on_tap = dlg_scrim_tap;
+
+    vqe_node_t *card = vqe_node_new(scrim);
+    card->style.w = VQE_SIZE_CONTENT;
+    card->style.w_pct = 87;
+    card->style.bg = t->surface;
+    card->style.bg_opa = 255;
+    card->style.radius = (int16_t)SDP(26);
+    card->style.shadow_w = t->flat ? 0 : 20;
+    card->style.shadow_dy = 8;
+    vqe_style_pad(&card->style, (int16_t)SDP(22));
+    vqe_node_align(card, VQE_ALIGN_CENTER, VQE_ALIGN_CENTER, 0, 0);
+    vqe_node_set_flow(card, VQE_FLOW_COLUMN, VQE_ALIGN_START,
+                      VQE_ALIGN_STRETCH, SDP(12));
+    card->flags |= VQE_FLAG_CLICKABLE;
+
+    vqe_node_t *title = vqe_label(card,
+        un_busy ? "Đang gỡ cài đặt…" : "Gỡ cài đặt ứng dụng?",
+        shell_font(SDP(20)), t->text);
+    title->style.w_pct = 100;
+    title->style.text_align = VQE_TEXT_CENTER;
+
+    /* Centered icon plate + app name + package/size meta. */
+    vqe_node_t *hero = vqe_node_new(card);
+    hero->style.w_pct = 100;
+    vqe_node_set_flow(hero, VQE_FLOW_COLUMN, VQE_ALIGN_CENTER,
+                      VQE_ALIGN_CENTER, SDP(9));
+
+    int isz = SDP(74), inner = SDP(48), pad = (isz - inner) / 2;
+    vqe_node_t *ibox = vqe_node_new(hero);
+    ibox->style.w = isz;
+    ibox->style.h = isz;
+    ibox->style.radius = (int16_t)SDP(20);
+    unsigned tint = vq_tint(ai >= 0 ? apps[ai].name : "");
+    ibox->style.bg = C(tint);
+    ibox->style.bg_opa = 38;
+    vq_app_icon(ibox, ai, pad, pad, inner, C(tint));
+
+    char namebuf[64];
+    vq_short_label(ai >= 0 ? apps[ai].name : "", namebuf,
+                   sizeof(namebuf), 24);
+    vqe_node_t *nl = vqe_label(hero, namebuf, shell_font(SDP(17)), t->text);
+    nl->style.w_pct = 100;
+    nl->style.text_align = VQE_TEXT_CENTER;
+    nl->style.wrap = false;
+
+    /* Package + freed-size summary so the user knows what is being removed. */
+    if(ai >= 0) {
+        char meta[96];
+        char dirbuf[512];
+        snprintf(dirbuf, sizeof(dirbuf), "%s/%s", un_apps_dir(), apps[ai].id);
+        long long dsz = dlg_path_size(dirbuf, 0);
+        char szb[32];
+        if(dsz >= 1024 * 1024)
+            snprintf(szb, sizeof(szb), "%.1f MB",
+                     (double)dsz / (1024.0 * 1024.0));
+        else
+            snprintf(szb, sizeof(szb), "%lld KB", dsz / 1024);
+        snprintf(meta, sizeof(meta), "%s  ·  %s", apps[ai].id, szb);
+        vqe_node_t *metal = vqe_label(hero, meta, shell_font(SDP(12)), t->muted);
+        metal->style.w_pct = 100;
+        metal->style.text_align = VQE_TEXT_CENTER;
+        metal->style.wrap = false;
+    }
+
+    /* Soft danger warning banner with clear, non-redundant wording. Fixed
+     * pixel geometry (no 1px+grow wrap measurement loop) keeps the card a
+     * compact centered dialog on both light and dark themes. */
+    int card_w = SW() * 87 / 100;
+    int warn_w = card_w - 2 * SDP(22), warn_h = SDP(64);
+    vqe_node_t *warn = vqe_node_new(card);
+    vqe_node_set_size(warn, warn_w, warn_h);
+    warn->style.bg = C(0xF06A5E);
+    warn->style.bg_opa = shell_theme_dark ? 34 : 28;
+    warn->style.radius = (int16_t)SDP(16);
+
+    vq_icon(warn, 0xE002 /* warning */, SDP(12), SDP(11), SDP(20), C(0xF06A5E));
+
+    const char *msg = un_busy ?
+        "Đang xoá tệp và dữ liệu ứng dụng, vui lòng đợi…" :
+        "Tệp và toàn bộ dữ liệu sẽ bị xoá vĩnh viễn khỏi thiết bị, không thể khôi phục.";
+    vqe_node_t *ml = vqe_label(warn, msg, shell_font(SDP(12)), P->ink);
+    ml->style.wrap = true;
+    ml->style.text_align = VQE_TEXT_LEFT;
+    vqe_node_set_pos(ml, (int16_t)SDP(42), (int16_t)SDP(10));
+    vqe_node_set_size(ml, warn_w - SDP(54), warn_h - SDP(14));
+
+    vqe_node_t *row = vqe_node_new(card);
+    row->style.w_pct = 100;
+    row->style.margin_top = SDP(6);
+    vqe_node_set_flow(row, VQE_FLOW_ROW, VQE_ALIGN_START,
+                      VQE_ALIGN_CENTER, SDP(10));
+
+    qeaf_button_t bc = qeaf_button(row, "Huỷ", QEAF_VARIANT_SECONDARY,
+                                   QEAF_SIZE_MD);
+    bc.base.root->style.w = 1;
+    bc.base.root->style.grow = true;
+    /* Neutral tonal pill that reads clearly on both dark and light cards. */
+    bc.base.root->style.bg = t->text;
+    bc.base.root->style.bg_opa = 22;
+    if(un_busy) bc.base.root->style.opa = 120;
+    else qeaf_button_on_tap(&bc, dlg_close, NULL);
+
+    qeaf_button_t bok = qeaf_button(row,
+        un_busy ? "Đang gỡ…" : "Gỡ cài đặt", QEAF_VARIANT_DANGER, QEAF_SIZE_MD);
+    bok.base.root->style.w = 1;
+    bok.base.root->style.grow = true;
+    if(un_busy) bok.base.root->style.opa = 150;
+    else qeaf_button_on_tap(&bok, dlg_uninstall, NULL);
+}
+
+static void ctx_info(void *u)
+{
+    (void)u;
+    int ai = vq_ctx_ai;
+    vq_ctx_open = 0;
+    vq_ctx_fi = -1;
+    if(ai >= 0 && ai < napps)
+        vq_appinfo_open(ai);
     shell_dirty = 1;
 }
 
@@ -750,11 +1211,931 @@ int vq_usb_tap(int x, int y)
     return 1;
 }
 
+/* ---------- shell-native context menu (app / folder / empty space) ----------
+ * Replaces qeaf_context_menu, whose fixed 220dp width and raw (x, y) anchor
+ * overflowed the right/bottom edges of the phone screen and had no icons. */
+enum {
+    CM_UNINSTALL = 1, CM_INFO, CM_ARRANGE,
+    CM_F_RENAME, CM_F_PIN, CM_F_DISSOLVE,
+    CM_WIDGETS, CM_CUSTOMIZE, CM_EDITPAGE, CM_WALLPAPER
+};
+
+typedef struct {
+    const char *label;
+    unsigned icon;
+    int id;
+    int danger;
+} ctx_ent_t;
+
+static int ctx_collect_entries(ctx_ent_t *out, int maxn, int *header_out)
+{
+    *header_out = 0;
+    if(vq_ctx_fi >= 0 && vq_ctx_fi < vq_folder_count()) {
+        ctx_ent_t e[4] = {
+            { "Đổi tên", 0xE3C9, CM_F_RENAME, 0 },
+            { vq_folder_locked(vq_ctx_fi) ? "Bỏ mật khẩu" : "Đặt mật khẩu",
+              0xE897, CM_F_PIN, 0 },
+            { "Sắp xếp màn hình", 0xE5C3, CM_ARRANGE, 0 },
+            { "Giải tán thư mục", 0xE872, CM_F_DISSOLVE, 1 },
+        };
+        int n = 4 > maxn ? maxn : 4;
+        memcpy(out, e, sizeof(ctx_ent_t) * (size_t)n);
+        return n;
+    }
+    if(!vq_ctx_empty && vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
+        int ai = vq_ctx_ai, n = 0;
+        *header_out = 1;
+        if(!uninstall_app_blocked(ai)) {
+            ctx_ent_t u = { "Gỡ cài đặt", 0xE872, CM_UNINSTALL, 1 };
+            if(n < maxn) out[n++] = u;
+        }
+        ctx_ent_t rest[2] = {
+            { "Thông tin", 0xE88E, CM_INFO, 0 },
+            { "Sắp xếp màn hình", 0xE5C3, CM_ARRANGE, 0 },
+        };
+        for(int i = 0; i < 2 && n < maxn; i++) out[n++] = rest[i];
+        return n;
+    }
+    ctx_ent_t e[4] = {
+        { "Tiện ích", 0xE5C3, CM_WIDGETS, 0 },
+        { "Tùy chỉnh", 0xE8B8, CM_CUSTOMIZE, 0 },
+        { "Sửa trang", 0xE3C9, CM_EDITPAGE, 0 },
+        { "Sửa hình nền", 0xE1BC, CM_WALLPAPER, 0 },
+    };
+    int n = 4 > maxn ? maxn : 4;
+    memcpy(out, e, sizeof(ctx_ent_t) * (size_t)n);
+    return n;
+}
+
+static void ctx_menu_item_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    switch((int)(intptr_t)u) {
+    case CM_UNINSTALL:  ctx_uninstall(NULL); break;
+    case CM_INFO:       ctx_info(NULL); break;
+    case CM_ARRANGE:    ctx_edithome(NULL); break;
+    case CM_F_RENAME:   ctx_folder_rename(NULL); break;
+    case CM_F_PIN:      ctx_folder_pin(NULL); break;
+    case CM_F_DISSOLVE: ctx_folder_dissolve(NULL); break;
+    case CM_WIDGETS:    ctx_widgets(NULL); break;
+    case CM_CUSTOMIZE:  ctx_customize(NULL); break;
+    case CM_EDITPAGE:   ctx_editpage(NULL); break;
+    case CM_WALLPAPER:  ctx_wallpaper(NULL); break;
+    default: break;
+    }
+}
+
+static void ctx_menu_dismiss_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    (void)u;
+    vq_ctx_open = 0;
+    vq_ctx_fi = -1;
+    shell_dirty = 1;
+}
+
+static void ctx_menu_noop_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    (void)u;
+}
+
+/* Computes the clamped on-screen rectangle of the context menu. Shared by
+ * the renderer and the host tests so bounds are asserted exactly. */
+static void ctx_menu_rect(int *ox, int *oy, int *ow, int *oh)
+{
+    ctx_ent_t ents[8];
+    int has_hdr = 0, n = ctx_collect_entries(ents, 8, &has_hdr);
+    int margin = SDP(12);
+    int mw = SDP(236);
+    if(mw > SW() - 2 * margin) mw = SW() - 2 * margin;
+    int pv = SDP(7), hh = has_hdr ? SDP(60) : 0, ih = SDP(46);
+    int mh = hh + n * ih + 2 * pv;
+
+    int x = vq_ctx_x;
+    if(x > SW() - margin - mw) x = SW() - margin - mw;  /* anchor inside */
+    if(x < margin) x = margin;
+    int y = vq_ctx_y;
+    int bottom_lim = SH() - SDP(44);                    /* above gesture bar */
+    if(y > bottom_lim - mh) y = bottom_lim - mh;
+    int top_lim = SDP(34);                              /* below status bar */
+    if(y < top_lim) y = top_lim;
+    if(y + mh > bottom_lim) mh = bottom_lim - y;        /* tiny-screen guard */
+
+    *ox = x; *oy = y; *ow = mw; *oh = mh;
+}
+
+/* Exported for host layout/interaction tests. */
+void vq_ctx_menu_rect_host(int *x, int *y, int *w, int *h)
+{
+    ctx_menu_rect(x, y, w, h);
+}
+
+static void ctx_menu_draw(vqe_node_t *root)
+{
+    const shell_pal_t *P = pal();
+    int mx, my, mw, mh;
+    ctx_menu_rect(&mx, &my, &mw, &mh);
+
+    ctx_ent_t ents[8];
+    int has_hdr = 0;
+    int n = ctx_collect_entries(ents, 8, &has_hdr);
+    int pv = SDP(7), hh = has_hdr ? SDP(60) : 0, ih = SDP(46);
+    vqe_color_t card_bg = shell_theme_dark ? C(0x26262B) : P->card;
+
+    vqe_node_t *scrim = vq_fill(root, 0, 0, SW(), SH(), VQE_BLACK, 62, 0);
+    vqe_node_set_tap(scrim, ctx_menu_dismiss_tap, NULL);
+
+    vqe_node_t *card = vq_fill(scrim, mx, my, mw, mh, card_bg, 255, SDP(22));
+    vqe_node_set_tap(card, ctx_menu_noop_tap, NULL);
+    card->style.shadow_w = 22;
+    card->style.shadow_dy = 8;
+
+    if(has_hdr && vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
+        int ai = vq_ctx_ai;
+        int bs = SDP(38), bx = SDP(14), by = (hh - bs) / 2;
+        unsigned tint = vq_tint(apps[ai].name);
+        vq_fill(card, bx, by, bs, bs, C(tint), 44, SDP(12));
+        int isz = SDP(23);
+        vq_app_icon(card, ai, bx + (bs - isz) / 2, by + (bs - isz) / 2,
+                    isz, C(tint));
+        vqe_node_t *nl = vq_lab(card, apps[ai].name, SDP(15), P->ink,
+                                VQE_TEXT_LEFT);
+        vq_text_in(nl, SDP(62), SDP(11), mw - SDP(76), SDP(20), VQE_TEXT_LEFT);
+        vqe_node_t *idl = vq_lab(card, apps[ai].id, SDP(11), P->ink3,
+                                 VQE_TEXT_LEFT);
+        vq_text_in(idl, SDP(62), SDP(30), mw - SDP(76), SDP(18), VQE_TEXT_LEFT);
+        vq_line(card, SDP(14), hh - SDP(2), mw - SDP(28));
+    }
+
+    for(int i = 0; i < n; i++) {
+        int ry = hh + pv + i * ih;
+        int rx = SDP(6), rw = mw - 2 * rx;
+        vqe_color_t ink = ents[i].danger ? P->danger : P->ink;
+        vqe_color_t icol = ents[i].danger ? P->danger : P->ink2;
+        vqe_node_t *row = vq_fill(card, rx, ry, rw, ih, card_bg, 0, SDP(14));
+        vqe_node_set_tap(row, ctx_menu_item_tap, (void *)(intptr_t)ents[i].id);
+        row->style_pressed.bg = ents[i].danger ? C(0xF06A5E) : P->card_hi;
+        row->style_pressed.bg_opa = ents[i].danger ? 32 : 180;
+        vq_icon(row, ents[i].icon, SDP(14), (ih - SDP(19)) / 2, SDP(19), icol);
+        vqe_node_t *l = vq_lab(row, ents[i].label, SDP(15), ink, VQE_TEXT_LEFT);
+        vq_text_in(l, SDP(44), 0, rw - SDP(56), ih, VQE_TEXT_LEFT);
+    }
+}
+
+/* ---------- select-field dropdown (org.vqeafengine.menu look) ---------- */
+
+int vq_sel_open_id;
+static int vq_sel_ax, vq_sel_ay, vq_sel_aw, vq_sel_ah;
+
+void vq_sel_close(void)
+{
+    if(vq_sel_open_id) {
+        vq_sel_open_id = 0;
+        shell_dirty = 1;
+    }
+}
+
+void vq_sel_open_for(int id)
+{
+    int x = 0, y = 0, w = 0, h = 0;
+    vq_sel_anchor(id, &x, &y, &w, &h);
+    if(w <= 0 || h <= 0) return;
+    vq_sel_ax = x; vq_sel_ay = y; vq_sel_aw = w; vq_sel_ah = h;
+    vq_sel_open_id = id;
+    shell_dirty = 1;
+}
+
+static void sel_opt_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    int idx = (int)(intptr_t)u;
+    int id = vq_sel_open_id;
+    vq_sel_open_id = 0;
+    vq_sel_choose(id, idx);
+    shell_dirty = 1;
+}
+
+static void sel_dismiss_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    vq_sel_open_id = 0;
+    shell_dirty = 1;
+}
+
+static void sel_noop_tap(vqe_node_t *n, void *u) { (void)n; (void)u; }
+
+static void sel_menu_rect(int n, int *ox, int *oy, int *ow, int *oh)
+{
+    int margin = SDP(12);
+    int mw = vq_sel_aw;
+    if(mw < SDP(180)) mw = SDP(180);
+    if(mw > SW() - 2 * margin) mw = SW() - 2 * margin;
+    int ih = SDP(46), pv = SDP(8);
+    int mh = n * ih + 2 * pv;
+    int x = vq_sel_ax + vq_sel_aw - mw;
+    if(x < margin) x = margin;
+    if(x > SW() - margin - mw) x = SW() - margin - mw;
+    int top_lim = SDP(34), bot_lim = SH() - SDP(44);
+    int y = vq_sel_ay + vq_sel_ah + SDP(4);
+    if(y + mh > bot_lim) y = vq_sel_ay - mh - SDP(4);
+    if(y < top_lim) y = top_lim;
+    if(y + mh > bot_lim) mh = bot_lim - y;
+    *ox = x; *oy = y; *ow = mw; *oh = mh;
+}
+
+static void sel_menu_draw(vqe_node_t *root)
+{
+    const shell_pal_t *P = pal();
+    const char *labels[24];
+    int cur = -1;
+    int id = vq_sel_open_id;
+    int n = vq_sel_fill(id, labels, &cur, 24);
+    if(n <= 0) { vq_sel_open_id = 0; return; }
+    int mx, my, mw, mh;
+    sel_menu_rect(n, &mx, &my, &mw, &mh);
+    int ih = SDP(46), pv = SDP(8);
+    vqe_color_t card_bg = shell_theme_dark ? C(0x26262B) : P->card;
+
+    vqe_node_t *scrim = vq_fill(root, 0, 0, SW(), SH(), VQE_BLACK, 62, 0);
+    vqe_node_set_tap(scrim, sel_dismiss_tap, NULL);
+
+    vqe_node_t *card = vq_fill(scrim, mx, my, mw, mh, card_bg, 255, SDP(18));
+    vqe_node_set_tap(card, sel_noop_tap, NULL);
+    card->style.shadow_w = 22;
+    card->style.shadow_dy = 8;
+
+    for(int i = 0; i < n; i++) {
+        int ry = pv + i * ih;
+        if(ry + ih > mh) break;
+        int rx = SDP(6), rw = mw - 2 * rx;
+        int is_cur = i == cur;
+        vqe_node_t *row = vq_fill(card, rx, ry, rw, ih, card_bg, 0, SDP(12));
+        vqe_node_set_tap(row, sel_opt_tap, (void *)(intptr_t)i);
+        row->style_pressed.bg = P->card_hi;
+        row->style_pressed.bg_opa = 180;
+        vqe_node_t *l = vq_lab(row, labels[i], SDP(15),
+                               is_cur ? P->accent : P->ink, VQE_TEXT_LEFT);
+        vq_text_in(l, SDP(14), 0, rw - SDP(46), ih, VQE_TEXT_LEFT);
+        if(is_cur)
+            vq_icon(row, 0xE5CA /* check */, rw - SDP(32),
+                    (ih - SDP(18)) / 2, SDP(18), P->accent);
+    }
+}
+
+/* ---------- "Chọn ngày" date picker dialog (qeaf_date_picker look) ---------- */
+
+static int vq_dp_open, vq_dp_y, vq_dp_m, vq_dp_d;
+static int vq_ye_open;
+static char vq_ye_buf[8];
+static int vq_ye_len;
+
+int vq_datepick_active(void) { return vq_dp_open; }
+
+void vq_datepick_close(void)
+{
+    if(vq_dp_open) {
+        vq_dp_open = 0;
+        shell_dirty = 1;
+    }
+}
+
+void vq_datepick_show(void)
+{
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    vq_dp_y = lt.tm_year + 1900;
+    vq_dp_m = lt.tm_mon + 1;
+    vq_dp_d = lt.tm_mday;
+    vq_dp_open = 1;
+#ifdef NOVA_SHELL_HOST
+    if(getenv("SHELL_DP_YEAR")) {
+        vq_ye_open = 1;
+        vq_ye_len = 0;
+        vq_ye_buf[0] = 0;
+    }
+#endif
+    shell_dirty = 1;
+}
+
+static int dp_days_in_month(int y, int m)
+{
+    static const int dm[] = { 31, 28, 31, 30, 31, 30,
+                              31, 31, 30, 31, 30, 31 };
+    if(m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return dm[m - 1];
+}
+
+static int dp_weekday(int y, int m, int d)   /* 0 = Chủ nhật */
+{
+    static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if(m < 3) y -= 1;
+    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+}
+
+static void dp_prev_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    if(--vq_dp_m < 1) { vq_dp_m = 12; vq_dp_y--; }
+    shell_dirty = 1;
+}
+
+static void dp_next_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    if(++vq_dp_m > 12) { vq_dp_m = 1; vq_dp_y++; }
+    shell_dirty = 1;
+}
+
+static void dp_day_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    vq_dp_d = (int)(intptr_t)u;
+    shell_dirty = 1;
+}
+
+static void dp_cancel_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    vq_dp_open = 0;
+    shell_dirty = 1;
+}
+
+static void dp_ok_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    int dim = dp_days_in_month(vq_dp_y, vq_dp_m);
+    if(vq_dp_d > dim) vq_dp_d = dim;
+    if(vq_dp_d < 1) vq_dp_d = 1;
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    struct tm want;
+    memset(&want, 0, sizeof(want));
+    want.tm_year = vq_dp_y - 1900;
+    want.tm_mon = vq_dp_m - 1;
+    want.tm_mday = vq_dp_d;
+    want.tm_hour = lt.tm_hour;
+    want.tm_min = lt.tm_min;
+    want.tm_sec = lt.tm_sec;
+    want.tm_isdst = -1;
+    time_t wt = mktime(&want);
+    long long delta = (long long)wt - (long long)now;
+    if(delta > 2147483000LL) delta = 2147483000LL;
+    if(delta < -2147483000LL) delta = -2147483000LL;
+    shell_clock_adjust((int)delta);
+    {
+        FILE *f = fopen("/opt/state/time_auto", "w");
+        if(f) {
+            fprintf(f, "0\n");
+            fclose(f);
+        }
+    }
+    vq_dp_open = 0;
+    shell_toast("Đã đặt ngày %02d/%02d/%04d", vq_dp_d, vq_dp_m, vq_dp_y);
+    shell_dirty = 1;
+}
+
+/* Pencil in the "Chọn ngày" header: type a 4-digit year to jump there. */
+int vq_datepick_year_active(void) { return vq_ye_open; }
+
+void vq_datepick_year_close(void)
+{
+    if(vq_ye_open) {
+        vq_ye_open = 0;
+        shell_dirty = 1;
+    }
+}
+
+static void dp_edit_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    vq_ye_open = 1;
+    vq_ye_len = 0;
+    vq_ye_buf[0] = 0;
+    shell_dirty = 1;
+}
+
+static void ye_digit_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    if(vq_ye_len < 4) {
+        vq_ye_buf[vq_ye_len++] = (char)('0' + (int)(intptr_t)u);
+        vq_ye_buf[vq_ye_len] = 0;
+    }
+    shell_dirty = 1;
+}
+
+static void ye_del_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    if(vq_ye_len > 0)
+        vq_ye_buf[--vq_ye_len] = 0;
+    shell_dirty = 1;
+}
+
+static void ye_cancel_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    vq_ye_open = 0;
+    shell_dirty = 1;
+}
+
+static void ye_ok_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    int year = vq_ye_len > 0 ? atoi(vq_ye_buf) : 0;
+    if(year < 1900 || year > 2200) {
+        shell_toast("Năm phải trong khoảng 1900–2200");
+        shell_dirty = 1;
+        return;
+    }
+    vq_dp_y = year;
+    int dim = dp_days_in_month(vq_dp_y, vq_dp_m);
+    if(vq_dp_d > dim) vq_dp_d = dim;
+    vq_ye_open = 0;
+    shell_dirty = 1;
+}
+
+static void yearentry_draw(vqe_node_t *root)
+{
+    const shell_pal_t *P = pal();
+    int cw = SW() - 2 * SDP(22);
+    if(cw > SDP(340)) cw = SDP(340);
+    int pad = SDP(16);
+    int key_h = SDP(48), gap = SDP(8);
+    int card_h = pad + SDP(20) + SDP(46) + SDP(12) + 4 * key_h + 3 * gap + pad;
+    int cx = (SW() - cw) / 2, cy = (SH() - card_h) / 2;
+    vqe_color_t card_bg = shell_theme_dark ? C(0x1E1E22) : P->card;
+    vqe_color_t key_bg = shell_theme_dark ? C(0x2C2C31) : P->card_hi;
+
+    vqe_node_t *scrim = vq_fill(root, 0, 0, SW(), SH(), VQE_BLACK, 140, 0);
+    vqe_node_set_tap(scrim, ye_cancel_tap, NULL);
+
+    vqe_node_t *card = vq_fill(scrim, cx, cy, cw, card_h, card_bg, 255,
+                               SDP(24));
+    vqe_node_set_tap(card, sel_noop_tap, NULL);
+    card->style.shadow_w = 24;
+    card->style.shadow_dy = 10;
+
+    int y = pad;
+    vqe_node_t *title = vq_lab(card, "Chọn năm", SDP(13), P->ink2,
+                               VQE_TEXT_LEFT);
+    vq_text_in(title, pad, y, cw - 2 * pad - SDP(60), SDP(18), VQE_TEXT_LEFT);
+    {
+        vqe_node_t *hb = vq_nd(card);
+        vq_box(hb, cw - pad - SDP(52), y - SDP(6), SDP(52), SDP(28));
+        vqe_node_set_tap(hb, ye_cancel_tap, NULL);
+        vqe_node_t *cl = vq_lab(card, "Huỷ", SDP(13), P->accent,
+                                VQE_TEXT_RIGHT);
+        vq_text_in(cl, cw - pad - SDP(52), y, SDP(52), SDP(18),
+                   VQE_TEXT_RIGHT);
+    }
+    y += SDP(20);
+
+    char disp[8];
+    for(int i = 0; i < 4; i++)
+        disp[i] = i < vq_ye_len ? vq_ye_buf[i] : '_';
+    disp[4] = 0;
+    vqe_node_t *dv = vq_lab(card, disp, SDP(30),
+                            vq_ye_len ? P->ink : P->ink3, VQE_TEXT_CENTER);
+    vq_text_in(dv, pad, y, cw - 2 * pad, SDP(46), VQE_TEXT_CENTER);
+    y += SDP(46) + SDP(12);
+
+    int kw = (cw - 2 * pad - 2 * gap) / 3;
+    for(int r = 0; r < 4; r++) {
+        for(int c = 0; c < 3; c++) {
+            int kx = pad + c * (kw + gap);
+            int ky = y + r * (key_h + gap);
+            int idx = r * 3 + c;
+            int digit = idx < 9 ? idx + 1 : (idx == 10 ? 0 : -1);
+            int is_ok = idx == 11;
+            vqe_node_t *k = vq_fill(card, kx, ky, kw, key_h,
+                                    is_ok ? P->accent : key_bg, 255,
+                                    SDP(14));
+            if(idx == 9) {
+                vqe_node_set_tap(k, ye_del_tap, NULL);
+                vq_icon(k, shell_icon_cp("backspace"),
+                        (kw - SDP(20)) / 2, (key_h - SDP(20)) / 2,
+                        SDP(20), P->ink);
+            } else if(is_ok) {
+                vqe_node_set_tap(k, ye_ok_tap, NULL);
+                vqe_node_t *kl = vq_lab(k, "OK", SDP(15), P->on_accent,
+                                        VQE_TEXT_CENTER);
+                vq_text_in(kl, 0, 0, kw, key_h, VQE_TEXT_CENTER);
+            } else {
+                vqe_node_set_tap(k, ye_digit_tap, (void *)(intptr_t)digit);
+                char kb[4];
+                snprintf(kb, sizeof(kb), "%d", digit);
+                vqe_node_t *kl = vq_lab(k, kb, SDP(18), P->ink,
+                                        VQE_TEXT_CENTER);
+                vq_text_in(kl, 0, 0, kw, key_h, VQE_TEXT_CENTER);
+            }
+        }
+    }
+}
+
+static void datepick_draw(vqe_node_t *root)
+{
+    const shell_pal_t *P = pal();
+    if(vq_ye_open) {
+        yearentry_draw(root);
+        return;
+    }
+    int cw = SW() - 2 * SDP(22);
+    if(cw > SDP(340)) cw = SDP(340);
+    int pad = SDP(16);
+    int cell_w = (cw - 2 * pad) / 7;
+    int cell_h = SDP(40);
+    int card_h = pad + SDP(20) + SDP(38) + SDP(30) + SDP(22) +
+                 6 * cell_h + SDP(10) + SDP(40) + pad;
+    int cx = (SW() - cw) / 2, cy = (SH() - card_h) / 2;
+    vqe_color_t card_bg = shell_theme_dark ? C(0x1E1E22) : P->card;
+
+    vqe_node_t *scrim = vq_fill(root, 0, 0, SW(), SH(), VQE_BLACK, 140, 0);
+    vqe_node_set_tap(scrim, dp_cancel_tap, NULL);
+
+    vqe_node_t *card = vq_fill(scrim, cx, cy, cw, card_h, card_bg, 255,
+                               SDP(24));
+    vqe_node_set_tap(card, sel_noop_tap, NULL);
+    card->style.shadow_w = 24;
+    card->style.shadow_dy = 10;
+
+    int y = pad;
+    vqe_node_t *title = vq_lab(card, "Chọn ngày", SDP(13), P->ink2,
+                               VQE_TEXT_LEFT);
+    vq_text_in(title, pad, y, cw - 2 * pad, SDP(18), VQE_TEXT_LEFT);
+    y += SDP(20);
+
+    static const char *WD[] = { "CN", "T2", "T3", "T4", "T5", "T6", "T7" };
+    char big[64];
+    snprintf(big, sizeof(big), "%s, %02d/%02d/%04d",
+             WD[dp_weekday(vq_dp_y, vq_dp_m, vq_dp_d)],
+             vq_dp_d, vq_dp_m, vq_dp_y);
+    vqe_node_t *bd = vq_lab(card, big, SDP(24), P->ink, VQE_TEXT_LEFT);
+    vq_text_in(bd, pad, y, cw - 2 * pad - SDP(30), SDP(32), VQE_TEXT_LEFT);
+    vq_icon(card, 0xE3C9 /* edit */, cw - pad - SDP(22), y + SDP(4), SDP(20),
+            P->ink2);
+    {
+        vqe_node_t *hit = vq_nd(card);
+        vq_box(hit, cw - pad - SDP(36), y - SDP(4), SDP(40), SDP(40));
+        vqe_node_set_tap(hit, dp_edit_tap, NULL);
+    }
+    y += SDP(38);
+
+    char mon[48];
+    snprintf(mon, sizeof(mon), "Tháng %d, %d", vq_dp_m, vq_dp_y);
+    vqe_node_t *mn = vq_lab(card, mon, SDP(15), P->ink, VQE_TEXT_CENTER);
+    vq_text_in(mn, pad, y, cw - 2 * pad, SDP(26), VQE_TEXT_CENTER);
+    vq_icon(card, 0xE5CB /* chevron_left */, pad, y + SDP(2), SDP(20), P->ink2);
+    {
+        vqe_node_t *hit = vq_nd(card);
+        vq_box(hit, pad - SDP(6), y - SDP(4), SDP(34), SDP(34));
+        vqe_node_set_tap(hit, dp_prev_tap, NULL);
+    }
+    vq_icon(card, 0xE5CC /* chevron_right */, cw - pad - SDP(20), y + SDP(2),
+            SDP(20), P->ink2);
+    {
+        vqe_node_t *hit = vq_nd(card);
+        vq_box(hit, cw - pad - SDP(28), y - SDP(4), SDP(34), SDP(34));
+        vqe_node_set_tap(hit, dp_next_tap, NULL);
+    }
+    y += SDP(30);
+
+    static const char *WKD[] = { "T2", "T3", "T4", "T5", "T6", "T7", "CN" };
+    for(int c = 0; c < 7; c++) {
+        vqe_node_t *wl = vq_lab(card, WKD[c], SDP(11), P->ink3,
+                                VQE_TEXT_CENTER);
+        vq_text_in(wl, pad + c * cell_w, y, cell_w, SDP(16), VQE_TEXT_CENTER);
+    }
+    y += SDP(22);
+
+    int offset = (dp_weekday(vq_dp_y, vq_dp_m, 1) + 6) % 7;
+    int dim = dp_days_in_month(vq_dp_y, vq_dp_m);
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    int ty = lt.tm_year + 1900, tm = lt.tm_mon + 1, td = lt.tm_mday;
+
+    for(int i = 0; i < 42; i++) {
+        int day = i - offset + 1;
+        if(day < 1 || day > dim) continue;
+        int c = i % 7, r = i / 7;
+        int x0 = pad + c * cell_w;
+        int y0 = y + r * cell_h;
+        int dsz = SDP(32);
+        int dx = x0 + (cell_w - dsz) / 2;
+        int dy = y0 + (cell_h - dsz) / 2;
+        int is_sel = day == vq_dp_d;
+        if(is_sel)
+            vq_fill(card, dx, dy, dsz, dsz, P->accent, 255, dsz / 2);
+        char db[8];
+        snprintf(db, sizeof(db), "%d", day);
+        vqe_node_t *dl = vq_lab(card, db, SDP(14),
+                                is_sel ? P->on_accent : P->ink,
+                                VQE_TEXT_CENTER);
+        vq_text_in(dl, dx, dy, dsz, dsz, VQE_TEXT_CENTER);
+        if(!is_sel && day == td && vq_dp_m == tm && vq_dp_y == ty)
+            vq_fill(card, dx + dsz / 2 - SDP(2), dy + dsz - SDP(2),
+                    SDP(4), SDP(4), P->accent, 255, SDP(2));
+        vqe_node_t *hit = vq_nd(card);
+        vq_box(hit, x0, y0, cell_w, cell_h);
+        vqe_node_set_tap(hit, dp_day_tap, (void *)(intptr_t)day);
+    }
+    y += 6 * cell_h + SDP(10);
+
+    int bw = (cw - 2 * pad - SDP(10)) / 2, bh = SDP(40);
+    vqe_node_t *bc = vq_fill(card, pad, y, bw, bh, P->accent_soft, 255,
+                             bh / 2);
+    vqe_node_set_tap(bc, dp_cancel_tap, NULL);
+    vqe_node_t *bcl = vq_lab(bc, "Huỷ", SDP(14), P->ink, VQE_TEXT_CENTER);
+    vq_text_in(bcl, 0, 0, bw, bh, VQE_TEXT_CENTER);
+
+    vqe_node_t *bo = vq_fill(card, pad + bw + SDP(10), y, bw, bh, P->accent,
+                             255, bh / 2);
+    vqe_node_set_tap(bo, dp_ok_tap, NULL);
+    vqe_node_t *bol = vq_lab(bo, "OK", SDP(14), P->on_accent, VQE_TEXT_CENTER);
+    vq_text_in(bol, 0, 0, bw, bh, VQE_TEXT_CENTER);
+}
+
+/* ---------- "Chọn giờ" time picker dialog (qeaf_time_picker look) ---------- */
+
+static int vq_tp_open, vq_tp_h, vq_tp_m, vq_tp_sel, vq_tp_wheel;
+
+int vq_timepick_active(void) { return vq_tp_open; }
+
+void vq_timepick_close(void)
+{
+    if(vq_tp_open) {
+        vq_tp_open = 0;
+        shell_dirty = 1;
+    }
+}
+
+void vq_timepick_show(int hour, int minute, int sel)
+{
+    vq_tp_h = ((hour % 24) + 24) % 24;
+    vq_tp_m = ((minute % 60) + 60) % 60;
+    vq_tp_sel = sel ? 1 : 0;
+    vq_tp_wheel = 0;
+#ifdef NOVA_SHELL_HOST
+    if(getenv("SHELL_TP_WHEEL"))
+        vq_tp_wheel = 1;
+#endif
+    vq_tp_open = 1;
+    shell_dirty = 1;
+}
+
+static void tp_field_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    vq_tp_sel = (int)(intptr_t)u;
+    shell_dirty = 1;
+}
+
+static void tp_ampm_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    int pm = (int)(intptr_t)u;
+    vq_tp_h = (vq_tp_h % 12) + (pm ? 12 : 0);
+    shell_dirty = 1;
+}
+
+static void tp_dial_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    int v = (int)(intptr_t)u;
+    if(vq_tp_sel == 0) {
+        int pm = vq_tp_h >= 12;
+        vq_tp_h = (v % 12) + (pm ? 12 : 0);
+    } else {
+        vq_tp_m = v;
+    }
+    shell_dirty = 1;
+}
+
+static void tp_wheel_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    int v = (int)(intptr_t)u;
+    if(v < 24)
+        vq_tp_h = v;
+    else
+        vq_tp_m = v - 24;
+    shell_dirty = 1;
+}
+
+static void tp_mode_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    vq_tp_wheel = !vq_tp_wheel;
+    shell_dirty = 1;
+}
+
+static void tp_cancel_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    vq_tp_open = 0;
+    shell_dirty = 1;
+}
+
+static void tp_ok_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    struct tm want;
+    memset(&want, 0, sizeof(want));
+    want.tm_year = lt.tm_year;
+    want.tm_mon = lt.tm_mon;
+    want.tm_mday = lt.tm_mday;
+    want.tm_hour = vq_tp_h;
+    want.tm_min = vq_tp_m;
+    want.tm_sec = 0;
+    want.tm_isdst = -1;
+    time_t wt = mktime(&want);
+    long long delta = (long long)wt - (long long)now;
+    if(delta > 2147483000LL) delta = 2147483000LL;
+    if(delta < -2147483000LL) delta = -2147483000LL;
+    shell_clock_adjust((int)delta);
+    FILE *f = fopen("/opt/state/time_auto", "w");
+    if(f) {
+        fprintf(f, "0\n");
+        fclose(f);
+    }
+    vq_tp_open = 0;
+    shell_toast("Đã đặt giờ %02d:%02d", vq_tp_h, vq_tp_m);
+    shell_dirty = 1;
+}
+
+static void timepick_draw(vqe_node_t *root)
+{
+    static const int DX[12] = { 0, 50, 87, 100, 87, 50,
+                                0, -50, -87, -100, -87, -50 };
+    static const int DY[12] = { -100, -87, -50, 0, 50, 87,
+                                100, 87, 50, 0, -50, -87 };
+    const shell_pal_t *P = pal();
+    int cw = SW() - 2 * SDP(22);
+    if(cw > SDP(320)) cw = SDP(320);
+    int pad = SDP(16);
+    int field_h = SDP(46);
+    int dial_r = SDP(84);
+    int body_h = vq_tp_wheel ? 5 * SDP(34) : 2 * dial_r;
+    int card_h = pad + SDP(26) + field_h + SDP(14) + body_h + SDP(14) +
+                 SDP(40) + pad;
+    int cx0 = (SW() - cw) / 2, cy0 = (SH() - card_h) / 2;
+    vqe_color_t card_bg = shell_theme_dark ? C(0x1E1E22) : P->card;
+    vqe_color_t box_off = shell_theme_dark ? C(0x2C2C31) : P->card_hi;
+    vqe_color_t box_on = shell_theme_dark ? C(0x3A2F5C) : P->accent_soft;
+
+    vqe_node_t *scrim = vq_fill(root, 0, 0, SW(), SH(), VQE_BLACK, 140, 0);
+    vqe_node_set_tap(scrim, tp_cancel_tap, NULL);
+
+    vqe_node_t *card = vq_fill(scrim, cx0, cy0, cw, card_h, card_bg, 255,
+                               SDP(24));
+    vqe_node_set_tap(card, sel_noop_tap, NULL);
+    card->style.shadow_w = 24;
+    card->style.shadow_dy = 10;
+
+    int y = pad;
+    vqe_node_t *title = vq_lab(card, "Chọn giờ", SDP(13), P->ink2,
+                               VQE_TEXT_LEFT);
+    vq_text_in(title, pad, y, cw - 2 * pad - SDP(100), SDP(18), VQE_TEXT_LEFT);
+
+    int tw = SDP(92), th = SDP(26);
+    vqe_node_t *tb = vq_fill(card, cw - pad - tw, y - SDP(3), tw, th,
+                             box_off, 255, th / 2);
+    vqe_node_set_tap(tb, tp_mode_tap, NULL);
+    vqe_node_t *tl = vq_lab(tb, vq_tp_wheel ? "Đồng hồ" : "Bàn phím", SDP(11),
+                            P->ink, VQE_TEXT_CENTER);
+    vq_text_in(tl, 0, 0, tw, th, VQE_TEXT_CENTER);
+    y += SDP(26);
+
+    int fw = SDP(62), gap = SDP(14), ampm_w = SDP(44);
+    int group_w = fw * 2 + gap + SDP(8) + ampm_w;
+    int gx = (cw - group_w) / 2;
+    int h12 = vq_tp_h % 12;
+    if(h12 == 0) h12 = 12;
+    for(int i = 0; i < 2; i++) {
+        int bx = gx + i * (fw + gap);
+        int act = vq_tp_sel == i;
+        vqe_node_t *box = vq_fill(card, bx, y, fw, field_h,
+                                  act ? box_on : box_off, 255, SDP(12));
+        vqe_node_set_tap(box, tp_field_tap, (void *)(intptr_t)i);
+        char fb[8];
+        snprintf(fb, sizeof(fb), "%02d", i == 0 ? h12 : vq_tp_m);
+        vqe_node_t *fl = vq_lab(box, fb, SDP(22),
+                                act ? P->accent : P->ink, VQE_TEXT_CENTER);
+        vq_text_in(fl, 0, 0, fw, field_h, VQE_TEXT_CENTER);
+    }
+    {
+        vqe_node_t *colon = vq_lab(card, ":", SDP(22), P->ink2,
+                                   VQE_TEXT_CENTER);
+        vq_text_in(colon, gx + fw, y, gap, field_h, VQE_TEXT_CENTER);
+    }
+    int pm = vq_tp_h >= 12;
+    int pill_h = (field_h - SDP(4)) / 2;
+    for(int i = 0; i < 2; i++) {
+        int on = (i == 1) == pm;
+        int py = y + i * (pill_h + SDP(4));
+        vqe_node_t *p = vq_fill(card, gx + 2 * fw + gap + SDP(8), py, ampm_w,
+                                pill_h, on ? P->accent : box_off, 255, SDP(8));
+        vqe_node_set_tap(p, tp_ampm_tap, (void *)(intptr_t)i);
+        vqe_node_t *pl = vq_lab(p, i ? "CH" : "SA", SDP(12),
+                                on ? P->on_accent : P->ink2, VQE_TEXT_CENTER);
+        vq_text_in(pl, 0, 0, ampm_w, pill_h, VQE_TEXT_CENTER);
+    }
+    y += field_h + SDP(14);
+
+    if(!vq_tp_wheel) {
+        int ccx = cw / 2, ccy = y + dial_r;
+        vq_fill(card, ccx - dial_r, ccy - dial_r, 2 * dial_r, 2 * dial_r,
+                box_off, 255, dial_r);
+        int nr = dial_r - SDP(22);
+        int nsz = SDP(34);
+        int sel_i = vq_tp_sel == 0 ? (vq_tp_h % 12) : (vq_tp_m / 5);
+        for(int i = 0; i < 12; i++) {
+            int nx = ccx + DX[i] * nr / 100;
+            int ny = ccy + DY[i] * nr / 100;
+            int val = vq_tp_sel == 0 ? (i == 0 ? 12 : i) : i * 5;
+            int is_sel = i == sel_i;
+            if(is_sel)
+                vq_fill(card, nx - nsz / 2, ny - nsz / 2, nsz, nsz,
+                        P->accent, 255, nsz / 2);
+            char nb[4];
+            snprintf(nb, sizeof(nb), "%d", val);
+            vqe_node_t *nl = vq_lab(card, nb, SDP(15),
+                                    is_sel ? P->on_accent : P->ink,
+                                    VQE_TEXT_CENTER);
+            vq_text_in(nl, nx - nsz / 2, ny - nsz / 2, nsz, nsz,
+                       VQE_TEXT_CENTER);
+            vqe_node_t *hit = vq_nd(card);
+            vq_box(hit, nx - nsz / 2, ny - nsz / 2, nsz, nsz);
+            vqe_node_set_tap(hit, tp_dial_tap, (void *)(intptr_t)val);
+        }
+        for(int k = 1; k <= 3; k++) {
+            int hx = ccx + DX[sel_i] * (k * (nr - nsz) / 4) / 100;
+            int hy = ccy + DY[sel_i] * (k * (nr - nsz) / 4) / 100;
+            vq_fill(card, hx - SDP(2), hy - SDP(2), SDP(4), SDP(4),
+                    P->accent, 255, SDP(2));
+        }
+        vq_fill(card, ccx - SDP(4), ccy - SDP(4), SDP(8), SDP(8),
+                P->accent, 255, SDP(4));
+    } else {
+        int col_w = (cw - 2 * pad - SDP(12)) / 2;
+        int row_h = SDP(34);
+        for(int c = 0; c < 2; c++) {
+            int cx = pad + c * (col_w + SDP(12));
+            int cur = c == 0 ? vq_tp_h : vq_tp_m;
+            int mod = c == 0 ? 24 : 60;
+            for(int i = 0; i < 5; i++) {
+                int v = ((cur + i - 2) % mod + mod) % mod;
+                int ry = y + i * row_h;
+                int mid = i == 2;
+                if(mid)
+                    vq_fill(card, cx, ry, col_w, row_h, box_on, 255, SDP(10));
+                char wb[8];
+                snprintf(wb, sizeof(wb), "%02d", v);
+                vqe_node_t *wl = vq_lab(card, wb, mid ? SDP(18) : SDP(15),
+                                        mid ? P->accent :
+                                        (i == 0 || i == 4 ? P->ink3 : P->ink2),
+                                        VQE_TEXT_CENTER);
+                vq_text_in(wl, cx, ry, col_w, row_h, VQE_TEXT_CENTER);
+                vqe_node_t *hit = vq_nd(card);
+                vq_box(hit, cx, ry, col_w, row_h);
+                vqe_node_set_tap(hit, tp_wheel_tap,
+                                 (void *)(intptr_t)(c == 0 ? v : v + 24));
+            }
+        }
+    }
+    y += body_h + SDP(14);
+
+    int bw = (cw - 2 * pad - SDP(10)) / 2, bh = SDP(40);
+    vqe_node_t *bc = vq_fill(card, pad, y, bw, bh, P->accent_soft, 255,
+                             bh / 2);
+    vqe_node_set_tap(bc, tp_cancel_tap, NULL);
+    vqe_node_t *bcl = vq_lab(bc, "Huỷ", SDP(14), P->ink, VQE_TEXT_CENTER);
+    vq_text_in(bcl, 0, 0, bw, bh, VQE_TEXT_CENTER);
+
+    vqe_node_t *bo = vq_fill(card, pad + bw + SDP(10), y, bw, bh, P->accent,
+                             255, bh / 2);
+    vqe_node_set_tap(bo, tp_ok_tap, NULL);
+    vqe_node_t *bol = vq_lab(bo, "OK", SDP(14), P->on_accent, VQE_TEXT_CENTER);
+    vq_text_in(bol, 0, 0, bw, bh, VQE_TEXT_CENTER);
+}
+
 /* Added on top of the rebuilt sheet: context menu, dialog, USB sheet. */
+static void clipmenu_draw(vqe_node_t *root);
 void vq_shell_overlays(vqe_node_t *root)
 {
     if(!root)
         return;
+    if(vq_clipmenu_active()) {
+        clipmenu_draw(root);
+        return;
+    }
     if(vq_clip_picker_active()) {
         vq_clip_picker_draw(root);
         return;
@@ -766,44 +2147,30 @@ void vq_shell_overlays(vqe_node_t *root)
             usb_draw_rsa(root);
         return;
     }
+    if(vq_sel_open_id) {
+        sel_menu_draw(root);
+        return;
+    }
+    if(vq_tp_open) {
+        timepick_draw(root);
+        return;
+    }
+    if(vq_dp_open) {
+        datepick_draw(root);
+        return;
+    }
     if(!vq_ctx_open && !vq_dlg)
         return;
     /* QEAF widgets are sized for a 390-unit reference design; the shell runs
      * its own chrome at 150%, but menus must match the panel. */
     qeaf_scale(SW() * 100 / 390);
-    if(vq_ctx_open && vq_ctx_empty) {
-        qeaf_context_menu_t m = qeaf_context_menu(root, vq_ctx_x, vq_ctx_y);
-        qeaf_context_item(&m, "Tiện ích", QEAF_TONE_NEUTRAL, ctx_widgets, NULL);
-        qeaf_context_item(&m, "Tùy chỉnh", QEAF_TONE_NEUTRAL, ctx_customize, NULL);
-        qeaf_context_item(&m, "Sửa trang", QEAF_TONE_NEUTRAL, ctx_editpage, NULL);
-        qeaf_context_item(&m, "Sửa hình nền", QEAF_TONE_NEUTRAL, ctx_wallpaper, NULL);
-    } else if(vq_ctx_open && vq_ctx_fi >= 0 && vq_ctx_fi < vq_folder_count()) {
-        qeaf_context_menu_t m = qeaf_context_menu(root, vq_ctx_x, vq_ctx_y);
-        qeaf_context_item(&m, "Đổi tên", QEAF_TONE_NEUTRAL, ctx_folder_rename, NULL);
-        qeaf_context_item(&m,
-                          vq_folder_locked(vq_ctx_fi) ? "Bỏ mật khẩu" : "Đặt mật khẩu",
-                          QEAF_TONE_NEUTRAL, ctx_folder_pin, NULL);
-        qeaf_context_item(&m, "Sắp xếp màn hình", QEAF_TONE_NEUTRAL,
-                          ctx_edithome, NULL);
-        qeaf_context_item(&m, "Giải tán thư mục", QEAF_TONE_NEGATIVE,
-                          ctx_folder_dissolve, NULL);
-    } else if(vq_ctx_open && vq_ctx_ai >= 0 && vq_ctx_ai < napps) {
-        struct sapp *a = &apps[vq_ctx_ai];
-        qeaf_context_menu_t m = qeaf_context_menu(root, vq_ctx_x, vq_ctx_y);
-        if(strcmp(a->exec, "@builtin") && !shell_app_is_system(a->id))
-            qeaf_context_item(&m, "Gỡ cài đặt", QEAF_TONE_NEGATIVE,
-                              ctx_uninstall, NULL);
-        qeaf_context_item(&m, "Thông tin", QEAF_TONE_NEUTRAL, ctx_info, NULL);
-        qeaf_context_item(&m, "Sắp xếp màn hình", QEAF_TONE_NEUTRAL,
-                          ctx_edithome, NULL);
+    if(vq_dlg == 2) {
+        uninstall_modal_draw(root);
     } else if(vq_dlg) {
         qeaf_dialog_t d = qeaf_dialog(root, vq_dlg_title, vq_dlg_msg);
-        if(vq_dlg == 2) {
-            qeaf_dialog_action(&d, "Huỷ", QEAF_VARIANT_SECONDARY, dlg_close, NULL);
-            qeaf_dialog_action(&d, "Gỡ", QEAF_VARIANT_DANGER, dlg_uninstall, NULL);
-        } else {
-            qeaf_dialog_action(&d, "Đóng", QEAF_VARIANT_PRIMARY, dlg_close, NULL);
-        }
+        qeaf_dialog_action(&d, "Đóng", QEAF_VARIANT_PRIMARY, dlg_close, NULL);
+    } else if(vq_ctx_open) {
+        ctx_menu_draw(root);
     }
     qeaf_scale(150);   /* back to the shell's own chrome scale */
 }
@@ -834,6 +2201,11 @@ void vq_action(vqe_node_t *n, void *u)
     shell_vibrate(12);
 
     /* Developer options rows share one range of action ids. */
+    if(action >= A_KB_TOGGLE_BASE && action < A_KB_TOGGLE_BASE + 16) {
+        vq_kb_settings_toggle(action - A_KB_TOGGLE_BASE);
+        shell_dirty = 1;
+        return;
+    }
     if(action >= A_TZ_BASE && action < A_TZ_BASE + 32) {
         vq_tz_pick(action - A_TZ_BASE);
         return;
@@ -950,8 +2322,10 @@ void vq_action(vqe_node_t *n, void *u)
         if(vq_oobe_wifi) {
             vq_oobe_wifi = 0;
             shell_screen = S_OOBE;
+        } else if(vq_settings_search_active()) {
+            vq_settings_search_end();
         } else if(vq_settings_sub)
-            vq_settings_sub = vq_faceid_settings_parent(vq_settings_sub);
+            vq_settings_sub = vq_kb_settings_parent(vq_settings_sub);
         else {
             int to = vq_settings_from;
             if(to == S_SETTINGS || to == S_LOCK) to = S_HOME;
@@ -960,12 +2334,18 @@ void vq_action(vqe_node_t *n, void *u)
         shell_dirty = 1;
         break;
     case A_APP_BACK:
-        shell_screen = S_HOME;
+        shell_screen = vq_appinfo_back_target();
+        shell_dirty = 1;
+        break;
+    case A_APP_LAUNCH:
+        if(vq_appinfo_ai >= 0 && vq_appinfo_ai < napps) {
+            pending_launch = vq_appinfo_ai;
+            shell_screen = S_HOME;
+        }
         shell_dirty = 1;
         break;
     case A_APP_UNINSTALL:
-        vq_ctx_ai = vq_appinfo_ai;
-        ctx_uninstall(NULL);
+        vq_uninstall_open(vq_appinfo_ai);
         break;
     case A_UNKNOWN_SRC: {
         int on = nv_read_int("/opt/state/unknown_sources", 1) != 0;
@@ -1114,6 +2494,14 @@ void vq_action(vqe_node_t *n, void *u)
         shell_screen = S_SETTINGS;
         shell_dirty = 1;
         break;
+    case A_KB_SETTINGS:
+    case A_KB_THEME_PAGE:
+    case A_KB_UPDATES_PAGE:
+    case A_KB_RESET:
+    case A_KB_ONEHAND_CYCLE:
+        vq_kb_settings_action(action);
+        shell_dirty = 1;
+        break;
     case A_DISPLAY_ZOOM: {        static const int ZP[] = { 100, 110, 120 };
         static const char *ZN[] = { "Mặc định", "Chữ lớn", "Lớn" };
         int cur = shell_display_scale_percent();
@@ -1137,6 +2525,22 @@ void vq_action(vqe_node_t *n, void *u)
         nv_true_tone_set(!on);
         shell_toast(on ? "Đã tắt True Tone" : "Đã bật True Tone");
         shell_dirty = 1;
+        break;
+    }
+    case A_SEL_FONT_FAMILY: vq_sel_open_for(VQ_SEL_FONT_FAMILY); break;
+    case A_SEL_FONT_SCALE: vq_sel_open_for(VQ_SEL_FONT_SCALE); break;
+    case A_SEL_FONT_WEIGHT: vq_sel_open_for(VQ_SEL_FONT_WEIGHT); break;
+    case A_SEL_ZOOM: vq_sel_open_for(VQ_SEL_ZOOM); break;
+    case A_SEL_TZ: vq_sel_open_for(VQ_SEL_TZ); break;
+    case A_DATE_PICK: vq_datepick_show(); break;
+    case A_SET_SEARCH: vq_settings_search_begin(); break;
+    case A_SET_SEARCH_CLOSE: vq_settings_search_end(); break;
+    case A_TIME_PICK:
+    case A_TIME_PICK_MIN: {
+        time_t now = time(NULL);
+        struct tm lt;
+        localtime_r(&now, &lt);
+        vq_timepick_show(lt.tm_hour, lt.tm_min, action == A_TIME_PICK_MIN);
         break;
     }
     case A_FONT_FAMILY: {
@@ -1198,6 +2602,18 @@ void vq_action(vqe_node_t *n, void *u)
         shell_run_bg("bluetoothctl --timeout 6 scan on >/tmp/btscan.log 2>&1");
         shell_toast("Đang quét thiết bị Bluetooth");
         shell_dirty = 1;
+        break;
+    case A_BT_NAME:
+        vq_bt_name_begin();
+        break;
+    case A_BT_NAME_OK:
+        vq_bt_name_commit();
+        break;
+    case A_BT_NAME_CANCEL:
+        vq_bt_name_end();
+        break;
+    case A_BT_DISC:
+        vq_bt_discoverable_toggle();
         break;
     case A_APPS_OPEN:
         shell_screen = S_APPS;
@@ -1609,41 +3025,260 @@ int vq_clip_picker_tap(int x, int y)
     return 1;
 }
 
+/* Long-press inside the clipboard history panel: delete one entry, or the
+ * whole history when the header is held. */
+int vq_clip_picker_long(int x, int y)
+{
+    if(!clip_open) return 0;
+    int top, row_h;
+    clip_panel_geo(&top, &row_h);
+    int total = nv_clip_count();
+    int margin = SDP(16), w = SW() - 2 * margin;
+    if(x < margin || x >= margin + w || y < top || y >= SH() - SDP(24))
+        return 1;
+    if(y < top + SDP(48)) {
+        if(total > 0) {
+            nv_clip_clear();
+            clip_offset = 0;
+            shell_toast("Đã xoá toàn bộ clipboard");
+            shell_dirty = 1;
+        }
+        return 1;
+    }
+    int row = (y - (top + SDP(48))) / row_h;
+    int idx = (row >= 0 && row < VQ_CLIP_ROWS) ? clip_offset + row : -1;
+    if(idx >= 0 && idx < total) {
+        nv_clip_remove(idx);
+        shell_toast("Đã xoá mục khỏi clipboard");
+        shell_dirty = 1;
+    }
+    return 1;
+}
+
+/* ---------- long-press clipboard menu on text fields ---------- */
+
+#define VQ_CM_MAX 4
+
+static int cm_open, cm_x, cm_y;
+static char cm_text[256];
+static void (*cm_apply)(const char *);
+static void (*cm_clear)(void);
+static void (*cm_selall)(void);
+
+int vq_clipmenu_active(void) { return cm_open; }
+
+void vq_clipmenu_close(void)
+{
+    if(cm_open) {
+        cm_open = 0;
+        shell_dirty = 1;
+    }
+}
+
+void vq_clipmenu_open(int x, int y, const char *text,
+                      void (*apply)(const char *), void (*clear)(void),
+                      void (*selall)(void))
+{
+    snprintf(cm_text, sizeof(cm_text), "%s", text ? text : "");
+    cm_x = x;
+    cm_y = y;
+    cm_apply = apply;
+    cm_clear = clear;
+    cm_selall = selall;
+    cm_open = 1;
+    shell_dirty = 1;
+}
+
+static int cm_items(int *ids)
+{
+    int n = 0;
+    char probe[8];
+    if(cm_apply && nv_clip_latest_text(probe, sizeof(probe)))
+        ids[n++] = 0;
+    if(cm_text[0]) {
+        ids[n++] = 1;
+        if(cm_selall)
+            ids[n++] = 3;
+        if(cm_clear)
+            ids[n++] = 2;
+    }
+    return n;
+}
+
+static void cm_items_geo(int n, int *ox, int *oy, int *ow, int *oh)
+{
+    int w = SDP(150), rh = SDP(44), pad = SDP(6);
+    int h = n * rh + 2 * pad;
+    int x = cm_x - w / 2;
+    if(x < SDP(10)) x = SDP(10);
+    if(x + w > SW() - SDP(10)) x = SW() - SDP(10) - w;
+    int y = cm_y - h - SDP(10);
+    if(y < SDP(40)) y = cm_y + SDP(18);
+    if(y + h > SH() - SDP(20)) y = SH() - SDP(20) - h;
+    *ox = x; *oy = y; *ow = w; *oh = h;
+}
+
+static void cm_dismiss_tap(vqe_node_t *n, void *u)
+{
+    (void)n; (void)u;
+    vq_clipmenu_close();
+}
+
+static void cm_item_tap(vqe_node_t *n, void *u)
+{
+    (void)n;
+    int id = (int)(intptr_t)u;
+    void (*apply)(const char *) = cm_apply;
+    void (*clear)(void) = cm_clear;
+    void (*selall)(void) = cm_selall;
+    char text[sizeof(cm_text)];
+    snprintf(text, sizeof(text), "%s", cm_text);
+    cm_open = 0;
+    if(id == 0) {
+        static char buf[NV_CLIP_TEXT_MAX + 1];
+        if(apply && nv_clip_latest_text(buf, sizeof(buf))) {
+            apply(buf);
+            shell_toast("Đã dán");
+        }
+    } else if(id == 1) {
+        nv_clip_add_text(text);
+        shell_toast("Đã sao chép");
+    } else if(id == 2) {
+        if(clear)
+            clear();
+        shell_toast("Đã xoá nội dung");
+    } else if(id == 3) {
+        if(selall)
+            selall();
+    }
+    shell_dirty = 1;
+}
+
+static void clipmenu_draw(vqe_node_t *root)
+{
+    const shell_pal_t *P = pal();
+    int ids[VQ_CM_MAX];
+    int n = cm_items(ids);
+    if(n <= 0) {
+        cm_open = 0;
+        return;
+    }
+    int x, y, w, h;
+    cm_items_geo(n, &x, &y, &w, &h);
+    int rh = SDP(44), pad = SDP(6);
+    vqe_color_t bg = shell_theme_dark ? C(0x26262B) : P->card;
+
+    vqe_node_t *scrim = vq_fill(root, 0, 0, SW(), SH(), VQE_BLACK, 70, 0);
+    vqe_node_set_tap(scrim, cm_dismiss_tap, NULL);
+    vqe_node_t *card = vq_fill(scrim, x, y, w, h, bg, 255, SDP(14));
+    vqe_node_set_tap(card, sel_noop_tap, NULL);
+    card->style.shadow_w = 20;
+    card->style.shadow_dy = 8;
+
+    for(int i = 0; i < n; i++) {
+        const char *lab = ids[i] == 0 ? "Dán" :
+                          ids[i] == 1 ? "Sao chép" :
+                          ids[i] == 3 ? "Chọn tất cả" : "Xoá hết";
+        vqe_node_t *row = vq_fill(card, SDP(4), pad + i * rh, w - SDP(8), rh,
+                                  bg, 0, SDP(10));
+        vqe_node_set_tap(row, cm_item_tap, (void *)(intptr_t)ids[i]);
+        row->style_pressed.bg = P->card_hi;
+        row->style_pressed.bg_opa = 180;
+        vqe_node_t *l = vq_lab(row, lab, SDP(14),
+                               ids[i] == 2 ? P->danger : P->ink,
+                               VQE_TEXT_LEFT);
+        vq_text_in(l, SDP(12), 0, w - SDP(32), rh, VQE_TEXT_LEFT);
+    }
+}
+
+/* Per-key press ripple for the OS keyboard: the keys are plain fills without
+ * a key-coloured surface node, so the generic vq_feedback_tap() cannot find
+ * the key geometry. Feed the tapped key's box explicitly (same radius the
+ * key is painted with). */
+void vq_kb_key_feedback(const struct kb_geo *g, int page, int row, int idx,
+                        int tap_x, int tap_y)
+{
+    if(!g || !g->key_h)
+        return;
+    int kx, ky, kw, kh;
+    kb_key_box(g, page, row, idx, &kx, &ky, &kw, &kh);
+    struct kb_palette kp;
+    kb_theme_palette(kb_theme_current(), &kp);
+    int rad = kb_expressive_enabled() ? g->key_h * 44 / 100 : SDP(6);
+    if(tap_x < kx || tap_x >= kx + kw || tap_y < ky || tap_y >= ky + kh) {
+        tap_x = kx + kw / 2;
+        tap_y = ky + kh / 2;
+    }
+    vq_feedback_region(kx, ky, kw, kh, rad, kp.key, tap_x, tap_y,
+                       vq_feedback_now_ms(), vq_shell_view_id());
+}
+
 /* ---------- shared OS keyboard ----------
  * One keyboard for the whole shell: key data and geometry come from
  * nova-kb.c (kb_rows/kb_key_box - the same source kb_hit() uses in the
  * launcher and the browser); only the painting is VQE nodes here. The
  * folder rename/PIN screens pass tap_fn = NULL and keep using the global
  * kb_hit() handler; the Wi-Fi sheet passes its tap handler instead. */
-static void vq_kb_tool_geo(const struct kb_geo *g, int *clip_x, int *mic_x,
-                           int *py, int *pw, int *ph)
+/* Five-icon toolbar aligned with nova-kb.c: menu grid (tool 0), wand (1),
+ * symbols (3), clipboard (5), microphone (6).  Logical indices 5 and 6 keep
+ * their meaning for every caller. */
+static void vq_kb_toolbar_geo(const struct kb_geo *g, int cx[5], int *cy,
+                              int *vis, int *br)
 {
-    int kx0 = g->kbm;
-    int kw = 20 * g->half - g->gap;
-    if(kw > SW() - 2 * g->kbm) kw = SW() - 2 * g->kbm;
-    int gap = SDP(8);
-    int w = (kw - gap) / 2;
-    if(w < SDP(60)) w = SDP(60);
-    if(clip_x) *clip_x = kx0;
-    if(mic_x) *mic_x = kx0 + w + gap;
-    if(py) *py = g->tool_y + SDP(3);
-    if(pw) *pw = w;
-    if(ph) {
-        int h = g->tool_h - SDP(6);
-        if(h < SDP(20)) h = SDP(20);
-        *ph = h;
+    int span = 20 * g->half - g->gap;
+    int x0 = g->kbm;
+    int oh = kb_pref_get("kb_onehand", 0);
+    if(oh >= 1 && oh <= 2) {
+        int narrow = (span + g->gap) * 76 / 100;
+        x0 = oh == 1 ? g->kbm : g->kbm + (span + g->gap - narrow);
+        span = narrow - g->gap;
     }
+    static const int frac[5] = { 8, 25, 42, 59, 92 };
+    for(int i = 0; i < 5; i++)
+        cx[i] = x0 + span * frac[i] / 100;
+    *cy = g->tool_y + g->tool_h / 2;
+    *vis = 31;
+    if(!kb_pref_get("kb_menu_key", 1)) *vis &= ~(1 << 0);
+    if(!kb_pref_get("kb_ai_tools", 1)) *vis &= ~(1 << 1);
+    if(!kb_pref_get("kb_voice_key", 1)) *vis &= ~(1 << 4);
+    *br = SDP(14);
+}
+
+static void vq_kb_sunburst(vqe_node_t *root, int cx, int cy, int core_r,
+                           vqe_color_t col)
+{
+    static const int cs16[16] = { 100, 92, 71, 38, 0, -38, -71, -92, -100, -92, -71, -38, 0, 38, 71, 92 };
+    static const int sn16[16] = { 0, 38, 71, 92, 100, 92, 71, 38, 0, -38, -71, -92, -100, -92, -71, -38 };
+    int pr = core_r * 3 / 8, ring = core_r * 4 / 5;
+    for(int i = 0; i < 16; i++) {
+        int px = cx + cs16[i] * ring / 100, py = cy + sn16[i] * ring / 100;
+        vq_fill(root, px - pr, py - pr, pr * 2, pr * 2, col, 255, pr);
+    }
+    vq_fill(root, cx - core_r, cy - core_r, core_r * 2, core_r * 2, col, 255, core_r);
+}
+
+static int vq_kb_tool_slot_hit(const struct kb_geo *g, int x, int y)
+{
+    if(!g || g->tool_h <= 0 || y < g->tool_y || y >= g->tool_y + g->tool_h)
+        return -1;
+    int cx[5], cy, vis, br;
+    vq_kb_toolbar_geo(g, cx, &cy, &vis, &br);
+    for(int i = 0; i < 5; i++) {
+        if(!(vis & (1 << i))) continue;
+        int dx = x - cx[i];
+        if(dx < 0) dx = -dx;
+        if(dx <= SDP(21)) {
+            static const int ids[5] = { 0, 1, 3, 5, 6 };
+            return ids[i];
+        }
+    }
+    return -1;
 }
 
 int vq_kb_tool_hit(const struct kb_geo *g, int x, int y)
 {
-    if(!g || g->tool_h <= 0) return -1;
-    int cx, mx, py, pw, ph;
-    vq_kb_tool_geo(g, &cx, &mx, &py, &pw, &ph);
-    if(y < py || y >= py + ph) return -1;
-    if(x >= cx && x < cx + pw) return 5;   /* clipboard */
-    if(x >= mx && x < mx + pw) return 6;   /* microphone / voice input */
-    return -1;
+    int t = vq_kb_tool_slot_hit(g, x, y);
+    return (t == 5 || t == 6) ? t : -1;
 }
 
 int vq_kb_voice_toggle(void)
@@ -1692,50 +3327,74 @@ int vq_kb_voice_poll(void)
 void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
                     int shift, void (*tap_fn)(vqe_node_t *, void *))
 {
-    const shell_pal_t *P = pal();
-    vq_fill(root, 0, g->y, SW(), g->h,
-            shell_theme_dark ? C(0x111318) : C(0xE9ECF0), 255, 0);
+    vq_kb_draw_geo_ex(root, g, page, shift, 0, tap_fn);
+}
+
+void vq_kb_draw_geo_ex(vqe_node_t *root, const struct kb_geo *g, int page,
+                       int shift, int vi, void (*tap_fn)(vqe_node_t *, void *))
+{
+    struct kb_palette kp;
+    kb_theme_palette(kb_theme_current(), &kp);
+    int exp = kb_expressive_enabled();
+    int hints = kb_hints_enabled();
+    int rad = exp ? g->key_h * 44 / 100 : SDP(6);
+    vq_fill(root, 0, g->y, SW(), SDP(48), C(kp.bg), 255, exp ? SDP(22) : 0);
+    vq_fill(root, 0, g->y + SDP(24), SW(), g->h - SDP(24), C(kp.bg), 255, 0);
+
     if(g->tool_h > 0) {
-        int px, mx, py, pw, ph;
-        vq_kb_tool_geo(g, &px, &mx, &py, &pw, &ph);
-        /* Clipboard pill (tool 5). */
-        vq_fill(root, px, py, pw, ph,
-                shell_theme_dark ? C(0x23272F) : C(0xFFFFFF), 255, ph / 2);
-        vq_icon(root, shell_icon_cp("clipboard"), px + SDP(10),
-                py + (ph - SDP(18)) / 2, SDP(18), P->ink);
-        vqe_node_t *l = vq_lab(root, "Clipboard", SDP(12), P->ink,
-                               VQE_TEXT_LEFT);
-        vq_text_in(l, px + SDP(34), py, pw - SDP(42), ph, VQE_TEXT_LEFT);
+        int cx[5], cy, vis, br;
+        vq_kb_toolbar_geo(g, cx, &cy, &vis, &br);
+        /* 0: app-grid on olive rounded-square badge. */
+        if(vis & (1 << 0)) {
+            vq_fill(root, cx[0] - br, cy - br, br * 2, br * 2, C(kp.olive_bg), 255, br * 2 / 3);
+            vq_icon(root, 0xE5C3, cx[0] - br / 2, cy - br / 2, br, C(0xFFFFFF));
+            if(tap_fn) {
+                vqe_node_t *hit = vq_nd(root);
+                vq_box(hit, cx[0] - SDP(20), g->tool_y, SDP(40), g->tool_h);
+                vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 0));
+            }
+        }
+        /* 1: sparkle wand. */
+        if(vis & (1 << 1)) {
+            vq_icon(root, 0xE663, cx[1] - br / 2, cy - br / 2, br + SDP(2), C(kp.text));
+            if(tap_fn) {
+                vqe_node_t *hit = vq_nd(root);
+                vq_box(hit, cx[1] - SDP(20), g->tool_y, SDP(40), g->tool_h);
+                vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 1));
+            }
+        }
+        /* 2: smiley / symbols. */
+        vq_icon(root, 0xE7F2, cx[2] - br / 2, cy - br / 2, br + SDP(2), C(kp.text));
         if(tap_fn) {
             vqe_node_t *hit = vq_nd(root);
-            vq_box(hit, px, py, pw, ph);
-            hit->style.radius = ph / 2;
+            vq_box(hit, cx[2] - SDP(20), g->tool_y, SDP(40), g->tool_h);
+            vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 3));
+        }
+        /* 3: clipboard (logical tool 5). */
+        vq_icon(root, 0xE14F, cx[3] - br / 2, cy - br / 2, br, C(kp.text));
+        if(tap_fn) {
+            vqe_node_t *hit = vq_nd(root);
+            vq_box(hit, cx[3] - SDP(20), g->tool_y, SDP(40), g->tool_h);
             vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 5));
         }
-        /* Voice dictation pill (tool 6): icon + live state. */
-        char vmsg[160];
-        int vs = kb_voice_ui_state(vmsg, sizeof(vmsg));
-        int vactive = vs == KB_VOICE_LISTENING || vs == KB_VOICE_TRANSCRIBING;
-        vqe_color_t vbg = !vactive
-                              ? (shell_theme_dark ? C(0x23272F) : C(0xFFFFFF))
-                              : (vs == KB_VOICE_LISTENING ? P->danger
-                                                          : P->accent);
-        vqe_color_t vfg = vactive ? P->on_accent : P->ink;
-        vq_fill(root, mx, py, pw, ph, vbg, 255, ph / 2);
-        uint32_t mic_cp = vs == KB_VOICE_LISTENING ? shell_icon_cp("stop")
-                                                   : shell_icon_cp("mic");
-        vq_icon(root, mic_cp, mx + SDP(10), py + (ph - SDP(18)) / 2,
-                SDP(18), vfg);
-        const char *vl = !vactive ? "Giọng nói" :
-                         vs == KB_VOICE_LISTENING ? "Đang nghe…" :
-                                                    "Đang nhận dạng…";
-        vqe_node_t *vl_lab = vq_lab(root, vl, SDP(12), vfg, VQE_TEXT_LEFT);
-        vq_text_in(vl_lab, mx + SDP(34), py, pw - SDP(42), ph, VQE_TEXT_LEFT);
-        if(tap_fn) {
-            vqe_node_t *hit = vq_nd(root);
-            vq_box(hit, mx, py, pw, ph);
-            hit->style.radius = ph / 2;
-            vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 6));
+        /* 4: mic on olive sunburst (logical tool 6). */
+        if(vis & (1 << 4)) {
+            int vs = kb_voice_ui_state(NULL, 0);
+            if(vs == KB_VOICE_LISTENING) {
+                vq_kb_sunburst(root, cx[4], cy, br, C(0xD93025));
+                vq_icon(root, shell_icon_cp("stop"), cx[4] - br / 2, cy - br / 2, br, C(0xFFFFFF));
+            } else if(vs == KB_VOICE_TRANSCRIBING) {
+                vq_kb_sunburst(root, cx[4], cy, br, C(kp.olive_bg));
+                vq_icon(root, 0xE1B8, cx[4] - br / 2, cy - br / 2, br, C(0xFFFFFF));
+            } else {
+                vq_kb_sunburst(root, cx[4], cy, br, C(kp.olive_bg));
+                vq_icon(root, shell_icon_cp("mic"), cx[4] - br / 2, cy - br / 2, br, C(0xFFFFFF));
+            }
+            if(tap_fn) {
+                vqe_node_t *hit = vq_nd(root);
+                vq_box(hit, cx[4] - SDP(20), g->tool_y, SDP(40), g->tool_h);
+                vqe_node_set_tap(hit, tap_fn, (void *)(intptr_t)((15 << 4) | 6));
+            }
         }
     }
     for(int r = 0; r < 4; r++) {
@@ -1744,50 +3403,55 @@ void vq_kb_draw_geo(vqe_node_t *root, const struct kb_geo *g, int page,
             const struct kb_key *k = &row->keys[i];
             int x, y, w, h;
             kb_key_box(g, page, r, i, &x, &y, &w, &h);
-            vqe_color_t bg =
-                k->code == K_ENTER ? P->accent :
-                k->code == K_SHIFT && shift ? P->accent :
-                k->code == K_CHAR ? (shell_theme_dark ? C(0x23272F)
-                                                      : C(0xFFFFFF))
-                                  : (shell_theme_dark ? C(0x2B2F36)
-                                                      : C(0xD8DCE2));
-            vq_fill(root, x, y, w, h, bg, 255, SDP(8));
-            int isz = SDP(22);
+            vqe_color_t bg = C(kp.key);
+            if(k->code == K_PAGE || k->code == K_SHIFT || k->code == K_BACK ||
+               (k->code == K_CHAR && r == 3 && k->label[0] == '.'))
+                bg = C(kp.special);
+            if((k->code == K_SHIFT && shift) ||
+               (k->code == K_PAGE && page) || (k->code == K_LANG && vi))
+                bg = C(kp.active);
+            vq_fill(root, x, y, w, h, bg, 255, rad);
+            int isz = h * 44 / 100;
             if(k->code == K_BACK) {
                 vq_icon(root, shell_icon_cp("backspace"),
-                        x + (w - isz) / 2, y + (h - isz) / 2, isz, P->ink);
+                        x + (w - isz) / 2, y + (h - isz) / 2, isz, C(kp.text));
             } else if(k->code == K_SHIFT) {
                 vq_icon(root, shell_icon_cp("shift"),
-                        x + (w - isz) / 2, y + (h - isz) / 2, isz,
-                        shift ? P->on_accent : P->ink);
+                        x + (w - isz) / 2, y + (h - isz) / 2, isz, C(kp.text));
             } else if(k->code == K_ENTER) {
-                vq_icon(root, shell_icon_cp("check"),
-                        x + (w - isz) / 2, y + (h - isz) / 2, isz,
-                        P->on_accent);
+                vq_icon(root, 0xE8B6, x + (w - isz) / 2, y + (h - isz) / 2, isz, C(kp.text));
             } else if(k->code == K_SPACE) {
-                vq_fill(root, x + w / 2 - SDP(30), y + h / 2 - SDP(3),
-                        SDP(60), SDP(6), P->ink3, 255, SDP(3));
-            } else if(k->code == K_EMOJI && !strcmp(k->label, "gallery")) {
-                vq_icon(root, shell_icon_cp("gallery"),
-                        x + (w - isz) / 2, y + (h - isz) / 2, isz, P->ink);
-            } else if((k->code == K_CHAR || k->code == K_PAGE ||
-                       k->code == K_LANG) && k->label[0] >= 32) {
+                const char *lbl = vi ? "Tiếng Việt" : "English";
+                vqe_node_t *l = vq_lab(root, lbl, SDP(13), C(kp.sub), VQE_TEXT_CENTER);
+                vq_text_in(l, x, y, w, h, VQE_TEXT_CENTER);
+            } else if(k->code == K_EMOJI) {
+                vq_icon(root, 0xEA22, x + (w - isz) / 2, y + (h - isz) / 2, isz, C(kp.text));
+            } else if(k->code == K_CHAR && k->label[0] == '.' && k->label[1] == 0) {
+                int dr = h / 16;
+                if(dr < 3) dr = 3;
+                vq_fill(root, x + w / 2 - dr, y + h / 2 - dr, dr * 2, dr * 2,
+                        C(kp.text), 255, dr);
+            } else if(k->code == K_CHAR || k->code == K_PAGE || k->code == K_LANG) {
                 char t[16];
-                snprintf(t, sizeof(t), "%s", k->label);
+                if(k->code == K_LANG)
+                    snprintf(t, sizeof(t), "%s", vi ? "VI" : "EN");
+                else
+                    snprintf(t, sizeof(t), "%s", k->label);
                 if(shift && k->code == K_CHAR && t[0] >= 'a' && t[0] <= 'z')
                     t[0] = (char)(t[0] - 32);
-                int has_sup = k->shift && k->shift[0];
-                int fs = has_sup ? 19 : (k->code == K_CHAR ? 21 : 18);
-                if(k->code == K_PAGE && strlen(t) >= 3) fs = 17;
-                vqe_node_t *l = vq_lab(root, t, SDP(fs), P->ink,
-                                       VQE_TEXT_CENTER);
-                vq_text_in(l, x, y + (has_sup ? SDP(8) : SDP(2)), w,
-                           h - (has_sup ? SDP(12) : SDP(4)), VQE_TEXT_CENTER);
-                if(has_sup) {
-                    vqe_node_t *s = vq_lab(root, k->shift, SDP(12), P->ink3,
-                                           VQE_TEXT_CENTER);
-                    vq_text_in(s, x, y + SDP(1), w, SDP(16),
-                               VQE_TEXT_CENTER);
+                int has_sup = (k->code == K_CHAR) && k->shift && k->shift[0] && hints;
+                if(t[0] == ',' && t[1] == 0) {
+                    vqe_node_t *l = vq_lab(root, t, SDP(22), C(kp.text), VQE_TEXT_CENTER);
+                    vq_text_in(l, x, y - h * 12 / 100, w, h, VQE_TEXT_CENTER);
+                } else if(has_sup) {
+                    vqe_node_t *l = vq_lab(root, t, SDP(20), C(kp.text), VQE_TEXT_CENTER);
+                    vq_text_in(l, x, y + h * 20 / 100, w, h * 76 / 100, VQE_TEXT_CENTER);
+                    vqe_node_t *s = vq_lab(root, k->shift, SDP(11), C(kp.sub), VQE_TEXT_CENTER);
+                    vq_text_in(s, x, y + h * 2 / 100, w, h * 34 / 100, VQE_TEXT_CENTER);
+                } else {
+                    int fs = k->code == K_CHAR ? 22 : (strlen(t) >= 4 ? 15 : 18);
+                    vqe_node_t *l = vq_lab(root, t, SDP(fs), C(kp.text), VQE_TEXT_CENTER);
+                    vq_text_in(l, x, y, w, h, VQE_TEXT_CENTER);
                 }
             }
             if(tap_fn) {
@@ -1955,7 +3619,7 @@ vqe_node_t *vq_build_power(vqe_node_t *root)
     power_button(root, x, y + 4 * (bh + SDP(12)), bw, bh, "Huỷ", 0,
                  power_cancel_tap);
 
-    vqe_node_t *hint = vq_lab(root,
+    vqe_node_t *hint =     vq_lab(root,
         "Recovery/Fastboot khởi động lại vào recovery.",
         SDP(12), P->ink3, VQE_TEXT_CENTER);
     if(hint) vq_text_in(hint, x, y + 5 * bh + SDP(48), bw, SDP(18),
@@ -1964,3 +3628,467 @@ vqe_node_t *vq_build_power(vqe_node_t *root)
     vq_toast(root);
     return root;
 }
+
+#ifdef NOVA_SHELL_HOST
+static vqe_node_t *host_find_text(vqe_node_t *n, const char *txt)
+{
+    if(!n) return NULL;
+    if(n->text[0] && !strcmp(n->text, txt)) return n;
+    for(vqe_node_t *c = n->first; c; c = c->next) {
+        vqe_node_t *r = host_find_text(c, txt);
+        if(r) return r;
+    }
+    return NULL;
+}
+
+void vq_uninstall_host_preview(void)
+{
+    if(getenv("SHELL_LIGHT")) shell_theme_dark = 0;
+    shell_screen = S_HOME;
+    int ai = -1;
+    for(int i = 0; i < napps; i++) {
+        if(!strcmp(apps[i].exec, "@builtin")) continue;
+        if(!uninstall_app_blocked(i)) { ai = i; break; }
+    }
+    if(ai < 0 && napps < MAX_APPS) {
+        memset(&apps[napps], 0, sizeof(apps[0]));
+        snprintf(apps[napps].id, sizeof(apps[0].id), "chatnova");
+        snprintf(apps[napps].name, sizeof(apps[0].name), "Nhắn tin Nova");
+        snprintf(apps[napps].exec, sizeof(apps[0].exec), "/tmp/chatnova/run");
+        ai = napps++;
+    }
+    if(ai >= 0) vq_uninstall_open(ai);
+}
+
+static void host_mkdir(const char *p)
+{
+    mkdir(p, 0755);
+}
+
+static void host_write_file(const char *path, const char *txt)
+{
+    FILE *f = fopen(path, "w");
+    if(f) { fputs(txt, f); fclose(f); }
+}
+
+int vq_uninstall_host_test(void)
+{
+    int pass = 0, fail = 0;
+#define UN_CHECK(c) do { \
+    if(c) { pass++; } \
+    else { fail++; fprintf(stderr, "UN_CHECK fail line %d: %s\n", __LINE__, #c); } \
+} while(0)
+
+    char root[128];
+    snprintf(root, sizeof(root), "/tmp/nova-uninstall-test-%d", (int)getpid());
+    char sdir[180], adir[180], fdir[200], pdir[200], path[300];
+    snprintf(sdir, sizeof(sdir), "%s/state", root);
+    snprintf(adir, sizeof(adir), "%s/apps", root);
+    snprintf(fdir, sizeof(fdir), "%s/folders", sdir);
+    snprintf(pdir, sizeof(pdir), "%s/preload", sdir);
+    host_mkdir(root);
+    host_mkdir(sdir);
+    host_mkdir(adir);
+    host_mkdir(fdir);
+    host_mkdir(pdir);
+    snprintf(path, sizeof(path), "%s/demo_pkg", adir);
+    host_mkdir(path);
+    snprintf(path, sizeof(path), "%s/keep_pkg", adir);
+    host_mkdir(path);
+    snprintf(path, sizeof(path), "%s/demo2_pkg", adir);
+    host_mkdir(path);
+
+    snprintf(path, sizeof(path), "%s/f1.list", fdir);
+    host_write_file(path, "demo_pkg\nother_pkg\n");
+    snprintf(path, sizeof(path), "%s/f2.list", fdir);
+    host_write_file(path, "demo_pkg\n");
+    snprintf(path, sizeof(path), "%s/f2.pin", fdir);
+    host_write_file(path, "1234\n");
+    snprintf(path, sizeof(path), "%s/home_layout", sdir);
+    host_write_file(path,
+        "0 0 0 demo_pkg\n"
+        "0 0 1 other_pkg\n"
+        "0 1 0 @folder:f1\n"
+        "0 1 1 @folder:f2\n");
+    snprintf(path, sizeof(path), "%s/home_order", sdir);
+    host_write_file(path, "demo_pkg\nother_pkg\n");
+
+    snprintf(path, sizeof(path), "%s/sys_pkg", pdir);
+    host_write_file(path, "1\n");
+
+    setenv("NOVA_STATE_DIR", sdir, 1);
+    setenv("NOVA_APPS_DIR", adir, 1);
+
+    int base_n = napps;
+    int saved_screen = shell_screen;
+    struct sapp saved[3];
+    for(int i = 0; i < 3 && base_n + i < MAX_APPS; i++) {
+        saved[i] = apps[base_n + i];
+        memset(&apps[base_n + i], 0, sizeof(apps[0]));
+    }
+    const char *ids[3] = { "demo_pkg", "sys_pkg", "bad/id" };
+    const char *names[3] = { "Demo App", "System App", "Bad App" };
+    const char *execs[3] = { "/opt/apps/demo_pkg/run", "/opt/apps/sys_pkg/run",
+                             "/opt/apps/bad/run" };
+    for(int i = 0; i < 3; i++) {
+        snprintf(apps[base_n + i].id, 32, "%s", ids[i]);
+        snprintf(apps[base_n + i].name, 64, "%s", names[i]);
+        snprintf(apps[base_n + i].exec, 192, "%s", execs[i]);
+    }
+    /* Reserve a 4th test slot for demo2_pkg by reusing one after checks. */
+    napps = base_n + 3;
+    int ai = base_n, sysai = base_n + 1, badai = base_n + 2;
+    int bi = -1;
+    for(int i = 0; i < napps; i++)
+        if(!strcmp(apps[i].exec, "@builtin")) { bi = i; break; }
+
+    vq_uninstall_open(sysai);
+    UN_CHECK(!vq_dialog_active());
+    vq_uninstall_open(badai);
+    UN_CHECK(!vq_dialog_active());
+    if(bi >= 0) vq_uninstall_open(bi);
+    UN_CHECK(!vq_dialog_active());
+
+    vq_uninstall_open(ai);
+    UN_CHECK(vq_dialog_active());
+    shell_rebuild();
+    vqe_node_t *rootn = vq_root();
+    if(rootn) vqe_layout(rootn, SW(), SH());
+    vqe_node_t *edge = rootn ? vqe_node_hit(rootn, 2, 2) : NULL;
+    UN_CHECK(edge && edge->on_tap == dlg_scrim_tap);
+    if(edge && edge->on_tap) edge->on_tap(edge, edge->user);
+    UN_CHECK(!vq_dialog_active());   /* tap outside card dismisses */
+
+    vq_uninstall_open(ai);
+    UN_CHECK(vq_dialog_dismiss() == 1 && !vq_dialog_active());
+    UN_CHECK(vq_dialog_dismiss() == 0);
+
+    /* Cancel button on the rendered modal closes without touching files. */
+    vq_uninstall_open(ai);
+    shell_rebuild();
+    vqe_node_t *clab = host_find_text(vq_root(), "Huỷ");
+    vqe_node_t *cbtn = clab ? clab->parent : NULL;
+    UN_CHECK(cbtn && cbtn->on_tap != NULL);
+    if(cbtn && cbtn->on_tap) cbtn->on_tap(cbtn, cbtn->user);
+    UN_CHECK(!vq_dialog_active());
+    snprintf(path, sizeof(path), "%s/demo_pkg", adir);
+    UN_CHECK(access(path, F_OK) == 0);
+
+    /* Confirm button runs async removal and cleans folders + home files. */
+    vq_uninstall_open(ai);
+    shell_rebuild();
+    vqe_node_t *olab = host_find_text(vq_root(), "Gỡ cài đặt");
+    vqe_node_t *obtn = olab ? olab->parent : NULL;
+    UN_CHECK(obtn && obtn->on_tap != NULL);
+    if(obtn && obtn->on_tap) obtn->on_tap(obtn, obtn->user);
+    UN_CHECK(un_busy == 1 && vq_dialog_active());
+    UN_CHECK(vq_dialog_dismiss() == 1 && vq_dialog_active());
+    shell_rebuild();
+    UN_CHECK(host_find_text(vq_root(), "Đang gỡ…") != NULL);
+
+    for(int i = 0; i < 150 && un_busy; i++) {
+        vq_uninstall_tick();
+        if(un_busy) usleep(20000);
+    }
+    UN_CHECK(un_busy == 0 && !vq_dialog_active());
+    snprintf(path, sizeof(path), "%s/demo_pkg", adir);
+    UN_CHECK(access(path, F_OK) != 0);
+    snprintf(path, sizeof(path), "%s/keep_pkg", adir);
+    UN_CHECK(access(path, F_OK) == 0);
+
+    snprintf(path, sizeof(path), "%s/f1.list", fdir);
+    FILE *ff = fopen(path, "r");
+    char body[512] = "";
+    if(ff) { size_t n = fread(body, 1, sizeof(body) - 1, ff); body[n] = 0; fclose(ff); }
+    UN_CHECK(strstr(body, "demo_pkg") == NULL);
+    UN_CHECK(strstr(body, "other_pkg") != NULL);
+    snprintf(path, sizeof(path), "%s/f2.list", fdir);
+    UN_CHECK(access(path, F_OK) != 0);
+    snprintf(path, sizeof(path), "%s/f2.pin", fdir);
+    UN_CHECK(access(path, F_OK) != 0);
+
+    snprintf(path, sizeof(path), "%s/home_layout", sdir);
+    ff = fopen(path, "r");
+    memset(body, 0, sizeof(body));
+    if(ff) { size_t n = fread(body, 1, sizeof(body) - 1, ff); body[n] = 0; fclose(ff); }
+    UN_CHECK(strstr(body, "demo_pkg") == NULL);
+    UN_CHECK(strstr(body, "@folder:f2") == NULL);
+    UN_CHECK(strstr(body, "other_pkg") != NULL);
+    UN_CHECK(strstr(body, "@folder:f1") != NULL);
+
+    snprintf(path, sizeof(path), "%s/home_order", sdir);
+    ff = fopen(path, "r");
+    memset(body, 0, sizeof(body));
+    if(ff) { size_t n = fread(body, 1, sizeof(body) - 1, ff); body[n] = 0; fclose(ff); }
+    UN_CHECK(strstr(body, "demo_pkg") == NULL);
+    UN_CHECK(strstr(body, "other_pkg") != NULL);
+
+    /* App Info entry point navigates back to Home once removal finishes. */
+    snprintf(apps[ai].id, 32, "demo2_pkg");
+    snprintf(apps[ai].exec, 192, "/opt/apps/demo2_pkg/run");
+    shell_screen = S_APPINFO;
+    vq_appinfo_ai = ai;
+    vq_uninstall_open(ai);
+    UN_CHECK(vq_dialog_active());
+    dlg_uninstall(NULL);
+    UN_CHECK(un_busy == 1);
+    for(int i = 0; i < 150 && un_busy; i++) {
+        vq_uninstall_tick();
+        if(un_busy) usleep(20000);
+    }
+    snprintf(path, sizeof(path), "%s/demo2_pkg", adir);
+    UN_CHECK(access(path, F_OK) != 0 && shell_screen == S_HOME);
+
+    /* Busy flag cleared on child exit; closing outside isolated dirs works. */
+    UN_CHECK(un_pid == -1 && !un_busy);
+    napps = base_n;
+    for(int i = 0; i < 3; i++) apps[base_n + i] = saved[i];
+    napps = base_n;
+    shell_screen = saved_screen;
+    shell_dirty = 1;
+    unsetenv("NOVA_STATE_DIR");
+    unsetenv("NOVA_APPS_DIR");
+    vq_dlg = 0;
+
+    pid_t cp = fork();
+    if(cp == 0) {
+        execlp("rm", "rm", "-rf", "--", root, (char *)NULL);
+        _exit(127);
+    }
+    if(cp > 0) waitpid(cp, NULL, 0);
+
+    fprintf(stdout, "UNINSTALL_TEST: %d passed, %d failed\n", pass, fail);
+#undef UN_CHECK
+    return fail ? 1 : 0;
+}
+
+/* Pick an uninstallable, non-system app for menu/App Info previews. */
+static int host_pick_user_app(void)
+{
+    for(int i = 0; i < napps; i++) {
+        if(!uninstall_app_blocked(i)) return i;
+    }
+    return -1;
+}
+
+void vq_appctx_host_preview(const char *mode)
+{
+    if(getenv("SHELL_LIGHT")) shell_theme_dark = 0;
+    int ai = host_pick_user_app();
+    if(ai < 0 && napps < MAX_APPS) {
+        memset(&apps[napps], 0, sizeof(apps[0]));
+        snprintf(apps[napps].id, sizeof(apps[0].id), "chatnova");
+        snprintf(apps[napps].name, sizeof(apps[0].name), "Nhắn tin Nova");
+        snprintf(apps[napps].exec, sizeof(apps[0].exec), "/tmp/chatnova/run");
+        ai = napps++;
+    }
+    vq_ctx_open = 0;
+    vq_dlg = 0;
+    shell_screen = S_HOME;
+    if(ai < 0) return;
+
+    if(!strcmp(mode, "appctx-menu-right")) {
+        vq_ctx_open_at(ai, SW() - SDP(6), SH() * 56 / 100);
+    } else if(!strcmp(mode, "appctx-menu-bottom")) {
+        vq_ctx_open_at(ai, SW() / 2, SH() - SDP(48));
+    } else if(!strcmp(mode, "appctx-modal")) {
+        shell_screen = S_APPINFO;
+        vq_appinfo_ai = ai;
+        vq_uninstall_open(ai);
+    } else {
+        /* "app-info" */
+        vq_appinfo_open(ai);
+    }
+}
+
+static vqe_node_t *host_clickable_ancestor(vqe_node_t *n)
+{
+    while(n && !n->on_tap) n = n->parent;
+    return n;
+}
+
+int vq_appctx_host_test(void)
+{
+    int pass = 0, fail = 0;
+#define AC_CHECK(c) do { \
+    if(c) { pass++; } \
+    else { fail++; fprintf(stderr, "AC_CHECK fail line %d: %s\n", __LINE__, #c); } \
+} while(0)
+
+    int saved_screen = shell_screen, saved_dark = shell_theme_dark;
+    int saved_ctx = vq_ctx_open, saved_dlg = vq_dlg, saved_napps = napps;
+    int saved_ai = vq_appinfo_ai;
+
+    /* Isolated app data dir for App Info metadata + permission manifest. */
+    char root[128], adir[160], appdir[200], fpath[260];
+    snprintf(root, sizeof(root), "/tmp/nova-appctx-test-%d", (int)getpid());
+    snprintf(adir, sizeof(adir), "%s/apps", root);
+    host_mkdir(root);
+    host_mkdir(adir);
+    setenv("NOVA_APPS_DIR", adir, 1);
+
+    int ai = host_pick_user_app();
+    if(ai < 0 && napps < MAX_APPS) {
+        memset(&apps[napps], 0, sizeof(apps[0]));
+        snprintf(apps[napps].id, sizeof(apps[0].id), "ctx_demo_pkg");
+        snprintf(apps[napps].name, sizeof(apps[0].name), "Ứng dụng Demo");
+        snprintf(apps[napps].exec, sizeof(apps[0].exec), "/tmp/ctx_demo/run");
+        ai = napps++;
+    }
+    int sysai = -1;
+    for(int i = 0; i < saved_napps; i++)
+        if(!strcmp(apps[i].exec, "@builtin")) { sysai = i; break; }
+
+    if(ai >= 0) {
+        snprintf(appdir, sizeof(appdir), "%s/%s", adir, apps[ai].id);
+        host_mkdir(appdir);
+        snprintf(fpath, sizeof(fpath), "%s/app.conf", appdir);
+        host_write_file(fpath, "VERSION=2.4.1\nSOURCE=Kho thử nghiệm\n");
+        snprintf(fpath, sizeof(fpath), "%s/manifest.json", appdir);
+        host_write_file(fpath,
+            "{\"permissions\":[\"location.gps\",\"storage.read\",\"camera.flash\"]}");
+
+        /* 1. Context menu near bottom-right edge stays fully on screen. */
+        shell_screen = S_HOME;
+        shell_theme_dark = 1;
+        vq_ctx_open_at(ai, SW() - SDP(4), SH() - SDP(8));
+        shell_rebuild();
+        vqe_node_t *rt = vq_root();
+        vqe_layout(rt, SW(), SH());
+        int mx, my, mw, mh;
+        vq_ctx_menu_rect_host(&mx, &my, &mw, &mh);
+        AC_CHECK(vq_ctx_open == 1);
+        AC_CHECK(mx >= 0 && my >= SDP(30));
+        AC_CHECK(mx + mw <= SW() && my + mh <= SH() - SDP(30));
+        AC_CHECK(mw < SW() * 85 / 100);
+
+        vqe_node_t *u_lbl = host_find_text(rt, "Gỡ cài đặt");
+        vqe_node_t *i_lbl = host_find_text(rt, "Thông tin");
+        vqe_node_t *a_lbl = host_find_text(rt, "Sắp xếp màn hình");
+        AC_CHECK(u_lbl && i_lbl && a_lbl);
+        AC_CHECK(host_find_text(rt, apps[ai].name) != NULL); /* app header */
+
+        vqe_node_t *u_row = host_clickable_ancestor(u_lbl);
+        vqe_node_t *i_row = host_clickable_ancestor(i_lbl);
+        AC_CHECK(u_row && i_row && u_row != i_row);
+        AC_CHECK(i_row && i_row->x >= 0 && i_row->x + i_row->w <= SW() &&
+                 i_row->y >= 0 && i_row->y + i_row->h <= SH());
+        /* Each row contains a Material icon glyph label next to its text. */
+        int icon_labels = 0;
+        for(vqe_node_t *c = i_row ? i_row->first : NULL; c; c = c->next)
+            if(c->text[0] && strcmp(c->text, i_lbl->text)) icon_labels++;
+        AC_CHECK(icon_labels >= 1);
+
+        /* 2. Scrim tap closes the menu cleanly. */
+        vqe_node_t *sc = vqe_node_hit(rt, 4, SDP(8));
+        AC_CHECK(sc && sc->on_tap == ctx_menu_dismiss_tap);
+        if(sc && sc->on_tap) sc->on_tap(sc, sc->user);
+        AC_CHECK(!vq_ctx_open);
+
+        /* 3. Tapping "Thông tin" in the menu opens App Info for that app. */
+        vq_ctx_open_at(ai, 120, 420);
+        shell_rebuild();
+        rt = vq_root();
+        vqe_layout(rt, SW(), SH());
+        i_lbl = host_find_text(rt, "Thông tin");
+        vqe_node_t *ih = i_lbl ? vqe_node_hit(rt, i_lbl->x + i_lbl->w / 2,
+                                              i_lbl->y + i_lbl->h / 2) : NULL;
+        AC_CHECK(ih && ih->on_tap != NULL);
+        if(ih && ih->on_tap) ih->on_tap(ih, ih->user);
+        AC_CHECK(!vq_ctx_open && shell_screen == S_APPINFO &&
+                 vq_appinfo_ai == ai);
+
+        /* 4. App Info layout: Uninstall reachable near top, no placeholder
+         * clutter, non-overlapping value columns and permission cards. */
+        shell_rebuild();
+        rt = vq_root();
+        vqe_layout(rt, SW(), SH());
+        vqe_node_t *uv_lbl = host_find_text(rt, "Gỡ cài đặt");
+        AC_CHECK(uv_lbl != NULL);
+        AC_CHECK(uv_lbl && uv_lbl->y > SDP(80) && uv_lbl->y < SH() * 45 / 100);
+        AC_CHECK(!host_find_text(rt, "Chưa hỗ trợ"));
+
+        vqe_node_t *src_l = host_find_text(rt, "Nguồn cài đặt");
+        vqe_node_t *src_v = host_find_text(rt, "Kho thử nghiệm");
+        AC_CHECK(src_l && src_v && src_l->x + src_l->w <= src_v->x);
+
+        vqe_node_t *p1 = host_find_text(rt, "Vị trí");
+        vqe_node_t *p2 = host_find_text(rt, "Lưu trữ");
+        vqe_node_t *close_l = host_find_text(rt, "Đóng");
+        AC_CHECK(p1 && p2 && close_l);
+        AC_CHECK(p1 && p2 && p2->y > p1->y);
+        AC_CHECK(close_l && p2 && close_l->y >= p2->y + SDP(40));
+
+        /* Tapping the top "Gỡ cài đặt" pill opens the uninstall modal. */
+        vqe_node_t *uhit = uv_lbl ? vqe_node_hit(rt,
+            uv_lbl->x + uv_lbl->w / 2, uv_lbl->y + uv_lbl->h / 2) : NULL;
+        AC_CHECK(uhit && uhit->on_tap != NULL);
+        if(uhit && uhit->on_tap) uhit->on_tap(uhit, uhit->user);
+        AC_CHECK(vq_dialog_active() && shell_screen == S_APPINFO);
+        AC_CHECK(vq_dialog_dismiss() == 1 && !vq_dialog_active());
+
+        /* 5. Menu "Gỡ cài đặt" item opens the modal and closes the menu. */
+        shell_screen = S_HOME;
+        vq_ctx_open_at(ai, SW() / 2, SH() / 2);
+        shell_rebuild();
+        rt = vq_root();
+        vqe_layout(rt, SW(), SH());
+        u_lbl = host_find_text(rt, "Gỡ cài đặt");
+        uhit = u_lbl ? vqe_node_hit(rt, u_lbl->x + u_lbl->w / 2,
+                                   u_lbl->y + u_lbl->h / 2) : NULL;
+        AC_CHECK(uhit && uhit->on_tap != NULL);
+        if(uhit && uhit->on_tap) uhit->on_tap(uhit, uhit->user);
+        AC_CHECK(vq_dialog_active() && !vq_ctx_open);
+        vq_dialog_dismiss();
+
+        /* 6. Back from App Info returns to the screen it was opened from. */
+        shell_screen = S_APPS;
+        vq_appinfo_open(ai);
+        AC_CHECK(shell_screen == S_APPINFO && vq_appinfo_back_target() == S_APPS);
+        vq_action(NULL, (void *)(intptr_t)A_APP_BACK);
+        AC_CHECK(shell_screen == S_APPS);
+        shell_screen = S_HOME;
+        vq_appinfo_open(ai);
+        AC_CHECK(vq_appinfo_back_target() == S_HOME);
+
+        /* System-app App Info offers no uninstall action. */
+        if(sysai >= 0) {
+            shell_screen = S_HOME;
+            vq_appinfo_open(sysai);
+            shell_rebuild();
+            AC_CHECK(host_find_text(vq_root(), "Gỡ cài đặt") == NULL);
+
+            /* System-app context menu hides Gỡ cài đặt too. */
+            shell_screen = S_HOME;
+            vq_ctx_open_at(sysai, 300, 500);
+            shell_rebuild();
+            AC_CHECK(vq_ctx_open &&
+                     !host_find_text(vq_root(), "Gỡ cài đặt") &&
+                     host_find_text(vq_root(), "Thông tin") != NULL);
+            vq_ctx_open = 0;
+        }
+    }
+
+    unsetenv("NOVA_APPS_DIR");
+    napps = saved_napps;
+    shell_screen = saved_screen;
+    shell_theme_dark = saved_dark;
+    vq_ctx_open = saved_ctx;
+    vq_dlg = saved_dlg;
+    vq_appinfo_ai = saved_ai;
+    shell_dirty = 1;
+
+    char rmroot[160];
+    snprintf(rmroot, sizeof(rmroot), "%s", root);
+    pid_t cp = fork();
+    if(cp == 0) {
+        execlp("rm", "rm", "-rf", "--", rmroot, (char *)NULL);
+        _exit(127);
+    }
+    if(cp > 0) waitpid(cp, NULL, 0);
+
+    fprintf(stdout, "APPCTX_TEST: %d passed, %d failed\n", pass, fail);
+#undef AC_CHECK
+    return fail ? 1 : 0;
+}
+#endif

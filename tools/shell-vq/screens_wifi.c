@@ -31,6 +31,7 @@ static int wifi_sel = -1;
 
 static char wifi_pass[65];
 static int wifi_pass_len;
+static int wifi_sel;   /* whole field selected after "Chọn tất cả" */
 static int wifi_pass_show;
 static int wifi_shift, wifi_page;
 
@@ -545,10 +546,11 @@ void vq_kb_metrics(int *x0, int *w, int *top, int *keyh)
 
 static void wifi_kb_tap(vqe_node_t *n, void *u);
 
-static void wifi_kb_geo(struct kb_geo *g)
+/* Shared full-height sheet keyboard geometry (the Wi-Fi entry layout used
+ * by every text field of the shell). */
+void vq_kb_sheet_geo(struct kb_geo *g, int toolbar)
 {
     memset(g, 0, sizeof(*g));
-    int toolbar = vq_settings_sub != 4;   /* never paste into a password */
     g->kbm = kb_x0() + KB_KBM;
     g->gap = KB_GAP;
     g->half = (kb_width() - 2 * KB_KBM + KB_GAP) / 20;
@@ -560,6 +562,11 @@ static void wifi_kb_geo(struct kb_geo *g)
     g->y = (kb_land() ? kb_top() - SDP(16) : kb_top() - SDP(8)) - extra;
     g->tool_y = g->y + SDP(4);
     g->h = SH() - g->y;
+}
+
+static void wifi_kb_geo(struct kb_geo *g)
+{
+    vq_kb_sheet_geo(g, vq_settings_sub != 4);   /* no toolbar for passwords */
 }
 
 static void wifi_kb_draw(vqe_node_t *root, int page, int shift)
@@ -579,6 +586,20 @@ static char *kb_buf(void)
 static int *kb_lenp(void)
 {
     return vq_settings_sub == 4 ? &wifi_pass_len : &wifi_field_len;
+}
+
+/* Delete one character (or the whole selection) in the active Wi-Fi field;
+ * shared by the Backspace key and the hold-to-repeat in the shell. */
+static void wifi_kb_back(void)
+{
+    char *buf = kb_buf();
+    int *len = kb_lenp();
+    if(wifi_sel) {
+        buf[0] = 0;
+        *len = 0;
+        wifi_sel = 0;
+    } else if(*len > 0)
+        buf[--*len] = 0;
 }
 
 static int kb_cap(void)
@@ -633,6 +654,17 @@ static const char *wifi_field_name(int f)
     return f >= 0 && f < 4 ? nm[f] : "";
 }
 
+void vq_wifi_kb_backspace(void)
+{
+    wifi_kb_back();
+    shell_dirty = 1;
+}
+
+int vq_wifi_kb_page(void)
+{
+    return wifi_page;
+}
+
 static void wifi_kb_submit(vqe_node_t *n, void *u)
 {
     (void)n; (void)u;
@@ -673,6 +705,7 @@ static void wifi_clip_apply(const char *text)
     char *buf = kb_buf();
     int *len = kb_lenp();
     int cap = kb_cap();
+    wifi_sel = 0;
     for(const char *p = text; p && *p; p++) {
         char c = *p;
         if(c == '\n' || c == '\r' || c == '\t') c = ' ';
@@ -680,6 +713,40 @@ static void wifi_clip_apply(const char *text)
         if(*len < cap) { buf[*len] = c; buf[++*len] = 0; }
     }
     shell_dirty = 1;
+}
+
+static void wifi_field_clear(void)
+{
+    char *buf = kb_buf();
+    int *len = kb_lenp();
+    if(buf) buf[0] = 0;
+    if(len) *len = 0;
+    wifi_sel = 0;
+    shell_dirty = 1;
+}
+
+static void wifi_field_selall(void)
+{
+    const char *cur = kb_buf();
+    wifi_sel = cur && cur[0];
+    shell_dirty = 1;
+}
+
+int vq_wifi_clipmenu(int x, int y)
+{
+    if(vq_settings_sub != 4 && vq_settings_sub != 6) return 0;
+    int fx = SDP(16);
+    int fw = (kb_land() ? kb_x0() : SW()) - 2 * fx;
+    int fy = vq_settings_sub == 4 ? (kb_land() ? SDP(216) : SDP(248))
+                                  : SDP(178);
+    int fh = SDP(54);
+    if(x < fx || x > fx + fw || y < fy - SDP(16) || y > fy + fh + SDP(16))
+        return 0;
+    const char *cur = kb_buf();
+    vq_clipmenu_open(x, y, cur ? cur : "",
+                     vq_settings_sub == 4 ? NULL : wifi_clip_apply,
+                     wifi_field_clear, wifi_field_selall);
+    return 1;
 }
 
 int vq_wifi_voice_apply(const char *text)
@@ -718,9 +785,19 @@ static void wifi_kb_tap(vqe_node_t *n, void *u)
     const struct kb_row *r = &kb_rows(wifi_page)[row];
     if(idx >= r->n) return;
     const struct kb_key *k = &r->keys[idx];
+    {
+        struct kb_geo g;
+        wifi_kb_geo(&g);
+        vq_kb_key_feedback(&g, wifi_page, row, idx, -1, -1);
+    }
     char *buf = kb_buf();
     int *len = kb_lenp();
     int cap = kb_cap();
+    if(wifi_sel && k->code == K_CHAR) {
+        buf[0] = 0;
+        *len = 0;
+        wifi_sel = 0;
+    }
 
     switch(k->code) {
     case K_CHAR: {
@@ -733,12 +810,17 @@ static void wifi_kb_tap(vqe_node_t *n, void *u)
         wifi_shift = !wifi_shift;
         break;
     case K_BACK:
-        if(*len > 0) buf[--*len] = 0;
+        wifi_kb_back();
         break;
     case K_PAGE:
         wifi_page = !wifi_page;
         break;
     case K_SPACE:
+        if(wifi_sel) {
+            buf[0] = 0;
+            *len = 0;
+            wifi_sel = 0;
+        }
         if(*len < cap) { buf[*len] = ' '; buf[++*len] = 0; }
         break;
     case K_ENTER:
@@ -1174,6 +1256,9 @@ static vqe_node_t *wifi_build_password(vqe_node_t *root)
 
     int fy = land ? SDP(216) : SDP(248);
     vq_fill(root, x, fy, cw, SDP(54), wifi_card_col(), 255, SDP(14));
+    if(wifi_sel && wifi_pass_len > 0)
+        vq_fill(root, x + SDP(8), fy + SDP(8), cw - SDP(16) - SDP(56),
+                SDP(38), P->accent, 80, SDP(8));
     char shown[72];
     if(wifi_pass_show) {
         snprintf(shown, sizeof(shown), "%s", wifi_pass);
@@ -1229,6 +1314,9 @@ static vqe_node_t *wifi_build_field(vqe_node_t *root)
 
     int fy = SDP(178);
     vq_fill(root, x, fy, cw, SDP(54), wifi_card_col(), 255, SDP(14));
+    if(wifi_sel && wifi_field_len > 0)
+        vq_fill(root, x + SDP(8), fy + SDP(8), cw - SDP(16), SDP(38),
+                P->accent, 80, SDP(8));
     vqe_node_t *v = vq_lab(root, wifi_field[0] ? wifi_field : "0.0.0.0",
                            SDP(17), wifi_field[0] ? P->ink : P->ink3,
                            VQE_TEXT_LEFT);

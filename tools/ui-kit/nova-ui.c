@@ -924,8 +924,41 @@ typedef struct {
 #define TTF_GLYPHS 768
 static stbtt_fontinfo ttf;
 static unsigned char *ttf_data;
+static stbtt_fontinfo ttf_fallback;
+static unsigned char *ttf_fallback_data;
+static int ttf_fallback_state;                 /* 0 untried, 1 ok, -1 failed */
 static ttf_glyph_t ttf_cache[TTF_GLYPHS];
 static int ttf_nglyph, ttf_next, ttf_state;   /* 0 untried, 1 ok, -1 failed */
+
+/* Fonts such as Ubuntu lack Vietnamese precomposed glyphs; keep Roboto as a
+ * per-glyph fallback so those characters never render as '?'. */
+static void ttf_load_fallback(void)
+{
+	if (ttf_fallback_state)
+		return;
+	ttf_fallback_state = -1;
+	const char *path = nv_font_family_path(0);
+	FILE *f = (path && *path) ? fopen(path, "rb") : NULL;
+	if (!f)
+		return;
+	fseek(f, 0, SEEK_END);
+	long len = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (len <= 0 || len > 8 * 1024 * 1024) {
+		fclose(f);
+		return;
+	}
+	ttf_fallback_data = (unsigned char *)malloc((size_t)len);
+	if (!ttf_fallback_data || fread(ttf_fallback_data, 1, (size_t)len, f) != (size_t)len ||
+	    !stbtt_InitFont(&ttf_fallback, ttf_fallback_data, 0)) {
+		free(ttf_fallback_data);
+		ttf_fallback_data = NULL;
+		fclose(f);
+		return;
+	}
+	fclose(f);
+	ttf_fallback_state = 1;
+}
 
 static int ttf_load(void)
 {
@@ -963,6 +996,7 @@ static int ttf_load(void)
 	}
 	fclose(f);
 	ttf_state = 1;
+	ttf_load_fallback();
 	return 1;
 }
 
@@ -1006,14 +1040,22 @@ static ttf_glyph_t *ttf_glyph(int cp, int px)
 	g->px = px;
 	g->style = style;
 
-	float scale = stbtt_ScaleForPixelHeight(&ttf, (float)px);
-	int gi = stbtt_FindGlyphIndex(&ttf, cp);
+	stbtt_fontinfo *face = &ttf;
+	int gi = stbtt_FindGlyphIndex(face, cp);
+	if (!gi && ttf_fallback_state > 0) {
+		int fg = stbtt_FindGlyphIndex(&ttf_fallback, cp);
+		if (fg) {
+			face = &ttf_fallback;
+			gi = fg;
+		}
+	}
 	if (!gi)
-		gi = stbtt_FindGlyphIndex(&ttf, '?');
+		gi = stbtt_FindGlyphIndex(face, '?');
 	if (!gi)
-		gi = stbtt_FindGlyphIndex(&ttf, ' ');
+		gi = stbtt_FindGlyphIndex(face, ' ');
+	float scale = stbtt_ScaleForPixelHeight(face, (float)px);
 	int adv = 0, lsb = 0;
-	stbtt_GetGlyphHMetrics(&ttf, gi, &adv, &lsb);
+	stbtt_GetGlyphHMetrics(face, gi, &adv, &lsb);
 	g->advance = (int)(adv * scale + 0.5f);
 	/* Synthetic weight widens the cell like a real bold face; italic adds
 	 * the shear overhang so the next glyph does not collide. */
@@ -1024,7 +1066,7 @@ static ttf_glyph_t *ttf_glyph(int cp, int px)
 		g->advance += (px + 6) / 12;
 	if (nv_font_italic())
 		g->advance += (px + 8) / 16;
-	unsigned char *bm = stbtt_GetGlyphBitmap(&ttf, 0, scale, gi, &g->w, &g->h,
+	unsigned char *bm = stbtt_GetGlyphBitmap(face, 0, scale, gi, &g->w, &g->h,
 						 &g->xoff, &g->yoff);
 	if (bm && g->w > 0 && g->h > 0) {
 		g->bm = (unsigned char *)malloc((size_t)g->w * g->h);
@@ -1775,6 +1817,17 @@ static int cur_slot;
 static int slot_x[MAX_SLOTS], slot_y[MAX_SLOTS], slot_on[MAX_SLOTS];
 static int raw_x[MAX_SLOTS], raw_y[MAX_SLOTS];   /* panel coordinates */
 static int multi_touch;   /* >1 finger seen: suppress taps */
+/* Multi-finger taps: a finger that lands, stays put and lifts again (no
+ * pinch, no three-finger swipe) is still a press of whatever is under it,
+ * so two keys can be typed at once or two buttons held in a game. Each
+ * candidate is queued and returned as an ordinary NV_EV_TAP. */
+#define NV_TAP_Q 16
+static int tap_q_x[NV_TAP_Q], tap_q_y[NV_TAP_Q];
+static int tap_q_h, tap_q_t;
+static int finger_moved[MAX_SLOTS];
+static int finger_sx[MAX_SLOTS], finger_sy[MAX_SLOTS];
+static long long finger_t0[MAX_SLOTS];
+static int multi_blocked;   /* pinch / three-finger gesture owns the touch */
 static int three_track;   /* 3-finger swipe being measured */
 static int three_fired;
 static int three_sx, three_sy;
@@ -1789,6 +1842,48 @@ static int active_fingers(void)
 		if (slot_on[i])
 			n++;
 	return n;
+}
+
+static void tap_q_push(int x, int y)
+{
+	int n = (tap_q_t + 1) % NV_TAP_Q;
+	if (n == tap_q_h)   /* full: drop the oldest pending tap */
+		tap_q_h = (tap_q_h + 1) % NV_TAP_Q;
+	tap_q_x[tap_q_t] = x;
+	tap_q_y[tap_q_t] = y;
+	tap_q_t = n;
+}
+
+static int tap_q_pop(int *x, int *y)
+{
+	if (tap_q_h == tap_q_t)
+		return 0;
+	*x = tap_q_x[tap_q_h];
+	*y = tap_q_y[tap_q_h];
+	tap_q_h = (tap_q_h + 1) % NV_TAP_Q;
+	return 1;
+}
+
+/* Run once per event batch (after the SYN frame): capture where each new
+ * finger landed, then flag it moved once it leaves that point by more than
+ * the drag slop. Doing it at the frame boundary keeps the start point from
+ * being taken between the X and Y updates, whose zero-initialised half
+ * would make every finger look like it jumped. */
+static void fingers_update(void)
+{
+	for (int i = 0; i < MAX_SLOTS; i++) {
+		if (!slot_on[i] || finger_moved[i])
+			continue;
+		if (finger_sx[i] < 0) {
+			finger_sx[i] = slot_x[i];
+			finger_sy[i] = slot_y[i];
+			continue;
+		}
+		int dx = slot_x[i] - finger_sx[i];
+		int dy = slot_y[i] - finger_sy[i];
+		if (dx * dx + dy * dy >= NV_DRAG_SLOP * NV_DRAG_SLOP)
+			finger_moved[i] = 1;
+	}
 }
 
 /* nova-gesture.c is optional in tools that do not link it; fallbacks keep
@@ -2178,6 +2273,8 @@ static int nv_poll_raw(int *cx, int *cy)
 {
 	int got = 0;
 	int pw = 1080, ph = 2340;
+	if (tap_q_pop(cx, cy))
+		return NV_EV_TAP;
 	panel_dims(&pw, &ph);
 	for (int i = 0; i < in_n; i++) {
 		struct input_event ev;
@@ -2189,7 +2286,16 @@ static int nv_poll_raw(int *cx, int *cy)
 						cur_slot = 0;
 				} else if (ev.code == ABS_MT_TRACKING_ID) {
 					if (ev.value == -1) {
+						int was = slot_on[cur_slot];
+						int sx = slot_x[cur_slot];
+						int sy = slot_y[cur_slot];
 						slot_on[cur_slot] = 0;
+						/* A stationary finger of a multi-finger
+						 * contact still taps its own point. */
+						if (was && multi_touch && !multi_blocked &&
+						    !finger_moved[cur_slot] &&
+						    now_ms() - finger_t0[cur_slot] < NV_LONG_MS)
+							tap_q_push(sx, sy);
 						/* Only end the touch once every finger
 						 * is up; a secondary finger lifting must
 						 * not abort an ongoing gesture. */
@@ -2198,6 +2304,12 @@ static int nv_poll_raw(int *cx, int *cy)
 							got = finish_touch();
 						}
 					} else {
+						if (!slot_on[cur_slot]) {
+							finger_moved[cur_slot] = 0;
+							finger_sx[cur_slot] = -1;
+							finger_sy[cur_slot] = -1;
+							finger_t0[cur_slot] = now_ms();
+						}
 						slot_on[cur_slot] = 1;
 						tactive = 1;
 					}
@@ -2268,16 +2380,19 @@ static int nv_poll_raw(int *cx, int *cy)
 	 * works whatever way the user flicks).  Any multi-finger contact also
 	 * suppresses taps: a second fingertip landing mid-press must not
 	 * activate the control under the first one. */
+	fingers_update();
 	if (tactive) vel_push(tcur_x, tcur_y);
 	int nf = active_fingers();
 	if (nf == 0) {
 		multi_touch = 0;
+		multi_blocked = 0;
 		three_track = 0;
 		three_fired = 0;
 	} else if (nf >= 2) {
 		multi_touch = 1;
 	}
 	if (!got && nf >= 3) {
+		multi_blocked = 1;
 		int sx = 0, sy = 0;
 		for (int i = 0; i < MAX_SLOTS; i++)
 			if (slot_on[i]) {
@@ -2325,6 +2440,11 @@ static int nv_poll_raw(int *cx, int *cy)
 			pinch_d0 = pinch_d2;
 			pinch_last = pinch_d2;
 		}
+		/* Two fingers that stay put are two presses (fast typing, game
+		 * buttons); only a finger that actually moves turns the contact
+		 * into a pinch and takes the taps away. */
+		if (finger_moved[a] || finger_moved[b])
+			multi_blocked = 1;
 		if (!got && pinch_d2 != pinch_last) {
 			pinch_last = pinch_d2;
 			*cx = (slot_x[a] + slot_x[b]) / 2;
@@ -2405,7 +2525,26 @@ static int nv_poll_raw(int *cx, int *cy)
 			got = NV_EV_DRAG;
 		}
 	}
+	if (!got && tap_q_pop(cx, cy))
+		return NV_EV_TAP;
 	return got;
+}
+
+/* Live finger table for multi-touch consumers (games, canvases, keyboards):
+ * fills ids/xs/ys with the fingers currently on the panel and returns the
+ * count. Slot ids are stable for the duration of one contact. */
+int nv_touch_snapshot(int *ids, int *xs, int *ys, int max)
+{
+	int n = 0;
+	for (int i = 0; i < MAX_SLOTS && n < max; i++) {
+		if (!slot_on[i])
+			continue;
+		if (ids) ids[n] = i;
+		if (xs) xs[n] = slot_x[i];
+		if (ys) ys[n] = slot_y[i];
+		n++;
+	}
+	return n;
 }
 
 /* squared distance between the two fingers at the last pinch report */
@@ -3139,10 +3278,93 @@ void nv_volume_draw(void)
 		vol_draw_collapsed(u);
 }
 
+/* ---------- input boost ----------
+ * schedutil only sees the tiny wake-up load of the touch event itself and
+ * reacts at 300 MHz, so the first frames after a tap are drawn at a third of
+ * the speed. While the UI reacts, raise the scaling floor of both clusters to
+ * their maximum for a short window and restore it afterwards; the window is
+ * extended by every new input event, so continuous gestures stay boosted. */
+#define NV_BOOST_MS 180
+static long long boost_deadline;
+static int boost_on;
+static char boost_old_min[2][24];
+
+static int boost_read(const char *path, char *buf, size_t cap)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) return -1;
+	size_t n = fread(buf, 1, cap - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	char *nl = strchr(buf, '\n');
+	if (nl) *nl = 0;
+	return 0;
+}
+
+static void boost_write(const char *path, const char *val)
+{
+	FILE *f = fopen(path, "w");
+	if (!f) return;
+	fputs(val, f);
+	fclose(f);
+}
+
+void nv_cpu_boost(void)
+{
+	static const char *pmin[2] = {
+		"/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
+		"/sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq",
+	};
+	static const char *pmax[2] = {
+		"/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq",
+		"/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq",
+	};
+	static const char *pfloor[2] = {
+		"/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq",
+		"/sys/devices/system/cpu/cpufreq/policy6/cpuinfo_min_freq",
+	};
+	long long now = now_ms();
+	boost_deadline = now + NV_BOOST_MS;
+	if (boost_on) return;
+	for (int i = 0; i < 2; i++) {
+		char hi[24], lo[24];
+		boost_old_min[i][0] = 0;
+		boost_read(pmin[i], boost_old_min[i], sizeof(boost_old_min[i]));
+		if (boost_read(pmax[i], hi, sizeof(hi)) == 0 && hi[0]) {
+			/* Self-heal: a previous app killed mid-boost leaves
+			 * scaling_min_freq pinned at max. Never save that as the
+			 * restore target or the CPU stays at max forever. */
+			if (atoll(boost_old_min[i]) >= atoll(hi) &&
+			    boost_read(pfloor[i], lo, sizeof(lo)) == 0 && lo[0])
+				snprintf(boost_old_min[i],
+					 sizeof(boost_old_min[i]), "%s", lo);
+			boost_write(pmin[i], hi);
+		}
+	}
+	boost_on = 1;
+}
+
+static void cpu_boost_expire(void)
+{
+	if (!boost_on) return;
+	if (now_ms() < boost_deadline) return;
+	static const char *pmin[2] = {
+		"/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
+		"/sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq",
+	};
+	for (int i = 0; i < 2; i++)
+		if (boost_old_min[i][0])
+			boost_write(pmin[i], boost_old_min[i]);
+	boost_on = 0;
+}
+
 /* ---------- public poll: OS volume keys + HUD touches live here ---------- */
 int nv_poll(int *cx, int *cy)
 {
+	cpu_boost_expire();
 	int ev = nv_poll_raw(cx, cy);
+	if (ev)
+		nv_cpu_boost();
 	if (ev == NV_EV_KEY || ev == NV_EV_KEYUP) {
 		int code = *cx;
 		if (code == 114 || code == 115) {

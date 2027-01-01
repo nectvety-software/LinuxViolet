@@ -119,7 +119,7 @@ Trạng thái từng thành phần (đối chiếu `HARDWARE_AUDIT.md` 2026-12-1
 | `nova-audio` | `audio-route`, `audio-probe`, `bluealsad` | MỘT PHẦN | Tai nghe chạy; loa/mic chưa |
 | `nova-camera` | `nova-camera` (UVC), `camctl` | MỘT PHẦN | Chưa có capture service nội bộ |
 | `nova-network` | `wifi-up.sh`, `wifi-join`, `wpa_supplicant` | MỘT PHẦN | Wi-Fi chạy; IPA offload lỗi |
-| `nova-bluetooth` | `btattach`, `bluetoothd`, `bluealsad` | MỘT PHẦN | Controller BLOCKED |
+| `nova-bluetooth` | `btattach`, `bluetoothd`, `bluealsad` | MỘT PHẦN | `hci0` chạy, quét OK; BD_ADDR cố định; chưa ghép đôi |
 | `nova-sensors` | chưa có | THIẾU | Chưa có driver cảm biến bind |
 | `nova-telephony` | `tools/telephony/qmi_uim_probe.c` | MỘT PHẦN | Chưa có ModemManager/oFono |
 | `nova-diagnostics` | `tools/diagnostics/` (mới) | CÓ (script) | Audit read-only |

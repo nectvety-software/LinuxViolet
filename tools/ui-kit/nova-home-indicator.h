@@ -36,7 +36,12 @@ enum {
     NV_HI_COMMIT_DP         = 87,
     NV_HI_HORIZONTAL_SLOP_DP = 36,
     NV_HI_HOLD_MS           = 350,
-    NV_HI_HOLD_SLOP_DP      = 3
+    /* Stationary-finger tolerance. A resting finger on the violet panel still
+     * reports a few pixels of jitter between samples; at 3 dp (9 px on a 1080
+     * wide screen) that noise kept resetting the hold timer, so swipe-up +
+     * hold turned into Home instead of Recents. A deliberate drag moves far
+     * more than this inside the hold window, so Home is unaffected. */
+    NV_HI_HOLD_SLOP_DP      = 12
 };
 
 enum {
@@ -90,6 +95,17 @@ typedef struct nv_hi_metrics {
     int touch_slop, commit, horizontal_slop, hold_slop;
 } nv_hi_metrics_t;
 
+/* Recent touch samples kept for the hold window: the finger counts as
+ * holding when every sample of the last hold_ms fits in a small box, so a
+ * resting finger's jitter cannot reset the hold clock (a deliberate drag
+ * leaves the box). 48 samples cover 350 ms at 120 Hz with margin. */
+#define NV_HI_HIST 48
+
+typedef struct nv_hi_sample {
+    int x, y;
+    long long t;
+} nv_hi_sample_t;
+
 typedef struct nv_hi_gesture {
     nv_hi_config_t cfg;
     int w, h;
@@ -97,6 +113,7 @@ typedef struct nv_hi_gesture {
     int sx, sy, cx, cy;
     long long t0, tlast, last_move_ms, cross_ms;
     int last_mx, last_my;
+    int cross_x, cross_y;   /* finger position when it crossed commit */
     int axis;            /* 0 locking, 1 vertical, 2 horizontal */
     int claimed;         /* system owns the gesture */
     int crossed;         /* vertical distance passed commit */
@@ -104,6 +121,8 @@ typedef struct nv_hi_gesture {
     int hold_fired;
     int state;           /* NV_HI_STATE_* */
     int progress;        /* 0..100 */
+    nv_hi_sample_t hist[NV_HI_HIST];
+    int hist_n, hist_i;
 } nv_hi_gesture_t;
 
 void nv_hi_config_default(nv_hi_config_t *cfg);

@@ -2,7 +2,7 @@
 # qeaf-preload: install the default (system) apps shipped in the image.
 #
 # init runs this on every boot after userdata is mounted at /opt and before
-# the Nova shell starts. Every *.qeapp in PRELOAD_DIR is installed into
+# the Nova shell starts. Every *.vqg in PRELOAD_DIR is installed into
 # /opt/apps/<id> through the normal signed installer (qeaf-install with
 # QEAF_INSTALLER=preload, which also writes system=1 in .qeaf-install) and a
 # marker is written to /opt/state/preload/<id>. The shell keys "system app"
@@ -52,7 +52,7 @@ version_cmp() {
 }
 
 seen=" "
-for pkg in "$PRELOAD_DIR"/*.qeapp; do
+for pkg in "$PRELOAD_DIR"/*.vqg; do
     [ -f "$pkg" ] || continue
     name=$(basename "$pkg")
     id=$(unzip -p "$pkg" manifest.json 2>/dev/null | mf_field id)

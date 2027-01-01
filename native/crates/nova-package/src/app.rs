@@ -1,4 +1,4 @@
-//! `.qeapp` application installer in Rust.
+//! `.vqg` application installer in Rust (QEAF Os installs .vqg only).
 //!
 //! Verifies the SDK HMAC signature and manifest, extracts into an ext4
 //! staging directory, writes the shell's `app.conf`/`run.sh` and installer
@@ -148,12 +148,20 @@ impl AppInstaller {
         Some(InstalledApp { manifest, dir, system })
     }
 
-    /// Installs or updates a `.qeapp`; returns the extracted manifest.
+    /// Installs or updates a `.vqg`; returns the extracted manifest.
     pub fn install(
         &self,
         package: &Path,
         allow_downgrade: bool,
     ) -> Result<AppInstallReport, String> {
+        let is_vqg = package
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("vqg"))
+            .unwrap_or(false);
+        if !is_vqg {
+            return Err("ERROR FORMAT_UNSUPPORTED QEAF Os chỉ cài và chạy tệp .vqg".into());
+        }
         let data = fs::read(package).map_err(|e| format!("{}: {e}", package.display()))?;
         let zip = Zip::read(&data)?;
         zip.verify_signature(DEV_KEY, SIG_HEADER)?;
@@ -298,7 +306,7 @@ mod tests {
     fn preload() -> Option<PathBuf> {
         let p = PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.qeapp"
+            "/../../rootfs-overlay/usr/share/qeaf/preload/vqeaf-store.vqg"
         ));
         p.exists().then_some(p)
     }
@@ -358,12 +366,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_legacy_extensions() {
+        let pkg = PathBuf::from("legacy.qeapp");
+        let inst = AppInstaller::new(temp_root("ext"));
+        let err = inst.install(&pkg, false).unwrap_err();
+        assert!(err.contains("FORMAT_UNSUPPORTED"));
+    }
+
+    #[test]
     fn rejects_tampered_package() {
         let Some(pkg) = preload() else { return };
         let mut data = fs::read(&pkg).unwrap();
         let pos = data.windows(6).position(|w| w == b"QEAPP\0").unwrap_or(data.len() / 2);
         data[pos] ^= 0xFF;
-        let bad = std::env::temp_dir().join(format!("nova-bad-{}.qeapp", std::process::id()));
+        let bad = std::env::temp_dir().join(format!("nova-bad-{}.vqg", std::process::id()));
         fs::write(&bad, &data).unwrap();
         let root = temp_root("tamper");
         let inst = AppInstaller::new(&root);

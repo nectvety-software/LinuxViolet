@@ -1655,6 +1655,21 @@ Tham khảo `D:\os-system\Homo-OS\homo\framework\desktop.c`
   cử chỉ Back thoát; chạm icon bị nuốt khi đang sửa; rời Home tự thoát. Menu
   ngữ cảnh có “Sửa trang” (menu trống) và “Sắp xếp màn hình” (menu icon/thư mục)
   để vào edit mode. `home_locklayout` vẫn chặn kéo.
+- **Menu ngữ cảnh, Thông tin ứng dụng và modal gỡ cài đặt (2026-12-30):**
+  `ctx_menu_draw()` thay `qeaf_context_menu` cho menu icon ứng dụng/thư mục/vùng trống
+  (card bo góc `SDP(22)`, rộng `SDP(236)` kẹp trong biên màn hình và phía trên thanh cử chỉ,
+  header icon + tên + package ở menu ứng dụng, hàng menu có icon trái — menu app gồm
+  `Gỡ cài đặt` đỏ, `Thông tin`, `Sắp xếp màn hình`; app hệ thống vẫn ẩn `Gỡ cài đặt`).
+  `Thông tin` gọi `vq_appinfo_open(ai)` và Back (`A_APP_BACK` hoặc cử chỉ Back) quay về
+  đúng `S_APPS` hay `S_HOME` vừa mở trang (`vq_appinfo_back_target()`). Trang
+  `S_APPINFO` (`vq_build_appinfo`) sắp xếp lại: thẻ hero (icon, tên, package, chip phiên
+  bản/dung lượng) → 2 nút hành động `Mở ứng dụng` / `Gỡ cài đặt` nằm ngay đầu trang (không
+  phải cuộn qua các hàng placeholder) → thẻ `THÔNG TIN` hai cột không chồng chữ → thẻ
+  `QUYỀN ỨNG DỤNG` (đã sửa lỗi lệch `y` khi có nhóm quyền) → nút `Đóng`; bỏ các mục
+  `"Chưa hỗ trợ"` và nút bật/tắt nguồn cài toàn cục khỏi từng app. Modal xác nhận
+  (`uninstall_modal_draw`) thêm dòng `package · dung lượng` và hộp cảnh báo nền đỏ nhạt
+  kèm icon cảnh báo, giữ nguyên hai nút `Huỷ` / `Gỡ cài đặt` cùng logic xoá bất đồng bộ
+  và dọn dữ liệu tham chiếu.
 - **Lift/Drag shadow:** icon kéo phóng to 118%, 3 lớp bóng đen mờ, vẽ trên cùng
   (kẹp trong màn hình); ô đích có khung preview accent; khi gộp thư mục có chip
   “Gộp vào thư mục”.

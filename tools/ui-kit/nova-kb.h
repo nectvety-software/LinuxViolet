@@ -44,6 +44,8 @@ void kb_draw(const struct kb_geo *g, int page, int shift, int vi,
 	     kb_icon_fn icon);
 void kb_draw_toolbar(const struct kb_geo *g, kb_icon_fn icon);
 const struct kb_key *kb_hit(const struct kb_geo *g, int page, int x, int y);
+/* Row/column of a key returned by kb_hit() (for per-key feedback). */
+int kb_key_index(int page, const struct kb_key *k, int *row, int *idx);
 int kb_tool_hit(const struct kb_geo *g, int x, int y);   /* 0..6, -1 */
 
 /* Shared clipboard history panel opened from the toolbar clipboard button
@@ -62,6 +64,55 @@ int  kb_clip_tap(const struct kb_geo *g, int offset, int x, int y);
 /* Insertable text of a clipboard entry: TEXT/URI payload or the first path
  * of a FILE/IMAGE entry. 0 ok, -1 unavailable. */
 int  kb_clip_payload(int idx, char *out, size_t cap);
+
+/* ---------- Material You Expressive theme & persistent preferences ----------
+ * Preferences live in NOVA_STATE_DIR (default /opt/state) so keyboard panels
+ * and Settings > Ban phim share the exact same files. */
+struct kb_palette {
+	uint32_t bg;          /* pastel keyboard / settings page background */
+	uint32_t key;         /* white keycap / card surface                  */
+	uint32_t special;     /* lavender special keycap                      */
+	uint32_t active;      /* pressed/active special keycap                */
+	uint32_t text;        /* dark ink                                    */
+	uint32_t sub;         /* secondary superscript ink                    */
+	uint32_t accent;      /* olive accent ink                            */
+	uint32_t header;      /* olive section header text                   */
+	uint32_t desc;        /* grey-olive description text                  */
+	uint32_t olive_bg;    /* dark olive badge / switch track              */
+	uint32_t off_bg;      /* inactive switch track                        */
+	uint32_t card;        /* settings group card surface                  */
+};
+
+void kb_theme_palette(int theme, struct kb_palette *out);
+int  kb_theme_current(void);
+int  kb_expressive_enabled(void);
+int  kb_hints_enabled(void);
+
+const char *kb_state_dir(void);
+int  kb_pref_get(const char *name, int def);
+int  kb_pref_set(const char *name, int val);   /* atomic write; 0 on success */
+void kb_prefs_reset_defaults(void);            /* resets UI/tool prefs */
+
+/* ---------- keyboard menu & settings panels ----------
+ * Drawn on top of the keys inside [g->y, g->y + g->h] by kb_draw() whenever a
+ * panel is open.  kb_panel_tap() returns 1 when it consumed the tap (or queued
+ * insert text for kb_panel_take_text).  Clipboard (tool 5) and mic (tool 6)
+ * taps close any open panel and return 0 so the caller handles them natively. */
+enum {
+	KB_PANEL_NONE = 0,
+	KB_PANEL_MENU = 1,
+	KB_PANEL_WRITE = 2,
+	KB_PANEL_SYMBOLS = 3,
+	KB_PANEL_THEME = 4,
+	KB_PANEL_ONEHAND = 5,
+	KB_PANEL_SETTINGS = 6,
+	KB_PANEL_UPDATES = 7
+};
+int  kb_panel_open(void);
+void kb_panel_set(int panel);        /* KB_PANEL_NONE closes */
+int  kb_panel_tap(const struct kb_geo *g, int x, int y);
+int  kb_panel_take_text(char *out, size_t cap);
+void kb_panel_draw(const struct kb_geo *g);
 
 /* Telex state for one text field. */
 struct kb_telex {

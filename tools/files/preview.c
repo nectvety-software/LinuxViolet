@@ -233,6 +233,185 @@ static void dump(const char *name)
 	printf("png-source: %s\n", path);
 }
 
+/* Host-only interaction test for the multi-select flow. Works in an isolated
+ * /tmp directory so repository files are never modified. */
+static int test_checks, test_fails;
+#define CHECK(cond, msg) do { \
+	test_checks++; \
+	if (!(cond)) { \
+		fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); \
+		test_fails++; \
+	} \
+} while (0)
+
+static void test_touch(const char *p)
+{
+	FILE *f = fopen(p, "wb");
+	if (f) {
+		fputs("nova-files select test\n", f);
+		fclose(f);
+	}
+}
+
+static int test_row_of(const char *name)
+{
+	for (int i = 0; i < nvis; i++)
+		if (!strcmp(ents[vis[i]].name, name))
+			return i;
+	return -1;
+}
+
+static int test_pick_row(const char *name)
+{
+	int off = pick_has_up() ? 1 : 0;
+	for (int i = 0; i < npick; i++)
+		if (!strcmp(pick_list[i].name, name))
+			return i + off;
+	return -1;
+}
+
+static void test_sel_row(int i)
+{
+	tap(margin + dp(200), list_top() + dp(28) + i * row_pitch());
+}
+
+static void test_sel_action(int slot)
+{
+	tap(slot * (W() / 4) + W() / 8, nav_y() + dp(32));
+}
+
+static int test_select_flow(void)
+{
+	const char *base = "/tmp/nova-files-select-test";
+	char cmd[512], p[512];
+	snprintf(cmd, sizeof(cmd),
+		 "rm -rf %s && mkdir -p %s/dst %s/folder", base, base, base);
+	if (system(cmd) != 0)
+		return 1;
+	snprintf(p, sizeof(p), "%s/a.txt", base); test_touch(p);
+	snprintf(p, sizeof(p), "%s/b.txt", base); test_touch(p);
+	snprintf(p, sizeof(p), "%s/c.png", base); test_touch(p);
+	snprintf(p, sizeof(p), "%s/folder/inside.txt", base); test_touch(p);
+
+	nv_theme_set_dark(1);
+	tab = TAB_FILES;
+	filter = FILTER_ALL;
+	show_hidden = 0;
+	nfav = nrec = 0;
+	snprintf(cwd, sizeof(cwd), "%s", base);
+	sel_exit();
+	mode = M_LIST;
+	menu_page = 0;
+	load_dir();
+	CHECK(nvis == 5, "test directory has 5 entries");
+
+	/* 3-dot menu -> "Chọn nhiều" */
+	tap(more_btn_x() + dp(20), more_btn_y() + dp(20));
+	CHECK(mode == M_MENU, "3-dot button opens menu");
+	int mx, my, mw, mh;
+	menu_rect(&mx, &my, &mw, &mh);
+	tap(mx + dp(80), my + dp(8) + dp(22));
+	CHECK(mode == M_LIST && sel_mode == 1, "menu opens multi-select");
+
+	/* Tap files and a folder to select them */
+	int ra = test_row_of("a.txt"), rb = test_row_of("b.txt");
+	int rf = test_row_of("folder");
+	CHECK(ra >= 0 && rb >= 0 && rf >= 0, "rows found by name");
+	test_sel_row(ra);
+	test_sel_row(rb);
+	test_sel_row(rf);
+	CHECK(sel_count == 3, "three items selected");
+	CHECK(sel_flags[ra] && sel_flags[rb] && sel_flags[rf], "flags set");
+	test_sel_row(rb);
+	CHECK(sel_count == 2 && !sel_flags[rb], "tap toggles selection off");
+
+	/* Select all / deselect all */
+	tap(more_btn_x() + dp(20), more_btn_y() + dp(20));
+	CHECK(sel_count == nvis, "select all");
+	tap(more_btn_x() + dp(20), more_btn_y() + dp(20));
+	CHECK(sel_mode == 0 && sel_count == 0, "deselect all exits mode");
+
+	/* Batch copy into the shared clipboard */
+	sel_enter();
+	test_sel_row(test_row_of("a.txt"));
+	test_sel_row(test_row_of("b.txt"));
+	test_sel_action(0);
+	static char paths[32768];
+	int ci = nv_clip_latest_file_idx();
+	CHECK(ci >= 0, "batch copy created clipboard entry");
+	if (ci >= 0) {
+		CHECK(nv_clip_paths(ci, paths, sizeof(paths)) == 0,
+		      "clipboard paths readable");
+		CHECK(strstr(paths, "/a.txt") && strstr(paths, "/b.txt"),
+		      "clipboard holds both selected files");
+	}
+	CHECK(sel_mode == 1, "selection kept after copy");
+
+	/* Batch move via the destination picker */
+	sel_clear();
+	test_sel_row(test_row_of("a.txt"));
+	test_sel_action(1);
+	CHECK(mode == M_PICK, "move opens destination picker");
+	int lt, lb, by, bw, bh;
+	pick_layout(&lt, &lb, &by, &bw, &bh);
+	int pr = test_pick_row("dst");
+	CHECK(pr >= 0, "destination folder listed");
+	if (pr >= 0)
+		tap(margin + dp(100), lt + dp(28) + pr * row_pitch());
+	tap(margin + bw + dp(12) + bw / 2, by + bh / 2);
+	snprintf(p, sizeof(p), "%s/dst/a.txt", base);
+	CHECK(access(p, F_OK) == 0, "selected file moved to destination");
+	snprintf(p, sizeof(p), "%s/a.txt", base);
+	CHECK(access(p, F_OK) != 0, "source file removed after move");
+	CHECK(sel_mode == 0 && mode == M_LIST, "selection exited after move");
+
+	/* Batch archive of selected files/folder */
+	sel_enter();
+	test_sel_row(test_row_of("b.txt"));
+	test_sel_row(test_row_of("c.png"));
+	test_sel_action(2);
+	snprintf(p, sizeof(p), "%s/selected.zip", base);
+	CHECK(access(p, F_OK) == 0, "batch archive created");
+	FILE *zf = popen("unzip -Z1 /tmp/nova-files-select-test/selected.zip", "r");
+	char listing[1024] = "";
+	if (zf) {
+		if (fgets(listing, sizeof(listing), zf))
+			while (fgets(p, sizeof(p) - strlen(listing) - 1, zf))
+				strcat(listing, p);
+		pclose(zf);
+	}
+	CHECK(strstr(listing, "b.txt") && strstr(listing, "c.png"),
+	      "archive holds both selected files");
+	CHECK(sel_mode == 0, "selection exited after archive");
+
+	/* Batch delete with confirmation */
+	sel_enter();
+	test_sel_row(test_row_of("folder"));
+	test_sel_row(test_row_of("selected.zip"));
+	test_sel_action(3);
+	CHECK(mode == M_CONFIRM, "delete asks for confirmation");
+	int dw = W() - 2 * dp(30), dh = dp(190);
+	int dx = dp(30), dy = (H() - dh) / 2;
+	int dbw = (dw - dp(52)) / 2, dbh = dp(46);
+	int dby = dy + dh - dbh - dp(18);
+	tap(dx + dp(34) + dbw + dbw / 2, dby + dbh / 2);
+	snprintf(p, sizeof(p), "%s/folder", base);
+	CHECK(access(p, F_OK) != 0, "selected folder deleted");
+	snprintf(p, sizeof(p), "%s/selected.zip", base);
+	CHECK(access(p, F_OK) != 0, "selected archive deleted");
+	snprintf(p, sizeof(p), "%s/dst/a.txt", base);
+	CHECK(access(p, F_OK) == 0, "unselected file preserved");
+	CHECK(sel_mode == 0 && mode == M_LIST, "selection exited after delete");
+
+	/* Back gesture leaves selection mode without exiting the app */
+	sel_enter();
+	gesture(NV_GESTURE_BACK);
+	CHECK(sel_mode == 0 && running == 1, "back exits selection, not app");
+
+	printf("SELECT_TEST: %d/%d passed\n", test_checks - test_fails, test_checks);
+	return test_fails ? 1 : 0;
+}
+
 int main(void)
 {
 	nv_theme_state = preview_theme_dark;
@@ -287,9 +466,9 @@ int main(void)
 	 * (assets/icon.rgba, 64x64 BGRA) instead of a letter placeholder. */
 	snprintf(inst_name, sizeof(inst_name), "VQEAF Store");
 	snprintf(inst_path, sizeof(inst_path), "%s/rootfs-overlay/usr/share/qeaf/"
-		 "preload/vqeaf-store.qeapp", root);
+		 "preload/vqeaf-store.vqg", root);
 	snprintf(inst_ver, sizeof(inst_ver), "1.0.0");
-	snprintf(inst_type, sizeof(inst_type), "QEAPP");
+	snprintf(inst_type, sizeof(inst_type), "VQG");
 	inst_bytes = 1004143;
 	inst_state = INST_CONFIRM;
 	inst_busy = 0;
@@ -320,21 +499,47 @@ int main(void)
 		 "Chữ ký số không hợp lệ hoặc gói đã bị thay đổi.");
 	draw_install();
 	dump("files_install_error.ppm");
-	/* .vqea wrapper: icon lives in the nested payload .qeapp manifest. */
-	snprintf(inst_name, sizeof(inst_name), "Hello QEAF (VQEA)");
-	snprintf(inst_path, sizeof(inst_path), "%s/tools/qeaf/test/hello.vqea",
-		 root);
-	snprintf(inst_ver, sizeof(inst_ver), "1.0.0");
-	snprintf(inst_type, sizeof(inst_type), "VQEA");
-	inst_bytes = 9783;
-	inst_state = INST_CONFIRM;
-	inst_busy = 0;
-	inst_progress = 0;
-	inst_step = 0;
 	inst_icon_free();
-	draw_install();
-	dump("files_install_vqea.ppm");
-	inst_icon_free();
+	mode = M_LIST;
+
+	/* Multi-select flow screens: 3-dot menu, selected rows, multi-select
+	 * on path rows, delete confirmation, and light theme. */
+	nv_theme_set_dark(1);
+	show_hidden = 0;
+	tab = TAB_FILES;
+	snprintf(cwd, sizeof(cwd), "%s", root);
+	load_dir();
+	mode = M_MENU;
+	menu_page = 0;
+	draw_menu_more();
+	dump("files_menu.ppm");
+
+	mode = M_LIST;
+	sel_enter();
+	sel_flags[0] = sel_flags[2] = sel_flags[3] = 1;
+	sel_count = 3;
+	draw_list();
+	dump("files_select.ppm");
+	sel_exit();
+
+	tab = TAB_FAV;
+	sel_enter();
+	sel_flags[0] = sel_flags[2] = 1;
+	sel_count = 2;
+	draw_list();
+	dump("files_select_fav.ppm");
+	sel_exit();
+
+	tab = TAB_FILES;
+	load_dir();
+	sel_enter();
+	sel_flags[1] = 1;
+	sel_count = 1;
+	inp_action = CTX_DELETE;
+	mode = M_CONFIRM;
+	draw_confirm();
+	dump("files_select_delete.ppm");
+	sel_exit();
 	mode = M_LIST;
 
 	/* Same screens in the light theme: the app takes every surface and ink
@@ -346,8 +551,16 @@ int main(void)
 	load_dir();
 	draw_list();
 	dump("files_light.ppm");
+	sel_enter();
+	sel_flags[0] = sel_flags[1] = 1;
+	sel_count = 2;
+	draw_list();
+	dump("files_select_light.ppm");
+	sel_exit();
 	tab = TAB_SETTINGS;
 	draw_list();
 	dump("files_light_settings.ppm");
+	if (getenv("NOVA_PREVIEW_TEST"))
+		return test_select_flow();
 	return 0;
 }

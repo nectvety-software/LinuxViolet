@@ -300,7 +300,11 @@ static void draw_signal_cell(int cx, int cy, int u, int bars, uint32_t col,
 	nv_icon(cx, cy, sb_icon_size(u), c, CP_SB_CELL);
 }
 
-void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
+/* dark_ui: nền thanh trạng thái là nền tối (app luôn tối như Firefox) =>
+ * dùng màu ngữ nghĩa của bảng màu OS tối (nv_batt_color/nv_sb_accent) kể
+ * cả khi theme OS đang sáng. nv_status_bar() giữ theme OS cho app khác. */
+void nv_status_bar_ex(const struct nv_status_info *si, uint32_t fg, uint32_t dim,
+		      int dark_ui)
 {
 	const struct nv_fb *f = nv_fb();
 	if (!f || f->w <= 0)
@@ -331,7 +335,7 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
 		snprintf(pc, sizeof(pc), "%d%%", si->cap > 100 ? 100 : si->cap);
 	else
 		snprintf(pc, sizeof(pc), "--");
-	int dark = nv_theme_is_dark();
+	int dark = dark_ui;
 	uint32_t tcol = nv_batt_color(si->cap, 0, fg, dark);
 	uint32_t icol = nv_batt_color(si->cap, si->charging, fg, dark);
 	int cell = sb_icon_size(u);
@@ -350,5 +354,10 @@ void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
 		int scx = wcx - cell - gap;
 		draw_signal_cell(scx, cy, u, si->bars, fg, dim);
 	}
+}
+
+void nv_status_bar(const struct nv_status_info *si, uint32_t fg, uint32_t dim)
+{
+	nv_status_bar_ex(si, fg, dim, nv_theme_is_dark());
 }
 #endif

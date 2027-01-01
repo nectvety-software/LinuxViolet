@@ -66,6 +66,8 @@ static int tab = TAB_FILES;
 
 static int list_count(void);
 static void draw_settings(void);
+static void sel_action_bar(void);
+static void sel_batch_move_apply(const char *dest_dir);
 
 static int top_h(void) { return sbh + dp(BAR_TOP); }
 static int row_h(void) { return dp(ROW_H); }
@@ -149,6 +151,25 @@ static int scroll_px;
 static int drag_last = -1;
 enum { M_LIST, M_TEXT, M_IMAGE, M_INFO, M_INSTALL, M_CTX, M_INPUT, M_CONFIRM, M_MENU, M_PICK, M_EDIT };
 static int mode = M_LIST;
+
+/* Multi-select mode, entered from the 3-dot menu ("Chọn nhiều"). sel_flags[]
+ * is indexed by the visible list row: vis[] on Files/Downloads, fav_paths[]
+ * and rec_paths[] on the other list tabs. Rebuilt lists clear it. */
+static unsigned char sel_flags[MAX_ENT];
+static int sel_count;
+static int sel_mode;
+
+static void sel_clear(void)
+{
+	memset(sel_flags, 0, sizeof(sel_flags));
+	sel_count = 0;
+}
+
+static void sel_exit(void)
+{
+	sel_mode = 0;
+	sel_clear();
+}
 
 static char *txt;
 static size_t txtlen;
@@ -430,6 +451,24 @@ static const char *base_name(const char *path)
 	return slash && slash[1] ? slash + 1 : path;
 }
 
+static void path_parent(const char *path, char *out, size_t n)
+{
+	char tmp[768];
+	snprintf(tmp, sizeof(tmp), "%s", path);
+	size_t l = strlen(tmp);
+	while (l > 1 && tmp[l - 1] == '/')
+		tmp[--l] = 0;
+	char *sl = strrchr(tmp, '/');
+	if (!sl)
+		snprintf(out, n, ".");
+	else if (sl == tmp)
+		snprintf(out, n, "/");
+	else {
+		*sl = 0;
+		snprintf(out, n, "%s", tmp);
+	}
+}
+
 static int ends_ci(const char *s, const char *suf)
 {
 	size_t ls = strlen(s), lf = strlen(suf);
@@ -511,7 +550,7 @@ static int is_archive(const char *name)
 
 static int is_qeapp(const char *name)
 {
-	return ends_ci(name, ".qeapp") || ends_ci(name, ".vqea");
+	return ends_ci(name, ".vqg");
 }
 
 static int ent_kind(const char *name, int isdir)
@@ -531,6 +570,7 @@ static int ent_kind(const char *name, int isdir)
 
 static void refilter(void)
 {
+	sel_clear();
 	nvis = 0;
 	for (int i = 0; i < nent && i < MAX_ENT; i++) {
 		int k = ent_kind(ents[i].name, ents[i].isdir);
@@ -769,6 +809,30 @@ static void dots_glyph(int cx, int cy, int sz, uint32_t col)
 	circle(cx + sz / 4, cy, r, col);
 }
 
+static void check_glyph(int cx, int cy, int sz, uint32_t col)
+{
+	int t = sz / 7 > 1 ? sz / 7 : 2;
+	line(cx - sz / 3, cy + sz / 12, cx - sz / 10, cy + sz / 3, t, col);
+	line(cx - sz / 10, cy + sz / 3, cx + sz / 3, cy - sz / 3, t, col);
+}
+
+static void select_glyph(int cx, int cy, int sz, uint32_t col)
+{
+	int r = sz / 2, t = sz / 9 > 1 ? sz / 9 : 2;
+	nv_rrect_outline(cx - r, cy - r, sz, sz, r, t, col);
+	check_glyph(cx, cy, sz * 2 / 3, col);
+}
+
+static void sel_checkbox(int cx, int cy, int sz, int on)
+{
+	if (on) {
+		circle(cx, cy, sz / 2, NV_ACCENT);
+		check_glyph(cx, cy, sz * 2 / 3, NV_ON_ACCENT);
+	} else {
+		select_glyph(cx, cy, sz, NV_FAINT);
+	}
+}
+
 /* A five-point star as a filled polygon. The previous 12x12 bitmap scaled
  * to the icon box and read as a jagged blob next to the vector folder and
  * gear, so the outline is drawn at the real size instead. */
@@ -933,12 +997,30 @@ static int more_btn_y(void) { return sbh + (dp(BAR_TOP) - dp(40)) / 2; }
 
 static void app_bar_list(void)
 {
+	int bs = dp(40), by = more_btn_y();
+	if (sel_mode) {
+		nv_fill(0, 0, W(), top_h(), NV_BG);
+		nv_fill(0, top_h() - dp(1), W(), dp(1), NV_DIVIDER);
+		nv_text(margin, vtext(sbh, dp(BAR_TOP), 3), 3, NV_ACCENT, "Huỷ");
+		char tt[64];
+		snprintf(tt, sizeof(tt), "Đã chọn %d", sel_count);
+		nv_text(margin + dp(58), vtext(sbh, dp(BAR_TOP), 4), 4,
+			NV_TEXT, tt);
+		int rx = more_btn_x();
+		int all = list_count() > 0 && sel_count == list_count();
+		if (all) {
+			nv_rrect(rx, by, bs, bs, dp(10), NV_ACCENT_SOFT);
+			check_glyph(rx + bs / 2, by + bs / 2, dp(18), NV_ACCENT);
+		} else {
+			select_glyph(rx + bs / 2, by + bs / 2, dp(20), NV_DIM);
+		}
+		return;
+	}
 	const char *title = tab == TAB_FILES ? "Tệp của tôi" :
 			    tab == TAB_FAV ? "Yêu thích" :
 			    tab == TAB_RECENT ? "Gần đây" : "Cài đặt";
 	app_bar(title, 0);
-	int bs = dp(40);
-	int bx = more_btn_x(), by = more_btn_y();
+	int bx = more_btn_x();
 	dots_glyph(bx + bs / 2, by + bs / 2, dp(18),
 		   show_hidden ? NV_ACCENT : NV_DIM);
 }
@@ -989,14 +1071,16 @@ static void section_header(void)
 	int y = sect_y(), h = sect_h();
 	char buf[64];
 	int n = list_count();
-	if (tab == TAB_FILES)
+	if (sel_mode)
+		snprintf(buf, sizeof(buf), "Đã chọn %d / %d", sel_count, n);
+	else if (tab == TAB_FILES)
 		snprintf(buf, sizeof(buf), "%d mục", n);
 	else if (tab == TAB_FAV)
 		snprintf(buf, sizeof(buf), "%d mục yêu thích", n);
 	else
 		snprintf(buf, sizeof(buf), "%d mục gần đây", n);
 	nv_text(margin, vtext(y, h, 3), 3, NV_FAINT, buf);
-	if (tab == TAB_FILES)
+	if (tab == TAB_FILES && !sel_mode)
 		nv_text_right(W() - margin, vtext(y, h, 3), 3, NV_ACCENT, sort_label());
 }
 
@@ -1039,6 +1123,69 @@ static int list_count(void)
 	return tab == TAB_FAV ? nfav : tab == TAB_RECENT ? nrec : nvis;
 }
 
+/* Full path of a visible list row, across all list tabs. */
+static int row_full_path(int i, char *buf, size_t n)
+{
+	if (i < 0 || i >= list_count())
+		return 0;
+	if (tab == TAB_FILES || tab == TAB_DL)
+		path_join(buf, n, cwd, ents[vis[i]].name);
+	else if (tab == TAB_FAV)
+		snprintf(buf, n, "%s", fav_paths[i]);
+	else if (tab == TAB_RECENT)
+		snprintf(buf, n, "%s", rec_paths[i]);
+	else
+		buf[0] = 0;
+	return buf[0] != 0;
+}
+
+static void sel_enter(void)
+{
+	if (tab == TAB_SETTINGS || list_count() == 0) {
+		toast("Không có mục để chọn");
+		return;
+	}
+	sel_clear();
+	sel_mode = 1;
+}
+
+static void sel_toggle(int i)
+{
+	if (i < 0 || i >= list_count())
+		return;
+	if (sel_flags[i]) {
+		sel_flags[i] = 0;
+		sel_count--;
+	} else {
+		sel_flags[i] = 1;
+		sel_count++;
+	}
+	if (sel_count == 0)
+		sel_exit();
+}
+
+static void sel_select_all(void)
+{
+	int n = list_count();
+	if (sel_count == n) {
+		sel_exit();
+		return;
+	}
+	sel_clear();
+	for (int i = 0; i < n; i++)
+		sel_flags[i] = 1;
+	sel_count = n;
+}
+
+static int sel_selected_rows(int *out, int cap)
+{
+	int n = 0, total = list_count();
+	for (int i = 0; i < total && n < cap; i++)
+		if (sel_flags[i])
+			out[n++] = i;
+	return n;
+}
+
 static void row_meta(const struct ent *e, char *out, size_t n)
 {
 	char ts[48];
@@ -1053,10 +1200,10 @@ static void row_meta(const struct ent *e, char *out, size_t n)
 }
 
 
-/* ---------------- thumbnails (images + .qeapp icons) ------------------- */
+/* ---------------- thumbnails (images + .vqg icons) --------------------- */
 
 /* Small LRU cache of decoded RGBA thumbnails. Images decode through
- * stb_image; .qeapp/.vqea packages are ZIPs whose manifest.json names an
+ * stb_image; .vqg packages are ZIPs whose manifest.json names an
  * icon entry (usually raw RGBA, sometimes PNG) extracted with unzip -p. */
 struct thumb {
 	char key[640];
@@ -1184,30 +1331,6 @@ static unsigned char *run_unzip_p(const char *arch, const char *entry,
 	return buf;
 }
 
-
-/* Extract one ZIP entry to a file. Used only for nested .vqea payloads,
- * whose .qeapp manifest/icon must be read without keeping the payload in
- * RAM (packages have no size ceiling). */
-static int zip_entry_to_file(const char *arch, const char *entry, const char *dst)
-{
-	int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0)
-		return -1;
-	pid_t pid = fork();
-	if (pid == 0) {
-		dup2(fd, 1);
-		close(fd);
-		execlp("unzip", "unzip", "-p", arch, entry, (char *)NULL);
-		_exit(127);
-	}
-	close(fd);
-	if (pid < 0)
-		return -1;
-	int st = 0;
-	waitpid(pid, &st, 0);
-	return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
-}
-
 /* Find a JSON string field by key without depending on a JSON library. */
 static int json_str_field(const char *txt, size_t len, const char *key,
 			  char *out, size_t cap)
@@ -1268,7 +1391,7 @@ static int icon_path_ok(const char *p)
 	return 1;
 }
 
-/* Decode a .qeapp icon entry. Per docs/qeaf.md and qeaf-verify, raw
+/* Decode a .vqg icon entry. Per docs/qeaf.md and qeaf-verify, raw
  * assets/icon.rgba is 64x64 BGRA; PNG icons are also accepted by the
  * existing thumbnail path. Output is always RGBA so drawing can blend alpha. */
 static unsigned char *decode_package_icon(const char *entry,
@@ -1309,9 +1432,7 @@ static unsigned char *decode_package_icon(const char *entry,
 	return NULL;
 }
 
-/* Read manifest.json "icon" (default assets/icon.rgba) and return RGBA pixels.
- * A .vqea wrapper has manifest.vqea.json -> entry payload/*.qeapp; extract the
- * inner .qeapp to a temp file and read its own manifest icon. */
+/* Read manifest.json "icon" (default assets/icon.rgba) and return RGBA pixels. */
 static unsigned char *load_package_icon_rgba(const char *pkg, int depth,
 					     int *ow, int *oh)
 {
@@ -1341,40 +1462,7 @@ static unsigned char *load_package_icon_rgba(const char *pkg, int depth,
 		free(raw);
 		return px;
 	}
-	if (depth != 0)
-		return NULL;
-	size_t vlen = 0;
-	unsigned char *vm = run_unzip_p(pkg, "manifest.vqea.json", &vlen);
-	if (!vm)
-		return NULL;
-	char payload[256] = "";
-	char *txt = malloc(vlen + 1);
-	if (txt) {
-		memcpy(txt, vm, vlen);
-		txt[vlen] = 0;
-		if (json_str_field(txt, vlen, "entry", payload,
-				   sizeof(payload)) != 0)
-			json_str_field(txt, vlen, "path", payload,
-				       sizeof(payload));
-		free(txt);
-	}
-	free(vm);
-	if (!icon_path_ok(payload))
-		return NULL;
-	char temp[256];
-	snprintf(temp, sizeof(temp), "/opt/state/.files-icon-%d.qeapp",
-		 (int)getpid());
-	int ok = zip_entry_to_file(pkg, payload, temp) == 0;
-	if (!ok) {
-		snprintf(temp, sizeof(temp), "/tmp/.files-icon-%d.qeapp",
-			 (int)getpid());
-		ok = zip_entry_to_file(pkg, payload, temp) == 0;
-	}
-	if (!ok)
-		return NULL;
-	unsigned char *px = load_package_icon_rgba(temp, depth + 1, ow, oh);
-	unlink(temp);
-	return px;
+	return NULL;
 }
 
 static unsigned char *thumb_scale(unsigned char *src, int sw, int sh, int *ow,
@@ -1411,7 +1499,7 @@ static int thumb_decode_now(const char *path, int kind)
 	if (stat(path, &st) != 0)
 		return 0;
 	int qeapp = is_qeapp(path);
-	/* Large .qeapp/.vqea packages must still show their icon; only direct
+	/* Large .vqg packages must still show their icon; only direct
 	 * image thumbnails keep the 32 MiB decode guard (streams via unzip). */
 	if (!qeapp && (kind != 1 || st.st_size > 32 * 1024 * 1024))
 		return 0;
@@ -1559,7 +1647,8 @@ static void draw_file_row(int i, int y)
 	struct ent *e = &ents[vis[i]];
 	int x = margin, w = W() - 2 * margin, h = row_h();
 	int ts = dp(TILE);
-	int tx = x + dp(PAD_ROW);
+	int sel_pad = sel_mode ? dp(22) + dp(8) : 0;
+	int tx = x + dp(PAD_ROW) + sel_pad;
 	int ty = y + (h - ts) / 2;
 	int kind = ent_kind(e->name, e->isdir);
 	char full[768];
@@ -1572,15 +1661,18 @@ static void draw_file_row(int i, int y)
 	if (has_pin(full))
 		lock_glyph(tx + ts - dp(9), ty + ts - dp(9), dp(18), NV_ACCENT);
 	int lx = tx + ts + dp(PAD_ROW);
-	int rw = x + w - dp(PAD_ROW) - (e->isdir ? dp(18) : 0) - lx;
+	int rw = x + w - dp(PAD_ROW) - (e->isdir && !sel_mode ? dp(18) : 0) - lx;
 	int ny = y + (h - (16 * 4 + dp(4) + 16 * 3)) / 2;
 	nv_text(lx, ny, 4, NV_TEXT, trunc_name(e->name, rw, 4));
 	char meta[96];
 	row_meta(e, meta, sizeof(meta));
 	nv_text(lx, ny + 16 * 4 + dp(4), 3, NV_DIM, meta);
-	if (e->isdir)
+	if (!sel_mode && e->isdir)
 		chevron(x + w - dp(PAD_ROW) - dp(7), y + h / 2 - dp(6),
 			dp(7), dp(12), dp(2), 1, NV_FAINT);
+	if (sel_mode)
+		sel_checkbox(x + dp(PAD_ROW) + dp(11), y + h / 2, dp(22),
+			     i < MAX_ENT && sel_flags[i]);
 }
 
 static void draw_path_row(int i, int y, const char *path)
@@ -1589,7 +1681,8 @@ static void draw_path_row(int i, int y, const char *path)
 	struct stat st;
 	int isdir = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 	int ts = dp(TILE);
-	int tx = x + dp(PAD_ROW);
+	int sel_pad = sel_mode ? dp(22) + dp(8) : 0;
+	int tx = x + dp(PAD_ROW) + sel_pad;
 	int ty = y + (h - ts) / 2;
 	int kind = ent_kind(path, isdir);
 	struct thumb *th = thumb_for(path, kind);
@@ -1600,13 +1693,16 @@ static void draw_path_row(int i, int y, const char *path)
 	if (has_pin(path))
 		lock_glyph(tx + ts - dp(9), ty + ts - dp(9), dp(18), NV_ACCENT);
 	int lx = tx + ts + dp(PAD_ROW);
-	int rw = x + w - dp(PAD_ROW) - dp(18) - lx;
+	int rw = x + w - dp(PAD_ROW) - (sel_mode ? 0 : dp(18)) - lx;
 	int ny = y + (h - (16 * 4 + dp(4) + 16 * 3)) / 2;
 	nv_text(lx, ny, 4, NV_TEXT, trunc_name(base_name(path), rw, 4));
 	nv_text(lx, ny + 16 * 4 + dp(4), 3, NV_DIM, trunc_name(path, rw, 3));
-	chevron(x + w - dp(PAD_ROW) - dp(7), y + h / 2 - dp(6),
-		dp(7), dp(12), dp(2), 1, NV_FAINT);
-	(void)i;
+	if (!sel_mode)
+		chevron(x + w - dp(PAD_ROW) - dp(7), y + h / 2 - dp(6),
+			dp(7), dp(12), dp(2), 1, NV_FAINT);
+	if (sel_mode)
+		sel_checkbox(x + dp(PAD_ROW) + dp(11), y + h / 2, dp(22),
+			     i < MAX_ENT && sel_flags[i]);
 }
 
 static void empty_state(const char *msg, const char *hint)
@@ -1665,6 +1761,9 @@ static void draw_rows(void)
 			break;
 		if (y + row_h() <= top)
 			continue;
+		if (sel_mode && i < MAX_ENT && sel_flags[i])
+			nv_rrect(margin, y + dp(1), W() - 2 * margin,
+				 row_h() - dp(2), dp(8), NV_ACCENT_SOFT);
 		if (tab == TAB_FILES || tab == TAB_DL)
 			draw_file_row(i, y);
 		else if (tab == TAB_FAV)
@@ -1825,7 +1924,10 @@ static void draw_list(void)
 	if (tab != TAB_SETTINGS)
 		section_header();
 	draw_rows();
-	bottom_nav();
+	if (sel_mode)
+		sel_action_bar();
+	else
+		bottom_nav();
 }
 
 static void draw_text(void)
@@ -2066,8 +2168,7 @@ static void inst_meta_reset(const struct ent *e)
 	inst_done = 0;
 	inst_pid = -1;
 	snprintf(inst_ver, sizeof(inst_ver), "?");
-	snprintf(inst_type, sizeof(inst_type), "%s",
-		 ends_ci(e->name, ".vqea") ? "VQEA" : "QEAPP");
+	snprintf(inst_type, sizeof(inst_type), "%s", "VQG");
 	inst_bytes = e->size;
 	inst_id[0] = 0;
 	inst_err_code[0] = 0;
@@ -2738,6 +2839,33 @@ static void draw_ctx(void)
 	}
 }
 
+/* Bottom quick-actions shown instead of the five tabs while selecting.
+ * Kept in the same 64 dp bar so the list does not jump when entering mode. */
+static void sel_action_bar(void)
+{
+	int y = nav_y(), h = nav_h();
+	static const char *labels[4] = {
+		"Sao chép", "Di chuyển", "Nén ZIP", "Xoá"
+	};
+	static const int glyphs[4] = {
+		CTX_COPY, CTX_MOVE, CTX_ZIP, CTX_DELETE
+	};
+	nv_fill(0, y, W(), h, NV_PANEL);
+	nv_fill(0, y, W(), dp(1), NV_DIVIDER);
+	int cw = W() / 4;
+	int active = sel_count > 0;
+	for (int i = 0; i < 4; i++) {
+		int cx = i * cw + cw / 2;
+		uint32_t col = !active ? NV_FAINT :
+			       i == 3 ? NV_DANGER : NV_TEXT;
+		int isz = dp(20);
+		int cy = y + dp(6) + (dp(28) - isz) / 2 + isz / 2;
+		ctx_glyph(glyphs[i], cx, cy, isz, col);
+		int tw = nv_textw(3, labels[i]);
+		nv_text(cx - tw / 2, y + dp(36), 3, col, labels[i]);
+	}
+}
+
 /* recursive copy / remove ------------------------------------------------ */
 
 /* True when path `target` is `dir` itself or lies underneath it. Handles
@@ -3142,6 +3270,10 @@ static void start_unlock(const char *full)
 
 static void ctx_action(int id)
 {
+	/* Long-press menu acts on the pressed row only, so drop any active
+	 * multi-selection before running a single-item operation. */
+	if (sel_mode)
+		sel_exit();
 	char path[640];
 	ent_full(ctx_sel, path, sizeof(path));
 	mode = M_LIST;
@@ -3301,14 +3433,125 @@ static void input_confirm(void)
 	load_dir();
 }
 
+/* Keep favorite/recent entries aligned when a selected item is deleted. */
+static void state_path_removed(const char *p)
+{
+	for (int i = nfav - 1; i >= 0; i--) {
+		if (!strcmp(fav_paths[i], p)) {
+			for (int j = i; j < nfav - 1; j++)
+				memcpy(fav_paths[j], fav_paths[j + 1], 512);
+			nfav--;
+		}
+	}
+	for (int i = nrec - 1; i >= 0; i--) {
+		if (!strcmp(rec_paths[i], p)) {
+			for (int j = i; j < nrec - 1; j++)
+				memcpy(rec_paths[j], rec_paths[j + 1], 512);
+			nrec--;
+		}
+	}
+	state_write_lines(FAV_FILE, fav_paths, nfav);
+	state_write_lines(REC_FILE, rec_paths, nrec);
+}
+
 static void confirm_ok(void)
 {
+	if (inp_action == CTX_DELETE && sel_mode) {
+		int rows[MAX_ENT];
+		int n = sel_selected_rows(rows, MAX_ENT);
+		int ok = 0, fail = 0;
+		/* Reverse order: on Favorites/Recent the list shifts as items
+		 * are removed, so lower indices stay valid. */
+		for (int k = n - 1; k >= 0; k--) {
+			char p[768];
+			if (!row_full_path(rows[k], p, sizeof(p)))
+				continue;
+			if (rm_path(p) == 0) {
+				ok++;
+				state_path_removed(p);
+			} else {
+				fail++;
+			}
+		}
+		sel_exit();
+		mode = M_LIST;
+		load_dir();
+		if (ok && fail)
+			toast("Đã xoá %d mục, %d lỗi", ok, fail);
+		else if (ok)
+			toast("Đã xoá %d mục", ok);
+		else
+			toast("Xoá thất bại");
+		return;
+	}
 	char path[640];
 	ent_full(ctx_sel, path, sizeof(path));
 	if (inp_action == CTX_DELETE)
 		toast(rm_path(path) == 0 ? "Đã xoá" : "Xoá thất bại");
 	mode = M_LIST;
 	load_dir();
+}
+
+/* Directory used as the destination of batch-created archives and as the
+ * starting folder of the batch move picker. */
+static void sel_dest_dir(char *out, size_t n)
+{
+	if (tab == TAB_FILES || tab == TAB_DL) {
+		snprintf(out, n, "%s", cwd);
+		return;
+	}
+	int total = list_count();
+	for (int i = 0; i < total; i++) {
+		if (!sel_flags[i])
+			continue;
+		char p[768];
+		if (!row_full_path(i, p, sizeof(p)))
+			continue;
+		path_parent(p, out, n);
+		return;
+	}
+	snprintf(out, n, "%s", cwd);
+}
+
+static void sel_batch_copy(void)
+{
+	int rows[MAX_ENT];
+	int n = sel_selected_rows(rows, MAX_ENT);
+	if (!n) {
+		toast("Chưa chọn mục nào");
+		return;
+	}
+	char *blob = malloc((size_t)n * 768);
+	const char **ptrs = calloc((size_t)n, sizeof(*ptrs));
+	if (!blob || !ptrs) {
+		free(blob);
+		free(ptrs);
+		toast("Hết bộ nhớ");
+		return;
+	}
+	int kept = 0;
+	for (int i = 0; i < n; i++) {
+		char *slot = blob + (size_t)i * 768;
+		if (row_full_path(rows[i], slot, 768))
+			ptrs[kept++] = slot;
+	}
+	int rc = kept ? nv_clip_add_files(ptrs, kept) : -1;
+	free(blob);
+	free(ptrs);
+	if (rc == 0)
+		toast("Đã sao chép %d mục", kept);
+	else
+		toast("Sao chép thất bại");
+}
+
+static void sel_batch_delete(void)
+{
+	if (!sel_count) {
+		toast("Chưa chọn mục nào");
+		return;
+	}
+	inp_action = CTX_DELETE;
+	mode = M_CONFIRM;
 }
 
 
@@ -3743,9 +3986,13 @@ static void draw_confirm(void)
 	nv_rrect(x, y, w, h, dp(16), NV_PANEL);
 	nv_rrect_outline(x, y, w, h, dp(16), 1, NV_PANEL2);
 	char msg[300];
-	char path[640];
-	ent_full(ctx_sel, path, sizeof(path));
-	snprintf(msg, sizeof(msg), "Xoá %s?", base_name(path));
+	if (sel_mode) {
+		snprintf(msg, sizeof(msg), "Xoá %d mục?", sel_count);
+	} else {
+		char path[640];
+		ent_full(ctx_sel, path, sizeof(path));
+		snprintf(msg, sizeof(msg), "Xoá %s?", base_name(path));
+	}
 	nv_text(x + dp(20), y + dp(22), 3, NV_TEXT, trunc_name(msg, w - dp(40), 3));
 	nv_text(x + dp(20), y + dp(66), 1, NV_FAINT, "Không thể hoàn tác");
 	int bw = (w - dp(52)) / 2, bh = dp(46), by = y + h - bh - dp(18);
@@ -4013,7 +4260,7 @@ static void activate_ent(int i)
 		open_editor(e->name);
 		return;
 	}
-	if (ends_ci(e->name, ".qeapp") || ends_ci(e->name, ".vqea")) {
+	if (ends_ci(e->name, ".vqg")) {
 		snprintf(inst_name, sizeof(inst_name), "%s", e->name);
 		path_join(inst_path, sizeof(inst_path), cwd, e->name);
 		inst_meta_reset(e);
@@ -4150,13 +4397,18 @@ static void ftp_toggle(void)
 	toast(ftp_pid > 0 ? "FTP đã bật · cổng 2121" : "FTP khởi động thất bại");
 }
 
+enum { MENU_SELECT, MENU_NEWDIR, MENU_SORT, MENU_HIDDEN, MENU_FTP };
+static int menu_rows(void) { return tab == TAB_SETTINGS ? 4 : 5; }
+static int menu_start(void) { return tab == TAB_SETTINGS ? 1 : 0; }
+
 static void menu_rect(int *x, int *y, int *w, int *h)
 {
 	int cw = dp(272), row = dp(44);
+	int rows = menu_page == 1 ? 4 : menu_rows();
 	*x = W() - margin - cw;
 	*y = top_h() + dp(6);
 	*w = cw;
-	*h = 4 * row + 2 * dp(8);
+	*h = rows * row + 2 * dp(8);
 }
 
 static void toggle_pill(int cx, int cy, int on)
@@ -4208,34 +4460,39 @@ static void draw_menu_more(void)
 	nv_rrect_outline(x, y, w, h, dp(14), 1, NV_PANEL2);
 	int gx = x + dp(28);
 	if (menu_page == 0) {
-		static const char *labels[4] = {
-			"Tạo thư mục", "Sắp xếp theo", "Hiện tệp ẩn", "FTP"
+		static const char *labels[5] = {
+			"Chọn nhiều", "Tạo thư mục", "Sắp xếp theo",
+			"Hiện tệp ẩn", "FTP"
 		};
-		for (int i = 0; i < 4; i++) {
-			int ry = y + dp(8) + i * dp(44);
-			if (i)
+		int start = menu_start();
+		for (int i = start; i < 5; i++) {
+			int row = i - start;
+			int ry = y + dp(8) + row * dp(44);
+			if (row)
 				nv_fill(x + dp(14), ry, w - dp(28), 1, NV_PANEL2);
 			int cy = ry + dp(22);
-			if (i == 0)
+			if (i == MENU_SELECT)
+				select_glyph(gx, cy, dp(20), NV_ACCENT);
+			else if (i == MENU_NEWDIR)
 				folder_glyph(gx - dp(12), cy - dp(12), dp(24),
 					     NV_ACCENT, NV_DIM);
-			else if (i == 1)
+			else if (i == MENU_SORT)
 				sort_glyph(gx, cy, dp(20), NV_DIM);
-			else if (i == 2)
+			else if (i == MENU_HIDDEN)
 				eye_glyph(gx, cy, dp(20),
 					  show_hidden ? NV_ACCENT : NV_DIM);
 			else
 				ftp_glyph(gx, cy, dp(20),
 					  ftp_pid > 0 ? NV_ACCENT : NV_DIM);
 			nv_text(x + dp(56), ry + dp(14), 3, NV_TEXT, labels[i]);
-			if (i == 1) {
+			if (i == MENU_SORT) {
 				nv_text_right(x + w - dp(48), ry + dp(14), 3,
 					      NV_DIM, sort_label());
 				chevron(x + w - dp(30), cy - dp(7), dp(7), dp(14),
 					dp(2), 1, NV_DIM);
-			} else if (i == 2) {
+			} else if (i == MENU_HIDDEN) {
 				toggle_pill(x + w - dp(48), cy, show_hidden);
-			} else if (i == 3) {
+			} else if (i == MENU_FTP) {
 				toggle_pill(x + w - dp(48), cy, ftp_pid > 0);
 			}
 		}
@@ -4355,8 +4612,198 @@ static int pick_path_inside(const char *dir, const char *target)
 	return !strncmp(target, dir, n) && (target[n] == '/' || target[n] == 0);
 }
 
+/* Update saved favorite/recent paths after a batch move so the shortcuts
+ * keep pointing at the new locations. */
+static void state_path_moved(const char *from, const char *to)
+{
+	size_t fl = strlen(from);
+	int changed = 0;
+	for (int i = 0; i < nfav; i++) {
+		if (!strncmp(fav_paths[i], from, fl) &&
+		    (fav_paths[i][fl] == '/' || fav_paths[i][fl] == 0)) {
+			const char *tail = fav_paths[i] + fl;
+			char np[512];
+			size_t a = strlen(to), b = strlen(tail);
+			if (a > sizeof(np) - 1) a = sizeof(np) - 1;
+			if (b > sizeof(np) - 1 - a) b = sizeof(np) - 1 - a;
+			memcpy(np, to, a);
+			memcpy(np + a, tail, b);
+			np[a + b] = 0;
+			memcpy(fav_paths[i], np, sizeof(fav_paths[i]));
+			changed = 1;
+		}
+	}
+	for (int i = 0; i < nrec; i++) {
+		if (!strncmp(rec_paths[i], from, fl) &&
+		    (rec_paths[i][fl] == '/' || rec_paths[i][fl] == 0)) {
+			const char *tail = rec_paths[i] + fl;
+			char np[512];
+			size_t a = strlen(to), b = strlen(tail);
+			if (a > sizeof(np) - 1) a = sizeof(np) - 1;
+			if (b > sizeof(np) - 1 - a) b = sizeof(np) - 1 - a;
+			memcpy(np, to, a);
+			memcpy(np + a, tail, b);
+			np[a + b] = 0;
+			memcpy(rec_paths[i], np, sizeof(rec_paths[i]));
+			changed = 1;
+		}
+	}
+	if (changed) {
+		state_write_lines(FAV_FILE, fav_paths, nfav);
+		state_write_lines(REC_FILE, rec_paths, nrec);
+	}
+}
+
+static void sel_batch_move_apply(const char *dest_dir)
+{
+	int rows[MAX_ENT];
+	int n = sel_selected_rows(rows, MAX_ENT);
+	int ok = 0, fail = 0, same = 0;
+	/* Reverse order for Favorites/Recent, where state_path_moved() may
+	 * rewrite the very paths still to be processed. */
+	for (int k = n - 1; k >= 0; k--) {
+		char p[768], parent[768];
+		if (!row_full_path(rows[k], p, sizeof(p)))
+			continue;
+		path_parent(p, parent, sizeof(parent));
+		if (!strcmp(parent, dest_dir)) {
+			same++;
+			continue;
+		}
+		struct stat st;
+		if (stat(p, &st) == 0 && S_ISDIR(st.st_mode) &&
+		    path_inside(p, dest_dir)) {
+			fail++;
+			continue;
+		}
+		char dst[900];
+		unique_dest_path(dest_dir, base_name(p),
+				 stat(p, &st) == 0 && S_ISDIR(st.st_mode),
+				 dst, sizeof(dst));
+		if (rename(p, dst) == 0) {
+			ok++;
+			state_path_moved(p, dst);
+		} else {
+			fail++;
+		}
+	}
+	sel_exit();
+	mode = M_LIST;
+	load_dir();
+	if (ok && fail)
+		toast("Đã di chuyển %d mục, %d lỗi", ok, fail);
+	else if (ok)
+		toast("Đã di chuyển %d mục", ok);
+	else if (same)
+		toast("Đã ở trong thư mục này");
+	else
+		toast("Di chuyển thất bại");
+}
+
+/* Pack all selected items that live in the archive's folder into one
+ * .zip (or .tar.gz when zip is unavailable). Names go through execvp's
+ * argv, so spaces and special characters need no shell quoting. */
+static void sel_batch_archive(void)
+{
+	int rows[MAX_ENT];
+	int n = sel_selected_rows(rows, MAX_ENT);
+	if (!n) {
+		toast("Chưa chọn mục nào");
+		return;
+	}
+	char dest[768];
+	sel_dest_dir(dest, sizeof(dest));
+	int tar_gz = access("/usr/bin/zip", X_OK) != 0;
+	char base[256], arch[900];
+	snprintf(base, sizeof(base), "selected%s",
+		 tar_gz ? ".tar.gz" : ".zip");
+	unique_dest_path(dest, base, 0, arch, sizeof(arch));
+
+	char **args = calloc((size_t)n + 8, sizeof(char *));
+	char *namebuf = malloc((size_t)n * 256);
+	if (!args || !namebuf) {
+		free(args);
+		free(namebuf);
+		toast("Hết bộ nhớ");
+		return;
+	}
+	int name_start = tar_gz ? 5 : 4;
+	if (tar_gz) {
+		args[0] = "tar"; args[1] = "czf"; args[2] = arch;
+		args[3] = "-C"; args[4] = dest;
+	} else {
+		args[0] = "zip"; args[1] = "-r"; args[2] = "-q"; args[3] = arch;
+	}
+	struct stat dst_st;
+	int dest_ok = stat(dest, &dst_st) == 0 && S_ISDIR(dst_st.st_mode);
+	int added = 0;
+	for (int i = 0; i < n && added < n; i++) {
+		char p[768], parent[768];
+		if (!row_full_path(rows[i], p, sizeof(p)))
+			continue;
+		path_parent(p, parent, sizeof(parent));
+		if (strcmp(parent, dest))
+			continue;
+		char *slot = namebuf + (size_t)added * 256;
+		snprintf(slot, 256, "%s", base_name(p));
+		args[name_start + added] = slot;
+		added++;
+	}
+	int ok = 0;
+	if (dest_ok && added > 0) {
+		pid_t pid = fork();
+		if (pid == 0) {
+			if (!tar_gz)
+				(void)!chdir(dest);
+			execvp(tar_gz ? "tar" : "zip", args);
+			_exit(127);
+		}
+		if (pid > 0) {
+			int st;
+			waitpid(pid, &st, 0);
+			ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+		}
+	}
+	free(namebuf);
+	free(args);
+	if (ok) {
+		if (added < n)
+			toast("Đã nén %d mục (bỏ qua %d)", added, n - added);
+		else
+			toast("Đã nén %d mục", added);
+	} else if (!added) {
+		toast("Chỉ nén được các mục cùng thư mục");
+	} else {
+		toast("Nén thất bại");
+	}
+	sel_exit();
+	load_dir();
+}
+
+static void sel_action(int slot)
+{
+	if (!sel_count) {
+		toast("Chưa chọn mục nào");
+		return;
+	}
+	if (slot == 0)
+		sel_batch_copy();
+	else if (slot == 1) {
+		char dir[768];
+		sel_dest_dir(dir, sizeof(dir));
+		pick_open(CTX_MOVE, dir);
+	} else if (slot == 2)
+		sel_batch_archive();
+	else if (slot == 3)
+		sel_batch_delete();
+}
+
 static void pick_confirm(void)
 {
+	if (sel_mode) {
+		sel_batch_move_apply(pick_path);
+		return;
+	}
 	char path[640], dst[700];
 	ent_full(ctx_sel, path, sizeof(path));
 	if (pick_action == CTX_PASTE) {
@@ -4512,6 +4959,29 @@ static void tap(int x, int y)
 				}
 				return;
 			}
+			if (kb_panel_tap(&kb_g, x, y)) {
+				char ins[512];
+				while (kb_panel_take_text(ins, sizeof(ins)))
+					edit_insert_text(ins, strlen(ins));
+				return;
+			}
+			if (kb_panel_tap(&kb_g, x, y)) {
+				char ins[512];
+				while (kb_panel_take_text(ins, sizeof(ins))) {
+					if (inp_action == CTX_SETPIN || inp_action == CTX_UNPIN ||
+					    inp_action == CTX_UNLOCK)
+						continue;
+					size_t n = strlen(inp_text);
+					for (char *p = ins; *p; p++) {
+						unsigned char c = (unsigned char)*p;
+						if (c < 32 && c != ' ') continue;
+						if (n >= sizeof(inp_text) - 1) break;
+						inp_text[n++] = (char)c;
+					}
+					inp_text[n] = 0;
+				}
+				return;
+			}
 			int tool = kb_tool_hit(&kb_g, x, y);
 			if (tool >= 0) {
 				if (tool == 5) {
@@ -4631,27 +5101,10 @@ static void tap(int x, int y)
 			return;
 		}
 		int i = (y - y0 - dp(8)) / dp(44);
-		if (i < 0 || i > 3)
-			return;
-		if (menu_page == 0) {
-			if (i == 0) {
-				snprintf(inp_title, sizeof(inp_title), "Thư mục mới");
-				inp_text[0] = 0;
-				inp_action = CTX_NEWDIR;
-				mode = M_INPUT;
-			} else if (i == 1) {
-				menu_page = 1;
-			} else if (i == 2) {
-				show_hidden = !show_hidden;
-				state_set_int(HID_FILE, show_hidden);
-				load_dir();
-			} else {
-				ftp_toggle();
-			}
-		} else {
+		if (menu_page == 1) {
 			if (i == 0) {
 				menu_page = 0;
-			} else {
+			} else if (i >= 1 && i <= 3) {
 				sort_mode = i - 1;
 				state_set_int(SORT_FILE, sort_mode);
 				qsort(ents, nent, sizeof(ents[0]), ent_cmp);
@@ -4662,6 +5115,28 @@ static void tap(int x, int y)
 				      sort_mode == SORT_DATE ? "ngày" : "kích thước");
 				mode = M_LIST;
 			}
+			return;
+		}
+		int start = menu_start();
+		if (i < 0 || i >= menu_rows())
+			return;
+		i += start;
+		if (i == MENU_SELECT) {
+			sel_enter();
+			mode = M_LIST;
+		} else if (i == MENU_NEWDIR) {
+			snprintf(inp_title, sizeof(inp_title), "Thư mục mới");
+			inp_text[0] = 0;
+			inp_action = CTX_NEWDIR;
+			mode = M_INPUT;
+		} else if (i == MENU_SORT) {
+			menu_page = 1;
+		} else if (i == MENU_HIDDEN) {
+			show_hidden = !show_hidden;
+			state_set_int(HID_FILE, show_hidden);
+			load_dir();
+		} else {
+			ftp_toggle();
 		}
 		return;
 	}
@@ -4813,8 +5288,37 @@ static void tap(int x, int y)
 		return;
 	}
 
+	if (mode == M_LIST && sel_mode) {
+		int bs = dp(40), by = more_btn_y();
+		if (x >= margin && x < margin + dp(56) &&
+		    y >= by && y < by + bs) {
+			sel_exit();
+			return;
+		}
+		int rx = more_btn_x();
+		if (x >= rx && x < rx + bs && y >= by && y < by + bs) {
+			sel_select_all();
+			return;
+		}
+		if (y >= nav_y() && y < nav_y() + nav_h()) {
+			int slot = x / (W() / 4);
+			if (slot >= 0 && slot < 4)
+				sel_action(slot);
+			return;
+		}
+		/* Breadcrumb, filter and sort are ignored while selecting so a
+		 * stray tap cannot switch the list under the selection. */
+		if (y < list_top() || y >= list_bottom())
+			return;
+		int si = row_hit(x, y);
+		if (si >= 0)
+			sel_toggle(si);
+		return;
+	}
+
 	int cell = nav_hit(x, y);
 	if (cell >= 0) {
+		sel_exit();
 		tab = cell;
 		scroll_px = 0;
 		if (tab == TAB_DL) {
@@ -4989,6 +5493,11 @@ static void gesture(int kind)
 		if (mode == M_CTX || mode == M_INPUT || mode == M_CONFIRM ||
 		    mode == M_MENU || mode == M_PICK) {
 			mode = M_LIST;
+			draw();
+			break;
+		}
+		if (mode == M_LIST && sel_mode) {
+			sel_exit();
 			draw();
 			break;
 		}

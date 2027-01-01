@@ -41,9 +41,9 @@ def make(name, app_id, version, manifest=True):
                 "id": app_id, "name": "Test App " + version,
                 "version": version, "architecture": ["arm64"]}, indent=2))
         z.writestr("payload.bin", b"x" * 64)
-make("app-1.2.0.qeapp", "org.test.app", "1.2.0")
-make("other-0.1.0.qeapp", "org.test.other", "0.1.0")
-make("bad.qeapp", "", "", manifest=False)
+make("app-1.2.0.vqg", "org.test.app", "1.2.0")
+make("other-0.1.0.vqg", "org.test.other", "0.1.0")
+make("bad.vqg", "", "", manifest=False)
 PY
 
 run() {

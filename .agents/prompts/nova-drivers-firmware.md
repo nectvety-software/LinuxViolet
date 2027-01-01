@@ -84,7 +84,12 @@ Linux 4.14). Nhánh phát triển: `feature/rust-native-userspace`.
 ## Thứ tự ưu tiên
 
 1. Âm thanh (mixer/route loa, tai nghe, mic, TTS).
-2. Bluetooth (MGMT: power/scan → pairing/bond).
+2. Bluetooth: controller đã chạy (`btattach` + `btqca` WCN3990, `hci0` powered,
+   quét LE OK, BD_ADDR cố định trong `/opt/bluetooth/bdaddr` — xem
+   `docs/bluetooth.md` §7). Phần còn lại của giai đoạn BlueZ là ghép đôi/bond
+   thật, HID và A2DP (`bluealsad -p a2dp-source`). Khi chuyển sang native
+   Rust (`nova-device/src/bt.rs`, MGMT `AF_BLUETOOTH`) phải giữ nguyên hành vi
+   này: bỏ nạp patch/NVM khi chip đã patch, và tự gán BD_ADDR cố định.
 3. Wi-Fi (QRTR/WLFW → `wlan0` → supplicant → DHCP → trang Wi-Fi của shell).
 4. Camera, telephony/SMS/data, GPS, hồng ngoại, FM, vân tay, rung, đèn pin, ngủ sâu.
 5. GPU userspace.

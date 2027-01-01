@@ -20,6 +20,9 @@ tools/launcher/preview.log
 .hostbuild/
 tools/media-rs/target/
 tools/drives-rs/target/
+tools/selection-rs/target/
+tools/zoom-rs/target/
+tools/firefox-harness-rs/target/
 native/target/
 tmp/
 
@@ -52,3 +55,6 @@ tools/qeaf/qeaf-verify
 rootfs-overlay/usr/share/vqe/*.vqe
 rootfs-overlay/usr/share/vqe/installed.json
 tools/firefox-rs/target/
+
+# design-tool canvas scratch files (Miora)
+*.miora

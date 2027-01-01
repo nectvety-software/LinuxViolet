@@ -4,17 +4,17 @@ NovaLinux có hai đường camera độc lập:
 
 - **Camera trong máy (Qualcomm Spectra)** — userspace Linux native `camctl`
   nói trực tiếp với kernel `CAM_REQ_MGR` / `cam-sensor` / `cam-csiphy` /
-  `cam-isp`, không cần HAL Android. Hiện đã: probe cảm biến, cấp nguồn
-  (MCLK/rail/reset), nạp bảng khởi tạo IMX586 4000×3000 10-bit, stream MIPI
-  (sensor + CSIPHY), và pipeline CSID + VFE RDI0 lấy một frame RAW10 qua
-  `camctl capture` (chưa kiểm chứng trên máy) — xem mục
-  "Pipeline camera native (Qualcomm)".
+  `cam-isp`, không cần HAL Android. Đã chạy được trên máy: probe cảm biến,
+  cấp nguồn (MCLK/rail/reset), nạp bảng khởi tạo IMX586 4000×3000 10-bit,
+  stream MIPI 4 lane, và pipeline CSID + VFE RDI0 lấy **frame RAW10 thật**
+  (15.024.000 byte = 5008×3000) qua `camctl capture`, không lỗi MIPI RX —
+  xem mục "Pipeline camera native (Qualcomm)".
 - **Webcam USB UVC** — app `nova-camera` xem trước, chụp JPEG, quay AVI.
 
 | Thành phần | Vai trò |
 |---|---|
 | `tools/camera/camctl.c` | Điều khiển camera native: liệt kê node, session, caps, mem, probe, bringup (sensor + CSIPHY) |
-| `tools/camera/imx586_regs.h` | Bảng 258 thanh ghi mode 4000×3000 10-bit (sinh từ driver tham chiếu Intel IMX586) |
+| `tools/camera/imx586_regs.h` | Bảng 275 thanh ghi mode 4000×3000 10-bit (sinh từ driver tham chiếu Intel IMX586) |
 | `tools/camera/cam.c` `cam.h` | Core V4L2 UVC: quét thiết bị, chọn định dạng, streaming mmap, chụp still, ghi AVI |
 | `tools/camera/main.c` | Giao diện nova-ui: preview, nút chụp/quay, chuyển camera |
 | `tools/camera/vendor/` | `stb_image.h` (decode JPEG preview), `stb_image_write.h` (encode JPEG) |
@@ -70,8 +70,10 @@ Không mở/đóng lại node cảm biến khi đang stream (kể cả để que
 4. `CAM_CONFIG_DEV` gói `op_code = STREAMON` chứa `0x0100 = 0x01`.
 5. `CAM_START_DEV` → kernel áp stream-on; log `CAM_START_DEV Success`.
 6. CSIPHY: `CAM_ACQUIRE_DEV` (`info_handle` → `cam_csiphy_acquire_dev_info`),
-   `CAM_CONFIG_DEV` với `cam_csiphy_info` (lane_mask `0x1F`, lane_assign
-   `0x4321`, 4 lane, data_rate `1.12 Gbps/lane`), rồi `CAM_START_DEV`.
+   `CAM_CONFIG_DEV` với `cam_csiphy_info` (lane_mask `0x1F` = clock lane 1 +
+   4 data lane vật lý 0/2/3/4, settle `20`, 4 lane, data_rate
+   `1.14 Gbps/lane`), rồi `CAM_START_DEV`. Kernel CSIPHY 2.0 bỏ qua
+   `lane_assign` nên giá trị trường này không ảnh hưởng DPHY.
 7. Teardown: `CAM_STOP_DEV` + `CAM_RELEASE_DEV` cho CSIPHY và sensor,
    `CAM_REQ_MGR_DESTROY_SESSION`.
 
@@ -80,45 +82,121 @@ Buffer lệnh cấp qua `CAM_REQ_MGR_ALLOC_BUF` với
 
 ### Pipeline RDI đầy đủ: `camctl capture`
 
-`capture` nối tiếp `bringup` với tầng ISP và trả về một frame thật:
+`capture` nối tiếp `bringup` với tầng ISP và **đã ra frame RAW10 thật trên
+máy**:
 
 1. Session mới trên `/dev/video0`.
 2. CSIPHY slot 0: acquire + config (chưa start).
 3. Sensor: probe (giữ fd), acquire, `INITIAL_CONFIG` bảng 4000×3000,
    `STREAMON` (chưa start).
 4. `/dev/v4l-subdev1` (`cam-isp`): `CAM_QUERY_CAP` lấy
-   `device_iommu.non_secure`, `CAM_ACQUIRE_DEV` với `num_resources =
-   CAM_API_COMPAT_CONSTANT` (chỉ tạo handle), rồi `CAM_ACQUIRE_HW`
-   (`cam_acquire_hw_cmd_v1`, blob 152 B).
+   `device_iommu.non_secure` và `cdm_iommu.non_secure`, `CAM_ACQUIRE_DEV`
+   với `num_resources = CAM_API_COMPAT_CONSTANT` (chỉ tạo handle), rồi
+   `CAM_ACQUIRE_HW` (`cam_acquire_hw_cmd_v1`, blob 152 B).
 5. Buffer frame: `CAM_REQ_MGR_ALLOC_BUF` với
    `HW_READ_WRITE | UMD_ACCESS | PIXEL_BUF_TYPE`, map vào IOMMU ảnh của
-   IFE; kích thước `align(w*10/8*h, 4K) + 4K`, stride = `w*10/8`.
-6. Sync fence trên `/dev/video1` (`CAM_SYNC_CREATE`).
-7. Gói `CAM_ISP_PACKET_INIT_DEV` (op_code UMD = 0) qua
-   `CAM_CONFIG_DEV`: chỉ có 1 KMD command buffer (length 0) và 1 io config
-   RDI0 trỏ buffer frame, format MIPI RAW10, plane stride `w*10/8`,
-   `fence` = sync obj vừa tạo.
-8. `CAM_REQ_MGR_LINK` (sensor + csiphy + isp) → ISP chuyển ACQUIRED →
-   READY; sau đó start theo thứ tự **ISP → CSIPHY → sensor**.
-9. Chờ `CAM_SYNC_WAIT` (3 s). Khi RDI buf-done, kernel
-   `cam_sync_signal` fence; ghi `w*10/8*h` byte packed RAW10 ra file.
+   IFE; kích thước `align(w*10/8*h, 4K) + 4K`, stride =
+   `align16(w*10/8)` (4000×3000 → 5008, khớp `ALIGNUP(stride,16)` của
+   `cam_vfe_bus_update_wm`).
+6. Sync fence trên `/dev/video1` (`CAM_SYNC_CREATE`). Node video được
+   `scan_nodes()` quét cùng `v4l-subdevN` (trước đây `if subdev else video`
+   bỏ sót toàn bộ `/dev/video*` → "no cam_sync node found").
+7. Gói `CAM_ISP_PACKET_INIT_DEV_UMD` (op_code UMD = 0) **chỉ cấu hình**
+   (`io_configs_offset = 0`, `num_io_configs = 0`, không mang fence/frame)
+   qua `CAM_CONFIG_DEV`: buffer lệnh cấp thêm cờ
+   `CAM_MEM_FLAG_HW_READ_WRITE` và map vào CDM IOMMU
+   (`cdm_iommu.non_secure`), nếu không CDM không đọc được BL
+   (`CAM-SMMU ion_fd:... not in the mapped list`).
+8. `CAM_REQ_MGR_LINK` **chỉ gồm sensor + isp** (2 device). CSIPHY đặt
+   `bridge_intf.ops.get_dev_info/link_setup = NULL` trong
+   `cam_csiphy_dev.c` nên đưa vào link sẽ trả `-ENXIO`
+   (`FATAL: dev ops NULL idx 1`).
+9. `isp_send_update()`: gửi `CAM_REQ_MGR_SCHED_REQ` **trước**
+   `CAM_CONFIG_DEV` với `CAM_ISP_PACKET_UPDATE_DEV_UMD` (op_code UMD = 1)
+   mang 1 `cam_buf_io_cfg` (frame `mem_handle`, `fence`, `CAM_BUF_OUTPUT`,
+   RAW10, stride 5008). Nếu gửi CONFIG trước SCHED,
+   `cam_req_mgr_add_req()` trả `Add req failed: req id=1` / `-ENOENT`.
+   Xếp UPDATE trước `CAM_START_DEV` để tránh bọt SOF đầu tiên.
+10. Start theo thứ tự **ISP → CSIPHY → sensor** → log `isp started`,
+    `csiphy started`, `sensor streaming, waiting for frame...`.
+11. Chờ `CAM_SYNC_WAIT` (3 s). Khi RDI buf-done (`NOVA bus: wm irq evt=2
+    idx=0 st1=0x1`), kernel `cam_sync_signal` fence; ghi
+    `w*10/8*h` bytepacked RAW10 (15.024.000 B) ra file.
 
 Blob acquire: header 24 byte (`version 0x1000`, `input_info_version
 0x2000`), `cam_isp_in_port_info` 128 byte bắt đầu tại byte 24:
-`res_type = PHY_0 (0x4001)`, DPHY 4 lane, `lane_cfg 0x4321`, `dt 0x2B`,
-format RAW10, `left_stop = w-1`, `line_stop = h-1`, một out port
-`RDI_0 (0x3006)` cùng kích thước.
+`res_type = PHY_0 (0x4001)`, DPHY 4 lane, `lane_cfg 0x3210` (xem lưu ý
+CSID 1.7.0 bên dưới), `dt 0x2B`, format RAW10, `left_stop = w-1`,
+`line_stop = h-1`, một out port `RDI_0 (0x3006)` cùng kích thước.
+
+#### CSID 1.7.0 `CSI2_RX_CFG0` — 2 bit / bước 4 bit
+
+Thử ghi `0xFFFFFFFF` vào `CSID_CSI2_RX_CFG0` đọc lại `all1 = 0x01333333`:
+bits `[1:0]` là số lane−1, `[5:4] [9:8] [13:12] [17:16]` là chọn lane
+DL0..DL3 dạng **2 bit**, `[21:20]` PHY select, bit `24` lane type. Kernel
+tính `val = (lane_num−1) | (lane_cfg << 4) | ...`, nên `lane_cfg` là hoán
+vị 4×2 bit (`0x3210` = đồng nhất DL0←0, DL1←1, DL2←2, DL3←3). Giá trị cũ
+`0x4321` bị cắt thành phép xoay `{DL0←1,DL1←2,DL2←3,DL3←0}`, làm sai
+toàn bộ header MIPI và gây `ECC` / `UNMAPPED_VC_DT` / `STREAM_UNDERFLOW`.
+Với `0x3210` thì `rx_cfg0 = 0x32103`, không còn lỗi RX. Các giá trị
+`CAM_VFE_RDI_BUS_DEFAULT_WIDTH/STRIDE = 0xFF01` là mặc định có chủ đích
+cho RDI RAW, không phải nguyên nhân lỗi.
+
+#### Biến môi trường chẩn đoán (`camctl capture`)
+
+| Biến | Ý nghĩa |
+|---|---|
+| `NOVA_CAM_TP` | Sony MIPI CCS test pattern qua `0x0600`: `0` tắt, `1`/`3` nhiễu PN, `2`/`4` color bars. Dùng để kiểm chứng lane/byte alignment độc lập với ánh sáng/PLL |
+| `NOVA_CAM_LANECFG` | Ghi đè `lane_cfg` (mặc định `0x3210`) |
+| `NOVA_CAM_LANEMASK` | Ghi đè `lane_mask` CSIPHY (mặc định `0x1F`) |
+| `NOVA_CAM_SETTLE` | Ghi đè settle count CSIPHY (mặc định `20`, đơn vị `200 MHz`) |
+| `NOVA_CAM_EXP` / `NOVA_CAM_GAIN` | Ghi đè `0x0202/03` (exposure) và `0x0204/05` (analog gain) |
 
 Teardown: stop sensor / ISP / CSIPHY, unlink, destroy sync obj, release
 dev + buffer, destroy session. Mọi bước in trạng thái ra stdout để đọc
 qua SSH/serial; lỗi giữa chừng vẫn dọn tài nguyên đã cấp.
 
-**Chưa kiểm chứng trên máy**: đường CSID/VFE/TZ (SCM) của SM6150 mới
-được viết theo kernel ABI, chưa chạy `capture` thật; chưa xác nhận
-data rate CSIPHY (1.14 Gbps/lane), packing RAW10 từng dòng, và bảng
-mode IMX586 khi stream qua CSID. Lần chạy đầu nên qua serial/khoá màn
-hình để theo dõi `dmesg`; lỗi camera có thể treo kernel và cần khởi
-động lại máy.
+Kết quả kiểm chứng trên máy (2026-12-31): `frame done`, `wrote 15024000
+bytes`, `0` dòng `status RX`, `NOVA csid: rdi en … rx_cfg0=0x32103
+lanes=4 lanecfg=0x3210`, `NOVA bus: wm irq evt=2 idx=0 st1=0x1`. Test
+pattern `NOVA_CAM_TP=2` cho thấy color bars nguyên vẹn (chứng minh thứ tự
+lane/settle/data rate đúng); chế độ thường cho ảnh RAW10 thật, giải mã
+thành ảnh xem trước có cấu trúc cảnh rõ ràng. App `nova-camera` vẫn dùng
+UVC cho tới khi tích hợp đường RAW này.
+
+### Backend IMX586 trong `nova-camera` (`nova-isp.c`)
+
+`nova-camera` có thêm backend cảm biến nội bộ: khi không tìm thấy webcam UVC
+nào, app mở pipeline CAM (tái dùng toàn bộ core `camctl.c` qua
+`#include "camctl.c"` trong `nova-isp.c`): session + sensor probe/config +
+CSIPHY + VFE RDI0 4000×3000 RAW10, rồi debayer quad-bayer về RGB.
+
+- **Preview**: 1000×750 (mỗi pixel = trung bình 2×2 quad cùng khối CFA),
+  blit crop-to-fill như đường UVC; ~2 fps (mỗi frame = một chu kỳ
+  bring-up + capture đầy đủ, đo ~0,53 s). CRM không bao giờ apply request
+  per-frame cho pipeline userspace-only (traverse cứ bubble/skip, sáng
+  dạng ISP delay=1), nên mỗi frame replay đúng chuỗi single-capture đã
+  chứng minh — bỏ được bài toán per-frame fence.
+- **Chụp ảnh**: bóp dừng phím shutter → một frame mới, debayer bilinear
+  đầy đủ 2000×1500, lưu JPEG bằng `stbi_write_jpg` vào
+  `/opt/state/DCIM/IMG_*.jpg`. Video chưa hỗ trợ (RAW10).
+- **Debug qua SSH**: `touch /opt/state/debug/cam_snap` để chụp ảnh;
+  `want_frame` xuất `frame.ppm` như các app khác.
+- **Biến môi trường**: `NOVA_CAM_SLOT` (mặc định 1) + các biến
+  `NOVA_CAM_*` của camctl; thêm `NOVA_ISP_CFA` (0=RGGB, 1=BGGR, 2=GRBG,
+  3=GBRG — kiểm chứng màu khi chụp cảnh sáng), `NOVA_ISP_ROT`
+  (0/90/180/270), `NOVA_ISP_GAIN8` (digital gain sau black level, mặc
+  định 4 cho scene tối), `NOVA_ISP_BLACK` (mặc định 64).
+- Kernel camera vẫn hoàn toàn stock — mọi logic nằm ở userspace.
+- Lưu ý: ghi `0x0600` (test pattern) trong mode 4000×3000 này không cho
+  pattern sạch như kỳ vọng (chỉ vài mức giá trị rời rạc) — không dùng
+  làm chuẩn kiểm màu; kiểm màu bằng chụp cảnh sáng thật và đổi
+  `NOVA_ISP_CFA`.
+
+Build: `build/make_rootfs.sh` liên kết thêm
+`tools/camera/nova-isp.c` vào `nova-camera`; test nhanh không cần flash:
+push `out/nova-camera-new` qua SSH vào `/usr/bin/nova-camera` rồi chạy
+lại app (rootfs là initramfs RAM, thay đổi mất khi reboot).
 
 ## Real Face ID provider (`--faceid`)
 
@@ -145,8 +223,8 @@ nằm ở `tools/faceid/`; chi tiết state/UI/giới hạn xem `docs/face-id.md
 - Cắm webcam qua adapter USB-C OTG; kiểm tra bằng
   `ls /dev/video*` và `dmesg | grep -i uvc`.
 - Camera nội bộ Qualcomm (CamX/Spectra) chạy được ở mức kernel + userspace
-  native qua `camctl` (sensor + CSIPHY); app `nova-camera` vẫn chỉ dùng UVC
-  cho tới khi tầng CSID/VFE hoàn tất.
+  native qua `camctl` (sensor + CSIPHY + CSID/VFE RDI0, ra frame RAW10 thật);
+  app `nova-camera` vẫn chỉ dùng UVC cho tới khi tích hợp đường RAW này.
 
 ## Luồng V4L2
 
@@ -240,9 +318,14 @@ Lỗi thường gặp:
 
 ## Giới hạn
 
-- App `nova-camera` chỉ dùng UVC; camera trong máy dùng `camctl capture`
-  (pipeline CSID/VFE RDI0, chưa kiểm chứng trên máy) trước khi tích hợp
-  được frame RAW vào app.
+- App `nova-camera` ưu tiên webcam UVC; khi không có sẽ tự dùng backend
+  IMX586 nội bộ (`nova-isp.c`, xem mục trên): preview RAW10 ~2 fps, chụp
+  ảnh JPEG 2000×1500. Chưa có auto exposure (dùng `NOVA_ISP_GAIN8`), chưa
+  quay video từ cảm biến nội bộ; màu CFA cần kiểm chứng với cảnh sáng
+  (`NOVA_ISP_CFA`).
+- Các bản debug kernel tạm (`NOVA` logs) đã gỡ sạch khỏi cây kernel WSL
+  (bản phát hành dùng kernel proven từ recovery image, camera driver
+  stock hoàn toàn).
 - Video không có tiếng (không capture UVC audio).
 - Không flash, không zoom số, không chỉnh phơi sáng; phụ thuộc khả năng
   của webcam.

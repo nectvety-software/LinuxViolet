@@ -625,6 +625,7 @@ static int slider_hit(int x, int y, int sx, int sy, int sw, int sh)
 static void go(int screen)
 {
     if(shell_screen == screen) return;
+    vq_dialog_cancel_all();
     if(screen == S_CONTROL) {
         if(shell_screen != S_CONTROL)
             cc_prev_screen = shell_screen;
@@ -646,6 +647,36 @@ static void gesture(int g)
         if(g == NV_GESTURE_BACK) vq_faceid_gate_cancel();
         return;
     }
+    /* Modal dialog (e.g. uninstall confirm) owns Back; Home/Recents close it. */
+    if(g == NV_GESTURE_BACK && vq_dialog_dismiss()) return;
+    /* Select-field dropdown / date picker: Back closes, other gestures too. */
+    if(vq_datepick_year_active()) {
+        if(g == NV_GESTURE_BACK) {
+            vq_datepick_year_close();
+            return;
+        }
+        vq_datepick_year_close();
+    }
+    if(vq_sel_open_id || vq_datepick_active() || vq_timepick_active()) {
+        if(g == NV_GESTURE_BACK) {
+            vq_sel_close();
+            vq_datepick_close();
+            vq_timepick_close();
+            return;
+        }
+        vq_sel_close();
+        vq_datepick_close();
+        vq_timepick_close();
+    }
+    if(vq_ctx_open && (g == NV_GESTURE_BACK || g == NV_GESTURE_HOME ||
+                       g == NV_GESTURE_RECENTS || g == NV_GESTURE_APP_SWITCH)) {
+        vq_ctx_open = 0;
+        shell_dirty = 1;
+        if(g == NV_GESTURE_BACK) return;
+    }
+    if(g != NV_GESTURE_BACK && g != NV_GESTURE_SCROLL_UP &&
+       g != NV_GESTURE_SCROLL_DOWN)
+        vq_dialog_cancel_all();
     if(shell_screen == S_OOBE) {
         if(g == NV_GESTURE_BACK) vq_oobe_back();
         return;
@@ -713,7 +744,7 @@ static void gesture(int g)
         if(shell_screen == S_CONTROL) cc_settle(0);
         else if(shell_screen == S_SETTINGS) {
             if(vq_settings_sub)
-                vq_settings_sub = vq_faceid_settings_parent(vq_settings_sub);
+                vq_settings_sub = vq_kb_settings_parent(vq_settings_sub);
             else {
                 int to = vq_settings_from;
                 if(to == S_SETTINGS || to == S_LOCK) to = S_HOME;
@@ -721,6 +752,7 @@ static void gesture(int g)
             }
             shell_dirty = 1;
         }
+        else if(shell_screen == S_APPINFO) go(vq_appinfo_back_target());
         else if(shell_screen != S_HOME && shell_screen != S_LOCK) go(S_HOME);
         break;
     case NV_GESTURE_PAGE_NEXT:
@@ -1084,8 +1116,103 @@ static void debug_poll(void)
 static void debug_poll(void) { }
 #endif
 
+/* Hold-to-repeat on the keyboard Backspace (key-repeat state machine):
+ * the finger-down tap deletes one unit, holding past NV_LONG_MS starts the
+ * run, then ticks delete one unit on an accelerating interval curve and
+ * switch to word granularity once the run is long. The run stops on lift,
+ * drag off the key, or when the keyboard context goes away. */
+static int kb_rep_ctx;      /* 0 off, 1 search, 2 folder, 3 Wi-Fi, 4 BT name */
+static int kb_rep_x, kb_rep_y;
+static int64_t kb_rep_t0;
+static int64_t kb_rep_next;
+
+static int kb_backspace_context(int x, int y)
+{
+    if(shell_screen == S_SETTINGS && vq_settings_search_active()) {
+        struct kb_geo kg;
+        vq_kb_sheet_geo(&kg, 1);
+        const struct kb_key *k = kb_hit(&kg, vq_settings_search_kb_page(),
+                                        x, y);
+        if(k && k->code == K_BACK)
+            return 1;
+    }
+    if(shell_screen == S_FOLDER &&
+       (vq_folder_pin_active() || vq_folder_rename_active())) {
+        struct kb_geo kg;
+        vq_kb_sheet_geo(&kg, vq_folder_rename_active() ? 1 : 0);
+        const struct kb_key *k = kb_hit(&kg, vq_folder_kb_page(), x, y);
+        if(k && k->code == K_BACK)
+            return 2;
+    }
+    if(shell_screen == S_SETTINGS && vq_bt_name_active()) {
+        struct kb_geo kg;
+        vq_kb_sheet_geo(&kg, 1);
+        const struct kb_key *k = kb_hit(&kg, vq_bt_name_kb_page(), x, y);
+        if(k && k->code == K_BACK)
+            return 4;
+    }
+    if(shell_screen == S_SETTINGS &&
+       (vq_settings_sub == 4 || vq_settings_sub == 6)) {
+        struct kb_geo kg;
+        vq_kb_sheet_geo(&kg, vq_settings_sub != 4);
+        const struct kb_key *k = kb_hit(&kg, vq_wifi_kb_page(), x, y);
+        if(k && k->code == K_BACK)
+            return 3;
+    }
+    return 0;
+}
+
+static void kb_repeat_stop(void)
+{
+    kb_rep_ctx = 0;
+    kb_rep_next = 0;
+}
+
+/* One repeat step per tick, never a catch-up burst: the next deadline is
+ * always measured from the tick that actually ran. */
+static void kb_repeat_tick(int64_t now)
+{
+    if(!kb_rep_ctx)
+        return;
+    if(!kb_backspace_context(kb_rep_x, kb_rep_y)) {
+        kb_repeat_stop();
+        return;
+    }
+    if(now < kb_rep_next)
+        return;
+    int64_t elapsed = now - kb_rep_t0;
+    /* Slow at first (one step at a time), then faster, then a fast sweep;
+     * long runs switch to deleting whole words. */
+    int interval = elapsed < 700 ? 140 : (elapsed < 2500 ? 70 : 25);
+    int word = elapsed >= 2500;
+    if(word && kb_rep_ctx == 1)
+        vq_settings_search_backword();
+    else if(word && kb_rep_ctx == 2)
+        vq_folder_kb_backword();
+    else if(word && kb_rep_ctx == 4)
+        vq_bt_name_backword();
+    else {
+        static const struct kb_key back_key = { "", 1, K_BACK };
+        if(kb_rep_ctx == 1)
+            vq_settings_search_key(&back_key);
+        else if(kb_rep_ctx == 2)
+            vq_folder_kb_key(&back_key);
+        else if(kb_rep_ctx == 4)
+            vq_bt_name_key(&back_key);
+        else
+            vq_wifi_kb_backspace();
+    }
+    kb_rep_next = now + interval;
+    shell_dirty = 1;
+}
+
 static void handle_event(int ev, int x, int y)
 {
+    if(vq_btpair_active()) {
+        if(ev == NV_EV_TAP)
+            vq_btpair_tap(x, y);
+        return;
+    }
     if(vq_shield_active()) {
         if(ev == NV_EV_TAP)
             vq_shield_tap(x, y);
@@ -1103,6 +1230,7 @@ static void handle_event(int ev, int x, int y)
         return;
     }
     if(ev == NV_EV_TAP) {
+        kb_repeat_stop();
         {
             vqe_node_t *fbn = vq_root() ?
                               vqe_node_hit(vq_root(), x, y) : NULL;
@@ -1123,6 +1251,11 @@ static void handle_event(int ev, int x, int y)
         }
         if(vq_usb_tap(x, y))
             return;
+        if(vq_clipmenu_active()) {
+            vqe_input_pointer(disp, x, y, true);
+            vqe_input_pointer(disp, x, y, false);
+            return;
+        }
         if(vq_clip_picker_active()) {
             vq_clip_picker_tap(x, y);
             shell_dirty = 1;
@@ -1168,6 +1301,44 @@ static void handle_event(int ev, int x, int y)
                 return;
             }
         }
+        if(shell_screen == S_SETTINGS && vq_bt_name_active()) {
+            int page = vq_bt_name_kb_page();
+            struct kb_geo kg;
+            vq_kb_sheet_geo(&kg, 1);
+            if(y >= kg.y) {
+                const struct kb_key *k = kb_hit(&kg, page, x, y);
+                if(k) {
+                    int kr, ki;
+                    if(kb_key_index(page, k, &kr, &ki))
+                        vq_kb_key_feedback(&kg, page, kr, ki, x, y);
+                    vq_bt_name_key(k);
+                }
+                shell_dirty = 1;
+                return;
+            }
+        }
+        if(shell_screen == S_SETTINGS && vq_settings_search_active()) {
+            int page = vq_settings_search_kb_page();
+            struct kb_geo kg;
+            vq_kb_sheet_geo(&kg, 1);
+            if(y >= kg.y) {
+                if(kg.tool_h > 0 && y < kg.row_y0) {
+                    if(vq_kb_tool_hit(&kg, x, y) == 5)
+                        vq_settings_search_clipboard_picker();
+                    shell_dirty = 1;
+                    return;
+                }
+                const struct kb_key *k = kb_hit(&kg, page, x, y);
+                if(k) {
+                    int kr, ki;
+                    if(kb_key_index(page, k, &kr, &ki))
+                        vq_kb_key_feedback(&kg, page, kr, ki, x, y);
+                    vq_settings_search_key(k);
+                }
+                shell_dirty = 1;
+                return;
+            }
+        }
         if(shell_screen == S_FOLDER &&
            (vq_folder_pin_active() || vq_folder_rename_active())) {
             static int was_pin;
@@ -1177,7 +1348,7 @@ static void handle_event(int ev, int x, int y)
             was_pin = pin_now;
             int page = vq_folder_kb_page();
             struct kb_geo kg;
-            kb_layout(page, SDP(24), vq_folder_rename_active() ? 1 : 0, &kg);
+            vq_kb_sheet_geo(&kg, vq_folder_rename_active() ? 1 : 0);
             if(y >= kg.y) {
                 if(vq_folder_rename_active() && kg.tool_h > 0 &&
                    y < kg.row_y0) {
@@ -1190,8 +1361,12 @@ static void handle_event(int ev, int x, int y)
                     return;
                 }
                 const struct kb_key *k = kb_hit(&kg, page, x, y);
-                if(k)
+                if(k) {
+                    int kr, ki;
+                    if(kb_key_index(page, k, &kr, &ki))
+                        vq_kb_key_feedback(&kg, page, kr, ki, x, y);
                     vq_folder_kb_key(k);
+                }
                 return;
             }
         }
@@ -1230,6 +1405,41 @@ static void handle_event(int ev, int x, int y)
         }
     }
     else if(ev == NV_EV_LONG) {
+        if(vq_clipmenu_active())
+            return;
+        /* Long-press Backspace: the hold threshold was just passed, so the
+         * run starts now and deletes its first character immediately. */
+        {
+            int ctx = kb_backspace_context(x, y);
+            if(ctx) {
+                static const struct kb_key back_key = { "", 1, K_BACK };
+                if(ctx == 1)
+                    vq_settings_search_key(&back_key);
+                else if(ctx == 2)
+                    vq_folder_kb_key(&back_key);
+                else if(ctx == 4)
+                    vq_bt_name_key(&back_key);
+                else
+                    vq_wifi_kb_backspace();
+                kb_rep_ctx = ctx;
+                kb_rep_x = x;
+                kb_rep_y = y;
+                kb_rep_t0 = mono_ms();
+                kb_rep_next = kb_rep_t0 + 140;
+                shell_dirty = 1;
+                return;
+            }
+        }
+        if(vq_clip_picker_active()) {
+            vq_clip_picker_long(x, y);
+            return;
+        }
+        if(shell_screen == S_FOLDER && vq_folder_clipmenu(x, y))
+            return;
+        if(shell_screen == S_SETTINGS && vq_settings_search_clipmenu(x, y))
+            return;
+        if(shell_screen == S_SETTINGS && vq_wifi_clipmenu(x, y))
+            return;
         if(shell_screen == S_HOME) {
             int ws = vq_widget_folder_slot_at(x, y);
             if(ws >= 0) {
@@ -1289,6 +1499,8 @@ static void handle_event(int ev, int x, int y)
     else if(ev == NV_EV_DRAG) {
         int ox = 0, oy = 0;
         nv_drag_origin(&ox, &oy);
+        if(kb_rep_ctx && kb_backspace_context(x, y) != kb_rep_ctx)
+            kb_repeat_stop();
 
         /* A held home icon turns into a drag of that icon. */
         if(home_press_wid >= 0) {
@@ -1401,6 +1613,7 @@ static void handle_event(int ev, int x, int y)
         }
     }
     else if(ev == NV_EV_DROP) {
+        kb_repeat_stop();
         volume_commit_drag();
         if(home_press_wid >= 0) {
             if(home_press_moved)
@@ -1893,6 +2106,20 @@ int main(void)
             shell_screen = S_SETTINGS;
             vq_settings_sub = 1;
         }
+        else if(!strcmp(want, "bt")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 13;
+        }
+        else if(!strcmp(want, "btpair")) {
+            shell_screen = S_HOME;
+            vq_btpair_preview("20:A9:9B:8D:CA:F4", "Nokia225", 1, 482913);
+        }
+        else if(!strcmp(want, "bt-name")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 13;
+            vq_bt_name_begin();
+            vq_bt_name_key(&(struct kb_key){ "N", 1, K_CHAR });
+        }
         else if(!strncmp(want, "wifi-", 5)) {
             shell_screen = S_SETTINGS;
             vq_wifi_host_setup(atoi(want + 5));
@@ -1904,6 +2131,20 @@ int main(void)
         else if(!strcmp(want, "font")) {
             shell_screen = S_SETTINGS;
             vq_settings_sub = 17;
+        }
+        else if(!strcmp(want, "datetime")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 11;
+        }
+        else if(!strcmp(want, "timepick")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 11;
+            vq_timepick_show(19, 30, 0);
+        }
+        else if(!strcmp(want, "datepick")) {
+            shell_screen = S_SETTINGS;
+            vq_settings_sub = 11;
+            vq_datepick_show();
         }
         else if(!strcmp(want, "faceid-apps")) {
             shell_screen = S_SETTINGS;
@@ -1934,6 +2175,18 @@ int main(void)
             shell_screen = S_HOME;
             vq_faceid_host_preview(want);
         }
+        else if(!strcmp(want, "uninstall")) {
+            vq_uninstall_host_preview();
+        }
+        else if(!strcmp(want, "app-info") || !strncmp(want, "appctx-", 7)) {
+            vq_appctx_host_preview(want);
+        }
+        else if(!strcmp(want, "kb-settings"))
+            vq_kb_settings_host_preview(27);
+        else if(!strcmp(want, "kb-theme"))
+            vq_kb_settings_host_preview(28);
+        else if(!strcmp(want, "kb-updates"))
+            vq_kb_settings_host_preview(29);
     }
 #endif
 
@@ -1949,6 +2202,18 @@ int main(void)
     const char *fidtest = getenv("SHELL_FACEID_TEST");
     if(fidtest && *fidtest)
         return vq_faceid_host_test();
+
+    const char *untest = getenv("SHELL_UNINSTALL_TEST");
+    if(untest && *untest)
+        return vq_uninstall_host_test();
+
+    const char *actxtest = getenv("SHELL_APPCTX_TEST");
+    if(actxtest && *actxtest)
+        return vq_appctx_host_test();
+
+    const char *kbtest = getenv("SHELL_KB_SETTINGS_TEST");
+    if(kbtest && *kbtest)
+        return vq_kb_settings_host_test();
 
     const char *walltest = getenv("SHELL_WALL_TEST");
     if(walltest && *walltest) {
@@ -2062,6 +2327,19 @@ int main(void)
                               vqe_node_hit(vq_root(), tx, ty) : NULL;
             const char *ms = getenv("SHELL_FEEDBACK_MS");
             int wait_ms = ms ? atoi(ms) : 140;
+            const char *realt = getenv("SHELL_TAP_REAL");
+            if(realt && *realt) {
+                /* Dispatch through the real tap handler so per-widget
+                 * feedback (keyboard keys) is exercised too. */
+                handle_event(NV_EV_TAP, tx, ty);
+                if(shell_dirty)
+                    shell_rebuild();
+                redraw();
+                if(wait_ms > 0)
+                    usleep((useconds_t)wait_ms * 1000);
+                redraw();
+                return 0;
+            }
             if(hit)
                 vq_feedback_tap(hit, tx, ty, (uint32_t)mono_ms(),
                                 vq_shell_view_id());
@@ -2131,6 +2409,7 @@ int main(void)
     while(!shell_quit) {
         int x = 0, y = 0;
         debug_poll();
+        kb_repeat_tick(mono_ms());
 
         int64_t nowt = mono_ms();
         int dt = (int)(nowt - tick);
@@ -2260,6 +2539,7 @@ int main(void)
             }
         }
         shell_async_tick();
+        vq_uninstall_tick();
         if(shell_screen == S_CONTROL && !screen_off && !cc_anim &&
            !cc_opening && !cc_dragging && vq_cc_media_poll())
             shell_dirty = 1;
@@ -2445,6 +2725,9 @@ int main(void)
         if(!screen_off && vq_kb_voice_poll())
             shell_dirty = 1;
 
+        if(!screen_off)
+            vq_btpair_poll();
+
         if(!screen_off && (tm.tm_min != last_min || now >= last_batt + 30)) {
             shell_time_save();
             if(!cc_opening && !cc_dragging && !cc_anim) shell_dirty = 1;
@@ -2556,8 +2839,10 @@ int main(void)
         int fid_anim = !screen_off && vq_faceid_animating();
         int fb_live = vq_feedback_active((uint32_t)mono_ms()) || was_fb_active;
         nv_wait((cc_anim || app_fling) ? 6 :
-                (screen_off ? 300 : ((live_wait || home_anim || fid_anim) ? 40 :
-                 (fb_live ? 12 : (vol_loop ? 20 : 120)))));
+                (screen_off ? 300 :
+                 (kb_rep_ctx ? 12 :
+                  ((live_wait || home_anim || fid_anim) ? 40 :
+                   (fb_live ? 12 : (vol_loop ? 20 : 120))))));
     }
 
     shell_job_cleanup();

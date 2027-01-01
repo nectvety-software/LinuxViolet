@@ -1,7 +1,7 @@
 #!/bin/sh
 # NovaBrowser Phase 0 — mở NovaBrowser qua shell (đúng luồng handoff):
 #   gửi "screen apps" qua kênh debug của shell, chạm tile NovaBrowser,
-#   chờ harness.sh (gọi từ /opt/apps/novabrowser/run.sh) tạo run.lock.
+#   chờ harness.sh (gọi từ /opt/apps/org.mozilla.firefox/run.sh) tạo run.lock.
 # Dùng khi shell khỏe và đang giữ DRM. Nếu shell đã nhả DRM (hoặc chạy
 # harness trực tiếp từ SSH) thì không cần script này.
 BASE=/opt/state/novabrowser-gecko

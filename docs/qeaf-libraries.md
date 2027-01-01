@@ -102,7 +102,8 @@ tự mở phần cứng, không tự gọi service OS và không thay đổi ABI
   truyền vào), RGB565 không có alpha thật, không blur.
 - Shell VQE dùng thư viện này qua `tools/shell-vq/feedback_vq.c` (trộn hiệu ứng
   lên canvas RGBA 32-bit): tap trên VQE node (card, tile, row, nút) và
-  `vq_feedback_region()` cho control tự vẽ (PIN keypad, dialer điện thoại).
+  `vq_feedback_region()` cho control tự vẽ (PIN keypad, dialer điện thoại, và
+  từng phím bàn phím OS qua `vq_kb_key_feedback()` trong `screens_chrome.c`).
 
 ### `qeaf_haptic.h` (`org.vqeafengine.haptic`)
 

@@ -10,6 +10,7 @@
 
 #include "nova-ui.h"
 #include "nova_ui_x11.h"
+#include "nova-volume-hud.h"
 
 #ifndef NOVA_FONT_FILE
 #define NOVA_FONT_FILE "/usr/share/fonts/Roboto.ttf"
@@ -46,6 +47,19 @@ void nvx_init(int w, int h)
 }
 
 uint32_t *nvx_pixels(void) { return pixbuf; }
+
+/* OS volume HUD for the X11 Firefox session: the shared nova-volume-hud.h
+ * renderer paints into the same full-screen pixbuf as the OS, using the
+ * shared /opt/state/volume_state levels/selected stream/mute state. */
+void nvx_volume_hud_bounds(int expanded, int *x, int *y, int *w, int *h)
+{
+    nvh_bounds(nv_fb(), expanded, x, y, w, h);
+}
+
+void nvx_volume_hud_draw(int expanded)
+{
+    nvh_draw(nv_fb(), expanded);
+}
 
 /* ---------------- theme (giống nova-ui.c) ---------------- */
 
@@ -268,7 +282,7 @@ typedef struct {
     unsigned char *bm;
 } ttf_glyph_t;
 
-#define TTF_GLYPHS 768
+#define TTF_GLYPHS 1024
 static stbtt_fontinfo ttf;
 static unsigned char *ttf_data;
 static ttf_glyph_t ttf_cache[TTF_GLYPHS];
@@ -342,24 +356,36 @@ static ttf_glyph_t *ttf_glyph(int cp, int px)
     return g;
 }
 
-int nv_textw(int s, const char *str)
+/* Vẽ chữ với cỡ pixel tường minh (px = chiều cao pixel của font, không đi qua
+ * thang font_scale của hệ thống và không ghi /opt/state/font_scale). Dùng cho
+ * các màn có cỡ chữ riêng cố định (khay Thẻ, ảnh Trang chủ thu nhỏ).
+ * Bản _sp cộng thêm khoảng giãn chữ (px) sau mỗi ký tự — dùng cho chữ đậm
+ * giả lập để bề rộng tiến gần chữ đậm thật của hệ thống. */
+int nv_textw_px_sp(const char *str, int px, int sp)
 {
+    if (px < 6) px = 6;
     if (!ttf_load())
-        return (int)strlen(str) * 8 * s;
-    int px = ttf_px(s);
-    int x = 0;
+        return (int)strlen(str) * (px * 2 / 3);
+    int x = 0, n = 0;
     while (*str) {
         int cp = utf8_next(&str);
         x += ttf_glyph(cp, px)->advance;
+        n++;
     }
+    if (n > 1) x += sp * (n - 1);
     return x;
 }
 
-void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
+int nv_textw_px(const char *str, int px)
 {
+    return nv_textw_px_sp(str, px, 0);
+}
+
+void nv_text_px_sp(int x, int y, int px, uint32_t rgb, const char *str, int sp)
+{
+    if (px < 6) px = 6;
     if (!ttf_load())
         return;
-    int px = ttf_px(s);
     float scale = stbtt_ScaleForPixelHeight(&ttf, (float)px);
     int asc = 0, desc = 0, gap = 0;
     stbtt_GetFontVMetrics(&ttf, &asc, &desc, &gap);
@@ -376,8 +402,25 @@ void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
                                   rgb, row[i]);
             }
         }
-        x += g->advance;
+        x += g->advance + sp;
     }
+}
+
+void nv_text_px(int x, int y, int px, uint32_t rgb, const char *str)
+{
+    nv_text_px_sp(x, y, px, rgb, str, 0);
+}
+
+int nv_textw(int s, const char *str)
+{
+    if (!ttf_load())
+        return (int)strlen(str) * 8 * s;
+    return nv_textw_px(str, ttf_px(s));
+}
+
+void nv_text(int x, int y, int s, uint32_t rgb, const char *str)
+{
+    nv_text_px(x, y, ttf_px(s), rgb, str);
 }
 
 void nv_text_center(int y, int s, uint32_t rgb, const char *str)

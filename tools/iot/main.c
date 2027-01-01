@@ -756,6 +756,14 @@ static int kb_tap(int x, int y)
 		}
 		return 1;
 	}
+	if (kb_panel_tap(&kb_g, x, y)) {
+		char ins[512];
+		while (kb_panel_take_text(ins, sizeof(ins))) {
+			if (!(view == V_ADD && add_focus == F_PORT) && f)
+				field_insert_text(f, ins);
+		}
+		return 1;
+	}
 	int tool = kb_tool_hit(&kb_g, x, y);
 	if (tool >= 0) {
 		if (tool == 5) {

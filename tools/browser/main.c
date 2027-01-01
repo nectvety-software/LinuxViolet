@@ -237,11 +237,11 @@ static int list_kind;        /* 0 bookmarks, 1 history, 2 tabs */
 static int list_from = V_HOME;   /* where Back from a list returns to */
 static int list_off;             /* first visible list row */
 static int menu_open;
-/* long-press context sheet: inline image and/or link under the finger */
-#define CTX_MAX 10
+/* long-press context sheet: inline image/link/text selection */
+#define CTX_MAX 14
 enum { CX_NONE, CX_SAVE_IMG, CX_COPY_IMG, CX_LINK_BG, CX_LINK_GROUP,
        CX_LINK_SWITCH, CX_LINK_INCOGNITO, CX_COPY_LINK,
-       CX_COPY_TEXT, CX_SEARCH_TEXT };
+       CX_COPY_TEXT, CX_SEARCH_TEXT, CX_CUT, CX_PASTE, CX_SELECT_ALL };
 static int ctx_open;
 static int ctx_img = -1;        /* index into doc.images */
 static char ctx_link[192];
@@ -251,6 +251,13 @@ static const char *ctx_label[CTX_MAX];
 static const char *ctx_icon[CTX_MAX];
 static int ctx_action[CTX_MAX];
 static int ctx_n;
+
+/* OS text selection: byte range [sel_a,sel_b) into url_edit (sel_field=1)
+ * or doc.buf (sel_field=0). Shared clipboard helpers live in nova-clipboard. */
+static int sel_on, sel_field;
+static int sel_a, sel_b;
+static int sel_handle;          /* 0 none, 1 start handle, 2 end handle */
+static int sel_hax, sel_hay, sel_hbx, sel_hby;
 static int list_count(void);
 static void list_clamp(void);
 
@@ -532,6 +539,11 @@ static void draw(void);
 static int content_y(void);
 static int content_bottom(void);
 static void navigate(const char *url_in, int how);
+struct tb_geo {
+	int y, h, cy;
+	int pill_x, pill_w, pill_y, pill_h, rel_x;
+};
+static void tb_geo(struct tb_geo *g);
 
 static int page_view_h(void)
 {
@@ -1028,45 +1040,234 @@ static void link_at(int x, int y, char *out, size_t cap)
 		out[0] = 0;
 }
 
-/* Word under a point inside a rendered line. Widths use the same font scale
- * as draw_page(), so the copied word matches the glyph under the finger. */
-static void word_at(int x, int y, char *out, size_t cap)
+/* ---- OS text selection (page text + address bar) ---- */
+
+static char *sel_buf(void) { return sel_field ? url_edit : doc.buf; }
+static int sel_buf_len(void)
+{
+	return sel_field ? url_len : (int)doc.len;
+}
+
+static void sel_clear(void)
+{
+	sel_on = 0;
+	sel_field = 0;
+	sel_a = sel_b = 0;
+	sel_handle = 0;
+}
+
+static void sel_set(int field, int a, int b)
+{
+	int len = field ? url_len : (int)doc.len;
+	if (a < 0) a = 0;
+	if (a > len) a = len;
+	if (b < a) b = a;
+	if (b > len) b = len;
+	sel_field = field;
+	sel_a = a;
+	sel_b = b;
+	sel_on = 1;
+}
+
+static void sel_text(char *out, size_t cap)
 {
 	out[0] = 0;
+	if (!sel_on || !sel_buf() || sel_b <= sel_a || cap == 0)
+		return;
+	int a = sel_a, b = sel_b, len = sel_buf_len();
+	if (b > len) b = len;
+	if (b <= a) return;
+	size_t n = (size_t)(b - a);
+	if (n >= cap) n = cap - 1;
+	memcpy(out, sel_buf() + a, n);
+	out[n] = 0;
+}
+
+/* Pixel width of buf[off..end) at text size s. */
+static int text_span_px(const char *buf, size_t off, size_t end, int s)
+{
+	if (!buf) return 0;
+	size_t len = strlen(buf);
+	if (off > len) off = len;
+	if (end > len) end = len;
+	int px = 0;
+	while (off < end) {
+		int n = nv_clip_utf8_next(buf, len, (int)off);
+		if (n <= (int)off) n = (int)off + 1;
+		char cp[5];
+		size_t cl = (size_t)(n - (int)off);
+		if (cl > 4) cl = 4;
+		memcpy(cp, buf + off, cl);
+		cp[cl] = 0;
+		px += nv_textw(s, cp);
+		off = (size_t)n;
+	}
+	return px;
+}
+
+/* Byte offset in doc.buf under a screen point (or -1). Uses the same font
+ * scale as draw_page(), so selection matches the glyphs under the finger. */
+static int doc_pos_at(int x, int y)
+{
 	int li = line_at(x, y);
 	if (li < 0)
-		return;
+		return -1;
 	struct Line *ln = &doc.lines[li];
 	if (ln->n <= 0)
-		return;
-	const char *s = doc.buf + ln->off;
-	int px = margin, pos = -1;
-	for (int k = 0; k < ln->n; k++) {
-		unsigned char c = (unsigned char)s[k];
-		int cl = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-		if (k + cl > ln->n)
-			cl = 1;
-		char one[5];
-		memcpy(one, s + k, (size_t)cl);
-		one[cl] = 0;
-		int tw = nv_textw(2, one);
-		if (x >= px && x < px + tw) {
-			pos = k;
-			break;
-		}
+		return -1;
+	int s = style_scale(ln->style);
+	size_t len = strlen(doc.buf);
+	int px = margin;
+	int k = ln->off;
+	int end = ln->off + ln->n;
+	while (k < end && k < (int)len) {
+		int n = nv_clip_utf8_next(doc.buf, len, k);
+		char cp[5];
+		size_t cl = (size_t)(n - k);
+		if (cl > 4) cl = 1;
+		memcpy(cp, doc.buf + k, cl);
+		cp[cl] = 0;
+		int tw = nv_textw(s, cp);
+		if (x >= px && x < px + tw)
+			return k;
 		px += tw;
-		k += cl - 1;
+		k += cl;
 	}
-	if (pos < 0)
+	return end;
+}
+
+/* Screen x for a byte offset in url_edit (address bar editing). */
+static int field_x(int pos)
+{
+	struct tb_geo g;
+	tb_geo(&g);
+	int tx = g.pill_x + dp(34);
+	return tx + text_span_px(url_edit, 0, (size_t)pos, 2);
+}
+
+static int addr_tx(void)
+{
+	struct tb_geo g;
+	tb_geo(&g);
+	return g.pill_x + dp(34);
+}
+
+/* Compute the two handle centres for the active selection. Returns 1 when
+ * both handles are on screen. Shared by drawing and hit-testing. */
+static int sel_handle_xy(int *ax, int *ay, int *bx, int *by)
+{
+	if (!sel_on || sel_b <= sel_a || !sel_buf())
+		return 0;
+	if (sel_field) {
+		*ax = field_x(sel_a);
+		*bx = field_x(sel_b);
+		struct tb_geo g;
+		tb_geo(&g);
+		*ay = *by = g.pill_y + g.pill_h / 2;
+		return 1;
+	}
+	int top = content_y() - scroll;
+	int sa = -1, sb = -1;
+	for (int i = 0; i < doc.nlines; i++) {
+		struct Line *ln = &doc.lines[i];
+		int lo = ln->off, hi = lo + ln->n;
+		int s = style_scale(ln->style);
+		int y = top + line_y[i] + line_height(ln->style) / 2;
+		if (sa < 0 && sel_a >= lo && sel_a <= hi) {
+			*ax = margin + text_span_px(doc.buf, (size_t)lo,
+						    (size_t)sel_a, s);
+			*ay = y;
+			sa = 1;
+		}
+		if (sb < 0 && sel_b > lo && sel_b <= hi) {
+			*bx = margin + text_span_px(doc.buf, (size_t)lo,
+						    (size_t)sel_b, s);
+			*by = y;
+			sb = 1;
+		}
+	}
+	return sa && sb;
+}
+
+static void draw_sel_handles(void)
+{
+	if (!sel_handle_xy(&sel_hax, &sel_hay, &sel_hbx, &sel_hby))
 		return;
-	int a = pos, b = pos;
-	while (a > 0 && s[a - 1] != ' ' && s[a - 1] != '\t') a--;
-	while (b < ln->n && s[b] != ' ' && s[b] != '\t') b++;
-	if (b > a) {
-		size_t l = (size_t)(b - a);
-		if (l >= cap) l = cap - 1;
-		memcpy(out, s + a, l);
-		out[l] = 0;
+	int r = dp(8);
+	disc(sel_hax, sel_hay, r, NV_ACCENT);
+	disc(sel_hax, sel_hay, r / 2, NV_PANEL);
+	disc(sel_hbx, sel_hby, r, NV_ACCENT);
+	disc(sel_hbx, sel_hby, r / 2, NV_PANEL);
+}
+
+static int near_sel_handle(int x, int y, int which)
+{
+	int r = dp(18);
+	if (which == 1 || which == 0) {
+		int dx = x - sel_hax, dy = y - sel_hay;
+		if (dx < 0) dx = -dx;
+		if (dy < 0) dy = -dy;
+		if (dx <= r && dy <= r) return 1;
+	}
+	if (which == 2 || which == 0) {
+		int dx = x - sel_hbx, dy = y - sel_hby;
+		if (dx < 0) dx = -dx;
+		if (dy < 0) dy = -dy;
+		if (dx <= r && dy <= r) return 1;
+	}
+	return 0;
+}
+
+/* Move one selection handle to the nearest UTF-8 boundary at x (same line). */
+static void sel_update_handle(int x, int y)
+{
+	if (!sel_on || sel_handle == 0)
+		return;
+	int pos;
+	if (sel_field) {
+		int tx = addr_tx();
+		size_t len = strlen(url_edit);
+		pos = 0;
+		int best = 1 << 30, px = tx;
+		int k = 0;
+		while (k <= (int)len) {
+			int d = x - px;
+			if (d < 0) d = -d;
+			if (d < best) { best = d; pos = k; }
+			if (k == (int)len) break;
+			int n = nv_clip_utf8_next(url_edit, len, k);
+			char cp[5];
+			size_t cl = (size_t)(n - k);
+			if (cl > 4) cl = 1;
+			memcpy(cp, url_edit + k, cl);
+			cp[cl] = 0;
+			px += nv_textw(2, cp);
+			k += cl;
+		}
+	} else {
+		pos = doc_pos_at(x, y);
+		if (pos < 0) {
+			/* nearest visible line when the finger drifts off a row */
+			int top = content_y() - scroll;
+			int best = 1 << 30;
+			for (int i = 0; i < doc.nlines; i++) {
+				int cy = top + line_y[i] + line_height(doc.lines[i].style) / 2;
+				int d = y - cy;
+				if (d < 0) d = -d;
+				if (d < best) {
+					best = d;
+					pos = doc.lines[i].off;
+				}
+			}
+		}
+		if (pos < 0) return;
+	}
+	if (sel_handle == 1) {
+		if (pos > sel_b) pos = sel_b;
+		sel_a = pos;
+	} else {
+		if (pos < sel_a) pos = sel_a;
+		sel_b = pos;
 	}
 }
 
@@ -1083,6 +1284,16 @@ static void ctx_add(const char *label, const char *icon, int action)
 static void ctx_build(void)
 {
 	ctx_n = 0;
+	if (sel_field) {
+		/* Address bar: full Android-style edit actions. */
+		if (sel_on && sel_b > sel_a) {
+			ctx_add("Cắt", "cut", CX_CUT);
+			ctx_add("Sao chép", "copy", CX_COPY_TEXT);
+		}
+		ctx_add("Dán", "paste", CX_PASTE);
+		ctx_add("Chọn tất cả", "select_all", CX_SELECT_ALL);
+		return;
+	}
 	if (ctx_link[0]) {
 		ctx_add("Mở trong thẻ mới", "add", CX_LINK_BG);
 		ctx_add("Mở trong nhóm thẻ mới", "folder", CX_LINK_GROUP);
@@ -1090,9 +1301,10 @@ static void ctx_build(void)
 		ctx_add("Mở trong thẻ ẩn danh", "visibility_off", CX_LINK_INCOGNITO);
 		ctx_add("Sao chép liên kết", "copy", CX_COPY_LINK);
 	}
-	if (ctx_text[0]) {
+	if (sel_on || ctx_text[0]) {
 		ctx_add("Sao chép", "copy", CX_COPY_TEXT);
 		ctx_add("Tìm kiếm bằng Google", "search", CX_SEARCH_TEXT);
+		ctx_add("Chọn tất cả", "select_all", CX_SELECT_ALL);
 	}
 	if (ctx_img >= 0) {
 		ctx_add("Sao chép ảnh", "copy", CX_COPY_IMG);
@@ -1108,10 +1320,10 @@ static void ctx_geom(int *x, int *y, int *w, int *h)
 	*x = ctx_x - *w / 2;
 	if (*x < margin) *x = margin;
 	if (*x + *w > W() - margin) *x = W() - margin - *w;
-	*y = ctx_y - *h / 2;
 	int top = content_y() + dp(4);
 	int bot = content_bottom() - dp(4);
-	if (bot - top < *h) bot = top + *h;
+	if (*h > bot - top) *h = bot - top;
+	*y = ctx_y - *h / 2;
 	if (*y < top) *y = top;
 	if (*y > bot - *h) *y = bot - *h;
 }
@@ -1871,6 +2083,11 @@ static void draw_keyboard(void)
 
 static void text_add(char c)
 {
+	if (sel_on && sel_field && sel_b > sel_a) {
+		nv_clip_sel_replace(url_edit, &url_len, sizeof(url_edit),
+				    sel_a, sel_b, NULL);
+		sel_clear();
+	}
 	if (url_len < (int)sizeof(url_edit) - 1) {
 		url_edit[url_len++] = c;
 		url_edit[url_len] = 0;
@@ -1912,6 +2129,15 @@ static void kb_tap(int x, int y)
 		}
 		return;
 	}
+	if (kb_panel_tap(&g, x, y)) {
+		char ins[768];
+		while (kb_panel_take_text(ins, sizeof(ins))) {
+			kb_telex_end(&tl);
+			for (const char *p = ins; *p; p++)
+				text_add(*p);
+		}
+		return;
+	}
 	int tool = kb_tool_hit(&g, x, y);
 	if (tool >= 0) {
 		if (tool == 5) {
@@ -1946,7 +2172,13 @@ static void kb_tap(int x, int y)
 		kb_shift = !kb_shift;
 		break;
 	case K_BACK:
-		kb_telex_backspace(&tl, url_edit, &url_len, (int)sizeof(url_edit));
+		if (sel_on && sel_field && sel_b > sel_a) {
+			nv_clip_sel_replace(url_edit, &url_len, sizeof(url_edit),
+					    sel_a, sel_b, NULL);
+			sel_clear();
+		} else {
+			kb_telex_backspace(&tl, url_edit, &url_len, (int)sizeof(url_edit));
+		}
 		break;
 	case K_PAGE:
 		kb_page = !kb_page;
@@ -2203,11 +2435,6 @@ static void draw_home_view(void)
 /* ---------------- page and list views ---------------- */
 
 /* Chrome-style toolbar: back, forward, address pill (lock + reload), tabs, menu */
-struct tb_geo {
-	int y, h, cy;
-	int pill_x, pill_w, pill_y, pill_h, rel_x;
-};
-
 #define TB_H 48
 static void tb_geo(struct tb_geo *g)
 {
@@ -2284,7 +2511,15 @@ static void draw_title_bar(void)
 	}
 	char shown[200];
 	if (editing) {
-		snprintf(shown, sizeof(shown), "%s_", url_edit);
+		if (sel_on && sel_field && sel_b > sel_a) {
+			int sx = tx + text_span_px(url_edit, 0, (size_t)sel_a, 2);
+			int ex = tx + text_span_px(url_edit, 0, (size_t)sel_b, 2);
+			if (ex - sx < dp(6)) ex = sx + dp(6);
+			nv_fill(sx, g.pill_y + dp(8), ex - sx,
+				g.pill_h - dp(16), NV_ACCENT_SOFT);
+		}
+		snprintf(shown, sizeof(shown), "%s%s", url_edit,
+			 (sel_on && sel_field) ? "" : "_");
 	} else {
 		const char *u = cur_url;
 		if (!strncmp(u, "https://", 8)) u += 8;
@@ -2293,6 +2528,8 @@ static void draw_title_bar(void)
 	}
 	draw_address(tx, g.pill_y + (g.pill_h - 32) / 2,
 		     g.pill_w - (tx - g.pill_x) - dp(40), shown);
+	if (sel_on && sel_field)
+		draw_sel_handles();
 	if (!editing)
 		material_icon("refresh", g.rel_x - dp(9),
 			      g.pill_y + (g.pill_h - dp(18)) / 2, dp(18), NV_DIM);
@@ -2386,9 +2623,25 @@ static void draw_page(void)
 		if (ln->link >= 0)
 			rrect(margin - dp(4), y - 2, W() - 2 * margin + dp(8), h,
 			      dp(4), NV_ACCENT_SOFT);
+		if (sel_on && sel_field == 0 && sel_b > sel_a) {
+			int lo = ln->off, hi = lo + ln->n;
+			int sa = sel_a > lo ? sel_a : lo;
+			int sb = sel_b < hi ? sel_b : hi;
+			if (sb > sa) {
+				int sx = margin + text_span_px(doc.buf, (size_t)lo,
+							       (size_t)sa, s);
+				int ex = margin + text_span_px(doc.buf, (size_t)lo,
+							       (size_t)sb, s);
+				if (ex - sx < dp(6)) ex = sx + dp(6);
+				nv_fill(sx, y + dp(2), ex - sx, h - dp(4),
+					NV_ACCENT_SOFT);
+			}
+		}
 		uint32_t col = ln->link >= 0 ? NV_ACCENT : style_color(st);
 		nv_text(margin, y, s, col, tmp);
 	}
+	if (sel_on && sel_field == 0)
+		draw_sel_handles();
 	if (page_h > page_view_h() && page_view_h() > 0) {
 		int track_top = top + dp(4), track_h = bottom - top - dp(8);
 		int th = track_h * page_view_h() / page_h;
@@ -2745,8 +2998,41 @@ static void tap(int x, int y)
 		}
 		char url[192], text[192];
 		snprintf(url, sizeof(url), "%s", ctx_link);
-		snprintf(text, sizeof(text), "%s", ctx_text);
+		if (sel_on)
+			sel_text(text, sizeof(text));
+		else
+			snprintf(text, sizeof(text), "%s", ctx_text);
 		int img = ctx_img;
+		if (act == CX_SELECT_ALL) {
+			int len = sel_buf_len();
+			sel_set(sel_field, 0, len);
+			if (!sel_field && doc.len > 0) {
+				size_t l = sizeof(ctx_text) - 1;
+				if (doc.len < l) l = doc.len;
+				memcpy(ctx_text, doc.buf, l);
+				ctx_text[l] = 0;
+			}
+			ctx_build();
+			toast("Đã chọn tất cả");
+			return;
+		}
+		if (act == CX_CUT || act == CX_PASTE) {
+			if (sel_field == 1) {
+				int len = url_len;
+				if (nv_clip_sel_action(act == CX_CUT ? NV_CLIP_SEL_CUT
+							      : NV_CLIP_SEL_PASTE,
+						       url_edit, &len, sizeof(url_edit),
+						       &sel_a, &sel_b) == 0) {
+					url_len = len;
+					toast(act == CX_CUT ? "Đã cắt" : "Đã dán");
+				} else {
+					toast("Bảng nhớ trống");
+				}
+			}
+			ctx_close();
+			sel_clear();
+			return;
+		}
 		if (act == CX_SAVE_IMG) {
 			ctx_img = img;
 			ctx_save_image();
@@ -2758,41 +3044,71 @@ static void tap(int x, int y)
 			switch (act) {
 			case CX_LINK_BG:
 				tab_open_bg(url, 0, 0);
+				sel_clear();
 				break;
 			case CX_LINK_GROUP:
 				tab_open_bg(url, 0, next_group++);
+				sel_clear();
 				break;
 			case CX_LINK_SWITCH:
 				tab_new();
 				tabs[cur_tab].group = 0;
 				tabs[cur_tab].incognito = 0;
 				navigate(url, NAV_PUSH);
+				sel_clear();
 				break;
 			case CX_LINK_INCOGNITO:
 				tab_new();
 				tabs[cur_tab].group = 0;
 				tabs[cur_tab].incognito = 1;
 				navigate(url, NAV_PUSH);
+				sel_clear();
 				break;
 			case CX_COPY_LINK:
 				clipboard_set(url);
+				sel_clear();
 				break;
-			case CX_COPY_TEXT:
-				clipboard_set(text);
+			case CX_COPY_TEXT: {
+				if (sel_on && sel_b > sel_a) {
+					char *buf = sel_buf();
+					int len = sel_buf_len();
+					if (nv_clip_sel_action(NV_CLIP_SEL_COPY, buf,
+							       &len, (int)strlen(buf) + 1,
+							       &sel_a, &sel_b) == 0)
+						toast("Đã sao chép");
+				} else {
+					clipboard_set(text);
+				}
+				sel_clear();
 				break;
+			}
 			case CX_SEARCH_TEXT: {
 				char q[256], surl[320];
 				url_encode(text, q, sizeof(q));
 				snprintf(surl, sizeof(surl),
 					 "https://www.google.com/search?q=%s", q);
 				navigate(surl, NAV_PUSH);
+				sel_clear();
 				break;
 			}
 			default:
+				sel_clear();
 				break;
 			}
 		}
 		return;
+	}
+
+	if (sel_on) {
+		if (near_sel_handle(x, y, 0)) {
+			sel_text(ctx_text, sizeof(ctx_text));
+			ctx_build();
+			ctx_x = x;
+			ctx_y = y;
+			ctx_open = 1;
+			return;
+		}
+		sel_clear();
 	}
 
 	if (menu_open) {
@@ -3323,20 +3639,40 @@ int main(void)
 			drag_y = -1;
 			drag_v = 0;
 			if (editing && view == V_PAGE) {
-				/* Android-style long press on the field = Paste. */
+				/* Android-style long press on the address bar selects
+				 * the URL and opens Cắt/Sao chép/Dán/Chọn tất cả. */
 				struct tb_geo tg;
 				tb_geo(&tg);
 				if (y >= tg.y && y < tg.y + tg.h) {
-					clipboard_paste_url();
+					ctx_close();
+					sel_set(1, 0, url_len);
+					ctx_build();
+					ctx_x = x;
+					ctx_y = tg.y + tg.h / 2;
+					ctx_open = 1;
 					draw();
 				}
 			} else if (view == V_PAGE && !menu_open) {
 				ctx_img = image_at(x, y);
 				link_at(x, y, ctx_link, sizeof(ctx_link));
-				if (ctx_img < 0 && !ctx_link[0])
-					word_at(x, y, ctx_text, sizeof(ctx_text));
-				else
+				sel_clear();
+				if (ctx_img < 0 && !ctx_link[0]) {
+					int pos = doc_pos_at(x, y);
+					int wa = 0, wb = 0;
+					if (pos >= 0 &&
+					    nv_clip_word_range(doc.buf, doc.len, pos,
+							       &wa, &wb) == 0) {
+						int li = line_at(x, y);
+						int lend = doc.lines[li].off + doc.lines[li].n;
+						if (wb > lend) wb = lend;
+						sel_set(0, wa, wb);
+						sel_text(ctx_text, sizeof(ctx_text));
+					} else {
+						ctx_text[0] = 0;
+					}
+				} else {
 					ctx_text[0] = 0;
+				}
 				ctx_build();
 				if (ctx_n > 0) {
 					ctx_x = x;
@@ -3349,24 +3685,46 @@ int main(void)
 			}
 		} else if (ev == NV_EV_DRAG) {
 			flinging = 0;
-			ctx_close();
-			if (view == V_PAGE && !editing && !menu_open) {
-				int64_t t = now_ms();
-				if (drag_y >= 0) {
-					int dy = y - drag_y;
-					int64_t dt = t - drag_t;
-					if (dt < 1) dt = 1;
-					scroll -= dy;
-					scroll_clamp();
-					double v = -(double)dy / (double)dt;
-					drag_v = drag_v * 0.6 + v * 0.4;
-					draw();
+			if (!sel_handle && sel_on && !ctx_open &&
+			    near_sel_handle(x, y, 0)) {
+				sel_handle = near_sel_handle(x, y, 1) ? 1 : 2;
+			}
+			if (sel_handle) {
+				ctx_close();
+				sel_update_handle(x, y);
+				draw();
+			} else {
+				ctx_close();
+				sel_clear();
+				if (view == V_PAGE && !editing && !menu_open) {
+					int64_t t = now_ms();
+					if (drag_y >= 0) {
+						int dy = y - drag_y;
+						int64_t dt = t - drag_t;
+						if (dt < 1) dt = 1;
+						scroll -= dy;
+						scroll_clamp();
+						double v = -(double)dy / (double)dt;
+						drag_v = drag_v * 0.6 + v * 0.4;
+						draw();
+					}
+					drag_y = y;
+					drag_t = t;
 				}
-				drag_y = y;
-				drag_t = t;
 			}
 		} else if (ev == NV_EV_DROP) {
-			if (view == V_PAGE && drag_y >= 0 && dabs(drag_v) > 0.12) {
+			if (sel_handle) {
+				sel_handle = 0;
+				if (sel_on) {
+					sel_text(ctx_text, sizeof(ctx_text));
+					ctx_build();
+					ctx_x = x;
+					ctx_y = y;
+					ctx_open = 1;
+					draw();
+				}
+			} else if (view == V_PAGE && drag_y >= 0 &&
+				   dabs(drag_v) > 0.12) {
 				anim_v = drag_v;
 				anim_t = now_ms();
 				flinging = 1;

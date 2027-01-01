@@ -23,6 +23,13 @@ NovaLinux/LinuxViolet.
   theo cài đặt OS LinuxViolet (`font_family`, `font_scale`, `font_weight`,
   `font_italic` — xem `docs/fonts.md`), QEAF chỉ nhận cỡ chữ qua
   `qeaf_font_scale_percent()` (85–150).
+- [`prompts/responsive-ui-prompt.md`](prompts/responsive-ui-prompt.md) —
+  **quy tắc Responsive UI (2026-12-31):** app phải full bề ngang 1080×2340,
+  bắt đầu dưới thanh trạng thái (24 dp), chừa safe-bottom cho home indicator
+  (`nv_hi_default_safe_bottom` / `nv_gesture_strip_height`); QEAF canvas do
+  `qeaf_host_view_rect()` trong `qeaf_host.c` quyết định (dùng chung với map
+  chạm ở `qeaf-run.c`), không letterbox; cách chụp framebuffer bằng
+  `tools/debug/drmshot.c` để kiểm chứng.
 
 ## Luật CHANGELOG (bắt buộc với sửa đổi lớn)
 

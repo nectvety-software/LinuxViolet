@@ -759,6 +759,637 @@ static inline const qeaf_app_api_v10 *qeaf_api_v10(const qeaf_app_api_v6 *api)
     return qeaf_api_supports_v10(api) ? (const qeaf_app_api_v10 *)api : NULL;
 }
 
+/* Framework API v11: OS-brokered PCM audio service.
+ *
+ * Strict superset of v10; the v2-v10 prefix is byte-identical and old modules
+ * keep their frozen tables. A v11 module streams signed 16-bit little-endian
+ * interleaved PCM to/from the OS audio service (on LinuxViolet: nova-audiod,
+ * owning the sm6150 LPASS/ADSP sound card, WCD9375 codec and TAS2563 speaker
+ * amplifier). The module remains freestanding and never opens /dev/snd.
+ *
+ * Playback calls require the audio.playback permission; capture calls require
+ * audio.capture. Calls are non-blocking: an app drives them from on_tick().
+ * There is no decoder in this ABI - callers supply raw PCM frames or decode
+ * inside the module. Streams are released when closed, when the app exits,
+ * or when qeaf-run hands the foreground to the shell.
+ */
+#define VQEAF_APP_API_V11_VERSION 11u
+
+/* Maximum open stream handles per app (handles are 1..QEAF_AUDIO_MAX_STREAMS). */
+#define QEAF_AUDIO_MAX_STREAMS 2u
+/* Maximum PCM bytes accepted by one write/read call; longer buffers are clamped. */
+#define QEAF_AUDIO_MAX_IO 65536u
+#define QEAF_AUDIO_RATE_MIN 8000u
+#define QEAF_AUDIO_RATE_MAX 192000u
+#define QEAF_AUDIO_CHANNELS_MIN 1u
+#define QEAF_AUDIO_CHANNELS_MAX 8u
+
+typedef enum {
+    QEAF_AUDIO_PLAYBACK = 1,
+    QEAF_AUDIO_CAPTURE = 2
+} qeaf_audio_direction_t;
+
+/* Hardware routes owned by the OS service (WCD9375 + TAS2563 on violet):
+ * AUTO selects headphone + speaker, HEADPHONE the WCD9375 HP path, SPEAKER
+ * the TAS2563 PRI_MI2S amp, MIC the WCD9375 AMIC1 capture path and VOICE the
+ * speaker + microphone combination. */
+typedef enum {
+    QEAF_AUDIO_ROUTE_AUTO = 0,
+    QEAF_AUDIO_ROUTE_SPEAKER = 1,
+    QEAF_AUDIO_ROUTE_HEADPHONE = 2,
+    QEAF_AUDIO_ROUTE_MIC = 3,
+    QEAF_AUDIO_ROUTE_VOICE = 4
+} qeaf_audio_route_t;
+
+/* Negative results shared by the v11 audio calls. */
+#define QEAF_AUDIO_ERR_GENERIC (-1)
+#define QEAF_AUDIO_ERR_PERM    (-2)
+#define QEAF_AUDIO_ERR_ARG     (-3)
+#define QEAF_AUDIO_ERR_LIMIT   (-4)
+#define QEAF_AUDIO_ERR_STATE   (-5)
+#define QEAF_AUDIO_ERR_ID      (-6)
+#define QEAF_AUDIO_ERR_IO      (-7)
+#define QEAF_AUDIO_ERR_AGAIN   (-8)
+#define QEAF_AUDIO_ERR_BUSY    (-9)
+#define QEAF_AUDIO_ERR_NOT_READY (-10)
+
+/* Opens a stream at `rate` Hz and `channels` interleaved S16_LE channels.
+ * Returns a handle (1..QEAF_AUDIO_MAX_STREAMS) or a negative error. Requires
+ * audio.playback for playback and audio.capture for capture. The OS service
+ * allows one active playback and one active capture device; another opener
+ * gets QEAF_AUDIO_ERR_BUSY. */
+typedef int (QEAF_APP_CALL *qeaf_audio_open_fn)(uint32_t direction,
+                                                 uint32_t rate,
+                                                 uint32_t channels);
+/* Non-blocking write of PCM frames to a playback stream. `bytes` must be a
+ * multiple of the stream frame size (2 * channels) and is clamped to
+ * QEAF_AUDIO_MAX_IO. Returns bytes accepted (> 0), 0 for an empty request,
+ * QEAF_AUDIO_ERR_AGAIN when the host buffer is full, or another negative
+ * error. Requires audio.playback. */
+typedef int (QEAF_APP_CALL *qeaf_audio_write_fn)(int stream,
+                                                 const void *pcm,
+                                                 size_t bytes);
+/* Non-blocking read of PCM frames from a capture stream into `pcm`; `cap` is
+ * rounded down to a whole frame and clamped to QEAF_AUDIO_MAX_IO. Returns
+ * bytes read (> 0), QEAF_AUDIO_ERR_AGAIN when no capture data is buffered,
+ * or another negative error. Requires audio.capture. */
+typedef int (QEAF_APP_CALL *qeaf_audio_read_fn)(int stream, void *pcm,
+                                                size_t cap);
+/* Closes a stream handle. Safe to call once; returns 0 or QEAF_AUDIO_ERR_ID
+ * (or QEAF_AUDIO_ERR_PERM when the matching audio permission is missing). */
+typedef int (QEAF_APP_CALL *qeaf_audio_close_fn)(int stream);
+/* Sets the system Media volume (0..100), updating the OS central volume
+ * state so the shell HUD and volume keys stay in sync. Requires
+ * audio.playback. Returns 0 or a negative error. */
+typedef int (QEAF_APP_CALL *qeaf_audio_set_volume_fn)(uint32_t level);
+/* Returns the effective system Media volume (0..100, 0 while muted) or a
+ * negative error. Requires audio.playback. */
+typedef int (QEAF_APP_CALL *qeaf_audio_get_volume_fn)(void);
+/* Applies an OS hardware route (qeaf_audio_route_t). Requires
+ * audio.playback. Returns 0 or a negative error. */
+typedef int (QEAF_APP_CALL *qeaf_audio_set_route_fn)(uint32_t route);
+/* Copies a NUL-terminated status line (card/busy/route/volume) into `out`;
+ * returns its length or a negative error. Requires either audio permission. */
+typedef int (QEAF_APP_CALL *qeaf_audio_status_fn)(char *out, size_t cap);
+
+typedef struct {
+    /* v2-v10 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+    qeaf_net_resolve_fn net_resolve;
+    qeaf_net_open_fn net_open;
+    qeaf_net_state_fn net_state;
+    qeaf_net_send_fn net_send;
+    qeaf_net_recv_fn net_recv;
+    qeaf_net_close_fn net_close;
+    qeaf_overlay_show_fn overlay_show;
+    qeaf_overlay_update_fn overlay_update;
+    qeaf_overlay_hide_fn overlay_hide;
+    qeaf_overlay_poll_fn overlay_poll;
+    /* v11 OS-brokered PCM audio service. */
+    qeaf_audio_open_fn audio_open;
+    qeaf_audio_write_fn audio_write;
+    qeaf_audio_read_fn audio_read;
+    qeaf_audio_close_fn audio_close;
+    qeaf_audio_set_volume_fn audio_set_volume;
+    qeaf_audio_get_volume_fn audio_get_volume;
+    qeaf_audio_set_route_fn audio_set_route;
+    qeaf_audio_status_fn audio_status;
+} qeaf_app_api_v11;
+
+static inline int qeaf_api_supports_v11(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v11) &&
+           head[1] >= VQEAF_APP_API_V11_VERSION;
+}
+
+static inline const qeaf_app_api_v11 *qeaf_api_v11(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v11(api) ? (const qeaf_app_api_v11 *)api : NULL;
+}
+
+/* Framework API v12: OS-owned GPU service.
+ *
+ * The app never touches /dev/kgsl or the hardware: it asks the OS for GPU
+ * information and for validated jobs (a fill today, draw later). The runtime
+ * owns the Adreno device through Turnip/KGSL and enforces the gpu.use
+ * permission. This keeps the process sandbox (no libc, no syscall, no mmap of
+ * GPU memory) intact.
+ */
+#define VQEAF_APP_API_V12_VERSION 12u
+
+typedef struct {
+    uint32_t size;            /* sizeof(qeaf_gpu_info_t) */
+    uint32_t vendor_id;       /* PCI-style vendor id (0x5143 = Qualcomm) */
+    uint32_t device_id;
+    uint32_t api_version;     /* packed major.minor.patch */
+    uint32_t driver_version;
+    char     device_name[64]; /* e.g. "Turnip Adreno (TM) 612" */
+    char     driver_name[64]; /* e.g. "Turnip" */
+} qeaf_gpu_info_t;
+
+/* Negative results shared by the v12 GPU calls. */
+#define QEAF_GPU_ERR_GENERIC (-1)
+#define QEAF_GPU_ERR_PERM    (-2)
+#define QEAF_GPU_ERR_ARG     (-3)
+#define QEAF_GPU_ERR_LIMIT   (-4)
+#define QEAF_GPU_ERR_STATE   (-5)
+#define QEAF_GPU_ERR_ID      (-6)
+#define QEAF_GPU_ERR_IO      (-7)
+#define QEAF_GPU_ERR_UNSUPPORTED (-8)
+
+/* Fills `out` with the OS GPU description. Requires gpu.use. Returns 0. */
+typedef int (QEAF_APP_CALL *qeaf_gpu_info_fn)(qeaf_gpu_info_t *out);
+
+/* Asks the OS to allocate `size` bytes of GPU memory, run a GPU fill with
+ * `pattern`, wait for completion and give the first word back through
+ * `out_first`. This is the validated end-to-end GPU job used to prove the
+ * path; requires gpu.use. Returns 0 or a negative QEAF_GPU_ERR_*. */
+typedef int (QEAF_APP_CALL *qeaf_gpu_fill_test_fn)(uint32_t size,
+                                                    uint32_t pattern,
+                                                    uint32_t *out_first);
+
+typedef struct {
+    /* v2-v11 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+    qeaf_net_resolve_fn net_resolve;
+    qeaf_net_open_fn net_open;
+    qeaf_net_state_fn net_state;
+    qeaf_net_send_fn net_send;
+    qeaf_net_recv_fn net_recv;
+    qeaf_net_close_fn net_close;
+    qeaf_overlay_show_fn overlay_show;
+    qeaf_overlay_update_fn overlay_update;
+    qeaf_overlay_hide_fn overlay_hide;
+    qeaf_overlay_poll_fn overlay_poll;
+    qeaf_audio_open_fn audio_open;
+    qeaf_audio_write_fn audio_write;
+    qeaf_audio_read_fn audio_read;
+    qeaf_audio_close_fn audio_close;
+    qeaf_audio_set_volume_fn audio_set_volume;
+    qeaf_audio_get_volume_fn audio_get_volume;
+    qeaf_audio_set_route_fn audio_set_route;
+    qeaf_audio_status_fn audio_status;
+    /* v12 OS-owned GPU service. */
+    qeaf_gpu_info_fn gpu_info;
+    qeaf_gpu_fill_test_fn gpu_fill_test;
+} qeaf_app_api_v12;
+
+static inline int qeaf_api_supports_v12(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v12) &&
+           head[1] >= VQEAF_APP_API_V12_VERSION;
+}
+
+static inline const qeaf_app_api_v12 *qeaf_api_v12(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v12(api) ? (const qeaf_app_api_v12 *)api : NULL;
+}
+
+/* Framework API v13: host-brokered HTTP/HTTPS and gRPC service.
+ *
+ * Strict superset of v12. A freestanding module has no libc, no TLS stack
+ * and no thread, so it cannot speak HTTP/HTTPS or HTTP/2 itself. In this
+ * revision the host owns up to QEAF_HTTP_SERVICE_MAX HTTP handles and
+ * QEAF_GRPC_MAX_CALLS gRPC calls per app, terminates TLS with its own trust
+ * store, follows redirects and enforces net.internet on every call.
+ *
+ * The goal is parity with the Android client APIs an app developer expects:
+ * OkHttp / HttpURLConnection map to qeaf_http_start/poll/status/header/read/
+ * close (framework/application_api/qeaf_web.h), Retrofit maps to the thin
+ * resource helpers in qeaf_rest.h, and gRPC unary calls map to
+ * qeaf_grpc_call/poll/status/message/close (qeaf_grpc.h).
+ *
+ * Calls are non-blocking: http_start returns a handle at once and the app
+ * polls http_poll from on_tick(); grpc_call is polled the same way until
+ * grpc_poll stops returning QEAF_GRPC_ERR_AGAIN. A non-200 HTTP response to
+ * grpc_call maps to grpc-status (404->12, 401->16, 403->7, 429/502/503/504->
+ * 14, others->2) and its body is not parsed as a gRPC frame. Response
+ * bodies are capped at QEAF_HTTP_SERVICE_MAX_IO / QEAF_GRPC_MAX_IO bytes.
+ */
+#define VQEAF_APP_API_V13_VERSION 13u
+
+#define QEAF_HTTP_SERVICE_MAX 4u
+#define QEAF_HTTP_SERVICE_MAX_IO 1048576u
+#define QEAF_GRPC_MAX_CALLS 4u
+#define QEAF_GRPC_MAX_IO 1048576u
+
+/* Method enum for qeaf_http_start_fn. */
+typedef enum {
+    QEAF_HTTP_SVC_GET = 1,
+    QEAF_HTTP_SVC_POST = 2,
+    QEAF_HTTP_SVC_PUT = 3,
+    QEAF_HTTP_SVC_DELETE = 4,
+    QEAF_HTTP_SVC_PATCH = 5,
+    QEAF_HTTP_SVC_HEAD = 6,
+    QEAF_HTTP_SVC_OPTIONS = 7
+} qeaf_http_svc_method_t;
+
+/* Negative results shared by the v13 HTTP/gRPC calls. */
+#define QEAF_HTTP_SVC_ERR_GENERIC (-1)
+#define QEAF_HTTP_SVC_ERR_PERM (-2)
+#define QEAF_HTTP_SVC_ERR_ARG (-3)
+#define QEAF_HTTP_SVC_ERR_LIMIT (-4)
+#define QEAF_HTTP_SVC_ERR_AGAIN (-5)
+#define QEAF_HTTP_SVC_ERR_STATE (-6)
+#define QEAF_HTTP_SVC_ERR_NET (-7)
+#define QEAF_HTTP_SVC_ERR_TLS (-8)
+#define QEAF_HTTP_SVC_ERR_HTTP (-9)
+#define QEAF_HTTP_SVC_ERR_TOO_LARGE (-10)
+
+#define QEAF_GRPC_ERR_GENERIC (-1)
+#define QEAF_GRPC_ERR_PERM (-2)
+#define QEAF_GRPC_ERR_ARG (-3)
+#define QEAF_GRPC_ERR_LIMIT (-4)
+#define QEAF_GRPC_ERR_AGAIN (-5)
+#define QEAF_GRPC_ERR_STATE (-6)
+#define QEAF_GRPC_ERR_NET (-7)
+#define QEAF_GRPC_ERR_TLS (-8)
+#define QEAF_GRPC_ERR_PROTO (-9)
+#define QEAF_GRPC_ERR_TOO_LARGE (-10)
+
+/* Starts an HTTP request to `url` (http:// or https://). `headers` is an
+ * optional list of raw "Name: value\r\n" lines. `body`/`body_len` may be
+ * NULL/0. Returns a handle (1..QEAF_HTTP_SERVICE_MAX) immediately or a
+ * negative QEAF_HTTP_SVC_ERR_*. Requires net.internet. */
+typedef int (QEAF_APP_CALL *qeaf_http_start_fn)(int method, const char *url,
+                                                 const char *headers,
+                                                 const void *body,
+                                                 size_t body_len);
+
+/* Polls a request. Returns 0 while pending, 1 when the response is complete
+ * (headers and body buffered in the host), or a negative error. */
+typedef int (QEAF_APP_CALL *qeaf_http_poll_fn)(int handle);
+
+/* Returns the HTTP status code (100..599) when complete, or a negative
+ * QEAF_HTTP_SVC_ERR_* (ERR_AGAIN while still pending). */
+typedef int (QEAF_APP_CALL *qeaf_http_status_fn)(int handle);
+
+/* Copies the value of response header `name` (case-insensitive) into `out`
+ * NUL-terminated and returns its length, 0 when the header is absent, or a
+ * negative error. */
+typedef int (QEAF_APP_CALL *qeaf_http_header_fn)(int handle, const char *name,
+                                                  char *out, size_t cap);
+
+/* Reads response body bytes. Returns bytes copied (> 0), 0 at end of body,
+ * QEAF_HTTP_SVC_ERR_AGAIN when the response is not ready yet, or another
+ * negative error. */
+typedef int (QEAF_APP_CALL *qeaf_http_read_fn)(int handle, void *buffer,
+                                                size_t cap);
+
+/* Releases the handle and its buffered response. Returns 0 or
+ * QEAF_HTTP_SVC_ERR_ARG for an unknown handle. */
+typedef int (QEAF_APP_CALL *qeaf_http_close_fn)(int handle);
+
+/* Starts a gRPC unary call to `url` (https://host:port/package.Service/Method).
+ * `request` is the raw protobuf message (framing is added by the host);
+ * `metadata` is optional "key: value\r\n" lines; `response`/`response_cap`
+ * receive the response protobuf message. Returns a handle (1..4) or a
+ * negative QEAF_GRPC_ERR_*. Requires net.internet and HTTPS (the host frame
+ * uses TLS + HTTP/2). */
+typedef int (QEAF_APP_CALL *qeaf_grpc_call_fn)(const char *url,
+                                                const void *request,
+                                                size_t request_len,
+                                                const char *metadata,
+                                                void *response,
+                                                size_t response_cap);
+
+/* Polls a gRPC call. Returns QEAF_GRPC_ERR_AGAIN while pending, the response
+ * message length (>= 0, also 0 for an empty message) when complete, or
+ * another negative QEAF_GRPC_ERR_*. */
+typedef int (QEAF_APP_CALL *qeaf_grpc_poll_fn)(int handle);
+
+/* Returns the grpc-status code (0 = OK) once the call is complete, or a
+ * negative QEAF_GRPC_ERR_* (ERR_STATE while pending). */
+typedef int (QEAF_APP_CALL *qeaf_grpc_status_fn)(int handle);
+
+/* Copies the grpc-message text into `out` and returns its length, or a
+ * negative error. */
+typedef int (QEAF_APP_CALL *qeaf_grpc_message_fn)(int handle, char *out,
+                                                    size_t cap);
+
+/* Releases the gRPC call handle. Returns 0 or QEAF_GRPC_ERR_ARG. */
+typedef int (QEAF_APP_CALL *qeaf_grpc_close_fn)(int handle);
+
+typedef struct {
+    /* v2-v12 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+    qeaf_net_resolve_fn net_resolve;
+    qeaf_net_open_fn net_open;
+    qeaf_net_state_fn net_state;
+    qeaf_net_send_fn net_send;
+    qeaf_net_recv_fn net_recv;
+    qeaf_net_close_fn net_close;
+    qeaf_overlay_show_fn overlay_show;
+    qeaf_overlay_update_fn overlay_update;
+    qeaf_overlay_hide_fn overlay_hide;
+    qeaf_overlay_poll_fn overlay_poll;
+    qeaf_audio_open_fn audio_open;
+    qeaf_audio_write_fn audio_write;
+    qeaf_audio_read_fn audio_read;
+    qeaf_audio_close_fn audio_close;
+    qeaf_audio_set_volume_fn audio_set_volume;
+    qeaf_audio_get_volume_fn audio_get_volume;
+    qeaf_audio_set_route_fn audio_set_route;
+    qeaf_audio_status_fn audio_status;
+    qeaf_gpu_info_fn gpu_info;
+    qeaf_gpu_fill_test_fn gpu_fill_test;
+    /* v13 host-brokered HTTP/HTTPS and gRPC service. */
+    qeaf_http_start_fn http_start;
+    qeaf_http_poll_fn http_poll;
+    qeaf_http_status_fn http_status;
+    qeaf_http_header_fn http_header;
+    qeaf_http_read_fn http_read;
+    qeaf_http_close_fn http_close;
+    qeaf_grpc_call_fn grpc_call;
+    qeaf_grpc_poll_fn grpc_poll;
+    qeaf_grpc_status_fn grpc_status;
+    qeaf_grpc_message_fn grpc_message;
+    qeaf_grpc_close_fn grpc_close;
+} qeaf_app_api_v13;
+
+static inline int qeaf_api_supports_v13(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v13) &&
+           head[1] >= VQEAF_APP_API_V13_VERSION;
+}
+
+static inline const qeaf_app_api_v13 *qeaf_api_v13(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v13(api) ? (const qeaf_app_api_v13 *)api : NULL;
+}
+
+/* Framework API v14: host-brokered Bluetooth service.
+ *
+ * Strict superset of v13. A module cannot touch HCI or BlueZ itself; it asks
+ * the host to scan nearby Classic/SPP devices and to open an RFCOMM stream.
+ * Every call requires the bt.use permission and is non-blocking: scans are
+ * polled from on_tick() and connections expose a state machine. Wrappers live
+ * in framework/application_api/qeaf_bluetooth.h and map to the Android
+ * BluetoothAdapter / BluetoothSocket surface.
+ */
+#define VQEAF_APP_API_V14_VERSION 14u
+
+#define QEAF_BT_MAX_SCANS 2u
+#define QEAF_BT_MAX_CONNECTIONS 4u
+#define QEAF_BT_MAX_IO 65536u
+
+#define QEAF_BT_CONNECTING 0
+#define QEAF_BT_OPEN 1
+
+/* Negative results shared by the v14 Bluetooth calls. */
+#define QEAF_BT_ERR_GENERIC (-1)
+#define QEAF_BT_ERR_PERM (-2)
+#define QEAF_BT_ERR_ARG (-3)
+#define QEAF_BT_ERR_LIMIT (-4)
+#define QEAF_BT_ERR_AGAIN (-5)
+#define QEAF_BT_ERR_STATE (-6)
+#define QEAF_BT_ERR_NOT_FOUND (-7)
+#define QEAF_BT_ERR_UNAVAILABLE (-8)
+#define QEAF_BT_ERR_REFUSED (-9)
+#define QEAF_BT_ERR_CLOSED (-10)
+#define QEAF_BT_ERR_DONE (-11)
+
+/* Copies a NUL-terminated adapter status line into `out` and returns its
+ * length, or a negative error. Requires bt.use. */
+typedef int (QEAF_APP_CALL *qeaf_bt_info_fn)(char *out, size_t cap);
+
+/* Starts a device discovery with an optional case-insensitive name filter
+ * (NULL or "" for all). Returns a scan handle (1..QEAF_BT_MAX_SCANS) or a
+ * negative error. Requires bt.use. */
+typedef int (QEAF_APP_CALL *qeaf_bt_scan_start_fn)(const char *name_filter);
+
+/* Polls a scan. Writes one "AA:BB:CC:DD:EE:FF\tName" line (NUL-terminated)
+ * and returns its length, 0 while the scan is still working, QEAF_BT_ERR_DONE
+ * when no more devices are known, or another negative error. */
+typedef int (QEAF_APP_CALL *qeaf_bt_scan_poll_fn)(int scan, char *out,
+                                                   size_t cap);
+
+/* Stops a scan and frees its handle. Returns 0 or a negative error. */
+typedef int (QEAF_APP_CALL *qeaf_bt_scan_stop_fn)(int scan);
+
+/* Opens an RFCOMM connection to `address` ("AA:BB:CC:DD:EE:FF") on `channel`
+ * (1..30; 0 selects the SPP channel 1). Returns a connection handle
+ * (1..QEAF_BT_MAX_CONNECTIONS) immediately or a negative error. Requires
+ * bt.use. */
+typedef int (QEAF_APP_CALL *qeaf_bt_open_fn)(const char *address,
+                                              uint16_t channel);
+
+/* Returns QEAF_BT_OPEN/QEAF_BT_CONNECTING (>= 0) or a negative error. The
+ * error is sticky until bt_close(). */
+typedef int (QEAF_APP_CALL *qeaf_bt_state_fn)(int conn);
+
+/* Sends up to `len` bytes (clamped to QEAF_BT_MAX_IO). Returns bytes
+ * accepted (> 0), 0 for an empty request, QEAF_BT_ERR_AGAIN when the send
+ * buffer is full, or another negative error. */
+typedef int (QEAF_APP_CALL *qeaf_bt_send_fn)(int conn, const void *data,
+                                             size_t len);
+
+/* Receives up to `cap` bytes (clamped to QEAF_BT_MAX_IO). Returns bytes read
+ * (> 0), 0 when the peer closed the stream, QEAF_BT_ERR_AGAIN when no data is
+ * ready, or another negative error. */
+typedef int (QEAF_APP_CALL *qeaf_bt_recv_fn)(int conn, void *buffer,
+                                             size_t cap);
+
+/* Closes a connection handle. Returns 0 or a negative error. */
+typedef int (QEAF_APP_CALL *qeaf_bt_close_fn)(int conn);
+
+typedef struct {
+    /* v2-v13 prefix (frozen layout). */
+    uint32_t size;
+    uint32_t abi_version;
+    void (QEAF_APP_CALL *log_utf8)(const char *message);
+    int  (QEAF_APP_CALL *draw_text)(int x, int y, const char *utf8);
+    int  (QEAF_APP_CALL *request_permission)(const char *permission);
+    int  (QEAF_APP_CALL *read_file)(const char *path, void **out, size_t *size);
+    void (QEAF_APP_CALL *free)(void *ptr);
+    qeaf_blit_pixels_fn blit_pixels;
+    qeaf_read_file_part_fn read_file_part;
+    qeaf_draw_text_weighted_fn draw_text_weighted;
+    qeaf_layout_split_weighted_fn layout_split_weighted;
+    qeaf_measure_text_fn measure_text;
+    qeaf_draw_text_ex_fn draw_text_ex;
+    qeaf_fill_rounded_rect_fn fill_rounded_rect;
+    qeaf_draw_elevation_fn draw_elevation;
+    qeaf_write_file_fn write_file;
+    qeaf_list_dir_fn list_dir;
+    qeaf_remove_file_fn remove_file;
+    qeaf_now_ms_fn now_ms;
+    qeaf_clip_set_text_fn clip_set_text;
+    qeaf_clip_set_uri_fn clip_set_uri;
+    qeaf_clip_set_file_fn clip_set_file;
+    qeaf_clip_peek_fn clip_peek;
+    qeaf_clip_count_fn clip_count;
+    qeaf_clip_clear_fn clip_clear;
+    qeaf_ime_request_fn ime_request;
+    qeaf_ime_poll_fn ime_poll;
+    qeaf_ime_cancel_fn ime_cancel;
+    qeaf_font_scale_percent_fn font_scale_percent;
+    qeaf_net_resolve_fn net_resolve;
+    qeaf_net_open_fn net_open;
+    qeaf_net_state_fn net_state;
+    qeaf_net_send_fn net_send;
+    qeaf_net_recv_fn net_recv;
+    qeaf_net_close_fn net_close;
+    qeaf_overlay_show_fn overlay_show;
+    qeaf_overlay_update_fn overlay_update;
+    qeaf_overlay_hide_fn overlay_hide;
+    qeaf_overlay_poll_fn overlay_poll;
+    qeaf_audio_open_fn audio_open;
+    qeaf_audio_write_fn audio_write;
+    qeaf_audio_read_fn audio_read;
+    qeaf_audio_close_fn audio_close;
+    qeaf_audio_set_volume_fn audio_set_volume;
+    qeaf_audio_get_volume_fn audio_get_volume;
+    qeaf_audio_set_route_fn audio_set_route;
+    qeaf_audio_status_fn audio_status;
+    qeaf_gpu_info_fn gpu_info;
+    qeaf_gpu_fill_test_fn gpu_fill_test;
+    qeaf_http_start_fn http_start;
+    qeaf_http_poll_fn http_poll;
+    qeaf_http_status_fn http_status;
+    qeaf_http_header_fn http_header;
+    qeaf_http_read_fn http_read;
+    qeaf_http_close_fn http_close;
+    qeaf_grpc_call_fn grpc_call;
+    qeaf_grpc_poll_fn grpc_poll;
+    qeaf_grpc_status_fn grpc_status;
+    qeaf_grpc_message_fn grpc_message;
+    qeaf_grpc_close_fn grpc_close;
+    /* v14 host-brokered Bluetooth service. */
+    qeaf_bt_info_fn bt_info;
+    qeaf_bt_scan_start_fn bt_scan_start;
+    qeaf_bt_scan_poll_fn bt_scan_poll;
+    qeaf_bt_scan_stop_fn bt_scan_stop;
+    qeaf_bt_open_fn bt_open;
+    qeaf_bt_state_fn bt_state;
+    qeaf_bt_send_fn bt_send;
+    qeaf_bt_recv_fn bt_recv;
+    qeaf_bt_close_fn bt_close;
+} qeaf_app_api_v14;
+
+static inline int qeaf_api_supports_v14(const void *api)
+{
+    const uint32_t *head = (const uint32_t *)api;
+    if(api == NULL) return 0;
+    return head[0] >= (uint32_t)sizeof(qeaf_app_api_v14) &&
+           head[1] >= VQEAF_APP_API_V14_VERSION;
+}
+
+static inline const qeaf_app_api_v14 *qeaf_api_v14(const qeaf_app_api_v6 *api)
+{
+    return qeaf_api_supports_v14(api) ? (const qeaf_app_api_v14 *)api : NULL;
+}
+
 /* Lifecycle exports. create returns an app handle (NULL on failure);
  * start/pause/resume/stop return 0 on success; destroy returns void. */
 typedef void *(QEAF_APP_CALL *qeapp_create_fn)(const qeaf_app_api_v2 *api);

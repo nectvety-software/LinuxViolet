@@ -37,7 +37,7 @@ done
 for s in vqe vqe_draw vqe_font vqe_display vqe_path; do
     $CC $INC -c "$VQG/engine/$s.c" -o "$B/$s.o"
 done
-for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe screens_faceid screens_phone keypad_ui feedback_vq datetime_vq folders shell_core shell_icons; do
+for s in nova-shell-vq screens_home screens_system screens_chrome screens_wifi screens_oobe screens_faceid screens_phone keypad_ui feedback_vq folders shell_core shell_icons; do
     src="$ROOT/tools/shell-vq/$s.c"
     [ -f "$src" ] || src="$ROOT/tools/shell/$s.c"
     $CC $INC -DNOVA_SHELL_HOST $FONT $IFONT $WALL -c "$src" -o "$B/$s.o"
