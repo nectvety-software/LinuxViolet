@@ -1,5 +1,19 @@
 # QEAF native runtime for NovaLinux
 
+> **QEAF OS package format (updated 2027-01-01):** `qeaf-install`,
+> `qeaf-verify`, `qeaf-run`, `qeaf-preload`, `nova-app`, Nova Files and the
+> launcher now install and run **`.vqg` only**. Legacy `.qeapp`, `.vqea`,
+> `.vqea-run` and `.vqe` are rejected with
+> `ERROR FORMAT_UNSUPPORTED ... .vqg` (see `src/qeaf-verify.c`). A `.vqg` is a
+> signed ZIP containing `manifest.json` (`format="qeapp"`,
+> `format_version=2`, `runtime="native"`), a `.qen` module
+> (e.g. `native/arm64/app.qen`), `assets/icon.rgba`, `SIGNATURE`
+> (HMAC-SHA256) and optional `PUBLISHER.SIG` (Ed25519). Details:
+> [docs/qeaf.md](../../docs/qeaf.md) §1 and
+> [docs/VQG_FORMAT.md](../../docs/VQG_FORMAT.md). The legacy format tables
+> below describe the original upstream VQEAF SDK/runtime and are kept for
+> reference.
+
 Runs QEAPP native (`.qen`) applications built with the VQEAF SDK
 (`D:\desktop-webapps\VQEAFEngine`) on the Redmi Note 7 Pro, without libc,
 LVGL or Android: a freestanding ARM64 module talks to the runtime through the
@@ -44,12 +58,21 @@ host-brokered Bluetooth scan/RFCOMM gated on `bt.use`).
 
 ## Usage on the device
 
+Current QEAF OS (`.vqg` only):
+
 ```sh
+qeaf-verify /tmp/MyApp.vqg         # verify HMAC/Ed25519 signature, manifest and .qen
+qeaf-install /tmp/MyApp.vqg        # install into /opt/apps/<id> (launcher entry)
 qeaf-run /opt/apps/<id>            # extracted app directory
+```
+
+Historical upstream SDK/runtime formats (no longer accepted by QEAF OS):
+
+```sh
 qeaf-run /tmp/Hello.qeapp          # unzip + run
 qeaf-run /tmp/Hello.vqea           # unwrap payload .qeapp + run
 ./Hello.vqea-run                   # self-extracting bundle
-qeaf-install /tmp/Hello.vqea       # install into /opt/apps/<id> (launcher entry)
+qeaf-install /tmp/Hello.vqea       # legacy install
 ```
 
 Environment: `QEAF_SNAPSHOT=/tmp/frame.ppm` dumps the first canvas frame;

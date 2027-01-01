@@ -23,7 +23,11 @@ Release downloads (boot and recovery images):
   `storage`, `usb`, `sleep`, `display`).
 - **UI kit** (`tools/ui-kit`): DRM/KMS framebuffer, evdev, gesture recognition,
   drag-and-drop, region capture for sliders.
-- **QEAF runtime** (`tools/qeaf`): runs `.qeapp` / `.vqea` / `.vqea-run` apps.
+- **QEAF runtime** (`tools/qeaf`): installs and runs signed **`.vqg`** packages
+  (ZIP with `manifest.json`, `.qen` module, `assets/icon.rgba`, HMAC-SHA256
+  `SIGNATURE`, optional Ed25519 `PUBLISHER.SIG`); legacy `.qeapp` / `.vqea` /
+  `.vqea-run` are rejected with `ERROR FORMAT_UNSUPPORTED`. See
+  [docs/qeaf.md](docs/qeaf.md), [docs/VQG_FORMAT.md](docs/VQG_FORMAT.md).
 - **Driver/firmware** (`tools/drives-rs`): 19 vendor `no_std` Rust crates from
   `REDMI-NOTE-7-PRO/drives` plus the `drv-os` bridge; `nova-drives` CLI
   (HAL with 27 features, ELF/MDT/BDF firmware parser, NMEA/SMS/IR/QMI codecs,
