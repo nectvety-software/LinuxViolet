@@ -201,6 +201,7 @@ static void load_state(void)
 
 static int kb_open, kb_page, kb_shift, kb_vi;
 static int kb_clip_open, kb_clip_offset;
+static int kb_sel_all;              /* field-wide selection (clipboard panel) */
 static struct kb_geo kb_g;
 static struct kb_telex tl;
 
@@ -752,6 +753,18 @@ static int kb_tap(int x, int y)
 			if (kb_clip_offset + rows < kb_clip_total())
 				kb_clip_offset += rows;
 		} else if (r == KB_CLIP_CLOSE) {
+			kb_clip_open = 0;
+		} else if (r == KB_CLIP_SELALL) {
+			/* caret is always the end here (append-only fields);
+			 * keep the panel open so Copy / Cut / Paste follow */
+			if (f)
+				kb_edit_apply(r, f->buf, f->len, f->cap,
+					      f->len, &kb_sel_all);
+		} else if (r == KB_CLIP_COPY || r == KB_CLIP_CUT ||
+			   r == KB_CLIP_PASTE) {
+			if (f)
+				kb_edit_apply(r, f->buf, f->len, f->cap,
+					      f->len, &kb_sel_all);
 			kb_clip_open = 0;
 		}
 		return 1;

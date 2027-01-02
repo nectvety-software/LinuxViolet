@@ -65,6 +65,7 @@ static char input[512];
 static int input_len;
 static int kb_open, kb_page, kb_shift, kb_vi;
 static int kb_clip_open, kb_clip_offset;
+static int kb_sel_all;              /* field-wide selection (clipboard panel) */
 static struct kb_geo kb_g;
 static struct kb_telex tl;
 static char kb_voice_status[180];
@@ -1263,6 +1264,16 @@ static int kb_tap(int x, int y)
 			if (kb_clip_offset + rows < kb_clip_total())
 				kb_clip_offset += rows;
 		} else if (r == KB_CLIP_CLOSE) {
+			kb_clip_open = 0;
+		} else if (r == KB_CLIP_SELALL) {
+			/* caret is always the end here (append-only input);
+			 * keep the panel open so Copy / Cut / Paste follow */
+			kb_edit_apply(r, input, &input_len, sizeof(input),
+				      &input_len, &kb_sel_all);
+		} else if (r == KB_CLIP_COPY || r == KB_CLIP_CUT ||
+			   r == KB_CLIP_PASTE) {
+			kb_edit_apply(r, input, &input_len, sizeof(input),
+				      &input_len, &kb_sel_all);
 			kb_clip_open = 0;
 		}
 		return 1;

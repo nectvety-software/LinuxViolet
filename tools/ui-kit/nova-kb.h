@@ -56,6 +56,14 @@ int kb_tool_hit(const struct kb_geo *g, int x, int y);   /* 0..6, -1 */
 #define KB_CLIP_PREV  (-2)
 #define KB_CLIP_NEXT  (-3)
 #define KB_CLIP_NONE  (-4)
+/* Edit-action row buttons inside the clipboard panel (Firefox-style
+ * Select All / Copy / Cut / Paste for every text field in the OS).
+ * Returned by kb_clip_tap(); applied to the app's buffer via
+ * kb_edit_apply(). */
+#define KB_CLIP_SELALL (-5)
+#define KB_CLIP_COPY   (-6)
+#define KB_CLIP_CUT    (-7)
+#define KB_CLIP_PASTE  (-8)
 int  kb_clip_total(void);
 int  kb_clip_index(int visible);
 int  kb_clip_rows(const struct kb_geo *g);
@@ -64,6 +72,20 @@ int  kb_clip_tap(const struct kb_geo *g, int offset, int x, int y);
 /* Insertable text of a clipboard entry: TEXT/URI payload or the first path
  * of a FILE/IMAGE entry. 0 ok, -1 unavailable. */
 int  kb_clip_payload(int idx, char *out, size_t cap);
+
+/* One-shot edit action on a plain text field, backed by the shared OS
+ * clipboard (Firefox-style, works identically in every app):
+ *   KB_CLIP_SELALL  marks the whole field selected (caller keeps *sel_all
+ *                   and should re-render its own selection feedback);
+ *   KB_CLIP_COPY    pushes the whole field to the shared OS clipboard;
+ *   KB_CLIP_CUT     pushes the whole field and clears it;
+ *   KB_CLIP_PASTE   inserts the newest clipboard text at *caret, replacing
+ *                   the whole field when *sel_all is set.
+ * `buf` is a NUL-terminated UTF-8 field of `cap` bytes with current length
+ * *len and caret *caret (byte offset). Both COPY and CUT reset *sel_all.
+ * Returns 0 ok, -1 nothing to copy/cut or bad args. */
+int  kb_edit_apply(int code, char *buf, int *len, int cap, int *caret,
+		   int *sel_all);
 
 /* ---------- Material You Expressive theme & persistent preferences ----------
  * Preferences live in NOVA_STATE_DIR (default /opt/state) so keyboard panels

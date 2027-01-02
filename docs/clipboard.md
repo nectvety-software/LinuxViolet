@@ -152,3 +152,33 @@ nằm ở `D:\desktop-webapps\VQEAFEngine\docs\KEYBOARD.md`,
 `docs/OS_SERVICES_PROMPT.md`; skill agent ở
 `ai/skills/qeafengine-agent/references/os-services.md` (đã đồng bộ sang
 `.agents/skills/qeafengine-agent/`).
+
+## Chọn tất cả / Sao chép / Cắt / Dán toàn hệ thống (kiểu Firefox)
+
+Từ 2027-01-02, bảng lịch sử Clipboard trong bàn phím hệ thống có thêm
+**hàng thao tác văn bản** gồm 4 nút: **Chọn tất cả**, **Sao chép**, **Cắt**,
+**Dán** — hoạt động giống hành vi chọn-all của Firefox và áp dụng cho MỌI
+trường nhập trong HĐH, không chỉ trình duyệt:
+
+- `tools/ui-kit/nova-kb.c`: `kb_clip_draw()`/`kb_clip_tap()` vẽ và bắt tap
+  hàng nút ở `[g->y + 44u, g->y + 88u)` (danh sách lịch sử dịch xuống
+  `g->y + 88u`). Trả về các mã mới `KB_CLIP_SELALL (-5)`, `KB_CLIP_COPY
+  (-6)`, `KB_CLIP_CUT (-7)`, `KB_CLIP_PASTE (-8)` (xem `nova-kb.h`).
+- `kb_edit_apply()` (nova-kb.c/h) là một điểm áp dụng duy nhất trên buffer
+  văn bản NUL-terminated: SELALL đánh dấu chọn cả ô (`*sel_all`, giữ panel
+  mở để bấm tiếp); COPY đẩy toàn bộ ô vào clipboard dùng chung
+  (`nv_clip_add_text`); CUT đẩy rồi xoá trắng ô; DÁN chèn dòng mới nhất
+  (`nv_clip_latest_text`) tại con trỏ, thay toàn bộ ô khi đang chọn-all
+  (qua `nv_clip_sel_replace`). Sau COPY/CUT/DÁN panel tự đóng.
+- Đã nối cho: nova-ai (ô chat), Files (cả editor `M_EDIT` lẫn hộp nhập
+  `M_INPUT`; mật mã bị chặn cắt/chép), iot (trường thêm thiết bị) và
+  browser-c (ô địa chỉ; thao tác chọn trên nội dung trang giữ nguyên đường
+  riêng `nv_clip_sel_action`). Lịch (calendar) không có trường nhập nên
+  bỏ qua.
+- Trạng thái clipboard vẫn là một nguồn duy nhất `/opt/state/clipboard.d/`
+  — Cut/Copy từ bất kỳ app nào nhìn thấy được ở mọi app khác.
+
+Kiểm chứng trên máy (Redmi Note 7 Pro, nova-ai): gõ "Xin chao" → mở panel
+→ Chọn tất cả → Sao chép → `clipboard.d` có mục mới `Xin chao` (seq 9) →
+Cắt (ô trống) → Dán → ô hiển thị lại "Xin chao" (khung hình
+`clip_panel.png`, `clip_after_paste.png`).

@@ -87,18 +87,41 @@ const struct kb_row *kb_rows(int page)
 void kb_layout(int page, int bottom, int toolbar, struct kb_geo *g)
 {
 	(void)page;
+	(void)bottom;   /* the sheet is full-height; keys stay above the
+			 * gesture strip via KB_BOT, like the shell */
+	/* Unified system keyboard geometry: exactly the shell's
+	 * vq_kb_sheet_geo metrics (screens_wifi.c) - KBM 6u, gap/row gap 5u,
+	 * KB_BOT 10u, key height fitted to 46% of the screen (max 50u,
+	 * min 26u), landscape docks right at 52% width. The panel runs from
+	 * the toolbar down to the bottom of the screen so no app background
+	 * strip can ever show below the keys. */
 	int u = ui_unit();
-	g->kbm = 5 * u;
-	g->gap = 4 * u;
-	g->tool_h = toolbar ? 38 * u : 0;
-	g->key_h = 50 * u;
-	g->row_gap = 4 * u;
-	g->h = 4 * u + (toolbar ? g->tool_h + 6 * u : 0) +
-		4 * g->key_h + 3 * g->row_gap + 6 * u;
-	g->y = H() - bottom - g->h;
+	int w = W(), h = H();
+	int land = w > h;
+	int bot = 10 * u;
+	int keyh = 50 * u;
+	int fit = land ? (h - 96 * u - 2 * bot - 3 * 5 * u) / 4
+		       : (h * 46 / 100 - 3 * 5 * u - bot) / 4;
+	if (fit > keyh) fit = keyh;
+	if (fit < 26 * u) fit = 26 * u;
+	g->key_h = fit;
+	g->gap = 5 * u;
+	g->row_gap = 5 * u;
+	g->tool_h = toolbar ? 36 * u : 0;
+	int extra = toolbar ? g->tool_h + 6 * u : 0;
+	if (land) {
+		g->kbm = (w - w * 52 / 100) + 6 * u;
+		g->half = (w * 52 / 100 - 2 * 6 * u + g->gap) / 20;
+		g->row_y0 = 96 * u;
+		g->y = g->row_y0 - 16 * u - extra;
+	} else {
+		g->kbm = 6 * u;
+		g->half = (w - 2 * 6 * u + g->gap) / 20;
+		g->row_y0 = h - 4 * g->key_h - 3 * g->row_gap - bot;
+		g->y = g->row_y0 - 8 * u - extra;
+	}
 	g->tool_y = g->y + 4 * u;
-	g->row_y0 = g->tool_y + (toolbar ? g->tool_h + 6 * u : 0);
-	g->half = (W() - 2 * g->kbm + g->gap) / 20;
+	g->h = h - g->y;
 }
 
 static long long mono_ms(void)
@@ -1417,7 +1440,15 @@ void kb_draw(const struct kb_geo *g, int page, int shift, int vi,
 	int exp = kb_expressive_enabled();
 	int hints = kb_hints_enabled();
 
-	kb_top_sheet(g->y, g->h, exp ? 7 * u : 0, p.bg);
+	/* Full-height sheet (shell parity): run the panel background all the
+	 * way to the bottom of the screen. Apps clear the strip below the
+	 * keyboard with their own background (nova-ai draw_kb_panel), which
+	 * used to leave a dark gap under the bottom key row; the shell's
+	 * vq_kb_sheet_geo paints to SH() instead. */
+	int sheet_h = g->h;
+	if (g->y + g->h < H())
+		sheet_h = H() - g->y;
+	kb_top_sheet(g->y, sheet_h, exp ? 7 * u : 0, p.bg);
 	if (g->tool_h)
 		kb_draw_toolbar(g, icon);
 
@@ -1507,7 +1538,7 @@ int kb_clip_index(int visible) { return visible; }
 int kb_clip_rows(const struct kb_geo *g)
 {
 	int u = ui_unit();
-	int top = g->y + 44 * u;
+	int top = g->y + 88 * u;   /* header 44u + edit-action row 44u */
 	int bottom = g->h > 0 ? g->y + g->h : H();
 	int rows = (bottom - top) / (48 * u);
 	if (rows > 5) rows = 5;
@@ -1535,6 +1566,27 @@ int kb_clip_payload(int idx, char *out, size_t cap)
 	return -1;
 }
 
+/* Firefox-style edit action row between the header and the history list:
+ * [Chọn tất cả] [Sao chép] [Cắt] [Dán] in [g->y+44u, g->y+88u). */
+static const char *const kb_clip_actions[] = {
+	"Chọn tất cả", "Sao chép", "Cắt", "Dán",
+};
+static const int kb_clip_action_codes[] = {
+	KB_CLIP_SELALL, KB_CLIP_COPY, KB_CLIP_CUT, KB_CLIP_PASTE,
+};
+#define KB_CLIP_ACTION_N 4
+
+static int kb_clip_action_box(const struct kb_geo *g, int i, int *x, int *y,
+			      int *w, int *h)
+{
+	int u = ui_unit();
+	*x = g->kbm + i * (W() - 2 * g->kbm) / KB_CLIP_ACTION_N;
+	*y = g->y + 44 * u;
+	*w = (W() - 2 * g->kbm) / KB_CLIP_ACTION_N - 4 * u;
+	*h = 40 * u;
+	return kb_clip_action_codes[i];
+}
+
 void kb_clip_draw(const struct kb_geo *g, int offset)
 {
 	struct kb_palette p;
@@ -1542,12 +1594,20 @@ void kb_clip_draw(const struct kb_geo *g, int offset)
 	int u = ui_unit();
 	int total = kb_clip_total();
 	int row_h = 48 * u;
-	int top = g->y + 44 * u;
+	int top = g->y + 88 * u;
 	int rows = kb_clip_rows(g);
 	nv_fill(0, g->y, W(), g->h, p.bg);
 	nv_text(g->kbm, g->y + 8 * u, 3, p.text, "Clipboard");
 	nv_text(g->kbm, g->y + 26 * u, 1, p.desc,
 		total ? "Chạm để dán" : "Chưa sao chép gì");
+	for (int i = 0; i < KB_CLIP_ACTION_N; i++) {
+		int bx, by, bw, bh;
+		kb_clip_action_box(g, i, &bx, &by, &bw, &bh);
+		nv_rrect(bx, by, bw, bh, 12 * u, p.special);
+		key_label(bx, by, bw, bh,
+			  key_fit_scale(kb_clip_actions[i], bw, 2),
+			  p.text, kb_clip_actions[i]);
+	}
 	if (offset > total - rows)
 		offset = total > rows ? total - rows : 0;
 	if (offset < 0)
@@ -1585,13 +1645,13 @@ int kb_clip_tap(const struct kb_geo *g, int offset, int x, int y)
 	int u = ui_unit();
 	int total = kb_clip_total();
 	int row_h = 48 * u;
-	int top = g->y + 44 * u;
+	int top = g->y + 88 * u;
 	int rows = kb_clip_rows(g);
 	if (offset > total - rows)
 		offset = total > rows ? total - rows : 0;
 	if (offset < 0)
 		offset = 0;
-	if (y < top) {
+	if (y < g->y + 44 * u) {
 		int rx = W() - g->kbm;
 		if (x >= rx - 18 * u)
 			return KB_CLIP_CLOSE;
@@ -1605,6 +1665,16 @@ int kb_clip_tap(const struct kb_geo *g, int offset, int x, int y)
 		}
 		return KB_CLIP_NONE;
 	}
+	if (y < g->y + 88 * u) {
+		/* edit action row */
+		for (int i = 0; i < KB_CLIP_ACTION_N; i++) {
+			int bx, by, bw, bh;
+			kb_clip_action_box(g, i, &bx, &by, &bw, &bh);
+			if (x >= bx && x < bx + bw && y >= by && y < by + bh)
+				return kb_clip_action_codes[i];
+		}
+		return KB_CLIP_NONE;
+	}
 	int row = (y - top) / row_h;
 	if (row < 0 || row >= rows || offset + row >= total)
 		return KB_CLIP_NONE;
@@ -1613,6 +1683,67 @@ int kb_clip_tap(const struct kb_geo *g, int offset, int x, int y)
 	if (idx < 0 || nv_clip_label(idx, lbl, sizeof(lbl)) != 0)
 		return KB_CLIP_NONE;
 	return idx;
+}
+
+/* ---------- Firefox-style edit actions on a plain text field ----------
+ * One shared implementation so Select All / Copy / Cut / Paste behave the
+ * same in every app: the shared OS clipboard is the single source of truth
+ * (see nova-clipboard.h for the storage contract). */
+
+int kb_edit_apply(int code, char *buf, int *len, int cap, int *caret,
+		  int *sel_all)
+{
+	if (!buf || !len || !caret || !sel_all || cap <= 1 || *len < 0 ||
+	    *len >= cap || buf[*len] != 0)
+		return -1;
+
+	if (code == KB_CLIP_SELALL) {
+		*sel_all = *len > 0;
+		return *sel_all ? 0 : -1;
+	}
+	if (code == KB_CLIP_COPY) {
+		if (*len == 0)
+			return -1;
+		if (nv_clip_add_text(buf) != 0)
+			return -1;
+		*sel_all = 0;
+		return 0;
+	}
+	if (code == KB_CLIP_CUT) {
+		if (*len == 0)
+			return -1;
+		if (nv_clip_add_text(buf) != 0)
+			return -1;
+		buf[0] = 0;
+		*len = 0;
+		*caret = 0;
+		*sel_all = 0;
+		return 0;
+	}
+	if (code == KB_CLIP_PASTE) {
+		char *tmp = malloc(cap);
+		if (!tmp)
+			return -1;
+		int got = nv_clip_latest_text(tmp, cap);
+		if (got <= 0) {
+			free(tmp);
+			return -1;
+		}
+		int a = *sel_all ? 0 : *caret;
+		int b = *sel_all ? *len : *caret;
+		int ins_len = (int)strlen(tmp);
+		if (nv_clip_sel_replace(buf, len, cap, a, b, tmp) != 0) {
+			free(tmp);
+			return -1;
+		}
+		free(tmp);
+		*caret = a + ins_len;
+		if (*caret > *len)
+			*caret = *len;
+		*sel_all = 0;
+		return 0;
+	}
+	return -1;
 }
 
 /* ---------- Vietnamese Telex ----------

@@ -2767,6 +2767,7 @@ static char inp_title[64];
 static int inp_action;
 static int kb_page, kb_shift;
 static int kb_clip_open, kb_clip_offset;
+static int kb_sel_all;              /* field-wide selection (clipboard panel) */
 static struct kb_geo kb_g;
 
 /* Inputs that hold a secret: no clipboard panel, no voice dictation. */
@@ -6036,6 +6037,32 @@ static void tap(int x, int y)
 						kb_clip_offset += rows;
 				} else if (r == KB_CLIP_CLOSE) {
 					kb_clip_open = 0;
+				} else if (r == KB_CLIP_SELALL) {
+					int elen = edit_buf ? (int)edit_len : 0;
+					int ecur = (int)edit_cur;
+					/* panel stays open for Copy/Cut/Paste */
+					if (edit_buf)
+						kb_edit_apply(r, edit_buf, &elen,
+							      (int)edit_cap, &ecur,
+							      &kb_sel_all);
+				} else if (r == KB_CLIP_COPY ||
+					   r == KB_CLIP_CUT ||
+					   r == KB_CLIP_PASTE) {
+					int elen = edit_buf ? (int)edit_len : 0;
+					int ecur = (int)edit_cur;
+					if (edit_buf && kb_edit_apply(r, edit_buf, &elen,
+								      (int)edit_cap, &ecur,
+								      &kb_sel_all) == 0) {
+						edit_len = (size_t)elen;
+						edit_cur = (size_t)ecur;
+						edit_dirty = 1;
+						toast(r == KB_CLIP_COPY ? "Đã sao chép toàn bộ" :
+						      r == KB_CLIP_CUT ? "Đã cắt toàn bộ" : "Đã dán");
+					} else {
+						toast(r == KB_CLIP_PASTE ? "Bảng nhớ trống" :
+						      "Không có gì để sao chép");
+					}
+					kb_clip_open = 0;
 				}
 				return;
 			}
@@ -6259,6 +6286,35 @@ static void tap(int x, int y)
 					if (kb_clip_offset + rows < kb_clip_total())
 						kb_clip_offset += rows;
 				} else if (r == KB_CLIP_CLOSE) {
+					kb_clip_open = 0;
+				} else if (r == KB_CLIP_SELALL) {
+					/* panel stays open for Copy/Cut/Paste */
+					if (!inp_is_secret()) {
+						int ilen = (int)strlen(inp_text);
+						kb_edit_apply(r, inp_text, &ilen,
+							      (int)sizeof(inp_text), &ilen,
+							      &kb_sel_all);
+					}
+				} else if (r == KB_CLIP_COPY ||
+					   r == KB_CLIP_CUT ||
+					   r == KB_CLIP_PASTE) {
+					if (inp_is_secret()) {
+						toast("Không dùng với mật mã");
+					} else {
+						int ilen = (int)strlen(inp_text);
+						if (kb_edit_apply(r, inp_text, &ilen,
+								  (int)sizeof(inp_text), &ilen,
+								  &kb_sel_all) == 0) {
+							for (char *p = inp_text; *p; p++)
+								if (*p == '\n' || *p == '\r' || *p == '\t')
+									*p = ' ';
+							toast(r == KB_CLIP_COPY ? "Đã sao chép toàn bộ" :
+							      r == KB_CLIP_CUT ? "Đã cắt toàn bộ" : "Đã dán");
+						} else {
+							toast(r == KB_CLIP_PASTE ? "Bảng nhớ trống" :
+							      "Không có gì để sao chép");
+						}
+					}
 					kb_clip_open = 0;
 				}
 				return;

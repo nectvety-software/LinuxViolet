@@ -184,6 +184,7 @@ static int kb_page;          /* 0 letters, 1 numbers */
 static int kb_shift;
 static int kb_vi;            /* Vietnamese Telex, shared with the launcher */
 static int kb_clip_open;     /* keyboard toolbar clipboard history panel */
+static int kb_sel_all;       /* field-wide selection (clipboard panel)   */
 static int kb_clip_offset;
 static struct kb_telex tl;
 static int scroll;           /* page scroll offset in pixels */
@@ -2125,6 +2126,19 @@ static void kb_tap(int x, int y)
 			if (kb_clip_offset + rows < kb_clip_total())
 				kb_clip_offset += rows;
 		} else if (r == KB_CLIP_CLOSE) {
+			kb_clip_open = 0;
+		} else if (r == KB_CLIP_SELALL) {
+			/* URL bar is append-only (caret == end); the page-
+			 * content selection ops below are untouched.  Keep
+			 * the panel open so Copy / Cut / Paste follow. */
+			kb_telex_end(&tl);
+			kb_edit_apply(r, url_edit, &url_len, sizeof(url_edit),
+				      &url_len, &kb_sel_all);
+		} else if (r == KB_CLIP_COPY || r == KB_CLIP_CUT ||
+			   r == KB_CLIP_PASTE) {
+			kb_telex_end(&tl);
+			kb_edit_apply(r, url_edit, &url_len, sizeof(url_edit),
+				      &url_len, &kb_sel_all);
 			kb_clip_open = 0;
 		}
 		return;
