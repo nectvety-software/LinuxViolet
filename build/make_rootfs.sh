@@ -118,11 +118,12 @@ sed -i 's/\r$//' "$RF/init" "$RF/etc/udhcpd.conf" "$RF/etc/motd" "$RF/etc/nova-u
     "$RF/usr/bin/audio-probe" "$RF/usr/bin/bt-audio" \
     "$RF/usr/bin/nova-audio-route" \
     "$RF/usr/bin/usb-mode" "$RF/usr/bin/qeaf-preload" \
-    "$RF/usr/bin/qeaf-install" \
+    "$RF/usr/bin/qeaf-install" "$RF/usr/bin/nova-fm-service" \
     "$RF/etc/wpa_supplicant.conf" 2>/dev/null || true
 chmod +x "$RF/init" "$RF/usr/bin/audio-probe" "$RF/usr/bin/audio-route" "$RF/usr/bin/bt-audio" \
     "$RF/usr/bin/nova-audio-route" "$RF/usr/bin/whisper-cli" \
-    "$RF/usr/bin/usb-mode" "$RF/usr/bin/qeaf-preload"
+    "$RF/usr/bin/usb-mode" "$RF/usr/bin/qeaf-preload" \
+    "$RF/usr/bin/nova-fm-service" "$RF/usr/bin/nova-fm-daemon"
 chmod 0755 "$RF/usr/bin/nova-video" "$RF/usr/bin/nova-livewall" \
     "$RF/usr/bin/nova-faceid"
 
@@ -609,7 +610,7 @@ for t in init usr/bin/nova-boot usr/bin/nova-shell usr/bin/gptnames \
          usr/lib/libasound.so.2 usr/lib/alsa-lib/libasound_module_pcm_bluealsa.so \
          usr/bin/audio-probe usr/bin/bt-audio \
          usr/bin/wifi-up.sh usr/bin/wifi-join usr/bin/usb-mode \
-         usr/bin/qeaf-preload \
+         usr/bin/qeaf-preload usr/bin/nova-fm-service usr/bin/nova-fm-daemon \
          usr/bin/wlfwprobe sbin/wpa_supplicant usr/sbin/iw; do
     [ -x "$RF/$t" ] || { echo "missing: $t"; exit 1; }
 done
@@ -617,6 +618,7 @@ for f in usr/share/fonts/Roboto.ttf usr/share/fonts/DejaVuSansMono.ttf \
          usr/share/fonts/Montserrat-Medium.ttf usr/share/fonts/Ubuntu.ttf \
          usr/share/wallpapers/nova.jpg \
          usr/share/qeaf/preload/vqeaf-store.vqg \
+         usr/share/qeaf/preload/nova-fm-radio.vqg \
          usr/share/vqe/novalinux-osui-0.1.0.vqe \
          usr/share/vqe/installed.json; do
     [ -s "$RF/$f" ] || { echo "missing: $f"; exit 1; }

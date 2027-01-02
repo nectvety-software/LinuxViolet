@@ -472,6 +472,13 @@ if [ -x /usr/bin/bluetoothctl ] && [ -e /sys/class/bluetooth/hci0 ]; then
     /usr/bin/bluetoothctl pairable on >/dev/null 2>&1
 fi
 
+# FM-HCI V4L2 broker: this is a no-op on kernels without qca-fm.
+# It never changes mixer controls; audio route activation is deferred until
+# the app has successfully opened and tuned /dev/radio0.
+if [ -x /usr/bin/nova-fm-service ]; then
+    /usr/bin/nova-fm-service >/tmp/nova-fm-service-start.log 2>&1 &
+fi
+
 # BlueALSA: A2DP source for music over BT. Audio goes from ALSA clients
 # (mpg123, aplay, ...) straight to the headset, so it does not depend on
 # the ADSP sound card. HFP profiles stay off until SCO/telephony exist.

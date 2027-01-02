@@ -1,0 +1,39 @@
+#!/bin/sh
+# Start the FM control broker only when the FM-enabled kernel registered V4L2.
+# Audio routing is deliberately not changed here; it is enabled by the app
+# only after the receiver is successfully opened and tuned.
+set -u
+LOG=/tmp/nova-fm-service.log
+BIN=/usr/bin/nova-fm-daemon
+PIDFILE=/run/nova-fm-daemon.pid
+if [ ! -x "$BIN" ]; then
+    echo "FM service: daemon binary missing" >> "$LOG"
+    exit 1
+fi
+i=0
+while [ ! -c /dev/radio0 ] && [ "$i" -lt 20 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+if [ ! -c /dev/radio0 ]; then
+    echo "FM service: /dev/radio0 absent; kernel tuner gate not met, not starting" >> "$LOG"
+    exit 0
+fi
+if [ -s "$PIDFILE" ]; then
+    old=$(cat "$PIDFILE" 2>/dev/null)
+    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+        echo "FM service: already running pid=$old" >> "$LOG"
+        exit 0
+    fi
+fi
+"$BIN" >> "$LOG" 2>&1 &
+pid=$!
+echo "$pid" > "$PIDFILE"
+sleep 1
+if kill -0 "$pid" 2>/dev/null; then
+    echo "FM service: broker started pid=$pid" >> "$LOG"
+    exit 0
+fi
+echo "FM service: broker failed to start" >> "$LOG"
+rm -f "$PIDFILE"
+exit 1

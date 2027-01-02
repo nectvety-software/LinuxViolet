@@ -141,3 +141,73 @@ Nguồn: `kernel/fm/qca-fm.c`; vá: `kernel/fm/kernel-fm.patch`;
   - boot header/cmdline validation passed (`console=ttyMSM0`, no ttyGS console).
 - Existing `out/boot-novalinux-fm.img` was not overwritten. The new image is still not flashed.
 - Live phone log currently reports QCA patch 0x2 already loaded and QCA UART setup completed; `/dev/radio0` is still absent because the phone is running the old 4.14.357-openela kernel. The current `/tmp/qca-fwload.log` path is absent, so NVM success is based on the earlier documented probe, not a new log read in this continuation.
+
+## FM application integration — 2027-01-02
+
+### Rust system app
+- Project: `D:\desktop-webapps\VQEAFEngine\apps\fm-radio`
+- Package: `out/nova-fm-radio.vqg` (also kept in VQEAFEngine `apps/fm-radio/build/releases/`)
+- QEAPP v2, ABI v9, arm64, app id `org.vqeaf.system.fm-radio`, name `Đài FM`.
+- Package SHA-256: `7eac1fdf5df8c5325e30a8384a953a82c33c033d82bfaa3b6ee536f1fc207427`.
+- SDK validation: valid; installable on Violet. Simulator panel profile 1080x2340; screenshot generated at `apps/fm-radio/build/releases/nova-fm-preview.png`.
+- UI includes frequency stepping, play/stop, mute, scan, and three preset taps. Unsupported mute/scan actions now report pending/not supported rather than claiming success.
+
+### Loopback service adapter
+- Source: `tools/fm/nova-fm-daemon.c`; static ARM64 binary `out/nova-fm-daemon`.
+- Binary SHA-256: `79eec37156100072a224b09fc8ccef3199de8c71e677a09e33db25ce96d12973`.
+- Listens only on `127.0.0.1:17850`; exposes STATUS/POWER/TUNE/MUTE/SCAN; V4L2 uses frequency units `kHz * 16`.
+- It does not write firmware, GPIO, boot, recovery or DTBO. `POWER 1` opens `/dev/radio0`; `POWER 0` closes it. MUTE and SCAN explicitly return pending/unsupported.
+
+### Real-device test (Redmi Note 7 Pro)
+- Copied app and daemon into `/tmp` over the existing SSH link; did not install persistently.
+- Executed `QEAF_HEADLESS=1 /usr/bin/qeaf-run /tmp/nova-fm-radio.vqg` on the phone: ABI 9 loaded, `start() = 0`, stop/destroy completed.
+- Started daemon temporarily on the phone and launched the app. Daemon log confirmed the Rust app connected to loopback and sent `STATUS`; reply was `OK TUNER=0`.
+- Current phone kernel: `4.14.357-openela-perf-ge03e5ba22586-dirty`; `/dev/radio0` is absent. Thus this test proves real-device QEAPP execution and app-to-daemon IPC, not tuner RF reception.
+- Non-headless `qeaf-run` could not acquire DRM (`Permission denied`, compositor owns display). UI was visually checked in the 1080x2340 VQEAFEngine simulator.
+- No phone partitions or firmware were flashed/written; temporary files and daemon were confined to `/tmp`.
+
+### Remaining FM gates
+1. Boot the FM-enabled kernel only after explicit approval; verify `/dev/radio0` and V4L2 querycap.
+2. Exercise POWER/TUNE and RSSI with an actual headset antenna.
+3. Implement audio routing for `INTERNAL_FM_RX` and confirm playback; do not toggle mixer controls before the tuner is available.
+4. Add SEEK/SCAN and RDS only after the controller event protocol is verified.
+5. Integrate daemon startup into the rootfs service manager and launch the `.vqg` through the system shell (not direct DRM acquisition).
+
+- Device package-manager validation: `qeaf-install --verify-only /tmp/nova-fm-radio.vqg` returned `OK`, verified QEAPP id/name/version, ABI 9, arm64, entry and permissions. Signature is development `hmac-sha256`; `publisher_signed=0` and `publisher_trusted=0`, so this is not a production publisher-authenticated release.
+- Reproducible daemon build command is now in `tools/fm/build-fm-daemon.sh`; temporary patch scripts were removed. `tools/fm/test-fm-app-device.sh` remains as a repeatable `/tmp`-only smoke test.
+
+
+## FM audio + launcher integration staging — 2027-01-02
+
+### Launcher staging
+- Copied the existing verified QEAPP package into `rootfs-overlay/usr/share/qeaf/preload/nova-fm-radio.vqg`.
+- This uses the existing `qeaf-preload` `qeaf-install` path. The installer generates `/opt/apps/org.vqeaf.system.fm-radio/app.conf` and `run.sh`; the existing Nova launcher scans `/opt/apps/*/app.conf`, so no launcher UI source changes are required.
+- Package SHA-256 remains `7eac1fdf5df8c5325e30a8384a953a82c33c033d82bfaa3b6ee536f1fc207427`.
+
+### Conditional broker startup
+- Added `rootfs-overlay/usr/bin/nova-fm-service` and a guarded call in `rootfs-overlay/init` after Bluetooth controller setup.
+- It waits up to 20 seconds for character device `/dev/radio0`; if absent, it logs that the FM kernel gate is unmet and exits without starting the broker.
+- When present, it starts the loopback-only `nova-fm-daemon` and records PID/log under `/run` and `/tmp`.
+- The broker binary in the overlay is byte-identical to the previously tested static ARM64 binary (SHA-256 `79eec37156100072a224b09fc8ccef3199de8c71e677a09e33db25ce96d12973`).
+
+### Validation and safety
+- `sh -n` passed for both `rootfs-overlay/init` and `nova-fm-service`.
+- `cmp` confirms both staged artifacts are identical to `out/` builds; SHA-256 checks passed.
+- The phone is still on `4.14.357-openela-perf-ge03e5ba22586-dirty` and has no `/dev/radio0`. Therefore the new kernel tuner gate is NOT yet confirmed.
+- FM mixer controls remain untouched. The documented candidate path is `INTERNAL_FM_RX Audio Mixer MultiMedia1` with the MultiMedia1 capture stream, but this is not yet proven audible on the Violet speaker/headset. Do not enable it until the new kernel passes tuner open/tune and an audio rollback test is prepared.
+- No phone files, persistent app install, partitions, firmware or GPIO were changed in this staging step.
+
+
+### FM launcher image build — 2027-01-02
+
+- `make_rootfs.sh` completed and produced a valid LZMA initramfs; `xz -t` passed.
+- To stay under the Violet boot image size ceiling, the browser binary was deferred from this FM test image only: retained at build-host path `/root/build/fm-deferred/nova-browser`; it remains in source/build outputs and the previous FM hardening image is unchanged.
+- Repacked a separate RAM-test image: `out/boot-novalinux-fm-launcher.img`.
+  - Size: 49,197,056 bytes (46.9 MiB).
+  - SHA-256: `6d348786fd1ff9d110325f0e55c0b14fccfaadfad14bff4a92c76c343c9991db`.
+  - Kernel Image.gz SHA-256: `584e082eae414e29eb97f4b3db207b75a45bd5c0c4c3a85aa7a2bd87543b3dc8`.
+  - DTB image SHA-256: `c83409e823f31f8297dc3ccea61045351bd0675ea656b2bbe7771a8f91ffa388`.
+  - Initramfs SHA-256: `0498a38eb57ce1d07781086f5e073ed31f14030b89f55f227985694da65433fd`.
+- Image verification passed: header/cmdline check, LZMA integrity, and CPIO membership checks for `/init`, `nova-fm-daemon`, `nova-fm-service`, and the preloaded `nova-fm-radio.vqg`.
+- This is still only a built image. The handset remains on the previous 4.14.357-openela kernel; `/dev/radio0` is absent there. No `fastboot boot` or flash operation has been performed.
+- Audio route activation remains intentionally unimplemented pending real tuner-open/tune confirmation; no `tinymix` controls are changed by boot startup or the FM broker.
